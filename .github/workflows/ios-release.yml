@@ -31,7 +31,9 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-15
+    # iPhone Duo 要求用 iOS 27.1 或更新的 SDK 打包。
+    # macos-15 上的 latest-stable 仍是 Xcode 26，打出来的包在 Duo 内屏会停在手机兼容窗口。
+    runs-on: xcode-27
     env:
       PROFILE_NAME: "Kown AppStore"
       BUNDLE_ID: "com.xiaobo.kown"
@@ -40,10 +42,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select latest stable Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+      - name: Select Xcode 27.2
+        run: |
+          set -euo pipefail
+          # xcode-27 镜像默认是 27.1。路径带下划线，与本地 Xcode-27.2.app 不同。
+          # 显式切到 27.2，和本地 Duo 模拟器验证用的 SDK 对齐。
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+
+      - name: Confirm iOS SDK supports iPhone Duo
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK $SDK"
+          # 主版本至少 27，且 27.0 还不能铺满内屏，所以小版本至少到 27.1。
+          python3 - "$SDK" << 'PY'
+          import sys
+          parts = [int(p) for p in sys.argv[1].split(".")[:2]]
+          major = parts[0]
+          minor = parts[1] if len(parts) > 1 else 0
+          if (major, minor) < (27, 1):
+              raise SystemExit(f"iPhone Duo 需要 iOS 27.1 或更新的 SDK，当前是 {sys.argv[1]}")
+          PY
 
       - name: Install XcodeGen
         run: brew install xcodegen
