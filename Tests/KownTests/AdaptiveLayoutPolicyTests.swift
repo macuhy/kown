@@ -70,6 +70,40 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
+    /// compact 无论聊天列多宽都堆叠，避免窄窗口被挤扁。
+    func testCompactSizeClassStacksRegardlessOfColumnWidth() {
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: .compact, columnWidth: 0)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: .compact, columnWidth: 360)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: .compact, columnWidth: 700)
+        )
+    }
+
+    /// Duo 内屏 regular，但侧栏占宽后聊天列大约 360，不够放下两块可读回答，应堆叠。
+    func testRegularWidth360StacksResponsePanels() {
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: .regular, columnWidth: 360)
+        )
+    }
+
+    /// 聊天列够宽时保持并排。
+    func testRegularWidth700DoesNotStackResponsePanels() {
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: .regular, columnWidth: 700)
+        )
+    }
+
+    /// regular 且宽度尚未测到时，不能只因为宽度未知就堆叠。
+    func testRegularUnknownWidthDoesNotStackResponsePanels() {
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: .regular, columnWidth: 0)
+        )
+    }
+
     /// Duo 内屏宽度（约 669 / 951）即使已经分栏，也不够同时放下侧栏、对话和 Artifacts inspector。
     func testDuoLikeWidthsKeepArtifactsAsSheet() {
         XCTAssertFalse(

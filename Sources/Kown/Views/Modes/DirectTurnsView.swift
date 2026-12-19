@@ -30,6 +30,8 @@ struct DirectTurnsView: View {
 
     @State private var collapsedTurns: Set<UUID> = []
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。Duo 内屏 regular 但聊天列很窄时，气泡也改用紧凑边距。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 18) {
@@ -439,7 +441,10 @@ struct DirectTurnsView: View {
 
     private var usesCompactChatLayout: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif

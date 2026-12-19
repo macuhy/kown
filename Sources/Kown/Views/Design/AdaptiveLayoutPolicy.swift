@@ -25,8 +25,26 @@ enum AdaptiveLayoutPolicy {
 
     /// Council / Compare 等多列回答：横向 compact 时改成纵向堆叠，避免窄窗口被挤扁。
     /// size class 未知时保持并排，与改动前 `horizontalSizeClass == .compact` 的判断一致。
+    /// 设置页自己分栏、尚未量到聊天列宽度时，继续走这条只看 size class 的重载。
     static func stacksResponsePanels(horizontal: UserInterfaceSizeClass?) -> Bool {
         horizontal == .compact
+    }
+
+    /// 两列可读面板大约需要 `panelMinimumWidth * 2 + 14`（约 454），聊天列窄于 480 点时改为堆叠。
+    /// 阈值只看聊天列宽度，不看设备型号、idiom 或朝向。
+    static let responsePanelStackBelowWidth: CGFloat = 480
+
+    /// 回答面板堆叠：compact 一律堆叠；已测到的聊天列宽度不够两列可读时也堆叠。
+    /// 宽度为 0 或未知时：compact 仍堆叠，regular 不因宽度未知而堆叠，测到后再走宽度规则。
+    static func stacksResponsePanels(
+        horizontal: UserInterfaceSizeClass?,
+        columnWidth: CGFloat
+    ) -> Bool {
+        if stacksResponsePanels(horizontal: horizontal) {
+            return true // pragma: allowlist secret
+        }
+        guard columnWidth > 0 else { return false }
+        return columnWidth < responsePanelStackBelowWidth
     }
 
     /// Artifacts inspector 所需的最小窗口宽度。
@@ -57,6 +75,18 @@ enum AdaptiveLayoutPolicy {
     ) -> Bool {
         guard usesSplitNavigation else { return false }
         return availableWidth <= 0 || availableWidth < splitSideBySideMinimumWidth
+    }
+}
+
+private struct ChatColumnWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    /// 当前对话列实测宽度。0 表示尚未测到；由 MainContentView 用 onGeometryChange 上报。
+    var chatColumnWidth: CGFloat {
+        get { self[ChatColumnWidthKey.self] }
+        set { self[ChatColumnWidthKey.self] = newValue }
     }
 }
 

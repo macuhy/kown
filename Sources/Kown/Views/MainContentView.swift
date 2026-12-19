@@ -37,6 +37,8 @@ struct MainContentView: View {
         )
     }
     #endif
+    /// 对话列实测宽度。分栏后聊天列可能远窄于窗口，回答面板要按这一列来决定是否堆叠。
+    @State private var chatColumnWidth: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -51,6 +53,13 @@ struct MainContentView: View {
                 if viewModel.showFind { findBar }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // 用对话列实际宽度决定回答是否堆叠；背景 GeometryReader 在 Duo 上会一直报 0。
+                    .environment(\.chatColumnWidth, chatColumnWidth)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { width in
+                        chatColumnWidth = width
+                    }
                 #if os(iOS)
                 mobileComposerDock
                 #else

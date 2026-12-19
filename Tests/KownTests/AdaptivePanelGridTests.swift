@@ -98,6 +98,7 @@ final class AdaptivePanelGridTests: XCTestCase {
             1
         )
         // 宽度还没测到时先保留用户档,测到后再封顶。
+        // 宽度为 0 时固定档也不能继续用用户的多列:Duo 上测量曾一直报 0,若保留 3 列会把窄聊天列挤扁。先单列,测到宽度后再封顶,与自动档一致。
         XCTAssertEqual(
             AdaptivePanelGrid<EmptyView>.resolvedColumnCount(
                 panelsPerRow: 3,
@@ -106,7 +107,7 @@ final class AdaptivePanelGridTests: XCTestCase {
                 spacing: 14,
                 panelCount: 4
             ),
-            3
+            1
         )
     }
 }
