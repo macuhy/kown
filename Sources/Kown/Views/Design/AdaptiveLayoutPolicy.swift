@@ -116,3 +116,17 @@ enum LaunchSplashLayout {
         height > 0 && height < 760
     }
 }
+
+/// iOS 空会话页在矮窗口里的排布。只看可用高度，不看设备型号、idiom 或朝向。
+/// 不改分栏导航的宽度阈值。
+enum EmptyStateLayout {
+    /// 低于此高度时，首屏要把示例提问提前到场景模板前面。
+    /// Duo 内屏横屏约 669、外屏约 678，都落在这条线下面；内屏竖屏约 951 则继续用原来的顺序。
+    static let shortWindowMaximumHeight: CGFloat = 760
+
+    /// 高度已测到且小于 760 时，改用矮窗口顺序。
+    /// 高度为 0 表示首帧还没测到，继续用原来的高窗口顺序，避免先闪一下重排。
+    static func usesShortWindowOrder(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < shortWindowMaximumHeight
+    }
+}

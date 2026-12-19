@@ -32,6 +32,8 @@ struct EmptyStateCard: View {
     var onUseSamplePrompt: (String) -> Void = { _ in }
     /// 点击场景模板时回调(默认空实现)。
     var onUseScenario: (ScenarioTemplate) -> Void = { _ in }
+    /// 父视图测到的可用高度。0 表示还没测到，iOS 先保持原来的高窗口排版。
+    var availableHeight: CGFloat = 0
 
     private var enabledProviders: [ProviderConfig] { providers.filter(\.enabled) }
     private var modeTint: Color { mode.kownTint }
@@ -121,25 +123,37 @@ struct EmptyStateCard: View {
     }
 
     #if os(iOS)
+    /// 矮窗口才收紧间距并把示例提问提前；高度为 0 时继续走原来的高窗口排版。
+    private var usesShortWindowLayout: Bool {
+        EmptyStateLayout.usesShortWindowOrder(availableHeight: availableHeight)
+    }
+
     private var mobileBody: some View {
-        VStack(spacing: 10) {
-            mobileHeroCard
-            scenarioCard
-            samplePromptCard
+        let compact = usesShortWindowLayout
+        return VStack(spacing: compact ? 6 : 10) {
+            mobileHeroCard(compact: compact)
+            // 矮窗口先给可点的示例提问，场景模板仍保留，只是排到后面。
+            if compact {
+                samplePromptSection(compact: true) // pragma: allowlist secret
+                scenarioSection(compact: true) // pragma: allowlist secret
+            } else {
+                scenarioSection(compact: false)
+                samplePromptSection(compact: false)
+            }
             mobileQuickStartCard
             mobileProviderSummaryCard
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 14)
+        .padding(.horizontal, compact ? 12 : 14)
+        .padding(.top, compact ? 4 : 10)
+        .padding(.bottom, compact ? 8 : 14)
         .frame(maxWidth: .infinity, alignment: .top)
     }
 
-    private var mobileHeroCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
+    private func mobileHeroCard(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            HStack(alignment: .top, spacing: compact ? 10 : 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: compact ? 14 : 18, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [modeTint.opacity(0.20), mode.kownSecondaryTint.opacity(0.12)],
@@ -150,20 +164,20 @@ struct EmptyStateCard: View {
                     Image("AppIcon")
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 46, height: 46)
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .shadow(color: modeTint.opacity(0.16), radius: 14, x: 0, y: 8)
+                        .frame(width: compact ? 36 : 46, height: compact ? 36 : 46)
+                        .clipShape(RoundedRectangle(cornerRadius: compact ? 10 : 13, style: .continuous))
+                        .shadow(color: modeTint.opacity(0.16), radius: compact ? 8 : 14, x: 0, y: compact ? 4 : 8)
                 }
-                .frame(width: 60, height: 60)
+                .frame(width: compact ? 46 : 60, height: compact ? 46 : 60)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: compact ? 14 : 18, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: compact ? 4 : 6) {
                     modeBadge
                     Text(mode.emptyStateTitle)
-                        .font(.system(size: 22, weight: .black, design: .rounded))
+                        .font(.system(size: compact ? 20 : 22, weight: .black, design: .rounded))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -173,6 +187,7 @@ struct EmptyStateCard: View {
             Text(mode.emptyStateSubtitle)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+                .lineLimit(compact ? 2 : nil)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 10) {
@@ -205,14 +220,14 @@ struct EmptyStateCard: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(14)
+        .padding(compact ? 10 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground(tint: modeTint, cornerRadius: 22))
+        .background(cardBackground(tint: modeTint, cornerRadius: compact ? 18 : 22))
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: compact ? 18 : 22, style: .continuous)
                 .strokeBorder(modeTint.opacity(0.18), lineWidth: 1)
         }
-        .shadow(color: modeTint.opacity(0.08), radius: 14, x: 0, y: 9)
+        .shadow(color: modeTint.opacity(0.08), radius: compact ? 8 : 14, x: 0, y: compact ? 5 : 9)
     }
 
     private var mobileQuickStartCard: some View {
@@ -510,7 +525,12 @@ struct EmptyStateCard: View {
     }
 
     private var samplePromptCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        samplePromptSection(compact: false)
+    }
+
+    /// 示例提问区块。矮窗口收紧内边距，内容仍全部保留，可继续滚动查看。
+    private func samplePromptSection(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
             sectionHeader(
                 title: "试试这些提问",
                 subtitle: "点一下填入输入框,可继续编辑后发送",
@@ -518,30 +538,39 @@ struct EmptyStateCard: View {
                 tint: modeTint
             )
 
-            FlowLayout(spacing: 8, lineSpacing: 8) {
+            FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(samplePrompts, id: \.self) { prompt in
                     samplePromptChip(prompt)
                 }
             }
         }
-        .padding(14)
+        .padding(compact ? 10 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: 22))
+        .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: compact ? 18 : 22))
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: compact ? 18 : 22, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
+        #if os(iOS)
+        // 给 UI 测试一个稳定入口，确认示例提问区块出现在空会话页。
+        .accessibilityIdentifier("kown.emptyState.samplePrompts")
+        #endif
     }
 
     private var scenarioCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        scenarioSection(compact: false)
+    }
+
+    /// 场景模板区块。矮窗口只收紧间距，模板本身不删。
+    private func scenarioSection(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
             sectionHeader(
                 title: "场景模板",
                 subtitle: "一键用预设系统提示开聊",
                 icon: "square.grid.2x2.fill",
                 tint: modeTint
             )
-            FlowLayout(spacing: 8, lineSpacing: 8) {
+            FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(ScenarioTemplate.builtIn) { s in
                     Button { onUseScenario(s) } label: {
                         HStack(spacing: 7) {
@@ -553,8 +582,8 @@ struct EmptyStateCard: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, compact ? 10 : 12)
+                        .padding(.vertical, compact ? 6 : 8)
                         .background(modeTint.opacity(0.10), in: Capsule())
                         .overlay { Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1) }
                     }
@@ -565,11 +594,11 @@ struct EmptyStateCard: View {
                 }
             }
         }
-        .padding(14)
+        .padding(compact ? 10 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: 22))
+        .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: compact ? 18 : 22))
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: compact ? 18 : 22, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
     }
