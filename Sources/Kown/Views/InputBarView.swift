@@ -7,10 +7,48 @@ import AppKit
 import PhotosUI
 #endif
 
+/// 输入栏纯辅助:附件类型、发送禁用原因、workspace 展示名。不碰 UI,方便单测。
+enum ComposerSupport {
+    /// Mac / iOS 文件选择器共用的可附加类型,与原先 Mac `fileImporter` 列表一致。
+    static let attachFileContentTypes: [UTType] = [
+        .plainText, .utf8PlainText, .text, .json, .yaml, .sourceCode,
+        .swiftSource, .pythonScript, .shellScript, .xml, .html, .pdf
+    ]
+
+    /// iOS 文件选择器在文本/PDF 之外再允许图片,相册入口继续保留。
+    static var attachFileAndImageContentTypes: [UTType] {
+        attachFileContentTypes + [.image]
+    }
+
+    /// 输入非空且本轮发送面板没有模型时给出中文原因;空白输入保持静默。
+    static func sendBlockedReason(promptIsBlank: Bool, sendPanelEmpty: Bool) -> String? {
+        guard !promptIsBlank, sendPanelEmpty else { return nil }
+        return "还没有启用模型，发送前先去设置里打开一个。"
+    }
+
+    /// workspace chip 只显示文件夹名,与 Mac 路径 chip 一致。
+    static func workspaceChipTitle(displayPath: String) -> String {
+        let name = (displayPath as NSString).lastPathComponent
+        return name.isEmpty ? displayPath : name
+    }
+
+    /// 文件选择器里点到的图片按图片附件处理,其它走文本/PDF。
+    static func isImageAttachment(url: URL) -> Bool {
+        if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image) {
+            return true // pragma: allowlist secret
+        }
+        // 与输入栏拖拽识别用同一组后缀,避免依赖 View 上的 MainActor 静态属性。
+        let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif"]
+        return imageExtensions.contains(url.pathExtension.lowercased())
+    }
+}
+
 struct InputBarView: View {
     @Bindable var viewModel: AppViewModel
     @Binding var showSystemPromptDrawer: Bool
     @FocusState.Binding var inputFocused: Bool
+    /// 打开设置。Council / Debate 会藏起 ActiveProviderBar,无模型时从输入栏跳转设置。
+    var onOpenSettings: (() -> Void)? = nil
 
     /// 发送历史回溯(↑/↓ 调取最近输入)。视图本地持有即可,跨会话靠自身持久化。
     @State private var history = PromptHistoryStore()
@@ -23,8 +61,9 @@ struct InputBarView: View {
     @State private var urlDraft = ""
     @State private var scraping = false
     @State private var showVoice = false
-    #if os(macOS)
+    /// 文件选择器开关。Mac / iOS 共用同一套 security-scoped 读取路径。
     @State private var showFileImporter = false
+    #if os(macOS)
     @State private var showImageImporter = false
     /// ⌘V 本地事件监听:抢在字段编辑器前拦截图片/文件粘贴(否则 file-url 会被当文本贴成路径)。
     @State private var pasteMonitor: Any?
@@ -38,6 +77,8 @@ struct InputBarView: View {
     @State private var showOCRPicker = false
     @State private var ocrItem: PhotosPickerItem?
     @State private var ocrRunning = false
+    /// iOS 文件夹选择器:选定本会话 workspace。
+    @State private var showWorkspaceImporter = false
     #endif
 
     /// 语音听写(STT)。录音中把识别文本接在 dictationBase 后面写入 prompt。
@@ -65,6 +106,10 @@ struct InputBarView: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(Color.red.opacity(0.18), lineWidth: 1)
                     }
+            }
+            // 输入已有内容但本轮没有模型:所有模式(含 Council / Debate)都给出可见原因。
+            if let reason = sendBlockedReason {
+                sendBlockedBanner(reason)
             }
             if scraping {
                 HStack(spacing: 8) {
@@ -183,18 +228,37 @@ struct InputBarView: View {
             VoiceConversationView(viewModel: viewModel)
         }
         #endif
-        #if os(macOS)
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.plainText, .utf8PlainText, .text, .json, .yaml, .sourceCode, .swiftSource, .pythonScript, .shellScript, .xml, .html, .pdf]
+            allowedContentTypes: {
+                #if os(iOS)
+                // iOS 文本/PDF 之外顺便收图片;相册按钮继续单独存在。
+                ComposerSupport.attachFileAndImageContentTypes
+                #else
+                ComposerSupport.attachFileContentTypes
+                #endif
+            }()
         ) { result in
             handlePicked(result, isImage: false)
         }
+        #if os(macOS)
         .fileImporter(
             isPresented: $showImageImporter,
             allowedContentTypes: [.image]
         ) { result in
             handlePicked(result, isImage: true)
+        }
+        #endif
+        #if os(iOS)
+        .background {
+            // 第二个 fileImporter 不能挂在同一节点上,挂到 background 空视图。
+            Color.clear
+                .fileImporter(
+                    isPresented: $showWorkspaceImporter,
+                    allowedContentTypes: [.folder]
+                ) { result in
+                    handlePickedWorkspace(result)
+                }
         }
         #endif
         #if os(iOS)
@@ -289,20 +353,57 @@ struct InputBarView: View {
         }
     }
 
+    #endif
+
+    /// 文件选择器回调:先进入 security-scoped 读取,再按图片 / 文本 / PDF 分流。Mac 与 iOS 共用。
     private func handlePicked(_ result: Result<URL, Error>, isImage: Bool) {
         switch result {
         case .success(let url):
             let needsScope = url.startAccessingSecurityScopedResource()
             defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
             do {
-                if isImage { try viewModel.attachImage(at: url) }
-                else       { try viewModel.attachFile(at: url) }
+                if isImage || ComposerSupport.isImageAttachment(url: url) {
+                    try viewModel.attachImage(at: url)
+                } else {
+                    try viewModel.attachFile(at: url)
+                }
                 pickerError = nil
             } catch {
                 pickerError = error.localizedDescription
             }
         case .failure(let err):
-            pickerError = err.localizedDescription
+            pickerError = err.localizedDescription // pragma: allowlist secret
+        }
+    }
+
+    #if os(iOS)
+    /// iOS 文件夹选择器回调。没有会话时与发送路径一样先新建;安全作用域本会话保持。
+    private func handlePickedWorkspace(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            let needsScope = url.startAccessingSecurityScopedResource()
+            if viewModel.selectedConversationID == nil {
+                // 发送路径在无会话时会 newConversation;这里同样先建会话,并保住当前草稿。
+                let draft = viewModel.prompt
+                viewModel.newConversation(mode: viewModel.currentMode)
+                viewModel.prompt = draft
+            }
+            guard viewModel.selectedConversationID != nil else {
+                if needsScope { url.stopAccessingSecurityScopedResource() }
+                pickerError = "请先选择或新建一个会话，再设置 Workspace。"
+                return
+            }
+            viewModel.setWorkspace(url)
+            // iOS 书签不是 security-scoped:本会话保持访问,不额外落盘。
+            viewModel.retainIOSWorkspaceSecurityScope(url, alreadyStarted: needsScope)
+            if viewModel.currentWorkspaceDisplayPath == nil {
+                viewModel.releaseIOSWorkspaceSecurityScope()
+                pickerError = "无法把该文件夹设为 Workspace"
+                return
+            }
+            pickerError = nil
+        case .failure(let err):
+            pickerError = err.localizedDescription // pragma: allowlist secret
         }
     }
     #endif
@@ -554,6 +655,8 @@ struct InputBarView: View {
     private var iOSToolButtons: some View {
         toolButtonCluster {
             iconButton("photo", help: "从相册添加图片") { showPhotoPicker = true }
+            iconButton("doc.badge.plus", help: "添加文件") { showFileImporter = true } // pragma: allowlist secret
+                .accessibilityIdentifier("kown.attachFile")
             iconButton(ocrRunning ? "hourglass" : "doc.viewfinder",
                        help: ocrRunning ? "正在识别文字" : "扫描图片文字 OCR") {
                 showOCRPicker = true
@@ -568,6 +671,7 @@ struct InputBarView: View {
             }
             micButton
             voiceButton
+            workspaceButton
             moreToolsMenu
         }
     }
@@ -584,6 +688,13 @@ struct InputBarView: View {
             } label: {
                 Label("添加图片", systemImage: "photo")
             }
+            Button {
+                showFileImporter = true // pragma: allowlist secret
+            } label: {
+                Label("添加文件", systemImage: "doc.badge.plus")
+            }
+            .accessibilityLabel("添加文件")
+            .accessibilityIdentifier("kown.attachFile")
             Button {
                 showOCRPicker = true
             } label: {
@@ -615,6 +726,8 @@ struct InputBarView: View {
                     Label("Debate 轮数", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
+            Divider()
+            workspaceMenuButtons
             Divider()
             iOSMoreToolsMenuContent
         } label: {
@@ -680,6 +793,14 @@ struct InputBarView: View {
         } label: {
             Label("知识库", systemImage: "books.vertical")
         }
+        Button {
+            showFileImporter = true // pragma: allowlist secret
+        } label: {
+            Label("添加文件", systemImage: "doc.badge.plus")
+        }
+        .accessibilityLabel("添加文件")
+        .accessibilityIdentifier("kown.attachFile")
+        workspaceMenuButtons
         Divider()
         Button {
             viewModel.deviceToolsEnabledForNextSend.toggle()
@@ -1094,8 +1215,7 @@ struct InputBarView: View {
         .accessibilityLabel(ready ? "语音对话" : "语音对话不可用")
     }
 
-    #if os(macOS)
-    /// 工作目录按钮 — 未设置时打开文件夹选择器;已设置时显示路径 chip + 关闭按钮
+    /// 工作目录按钮 — 未设置时打开文件夹选择器;已设置时显示路径 chip + 关闭按钮。Mac / iOS 共用外观。
     @ViewBuilder
     private var workspaceButton: some View {
         if let displayPath = viewModel.currentWorkspaceDisplayPath {
@@ -1106,7 +1226,7 @@ struct InputBarView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "folder.fill")
                             .font(.system(size: 11, weight: .bold))
-                        Text((displayPath as NSString).lastPathComponent)
+                        Text(ComposerSupport.workspaceChipTitle(displayPath: displayPath))
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1120,6 +1240,7 @@ struct InputBarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Workspace: \(displayPath)\n点击切换文件夹")
+                .accessibilityLabel("Workspace \(ComposerSupport.workspaceChipTitle(displayPath: displayPath))")
 
                 Button {
                     viewModel.clearWorkspace()
@@ -1131,6 +1252,7 @@ struct InputBarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("移除 workspace")
+                .accessibilityLabel("移除 workspace")
             }
         } else {
             iconButton("folder", help: "选 workspace 文件夹 — model 会看到内容,可写回") {
@@ -1139,7 +1261,9 @@ struct InputBarView: View {
         }
     }
 
+    /// 打开文件夹选择器。Mac 走 NSOpenPanel,iOS 走 fileImporter。
     private func pickWorkspace() {
+        #if os(macOS)
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -1149,6 +1273,34 @@ struct InputBarView: View {
         panel.message = "选一个文件夹作为本会话的 workspace。model 看到里面的内容,可写文件;只能写本目录内。"
         if panel.runModal() == .OK, let url = panel.url {
             viewModel.setWorkspace(url)
+        }
+        #else
+        showWorkspaceImporter = true // pragma: allowlist secret
+        #endif
+    }
+
+    #if os(iOS)
+    /// 紧凑菜单 / 更多菜单里的 workspace 入口,已设置时提供切换与清除。
+    @ViewBuilder
+    private var workspaceMenuButtons: some View {
+        if let displayPath = viewModel.currentWorkspaceDisplayPath {
+            Button {
+                pickWorkspace()
+            } label: {
+                Label("Workspace：\(ComposerSupport.workspaceChipTitle(displayPath: displayPath))",
+                      systemImage: "folder.fill")
+            }
+            Button(role: .destructive) {
+                viewModel.clearWorkspace()
+            } label: {
+                Label("移除 Workspace", systemImage: "folder.badge.minus")
+            }
+        } else {
+            Button {
+                pickWorkspace()
+            } label: {
+                Label("选择 Workspace 文件夹", systemImage: "folder")
+            }
         }
     }
     #endif
@@ -1839,8 +1991,44 @@ struct InputBarView: View {
         .buttonStyle(.plain)
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!viewModel.canSend && !isViewingRunningConv)
-        .help(isViewingRunningConv ? "停止生成" : "⌘↩ 发送")
+        .help(isViewingRunningConv ? "停止生成" : (sendBlockedReason ?? "⌘↩ 发送"))
         .accessibilityLabel(isViewingRunningConv ? "停止生成" : "发送")
+        .accessibilityHint(sendBlockedReason ?? "")
+        .accessibilityValue(sendBlockedReason ?? "")
+    }
+
+    /// 输入非空且本轮没有可用模型时的中文原因;空白输入返回 nil。
+    private var sendBlockedReason: String? {
+        ComposerSupport.sendBlockedReason(
+            promptIsBlank: viewModel.promptIsBlank,
+            sendPanelEmpty: viewModel.providersForCurrentSend().panel.isEmpty
+        )
+    }
+
+    /// 输入栏旁的禁用发送说明,Council / Debate 也能看见,并可跳到设置打开模型。
+    private func sendBlockedBanner(_ reason: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Label(reason, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("kown.sendBlockedReason")
+            if let onOpenSettings {
+                Button("去设置", action: onOpenSettings)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("去设置打开模型")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.20), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(reason)
     }
 
     private var sendButtonSize: CGFloat {
