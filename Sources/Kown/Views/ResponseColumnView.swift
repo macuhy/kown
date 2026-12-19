@@ -11,6 +11,8 @@ struct ResponseColumnView: View {
     /// 每次都强制一次 anchor 解析 + 布局。用它把每列 scrollTo 合并到 ~8Hz。
     @State private var scrollPending = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。窄聊天列里回答卡走紧凑内边距，避免 footer 被挤扁。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     /// 超过该字符数的已完成回答默认折叠。
     private let collapseThreshold = 1_400
@@ -24,7 +26,10 @@ struct ResponseColumnView: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif

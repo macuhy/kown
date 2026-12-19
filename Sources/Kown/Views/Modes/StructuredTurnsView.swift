@@ -20,10 +20,15 @@ struct StructuredTurnsView: View {
     @State private var schemaDraft: String = ""
     @State private var schemaLoadedForConv: UUID?
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     private var stacksVertically: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif
@@ -261,10 +266,15 @@ private struct StructuredResultCard: View {
     var onRetry: (() -> Void)? = nil
     var isRetrying: Bool = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度，窄聊天列里结构化结果卡也走紧凑间距。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif

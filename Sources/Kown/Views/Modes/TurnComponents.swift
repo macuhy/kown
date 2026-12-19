@@ -198,10 +198,15 @@ struct PromptBubble: View {
     var onShareImage: (() -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。窄聊天列里提问气泡走紧凑尺寸。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif
@@ -336,6 +341,8 @@ struct HistoricalResponseCard: View {
     @ObservedObject private var speech = SpeechService.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。窄聊天列里历史回答卡走紧凑间距。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
     /// iOS 紧凑宽度:footer 动作按钮只显示图标,避免窄卡片里文字被逐字竖排。
     private var compactFooter: Bool {
         isCompact
@@ -343,7 +350,10 @@ struct HistoricalResponseCard: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif
@@ -899,6 +909,8 @@ struct AppliedWriteCard: View {
     @State private var copied = false
     @State private var showDiff = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。窄聊天列里写入卡片改成纵向排布。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     private var isReverted: Bool { write.reverted == true }
     private var isPending: Bool { write.pendingConfirmation == true }
@@ -908,7 +920,10 @@ struct AppliedWriteCard: View {
     private var canApply: Bool { onApply != nil && write.success && isPending && write.action != .skipped && write.remoteURL == nil }
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif
@@ -1302,13 +1317,18 @@ struct ChairSummaryCard: View {
     @ObservedObject private var speech = SpeechService.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。窄聊天列里 Chair / Judge 卡片走紧凑间距。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     /// 最终可朗读 / 复制的文本(历史 text 或流式 liveText)。
     private var shownText: String { (text ?? liveText) ?? "" }
 
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif
@@ -1599,10 +1619,15 @@ struct ModeTurnCard<Content: View>: View {
     var onToggleCollapse: (() -> Void)? = nil
     private let content: Content
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    /// 对话列实测宽度。窄聊天列里整轮卡片走紧凑圆角和内边距。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     private var isCompact: Bool {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
         #else
         return false
         #endif
@@ -1738,6 +1763,7 @@ struct AdaptivePanelGrid<Content: View>: View {
     /// 用户在设置里选的每行面板数。0(默认)= 自动按宽度铺(历史行为)。
     @AppStorage("kown.panelsPerRow.v1") private var panelsPerRow: Int = 0
     /// 测得的可用宽度(经 background GeometryReader 上报),用于自动模式算列数。
+    /// 背景 GeometryReader 在 Duo 上会一直报 0，旋转后也不会更新，所以改用 onGeometryChange。
     @State private var measuredWidth: CGFloat = 0
 
     init(
@@ -1766,6 +1792,7 @@ struct AdaptivePanelGrid<Content: View>: View {
     /// 自动档仍按 minColumnWidth 计算,再按面板数封顶,保持原有换列行为。
     /// 固定档继续尊重用户的 panelsPerRow,但要用实测宽度和 220pt 下限封顶,
     /// 否则 Duo 内屏在侧栏占宽后会把多列回答挤扁。
+    /// 宽度尚未测到时固定档也先单列,与自动档一致,避免 Duo 上报 0 时仍按用户多列排。
     nonisolated static func resolvedColumnCount(
         panelsPerRow: Int,
         measuredWidth: CGFloat,
@@ -1776,7 +1803,8 @@ struct AdaptivePanelGrid<Content: View>: View {
         if panelsPerRow >= 1 {
             let requested = max(1, panelsPerRow)
             // 首帧还没测到宽度时先用用户档;测到后再按 220pt 下限收列。
-            guard measuredWidth > 0 else { return requested }
+            // 宽度为 0 时不能保留多列请求,先单列,测到后再封顶。
+            guard measuredWidth > 0 else { return 1 }
             return min(requested, maxColumnsFitting(width: measuredWidth, spacing: spacing))
         }
 
@@ -1818,19 +1846,12 @@ struct AdaptivePanelGrid<Content: View>: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(key: PanelGridWidthKey.self, value: geo.size.width)
-            }
-        )
-        .onPreferenceChange(PanelGridWidthKey.self) { measuredWidth = $0 }
-    }
-}
-
-private struct PanelGridWidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+        // 与 RootView 测量窗口宽度同一做法：直接读当前视图尺寸，折叠和旋转后也会更新。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            measuredWidth = width
+        }
     }
 }
 
