@@ -86,9 +86,12 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            #if os(macOS)
+            // mac 顶栏自己不画底线，这里补一条，列表才和标题分开。
             Rectangle()
                 .fill(KownTheme.hairline)
                 .frame(height: 1)
+            #endif
             if !isViewingTrash {
                 searchField
                 tagFilterBar
@@ -272,9 +275,9 @@ struct SidebarView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
         // 搜索框高度和对话列模式按钮一致，分栏时两条控件落在同一水平线上。
-        .frame(minHeight: AdaptiveLayoutPolicy.splitControlHeight)
+        // 高度锁成 44，搜索框不会被字体撑高，下面的会话卡片才能和介绍卡齐平。
+        .frame(height: AdaptiveLayoutPolicy.splitControlHeight)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -283,6 +286,8 @@ struct SidebarView: View {
         // 左右边距和会话卡片、对话列内容共用 16 点，避免搜索框比下面的卡片更靠外。
         .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
         .padding(.vertical, AdaptiveLayoutPolicy.splitControlVerticalPadding)
+        // 搜索行总高度和模式栏相同，下面的会话卡片才能和介绍卡齐平。
+        .frame(height: AdaptiveLayoutPolicy.splitControlRowHeight())
         .accessibilityIdentifier("kown.sidebar.search")
     }
 
@@ -402,13 +407,16 @@ struct SidebarView: View {
         HStack(spacing: 12) {
             KownModeMark(mode: viewModel.currentMode, size: 40)
 
-            VStack(alignment: .leading, spacing: 2) {
+            // 主标题单独垂直居中，和对话列「新会话」落在同一条中线上。副标题叠在标题下面，不把「会话库」顶上去。
+            ZStack(alignment: .leading) {
                 Text("会话库")
                     .font(.headline.weight(.black))
+                    .accessibilityIdentifier("kown.sidebar.title")
                 Text("\(viewModel.activeConversations.count) 个会话 · \(viewModel.currentMode.localizedDisplayName)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                    .offset(y: 20)
             }
 
             Spacer(minLength: 8)
@@ -420,9 +428,8 @@ struct SidebarView: View {
             }
         }
         .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
-        .padding(.vertical, 10)
         // 顶栏高度固定，对话列标题行才能和「会话库」落在同一条水平带上。
-        .frame(minHeight: AdaptiveLayoutPolicy.splitHeaderHeight)
+        .frame(height: AdaptiveLayoutPolicy.splitHeaderHeight)
         .background {
             ZStack {
                 Rectangle().fill(.thinMaterial)
@@ -432,6 +439,12 @@ struct SidebarView: View {
                     endPoint: .bottomTrailing
                 )
             }
+        }
+        .overlay(alignment: .bottom) {
+            // 底线画在 64 点顶栏里面，搜索框的起点才和模式栏一致。
+            Rectangle()
+                .fill(Color.primary.opacity(0.07))
+                .frame(height: 1)
         }
     }
 
@@ -608,14 +621,18 @@ struct SidebarView: View {
                 #if os(iOS)
                 // 会话卡片左右边距和搜索框一致，卡片边缘不再比搜索框更靠外。
                 .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
+                // 列表比介绍卡多留 8 点。对话列滚动区自己的留白算进去后，两边顶边才齐平。
+                .padding(.top, AdaptiveLayoutPolicy.splitSidebarContentTopInset)
+                .padding(.bottom, 20)
                 #else
                 .padding(.horizontal, 10)
-                #endif
                 .padding(.vertical, 10)
-                #if os(iOS)
-                .padding(.bottom, 10)
                 #endif
             }
+            #if os(iOS)
+            // 系统滚动边距会把第一张卡片再往下推。顶边距改由上面的固定留白决定。
+            .contentMargins(.top, 0, for: .scrollContent)
+            #endif
         }
     }
 

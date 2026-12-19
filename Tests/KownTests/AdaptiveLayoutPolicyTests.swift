@@ -284,6 +284,17 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         XCTAssertEqual(AdaptiveLayoutPolicy.splitControlHeight, 44)
         XCTAssertEqual(AdaptiveLayoutPolicy.splitControlVerticalPadding, 8)
         XCTAssertEqual(AdaptiveLayoutPolicy.splitControlRowHeight(), 60)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitContentTopInset, 8)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitSidebarContentTopInset, 16)
+        // 分栏忽略矮窗口自己的顶部间距，改和侧栏卡片共用 8 点。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitAlignedContentTopInset(compactChrome: false, fallback: 4),
+            8
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitAlignedContentTopInset(compactChrome: true, fallback: 4), // pragma: allowlist secret
+            4
+        )
         // 宽窗口对话列边距和分栏侧栏边距是同一个值，卡片右边缘才对得上。
         XCTAssertEqual(
             AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: false),

@@ -37,10 +37,19 @@ enum AdaptiveLayoutPolicy {
     static let splitControlHeight: CGFloat = 44
     /// 搜索框和模式栏上下留白。和宽窗口模式栏的 8 点一致。
     static let splitControlVerticalPadding: CGFloat = 8
+    /// 分栏介绍卡顶部留白。
+    static let splitContentTopInset: CGFloat = 8
+    /// 分栏会话列表顶部留白。对话列滚动区还会再留一段，列表多留 8 点，第一张卡片才能和介绍卡齐平。
+    static let splitSidebarContentTopInset: CGFloat = 16
 
     /// 分栏控制行总高度：控件本身加上上下留白。
     static func splitControlRowHeight() -> CGFloat {
         splitControlHeight + splitControlVerticalPadding * 2
+    }
+
+    /// 分栏空会话页和会话列表的顶部留白。手机单栏继续按矮窗口自己的间距，不走这一档。
+    static func splitAlignedContentTopInset(compactChrome: Bool, fallback: CGFloat) -> CGFloat {
+        compactChrome ? fallback : splitContentTopInset
     }
 
     /// Council / Compare 等多列回答：横向 compact 时改成纵向堆叠，避免窄窗口被挤扁。

@@ -1030,6 +1030,8 @@ struct MainContentView: View {
             .scrollDismissesKeyboard(.interactively)
             // 底部多留一点，最后一条示例提问可以完整滚到输入坞上方。
             .contentMargins(.bottom, 16, for: .scrollContent)
+            // 顶边距交给空会话页自己的留白，介绍卡才能和侧栏第一张卡片齐平。
+            .contentMargins(.top, 0, for: .scrollContent)
             .clipped()
             // 量滚动区自己的高度。整页高度包含模式栏和输入坞，会高估空会话页能放下的内容。
             .onGeometryChange(for: CGFloat.self) { proxy in
@@ -1427,6 +1429,8 @@ struct MainContentView: View {
         // 左右内边距和示例提问、输入坞用同一个值，避免模式栏比下面的内容更靠里或更靠外。
         .padding(.horizontal, phoneContentInset)
         .padding(.vertical, usesCompactPhoneChrome ? 5 : AdaptiveLayoutPolicy.splitControlVerticalPadding)
+        // 分栏时模式栏和搜索行锁成同一高度，介绍卡不会掉到会话卡片下面。
+        .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlRowHeight())
         .frame(maxWidth: .infinity)
         // 端到端测试用量这块模式栏，确认它和侧栏搜索框顶边对齐。
         .accessibilityIdentifier("kown.modeBar")

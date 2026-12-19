@@ -146,10 +146,24 @@ struct EmptyStateCard: View {
     /// 空会话页左右边距。和输入框、发送按钮、新建会话落在同一条竖线上。
     private var contentHorizontalInset: CGFloat {
         AdaptiveLayoutPolicy.phoneContentHorizontalInset(
-            compactChrome: AdaptiveLayoutPolicy.usesCompactPhoneChrome(
-                horizontal: horizontalSizeClass,
-                vertical: verticalSizeClass
-            )
+            compactChrome: usesCompactPhoneChrome
+        )
+    }
+
+    /// 分栏时走宽窗口边距。单栏手机继续用紧凑壳的间距。
+    private var usesCompactPhoneChrome: Bool {
+        AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+            horizontal: horizontalSizeClass,
+            vertical: verticalSizeClass
+        )
+    }
+
+    /// 分栏时顶部留白和侧栏会话卡片相同。单栏手机仍按窗口高度收紧。
+    private var contentTopInset: CGFloat {
+        let fallback: CGFloat = usesDenseShortWindow ? 2 : (usesShortWindowLayout ? 4 : 10)
+        return AdaptiveLayoutPolicy.splitAlignedContentTopInset(
+            compactChrome: usesCompactPhoneChrome,
+            fallback: fallback
         )
     }
 
@@ -173,7 +187,7 @@ struct EmptyStateCard: View {
             mobileProviderSummaryCard
         }
         .padding(.horizontal, contentHorizontalInset)
-        .padding(.top, dense ? 2 : (compact ? 4 : 10))
+        .padding(.top, contentTopInset)
         .padding(.bottom, compact ? 8 : 14)
         .frame(maxWidth: .infinity, alignment: .top)
     }

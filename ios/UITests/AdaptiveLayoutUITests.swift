@@ -47,8 +47,18 @@ final class AdaptiveLayoutUITests: XCTestCase {
             XCTAssertEqual(
                 search.frame.minY,
                 modeBar.frame.minY,
-                accuracy: 8,
+                accuracy: 3,
                 "分栏搜索框应和模式栏顶边对齐，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
+            )
+            let sidebarTitle = app.descendants(matching: .any)["kown.sidebar.title"]
+            let splitTitle = app.descendants(matching: .any)["kown.splitTitle"]
+            XCTAssertTrue(sidebarTitle.waitForExistence(timeout: 3), "分栏侧栏应露出「会话库」") // pragma: allowlist secret
+            XCTAssertTrue(splitTitle.waitForExistence(timeout: 3), "分栏对话列应露出标题") // pragma: allowlist secret
+            XCTAssertEqual(
+                sidebarTitle.frame.midY,
+                splitTitle.frame.midY,
+                accuracy: 3,
+                "「会话库」应和对话标题落在同一条中线上，侧栏 \(sidebarTitle.frame) 对话 \(splitTitle.frame)"
             )
             XCTAssertEqual(
                 search.frame.minX,
@@ -62,7 +72,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 XCTAssertEqual(
                     conversationCard.frame.minY,
                     hero.frame.minY,
-                    accuracy: 10,
+                    accuracy: 4,
                     "分栏会话卡片应和介绍卡顶边对齐，卡片 \(conversationCard.frame) 介绍卡 \(hero.frame)"
                 )
                 XCTAssertEqual(
