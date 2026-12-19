@@ -39,6 +39,59 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 sidebar.frame.maxX - 1,
                 "分栏时议会模式应在侧栏右侧，当前议会 \(council.frame) 侧栏 \(sidebar.frame)"
             )
+            // 分栏两侧的控制行要对齐：搜索框和模式栏顶边接近，会话卡片和介绍卡顶边接近。
+            let search = app.descendants(matching: .any)["kown.sidebar.search"]
+            let modeBar = app.descendants(matching: .any)["kown.modeBar"]
+            XCTAssertTrue(search.waitForExistence(timeout: 3), "分栏侧栏应露出搜索框") // pragma: allowlist secret
+            XCTAssertTrue(modeBar.waitForExistence(timeout: 3), "分栏对话列应露出模式栏") // pragma: allowlist secret
+            XCTAssertEqual(
+                search.frame.minY,
+                modeBar.frame.minY,
+                accuracy: 8,
+                "分栏搜索框应和模式栏顶边对齐，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
+            )
+            XCTAssertEqual(
+                search.frame.minX,
+                sidebar.frame.minX + 16,
+                accuracy: 4,
+                "搜索框左边距应为 16 点，搜索 \(search.frame) 侧栏 \(sidebar.frame)"
+            )
+            let conversationCard = app.descendants(matching: .any)["kown.sidebar.conversation"].firstMatch
+            let hero = app.descendants(matching: .any)["kown.emptyState.hero"]
+            if conversationCard.waitForExistence(timeout: 2), hero.waitForExistence(timeout: 2) {
+                XCTAssertEqual(
+                    conversationCard.frame.minY,
+                    hero.frame.minY,
+                    accuracy: 10,
+                    "分栏会话卡片应和介绍卡顶边对齐，卡片 \(conversationCard.frame) 介绍卡 \(hero.frame)"
+                )
+                XCTAssertEqual(
+                    conversationCard.frame.minX,
+                    search.frame.minX,
+                    accuracy: 3,
+                    "会话卡片左边缘应对齐搜索框，卡片 \(conversationCard.frame) 搜索 \(search.frame)"
+                )
+            }
+            // 侧栏已经占住窗口左侧。对话列再让开一整段状态条，模式栏会离侧栏太远。
+            let splitSample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
+            if splitSample.waitForExistence(timeout: 2) {
+                XCTAssertLessThan(
+                    splitSample.frame.minX - sidebar.frame.maxX,
+                    40,
+                    "分栏示例提问应靠近侧栏，提问 \(splitSample.frame) 侧栏 \(sidebar.frame)"
+                )
+                // 横屏右侧要躲开状态图标。左侧外边距要跟上，窗口两侧才对齐。
+                if frame.width > frame.height {
+                    let leadingMargin = search.frame.minX - frame.minX
+                    let trailingMargin = frame.maxX - splitSample.frame.maxX
+                    XCTAssertEqual(
+                        leadingMargin,
+                        trailingMargin,
+                        accuracy: 8,
+                        "分栏横屏左右外边距应对齐，左 \(leadingMargin) 右 \(trailingMargin) 提问 \(splitSample.frame) 搜索 \(search.frame)"
+                    )
+                }
+            }
         } else {
             XCTAssertTrue(compact.exists, "窄窗口或矮窗口应使用紧凑布局，当前窗口 \(frame.size)") // pragma: allowlist secret
             XCTAssertFalse(split.exists, "紧凑窗口不应同时挂上分栏壳")
@@ -58,10 +111,37 @@ final class AdaptiveLayoutUITests: XCTestCase {
         XCTAssertLessThan(more.frame.minY, 160, "更多操作应留在顶部模式栏，当前 \(more.frame)")
         XCTAssertLessThanOrEqual(more.frame.maxX, frame.maxX + 1, "更多操作不应画出窗口")
 
-        let translate = app.buttons["翻译"].firstMatch
-        XCTAssertTrue(translate.waitForExistence(timeout: 3), "模式栏应露出翻译") // pragma: allowlist secret
+        var translate = modeButton(app, label: "翻译", frame: frame)
+        // 窄对话列放不下全部模式时，模式条只画出当前这一页。向左拖或点更多模式，直到翻译露出来。
+        var modePages = 0
+        while (!translate.exists || translate.frame.maxX > more.frame.minX) && modePages < 6 {
+            let moreModes = app.buttons["更多模式"]
+            if moreModes.exists && moreModes.isHittable {
+                moreModes.tap()
+            } else {
+                let dragStart = more.coordinate(withNormalizedOffset: CGVector(dx: -1.2, dy: 0.5))
+                let dragEnd = more.coordinate(withNormalizedOffset: CGVector(dx: -4.5, dy: 0.5))
+                dragStart.press(forDuration: 0.05, thenDragTo: dragEnd)
+            }
+            modePages += 1
+            translate = modeButton(app, label: "翻译", frame: frame)
+            _ = translate.waitForExistence(timeout: 1)
+        }
+        XCTAssertTrue(translate.waitForExistence(timeout: 3), "模式栏应能露出翻译") // pragma: allowlist secret
         XCTAssertGreaterThanOrEqual(translate.frame.minX, frame.minX - 1, "翻译不应画出窗口左侧")
-        XCTAssertLessThanOrEqual(translate.frame.maxX, frame.maxX + 1, "翻译不应被右侧裁切，当前 \(translate.frame) 窗口 \(frame)")
+        XCTAssertLessThanOrEqual(
+            translate.frame.maxX,
+            more.frame.minX + 1,
+            "翻译应能完整停在更多操作左侧，翻译 \(translate.frame) 更多 \(more.frame)"
+        )
+        let composeInBar = app.buttons["kown.newConversation"]
+        if composeInBar.waitForExistence(timeout: 2) {
+            XCTAssertLessThanOrEqual(
+                more.frame.maxX,
+                composeInBar.frame.minX + 1,
+                "更多操作不应压住新建会话，更多 \(more.frame) 新建 \(composeInBar.frame)"
+            )
+        }
 
         // 空会话页的示例提问必须留在窗口内。窄分栏里长句子以前会画出右边缘。
         let sample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
@@ -70,6 +150,11 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 sample.frame.maxX,
                 frame.maxX + 1,
                 "示例提问不应画出窗口，当前 \(sample.frame) 窗口 \(frame)"
+            )
+            XCTAssertGreaterThanOrEqual(
+                sample.frame.minX,
+                frame.minX - 1,
+                "示例提问不应画出窗口左侧，当前 \(sample.frame) 窗口 \(frame)"
             )
         }
 
@@ -85,6 +170,289 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 sample.frame.maxY,
                 send.frame.minY + 1,
                 "矮窗口示例提问应停在发送按钮上方，提问 \(sample.frame) 发送 \(send.frame)"
+            )
+            // 输入坞从提示条就开始，示例提问要整颗停在坞的上沿，不能只避开输入框。
+            let dock = app.descendants(matching: .any)["kown.composerDock"]
+            if dock.waitForExistence(timeout: 2), sample.frame.minY < dock.frame.minY {
+                XCTAssertLessThanOrEqual(
+                    sample.frame.maxY,
+                    dock.frame.minY + 1,
+                    "示例提问不应被输入坞盖住，提问 \(sample.frame) 输入坞 \(dock.frame)"
+                )
+            }
+            // 外屏横屏更矮，示例提问必须整颗露在输入框上方，不能只在辅助功能树里存在。
+            if frame.height < 520 {
+                let promptField = app.textFields["kown.prompt"]
+                let promptEditor = app.textViews["kown.prompt"]
+                let prompt = promptField.exists ? promptField : promptEditor
+                XCTAssertTrue(prompt.waitForExistence(timeout: 2), "矮窗口应露出问题输入框") // pragma: allowlist secret
+                XCTAssertGreaterThan(sample.frame.height, 28, "示例提问应保持可点高度，当前 \(sample.frame)")
+                XCTAssertLessThan(
+                    sample.frame.maxY,
+                    prompt.frame.minY + 1,
+                    "外屏横屏示例提问应停在输入框上方，提问 \(sample.frame) 输入框 \(prompt.frame)"
+                )
+                XCTAssertGreaterThanOrEqual(sample.frame.minY, frame.minY - 1, "示例提问不应画出窗口顶部")
+            }
+            // 外屏横屏左右都要给状态条留位置。一侧多让、一侧少让时，整列会看起来没对齐。
+            if frame.width > frame.height, frame.width < 800 {
+                let leftMargin = sample.frame.minX - frame.minX
+                let rightMargin = frame.maxX - sample.frame.maxX
+                XCTAssertEqual(
+                    leftMargin,
+                    rightMargin,
+                    accuracy: 6,
+                    "外屏横屏示例提问左右边距应对齐，左 \(leftMargin) 右 \(rightMargin) 提问 \(sample.frame) 窗口 \(frame)"
+                )
+                XCTAssertEqual(
+                    send.frame.maxX,
+                    sample.frame.maxX,
+                    accuracy: 3,
+                    "外屏横屏发送按钮右边缘应对齐示例提问，发送 \(send.frame) 提问 \(sample.frame)"
+                )
+            }
+        }
+
+        // 横屏新建按钮要让开右上角状态图标，不能贴到窗口右缘。
+        if frame.width > frame.height {
+            let compose = app.buttons["kown.newConversation"].exists
+                ? app.buttons["kown.newConversation"]
+                : app.buttons["新建会话"]
+            XCTAssertTrue(compose.waitForExistence(timeout: 2), "横屏应露出新建会话") // pragma: allowlist secret
+            // 新建在模式栏里，位置应低于状态栏，并且完整落在窗口内。
+            XCTAssertGreaterThan(compose.frame.minY, 70, "新建会话应离开顶部状态区，当前 \(compose.frame)")
+            XCTAssertLessThanOrEqual(
+                compose.frame.maxX,
+                frame.maxX - 8,
+                "新建会话不应画出窗口，当前 \(compose.frame) 窗口 \(frame)"
+            )
+            XCTAssertGreaterThanOrEqual(compose.frame.height, 40, "新建按钮点击高度应接近 44 点")
+        }
+
+        // 模式按钮要么完整显示文字，要么收成图标，不能停在被挤扁的中间宽度。
+        let direct = app.buttons["直接"].firstMatch
+        if direct.waitForExistence(timeout: 2) {
+            XCTAssertTrue( // pragma: allowlist secret
+                direct.frame.width >= 52 || direct.frame.width <= 44,
+                "模式按钮不应把文字挤成半截，当前 \(direct.frame)"
+            )
+            XCTAssertGreaterThanOrEqual(direct.frame.height, 36, "模式按钮点击高度应接近 40 点，当前 \(direct.frame)")
+        }
+
+        // 窄对话列里工具条会横滑。滑到尽头后，「更多」必须停在发送按钮左侧，点它不能点到发送。
+        let moreTools = app.buttons["更多工具"]
+        let sendButton = app.buttons["发送"]
+        if moreTools.waitForExistence(timeout: 2), sendButton.exists {
+            if moreTools.frame.maxX > sendButton.frame.minX {
+                let toolStart = sendButton.coordinate(withNormalizedOffset: CGVector(dx: -1.4, dy: 0.5))
+                let toolEnd = sendButton.coordinate(withNormalizedOffset: CGVector(dx: -4.2, dy: 0.5))
+                toolStart.press(forDuration: 0.05, thenDragTo: toolEnd)
+            }
+            XCTAssertLessThanOrEqual(
+                moreTools.frame.maxX,
+                sendButton.frame.minX + 1,
+                "更多工具不应压住发送，更多 \(moreTools.frame) 发送 \(sendButton.frame)"
+            )
+        }
+
+        // 外屏横屏的更多操作是可滚动列表，导出项要能滚进窗口。
+        if frame.height > 0 && frame.height < 520 {
+            more.tap()
+            let export = app.buttons["导出为 Markdown"]
+            // 导出在列表里。对整个窗口上滑不会带动这张矮窗口列表，要滑列表本身。
+            let identifiedList = app.descendants(matching: .any)["kown.sessionActionsList"]
+            let actionsList = identifiedList.exists ? identifiedList : (app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app.tables.firstMatch)
+            if !export.waitForExistence(timeout: 1) {
+                _ = actionsList.waitForExistence(timeout: 2)
+            }
+            // 系统上滑一次只滚一小段。从列表下部拖到上部，直到导出进入窗口。
+            var exportScrolls = 0
+            while !export.exists && exportScrolls < 6 {
+                if actionsList.exists {
+                    let start = actionsList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.86))
+                    let end = actionsList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.18))
+                    start.press(forDuration: 0.05, thenDragTo: end)
+                } else {
+                    app.swipeUp()
+                }
+                exportScrolls += 1
+                _ = export.waitForExistence(timeout: 0.6)
+            }
+            XCTAssertTrue(export.waitForExistence(timeout: 3), "矮窗口更多操作应能滚到导出") // pragma: allowlist secret
+            XCTAssertLessThanOrEqual(export.frame.maxY, frame.maxY + 1, "导出项应停在窗口内，当前 \(export.frame)")
+            XCTAssertGreaterThan(export.frame.minY, frame.minY, "导出项应留在窗口内，当前 \(export.frame)")
+            // 滚到导出后，关闭按钮也要留在顶部，不能跟着列表滚走。
+            let done = app.buttons["完成"]
+            XCTAssertTrue(done.waitForExistence(timeout: 2), "滚到导出后仍应看到完成") // pragma: allowlist secret
+            XCTAssertLessThan(done.frame.minY, 90, "完成应留在列表顶部，当前 \(done.frame)")
+            XCTAssertTrue(done.isHittable, "完成按钮应能点到") // pragma: allowlist secret
+            done.tap()
+        }
+    }
+
+    /// 外屏横屏切到翻译后，模型条和语言选项会抬高输入坞。示例提问仍要留在输入坞上方，不能只剩标题。
+    func testTranslateComposerKeepsSamplePromptsVisible() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissLaunchChrome(app)
+
+        let frame = app.windows.firstMatch.frame
+        // 只在外屏横屏这种矮窗口上检查。更高的窗口本来就放得下介绍卡和示例提问。
+        guard frame.height > 0 && frame.height < 520 else { return }
+
+        let translate = modeButton(app, label: "翻译", frame: frame)
+        XCTAssertTrue(translate.waitForExistence(timeout: 4), "模式栏应能切到翻译") // pragma: allowlist secret
+        translate.tap()
+
+        let sample = app.buttons["把这段产品介绍翻译成地道英文"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 4), "翻译模式首屏应露出示例提问") // pragma: allowlist secret
+        let dock = app.descendants(matching: .any)["kown.composerDock"]
+        XCTAssertTrue(dock.waitForExistence(timeout: 3), "翻译模式应保留输入坞") // pragma: allowlist secret
+        XCTAssertLessThanOrEqual(
+            sample.frame.maxY,
+            dock.frame.minY + 1,
+            "翻译模式示例提问应停在输入坞上方，提问 \(sample.frame) 输入坞 \(dock.frame)"
+        )
+        XCTAssertGreaterThan(sample.frame.height, 28, "示例提问应保持可点高度，当前 \(sample.frame)")
+        // 翻译模式输入坞更高。第二条示例也要整颗露出来，不能只剩被模型条切掉的一半。
+        let secondSample = app.buttons["Translate this paragraph into natural Simplified Chinese"]
+        XCTAssertTrue(secondSample.waitForExistence(timeout: 3), "翻译模式首屏应露出第二条示例提问") // pragma: allowlist secret
+        XCTAssertLessThanOrEqual(
+            secondSample.frame.maxY,
+            dock.frame.minY + 1,
+            "翻译模式第二条示例提问应停在输入坞上方，提问 \(secondSample.frame) 输入坞 \(dock.frame)"
+        )
+        XCTAssertGreaterThan(secondSample.frame.height, 28, "第二条示例提问应保持可点高度，当前 \(secondSample.frame)")
+
+        // 点示例提问会弹出键盘。外屏横屏的键盘会浮在输入框上，问题框和发送按钮都要停在键盘上方。
+        sample.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 4), "点示例提问后应弹出键盘") // pragma: allowlist secret
+        let promptField = app.textFields["kown.prompt"]
+        let promptEditor = app.textViews["kown.prompt"]
+        let prompt = promptField.exists ? promptField : promptEditor
+        XCTAssertTrue(prompt.waitForExistence(timeout: 3), "键盘弹出后仍应看到问题输入框") // pragma: allowlist secret
+        XCTAssertLessThanOrEqual(
+            prompt.frame.maxY,
+            keyboard.frame.minY + 1,
+            "键盘弹出后问题框应停在键盘上方，输入框 \(prompt.frame) 键盘 \(keyboard.frame)"
+        )
+        let send = app.buttons["发送"]
+        XCTAssertTrue(send.waitForExistence(timeout: 2), "键盘弹出后应保留发送按钮") // pragma: allowlist secret
+        XCTAssertLessThanOrEqual(
+            send.frame.maxY,
+            keyboard.frame.minY + 1,
+            "键盘弹出后发送按钮应停在键盘上方，发送 \(send.frame) 键盘 \(keyboard.frame)"
+        )
+    }
+
+    /// 模式按钮和场景模板可能同名。只取模式栏高度里的那一个，避免点到下面的场景芯片。
+    private func modeButton(_ app: XCUIApplication, label: String, frame: CGRect) -> XCUIElement {
+        let matches = app.buttons.matching(NSPredicate(format: "label == %@", label))
+        for index in 0..<matches.count {
+            let button = matches.element(boundBy: index)
+            if button.exists && button.frame.minY < 170 && button.frame.maxX <= frame.maxX + 1 {
+                return button
+            }
+        }
+        return app.buttons[label].firstMatch
+    }
+
+    /// 外屏从横屏转回竖屏后，模式、示例提问和发送按钮都要回到窗口内。
+    func testRotationKeepsComposerAndSamplesInsideWindow() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissLaunchChrome(app)
+
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original == .unknown ? .portrait : original }
+
+        // 先横屏再转回竖屏。Duo 外屏以前会把横屏宽度留在竖屏上，内容被裁到窗口左边。
+        device.orientation = .landscapeLeft
+        let landscapeReady = expectation(for: NSPredicate { _, _ in
+            app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height
+        }, evaluatedWith: app)
+        _ = XCTWaiter.wait(for: [landscapeReady], timeout: 4)
+
+        device.orientation = .portrait
+        let portraitReady = expectation(for: NSPredicate { _, _ in
+            let frame = app.windows.firstMatch.frame
+            return frame.height > frame.width && frame.width > 0
+        }, evaluatedWith: app)
+        let portraitWait = XCTWaiter.wait(for: [portraitReady], timeout: 4)
+        let frame = app.windows.firstMatch.frame
+        // 有的模拟器不允许旋转。窗口没转过来时，只确认当前内容仍在窗口内。
+        if portraitWait != .completed {
+            XCTAssertGreaterThan(frame.width, 0, "旋转后仍应读到窗口尺寸")
+        }
+
+        let council = app.buttons["议会"].firstMatch
+        XCTAssertTrue(council.waitForExistence(timeout: 4), "旋转后应仍能看到议会模式") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(council.frame.minX, frame.minX - 1, "旋转后议会模式不应画出窗口左侧，当前 \(council.frame)")
+        XCTAssertLessThanOrEqual(council.frame.maxX, frame.maxX + 1, "旋转后议会模式不应画出窗口右侧，当前 \(council.frame)")
+
+        let sample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
+        if sample.waitForExistence(timeout: 3) {
+            XCTAssertGreaterThanOrEqual(sample.frame.minX, frame.minX - 1, "旋转后示例提问不应画出窗口左侧，当前 \(sample.frame)")
+            XCTAssertLessThanOrEqual(sample.frame.maxX, frame.maxX + 1, "旋转后示例提问不应画出窗口右侧，当前 \(sample.frame)")
+        }
+
+        let send = app.buttons["发送"]
+        XCTAssertTrue(send.waitForExistence(timeout: 3), "旋转后应保留发送按钮") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(send.frame.minX, frame.minX - 1, "旋转后发送按钮不应画出窗口左侧，当前 \(send.frame)")
+        XCTAssertLessThanOrEqual(send.frame.maxX, frame.maxX + 1, "旋转后发送按钮不应画出窗口右侧，当前 \(send.frame)")
+        XCTAssertTrue(send.isHittable, "旋转后发送按钮应能点到") // pragma: allowlist secret
+
+        // 竖屏放不下七个模式时，露出来的模式图标不能压住更多和新建。
+        // 横滑出去的模式按钮仍可能留在辅助功能树里，只检查当前能点到的那些。
+        let more = app.buttons["更多操作"].firstMatch
+        let newConversation = app.buttons["新建会话"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 2), "模式栏应保留更多操作") // pragma: allowlist secret
+        XCTAssertTrue(newConversation.waitForExistence(timeout: 2), "模式栏应保留新建会话") // pragma: allowlist secret
+        XCTAssertFalse(
+            more.frame.intersects(newConversation.frame),
+            "更多操作不应和新建会话重叠，更多 \(more.frame) 新建 \(newConversation.frame)"
+        )
+        for label in ["议会", "直接", "对比", "辩论", "结构化", "擂台", "翻译"] {
+            let button = modeButton(app, label: label, frame: frame)
+            guard button.exists, button.isHittable else { continue }
+            XCTAssertFalse(
+                button.frame.intersects(more.frame),
+                "\(label) 不应和更多操作重叠，模式 \(button.frame) 更多 \(more.frame)"
+            )
+            XCTAssertFalse(
+                button.frame.intersects(newConversation.frame),
+                "\(label) 不应和新建会话重叠，模式 \(button.frame) 新建 \(newConversation.frame)"
+            )
+        }
+        XCTAssertLessThanOrEqual(more.frame.maxX, frame.maxX + 1, "更多操作应留在窗口内，当前 \(more.frame)")
+        XCTAssertLessThanOrEqual(newConversation.frame.maxX, frame.maxX + 1, "新建会话应留在窗口内，当前 \(newConversation.frame)")
+
+        // 示例提问左右边缘对齐，不能一条长一条短。
+        let firstSample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
+        let secondSample = app.buttons["对比 PostgreSQL、MongoDB、SQLite 在中小型项目里的取舍"]
+        if firstSample.waitForExistence(timeout: 2), secondSample.exists {
+            XCTAssertEqual(firstSample.frame.minX, secondSample.frame.minX, accuracy: 1.5, "示例提问左边缘应对齐")
+            XCTAssertEqual(firstSample.frame.maxX, secondSample.frame.maxX, accuracy: 1.5, "示例提问右边缘应对齐")
+            // 示例提问、发送按钮和新建会话的右边缘要落在同一条线上，不能一条宽一条窄。
+            XCTAssertEqual(
+                firstSample.frame.maxX,
+                send.frame.maxX,
+                accuracy: 3,
+                "示例提问右边缘应对齐发送按钮，提问 \(firstSample.frame) 发送 \(send.frame)"
+            )
+            XCTAssertEqual(
+                newConversation.frame.maxX,
+                send.frame.maxX,
+                accuracy: 3,
+                "新建会话右边缘应对齐发送按钮，新建 \(newConversation.frame) 发送 \(send.frame)"
+            )
+            XCTAssertEqual(
+                firstSample.frame.minX,
+                council.frame.minX,
+                accuracy: 8,
+                "示例提问左边缘应靠近模式按钮，提问 \(firstSample.frame) 议会 \(council.frame)"
             )
         }
     }
@@ -113,7 +481,23 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     app.buttons["选择 Workspace 文件夹"].waitForExistence(timeout: 3),
                     "更多工具里应能选择 Workspace"
                 )
-                app.tap()
+                // 窄列加号菜单里，添加文件和 Workspace 都只应出现一次。
+                XCTAssertEqual(
+                    app.buttons.matching(NSPredicate(format: "label == %@", "添加文件")).count,
+                    1,
+                    "更多工具里添加文件应只出现一次"
+                )
+                XCTAssertEqual(
+                    app.buttons.matching(NSPredicate(format: "label == %@", "选择 Workspace 文件夹")).count,
+                    1,
+                    "更多工具里 Workspace 入口应只出现一次"
+                )
+                // 菜单会盖住窗口中间。点右侧空白关掉，避免点到菜单项。
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.32)).tap()
+                XCTAssertFalse(
+                    app.buttons["选择 Workspace 文件夹"].waitForExistence(timeout: 1),
+                    "点空白后应关掉更多工具菜单"
+                )
             } else {
                 XCTFail("输入栏应提供 Workspace 选择")
             }
@@ -126,6 +510,10 @@ final class AdaptiveLayoutUITests: XCTestCase {
         XCTAssertTrue(promptReady, "应出现问题输入框") // pragma: allowlist secret
         let prompt = promptField.exists ? promptField : promptEditor
         prompt.tap()
+        // 菜单刚关掉时，第一次点击有时只收起菜单。键盘没出来就再点一次。
+        if !app.keyboards.firstMatch.waitForExistence(timeout: 1) {
+            prompt.tap()
+        }
         prompt.typeText("先确认没有模型时不能发送")
 
         let reason = app.descendants(matching: .any)["kown.sendBlockedReason"]
@@ -182,6 +570,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
         more.tap()
         let providers = app.buttons["厂商配置"]
         XCTAssertTrue(providers.waitForExistence(timeout: 3), "更多操作里应有厂商配置") // pragma: allowlist secret
+        // 先点厂商配置。矮窗口列表如果先上滑去找导出，厂商配置会滚出可见区域。
         providers.tap()
     }
 
@@ -194,6 +583,11 @@ final class AdaptiveLayoutUITests: XCTestCase {
         if acknowledge.waitForExistence(timeout: 2) {
             acknowledge.tap()
             return
+        }
+        // 首次安装可能先出英文引导。不点掉的话，后面的模式栏和示例提问都找不到。
+        let startDebate = app.buttons["Start a Debate"]
+        if startDebate.waitForExistence(timeout: 1) {
+            startDebate.tap()
         }
         let done = app.buttons["完成"]
         if done.waitForExistence(timeout: 1) {

@@ -176,7 +176,7 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 Spacer()
                 Button(role: .destructive) {
-                    confirmEmptyTrash = true
+                    confirmEmptyTrash = true // pragma: allowlist secret
                 } label: {
                     Label("清空", systemImage: "trash")
                         .font(.caption.weight(.semibold))
@@ -191,7 +191,7 @@ struct SidebarView: View {
             .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1) }
         } else if trashCount > 0 {
             Button {
-                isViewingTrash = true
+                isViewingTrash = true // pragma: allowlist secret
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "trash")
@@ -273,13 +273,17 @@ struct SidebarView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        // 搜索框高度和对话列模式按钮一致，分栏时两条控件落在同一水平线上。
+        .frame(minHeight: AdaptiveLayoutPolicy.splitControlHeight)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(currentModeTint.opacity(0.14), lineWidth: 1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        // 左右边距和会话卡片、对话列内容共用 16 点，避免搜索框比下面的卡片更靠外。
+        .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
+        .padding(.vertical, AdaptiveLayoutPolicy.splitControlVerticalPadding)
+        .accessibilityIdentifier("kown.sidebar.search")
     }
 
     private var header: some View {
@@ -312,7 +316,7 @@ struct SidebarView: View {
             Spacer(minLength: 8)
 
             desktopHeaderMenu
-            desktopHeaderButton("square.and.pencil", filled: true, help: "新建会话") {
+            desktopHeaderButton("square.and.pencil", filled: true, help: "新建会话") { // pragma: allowlist secret
                 viewModel.newConversation(mode: viewModel.currentMode)
                 onSelectConversation()
             }
@@ -334,18 +338,18 @@ struct SidebarView: View {
     private var desktopHeaderMenu: some View {
         Menu {
             Button {
-                showConversationTree = true
+                showConversationTree = true // pragma: allowlist secret
             } label: {
                 Label("对话树画布", systemImage: "arrow.triangle.branch")
             }
             Button {
-                showKnowledgeGraph = true
+                showKnowledgeGraph = true // pragma: allowlist secret
             } label: {
                 Label("知识图谱", systemImage: "point.3.connected.trianglepath.dotted")
             }
             Button {
                 newFolderName = ""
-                showNewFolder = true
+                showNewFolder = true // pragma: allowlist secret
             } label: {
                 Label("新建文件夹", systemImage: "folder.badge.plus")
             }
@@ -415,8 +419,10 @@ struct SidebarView: View {
                 mobileHeaderCompactActions
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
         .padding(.vertical, 10)
+        // 顶栏高度固定，对话列标题行才能和「会话库」落在同一条水平带上。
+        .frame(minHeight: AdaptiveLayoutPolicy.splitHeaderHeight)
         .background {
             ZStack {
                 Rectangle().fill(.thinMaterial)
@@ -485,7 +491,8 @@ struct SidebarView: View {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(currentModeTint)
-                .frame(width: 34, height: 34)
+                // 更多侧栏操作和旁边的设置按钮用同一点击尺寸。
+                .frame(width: 40, height: 40)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -502,7 +509,8 @@ struct SidebarView: View {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(currentModeTint)
-                .frame(width: 34, height: 34)
+                // 侧栏顶栏按钮加大点击区域，Duo 内屏上更容易点中设置和新建。
+                .frame(width: 40, height: 40)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -543,7 +551,8 @@ struct SidebarView: View {
                     .background(currentModeTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 Text("还没有会话")
                     .font(.headline.weight(.bold))
-                Text("点右上新建按钮,或直接在底部输入一条问题。")
+                // 新建已经不在窗口右上角，侧栏和模式栏里都有新建入口。
+                Text("点新建按钮,或直接在底部输入一条问题。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -596,7 +605,12 @@ struct SidebarView: View {
                         }
                     }
                 }
+                #if os(iOS)
+                // 会话卡片左右边距和搜索框一致，卡片边缘不再比搜索框更靠外。
+                .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
+                #else
                 .padding(.horizontal, 10)
+                #endif
                 .padding(.vertical, 10)
                 #if os(iOS)
                 .padding(.bottom, 10)
@@ -625,7 +639,7 @@ struct SidebarView: View {
             var relatives: [BranchRelative] = []
             if let parentID = conv.parentConversationID {
                 if let parent = byID[parentID] {
-                    relatives.append((parent.id, title(parent), true))
+                    relatives.append((parent.id, title(parent), true)) // pragma: allowlist secret
                 }
                 for sibling in childrenByParent[parentID] ?? [] where sibling.id != conv.id {
                     relatives.append((sibling.id, title(sibling), false))
@@ -698,6 +712,8 @@ struct SidebarView: View {
                     }
             }
         }
+        // 端到端测试用这一行量会话卡片的顶边，确认它和对话列介绍卡对齐。
+        .accessibilityIdentifier("kown.sidebar.conversation")
     }
 
     // MARK: - 文件夹分组

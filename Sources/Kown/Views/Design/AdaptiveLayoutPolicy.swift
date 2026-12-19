@@ -23,6 +23,26 @@ enum AdaptiveLayoutPolicy {
         !usesSplitNavigation(horizontal: horizontal, vertical: vertical)
     }
 
+    /// 对话列左右边距。模式栏、示例提问、输入坞和模型条共用，左右边缘才能落在同一条线上。
+    /// 窄窗口留 12 点，宽窗口留 16 点。只看是否走手机壳，不看设备型号。
+    static func phoneContentHorizontalInset(compactChrome: Bool) -> CGFloat {
+        compactChrome ? 12 : 16
+    }
+
+    /// 分栏侧栏和对话列共用的左右边距。搜索框、会话卡片和模式栏落在同一条竖线上。
+    static let splitColumnHorizontalInset: CGFloat = 16
+    /// 分栏顶栏高度。侧栏「会话库」和对话标题用同一高度，下面的搜索框和模式栏才能对齐。
+    static let splitHeaderHeight: CGFloat = 64
+    /// 分栏里搜索框和模式按钮的高度。两边都按 44 点，手指更好点中。
+    static let splitControlHeight: CGFloat = 44
+    /// 搜索框和模式栏上下留白。和宽窗口模式栏的 8 点一致。
+    static let splitControlVerticalPadding: CGFloat = 8
+
+    /// 分栏控制行总高度：控件本身加上上下留白。
+    static func splitControlRowHeight() -> CGFloat {
+        splitControlHeight + splitControlVerticalPadding * 2
+    }
+
     /// Council / Compare 等多列回答：横向 compact 时改成纵向堆叠，避免窄窗口被挤扁。
     /// size class 未知时保持并排，与改动前 `horizontalSizeClass == .compact` 的判断一致。
     /// 设置页自己分栏、尚未量到聊天列宽度时，继续走这条只看 size class 的重载。
@@ -76,6 +96,108 @@ enum AdaptiveLayoutPolicy {
         guard usesSplitNavigation else { return false }
         return availableWidth <= 0 || availableWidth < splitSideBySideMinimumWidth
     }
+
+    /// 键盘盖住对话列底部时，还要再抬起的高度。
+    /// 系统若已经用安全区把列底收上去，重叠为 0，不再重复留白。
+    /// `containerMaxY` 是当前列底，`appliedInset` 是已经加上的抬起高度，两者相加还原未抬起时的列底。
+    static func keyboardBottomInset(
+        containerMaxY: CGFloat,
+        appliedInset: CGFloat,
+        keyboardMinY: CGFloat,
+        keyboardHeight: CGFloat
+    ) -> CGFloat {
+        guard keyboardHeight > 1, containerMaxY > 0 else { return 0 }
+        let unpaddedBottom = containerMaxY + max(0, appliedInset)
+        let overlap = max(0, unpaddedBottom - keyboardMinY)
+        // 列底如果量在留白外侧，抬起后底边不动，重叠会一轮轮累加。抬起高度最多等于键盘高度。
+        return min(overlap, keyboardHeight)
+    }
+
+    /// 把布局尺寸收成滚动区身份里的整数。
+    /// 无穷大、NaN、非正数，以及大到 Int 装不下的有限值都返回空，调用方改用固定名字，避免 Int 转换崩溃。
+    static func layoutIdentityComponent(_ value: CGFloat) -> Int? {
+        guard value.isFinite else { return nil }
+        let rounded = value.rounded()
+        guard let component = Int(exactly: rounded), component > 0 else { return nil }
+        return component
+    }
+
+    /// 横屏窗口右侧要给时间、Wi-Fi 留出的宽度。系统若已给出足够的右侧安全区，就不再额外加。
+    static let trailingStatusClearanceWidth: CGFloat = 56
+
+    /// 横屏且右侧安全区不足时，尾部按钮要再往左让开状态图标。
+    /// 只看窗口宽高和安全区，不看设备型号。竖屏状态栏在顶部，不加这段间距。
+    static func extraTrailingStatusClearance(
+        windowSize: CGSize,
+        safeAreaTrailing: CGFloat
+    ) -> CGFloat {
+        extraLandscapeStatusClearance(windowSize: windowSize, safeArea: safeAreaTrailing)
+    }
+
+    /// 横屏时状态图标可能在左侧或右侧。这一侧安全区不够时，补上差额，避免按钮画进状态条。
+    /// 竖屏返回 0。安全区已经够宽时也返回 0，避免和系统边距叠两次。
+    static func extraLandscapeStatusClearance(
+        windowSize: CGSize,
+        safeArea: CGFloat
+    ) -> CGFloat {
+        guard windowSize.width > windowSize.height, windowSize.height > 0 else { return 0 }
+        // 这一侧安全区已经能放下状态图标时，系统边距就够了。
+        if safeArea >= 40 { return 0 }
+        return max(0, trailingStatusClearanceWidth - safeArea)
+    }
+
+    /// 这一侧已经让开的宽度。窗口安全区和对话列离窗口边缘的实测距离取较大值。
+    /// Duo 横屏有时把窗口安全区报成 0，但列已经被系统推开；分栏时左侧实测距离里还有侧栏。
+    static func landscapeReservedInset(measuredInset: CGFloat, safeArea: CGFloat) -> CGFloat {
+        max(0, max(measuredInset, safeArea))
+    }
+
+    /// 横屏时这一侧还要再让开多少。已经让开的宽度够放状态图标时返回 0。
+    static func extraLandscapeStatusClearance(
+        windowSize: CGSize,
+        measuredInset: CGFloat,
+        safeArea: CGFloat
+    ) -> CGFloat {
+        extraLandscapeStatusClearance(
+            windowSize: windowSize,
+            safeArea: landscapeReservedInset(measuredInset: measuredInset, safeArea: safeArea)
+        )
+    }
+
+    /// 横屏左右边距不一致时，给较窄的一侧补上差额。
+    /// 只补不减，状态图标那一侧已经让开的宽度保持不变。竖屏或边距已经齐时两边都返回 0。
+    static func landscapeMarginBalance(
+        windowSize: CGSize,
+        leadingMargin: CGFloat,
+        trailingMargin: CGFloat
+    ) -> (leading: CGFloat, trailing: CGFloat) {
+        guard windowSize.width > windowSize.height, windowSize.height > 0 else { return (0, 0) }
+        guard leadingMargin.isFinite, trailingMargin.isFinite else { return (0, 0) }
+        let leading = max(0, leadingMargin)
+        let trailing = max(0, trailingMargin)
+        if leading + 0.5 < trailing {
+            return (trailing - leading, 0)
+        }
+        if trailing + 0.5 < leading {
+            return (0, leading - trailing)
+        }
+        return (0, 0)
+    }
+
+    /// 分栏横屏时，右侧为了躲开状态图标会留出更大边距。
+    /// 左侧补上同样的外边距，侧栏和对话列的外沿才落在对称的位置。
+    /// 竖屏、边距已经齐、或右侧并没有更宽时返回 0。只补左侧，右侧让开状态图标的宽度保持不变。
+    static func splitLandscapeLeadingBalance(
+        windowSize: CGSize,
+        leadingMargin: CGFloat,
+        trailingMargin: CGFloat
+    ) -> CGFloat {
+        landscapeMarginBalance(
+            windowSize: windowSize,
+            leadingMargin: leadingMargin,
+            trailingMargin: trailingMargin
+        ).leading
+    }
 }
 
 private struct ChatColumnWidthKey: EnvironmentKey {
@@ -93,11 +215,62 @@ extension EnvironmentValues {
 /// 模式栏在窄窗口里的排布。只看可用宽度，不看设备型号。
 enum ModeTabBarLayout {
     /// 七个模式只显示图标时，大约需要的宽度：按钮、间距和左右内边距。
-    static let minimumIconRowWidth: CGFloat = 7 * 36 + 6 * 4 + 24
+    static let minimumIconRowWidth: CGFloat = 7 * 40 + 6 * 4 + 24
 
-    /// 可用宽度放不下图标行时，改成横向滚动，避免最后一个模式被裁掉。
+    /// 七个模式都带中文标签时大约需要的宽度。低于这个宽度就改成图标，避免文字被挤成半截。
+    /// Duo 内屏横屏打开侧栏后，对话列往往落在这条线附近。
+    static let minimumLabeledRowWidth: CGFloat = 500
+
+    /// 可用宽度放不下图标行时，改成分页显示，避免最后一个模式被裁掉。
     static func needsHorizontalScroll(availableWidth: CGFloat) -> Bool {
         availableWidth > 0 && availableWidth < minimumIconRowWidth
+    }
+
+    /// 窄模式条一次能放下的图标个数。放不下全部时，再给翻页箭头留 26 点。
+    /// 宽度还没测到时返回 4，首帧先少画几个，避免图标落到更多和新建下面。
+    static func visibleIconCount(availableWidth: CGFloat, modeCount: Int = 7) -> Int {
+        guard availableWidth > 40 else { return min(4, modeCount) }
+        let full = max(1, Int((max(0, availableWidth - 8) + 4) / 44))
+        if full >= modeCount { return modeCount }
+        let paged = max(1, Int((max(0, availableWidth - 8 - 26) + 4) / 44))
+        return min(paged, modeCount)
+    }
+
+    /// 宽度已经测到，并且放得下完整标签时，才显示模式名称。
+    /// 宽度为 0 表示首帧还没测到，先用图标，避免先画出被挤扁的文字。
+    static func showsLabels(availableWidth: CGFloat) -> Bool {
+        availableWidth >= minimumLabeledRowWidth
+    }
+
+    /// 模式按钮这一段能用的宽度。扣掉更多、新建和它们之间的间距，避免图标画到这两个按钮下面。
+    /// 模式栏宽度还没测到时返回 0，调用方继续用图标横滑。
+    static func slotWidth(
+        barWidth: CGFloat,
+        trailingControlsWidth: CGFloat,
+        spacing: CGFloat
+    ) -> CGFloat {
+        guard barWidth > 0 else { return 0 }
+        return max(0, barWidth - trailingControlsWidth - spacing)
+    }
+}
+
+/// iOS 输入坞工具行的排布。只看工具行实测宽度，不看设备型号。
+enum ComposerToolRowLayout {
+    /// 一排完整工具按钮大约需要的宽度。窄于这个宽度时，横滑后的「更多」会停在发送按钮上。
+    /// Duo 内屏竖屏打开侧栏后，对话列经常落在这条线下面。
+    static let compactMaximumWidth: CGFloat = 380
+
+    /// 宽度已测到且窄于 380 时，收成加号菜单。
+    /// 宽度为 0 表示首帧还没测到，先保持原来的工具排，避免先闪一下再重排。
+    static func usesCompactTools(rowWidth: CGFloat) -> Bool {
+        rowWidth > 0 && rowWidth < compactMaximumWidth
+    }
+
+    /// 工具横滑区宽度。扣掉发送按钮和间距后，剩下的宽度才能跟着窗口收窄。
+    /// 宽度还没测到时返回空，首帧先不要把横滑区钉死。
+    static func scrollWidth(rowWidth: CGFloat, sendButtonSize: CGFloat, spacing: CGFloat = 8) -> CGFloat? {
+        guard rowWidth > 0 else { return nil }
+        return max(0, rowWidth - sendButtonSize - spacing)
     }
 }
 
@@ -128,5 +301,25 @@ enum EmptyStateLayout {
     /// 高度为 0 表示首帧还没测到，继续用原来的高窗口顺序，避免先闪一下重排。
     static func usesShortWindowOrder(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < shortWindowMaximumHeight
+    }
+
+    /// 低于这个高度时，介绍卡只留标题和启用入口，把首屏让给示例提问。
+    /// Duo 外屏横屏大约 466 点，沿用普通矮窗口介绍卡时，示例提问会整段落到输入坞下面。
+    static let denseShortWindowMaximumHeight: CGFloat = 520
+
+    /// 高度已测到且小于 520 时，使用更紧的空会话排版。
+    /// 高度为 0 时保持普通排版，等测到高度再收紧。
+    static func usesDenseShortWindow(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < denseShortWindowMaximumHeight
+    }
+
+    /// 滚动区低于这个高度时，介绍卡会把示例提问挤到输入坞下面。
+    /// 翻译模式会多出模型条和语言选项，Duo 外屏横屏的滚动区经常落到这条线下面。
+    static let heroHiddenMaximumHeight: CGFloat = 150
+
+    /// 高度已测到且小于 150 时，先收起介绍卡，让示例提问留在首屏。
+    /// 高度为 0 时先保留介绍卡，等滚动区测到高度再决定。
+    static func hidesEmptyStateHero(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < heroHiddenMaximumHeight
     }
 }

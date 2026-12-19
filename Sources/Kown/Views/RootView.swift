@@ -31,6 +31,15 @@ struct RootView: View {
     /// 初始为 0：首帧还没测到宽度时先不要开 inspector，避免误挤对话列。
     /// 宽度仍为 0 时，分栏先走并排列，避免 Duo 内屏竖屏先画出叠层侧栏。
     @State private var availableWindowWidth: CGFloat = 0
+    /// 当前窗口可用高度。和宽度一起判断是不是横屏，横屏分栏才补左侧外边距。
+    @State private var availableWindowHeight: CGFloat = 0
+    /// 窗口左右安全区。Duo 横屏有时把安全区报成 0，后面再用对话列实测距离补。
+    @State private var windowSafeAreaLeading: CGFloat = 0
+    @State private var windowSafeAreaTrailing: CGFloat = 0
+    /// 对话列报上来的右侧内容边距。含状态条让位和 16 点内边距。
+    @State private var splitChatTrailingMargin: CGFloat = 0
+    /// 已经加在分栏左侧的补齐。测量时要减掉，避免左右边距来回跳。
+    @State private var splitLeadingBalance: CGFloat = 0
 
     /// 窄的 regular 窗口里，系统分栏会叠住对话。这时改用自己的并排列。
     private var usesManualSplitColumns: Bool {
@@ -65,6 +74,33 @@ struct RootView: View {
         )
     }
 
+    /// 按左右内容边距补齐分栏横屏的左侧。竖屏或已经对齐时清零。
+    private func refreshSplitLandscapeLeadingBalance() {
+        guard usesSplitNavigation else {
+            if splitLeadingBalance != 0 { splitLeadingBalance = 0 }
+            return
+        }
+        let size = CGSize(width: availableWindowWidth, height: availableWindowHeight)
+        // 侧栏内容从窗口左侧再留 16 点。安全区已经让开时，把这段也算进左边距。
+        let leadingMargin = windowSafeAreaLeading + AdaptiveLayoutPolicy.splitColumnHorizontalInset
+        let fallbackTrailing = windowSafeAreaTrailing
+            + AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: size,
+                safeArea: windowSafeAreaTrailing
+            )
+            + AdaptiveLayoutPolicy.splitColumnHorizontalInset
+        // 对话列还没报边距时，先按安全区和状态条补齐估算，避免首帧左右差一截。
+        let trailingMargin = splitChatTrailingMargin > 0 ? splitChatTrailingMargin : fallbackTrailing
+        let balance = AdaptiveLayoutPolicy.splitLandscapeLeadingBalance(
+            windowSize: size,
+            leadingMargin: leadingMargin,
+            trailingMargin: trailingMargin
+        )
+        if abs(splitLeadingBalance - balance) > 0.5 {
+            splitLeadingBalance = balance
+        }
+    }
+
     /// 够宽时才把 Artifacts 交给 inspector。宽度变化时不重建 MainContentView，避免对话滚动和输入状态丢失。
     private var artifactInspectorPresented: Binding<Bool> {
         Binding(
@@ -94,10 +130,20 @@ struct RootView: View {
         #if os(iOS)
         // 用窗口实际宽度决定分栏方式和 Artifacts 走 inspector 还是 sheet；不看设备型号、idiom 或朝向。
         // 背景 GeometryReader 在 Duo 上会一直报 0，旋转后也不会更新，所以改读当前视图尺寸。
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            availableWindowWidth = width
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            availableWindowWidth = size.width
+            availableWindowHeight = size.height
+            refreshSplitLandscapeLeadingBalance()
+        }
+        // 安全区用来估算左右内容边距。量在补齐之前，补齐不会改安全区读数。
+        .onGeometryChange(for: EdgeInsets.self) { proxy in
+            proxy.safeAreaInsets
+        } action: { insets in
+            windowSafeAreaLeading = insets.leading
+            windowSafeAreaTrailing = insets.trailing
+            refreshSplitLandscapeLeadingBalance()
         }
         // 切进内屏分栏时收起外屏打开的会话 sheet，避免折叠回外屏后又冒出来。
         .onChange(of: usesSplitNavigation) { _, isSplit in
@@ -106,6 +152,7 @@ struct RootView: View {
                 // 进入分栏时展开侧栏，避免 Duo 内屏刚打开时只剩对话列、找不到会话列表。
                 columnVisibility = .all
             }
+            refreshSplitLandscapeLeadingBalance()
         }
         #endif
         // 设备码授权:从输入栏发起(设置已关)时用这个全局 sheet 展示验证码。
@@ -124,7 +171,7 @@ struct RootView: View {
     private var desktopBody: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(viewModel: viewModel, onOpenSettings: {
-                showSettings = true
+                showSettings = true // pragma: allowlist secret
             })
         } detail: {
             MainContentView(viewModel: viewModel, showSettings: $showSettings)
@@ -270,10 +317,7 @@ struct RootView: View {
                     ToolbarItem(placement: .principal) {
                         iOSNavigationIdentity
                     }
-                    // 更多工具已并进对话列的「更多操作」，窄导航栏只留新建，避免按钮掉出工具栏。
-                    ToolbarItem(placement: .topBarTrailing) {
-                        newConversationButton
-                    }
+                    // 新建改到对话列模式栏，避免 Duo 导航栏右上角压住时间和 Wi-Fi。
                 }
                 .toolbarBackground(.hidden, for: .navigationBar)
         }
@@ -285,7 +329,7 @@ struct RootView: View {
                     viewModel: viewModel,
                     onOpenSettings: {
                         showConversations = false
-                        showSettings = true
+                        showSettings = true // pragma: allowlist secret
                     },
                     onSelectConversation: {
                         showConversations = false
@@ -357,6 +401,8 @@ struct RootView: View {
                 iOSNavigationSplitBody
             }
         }
+        // 横屏右侧要躲开状态图标。左侧补上同样的外边距，分栏两侧外沿才对齐。
+        .padding(.leading, splitLeadingBalance)
         .tint(iOSModeTint)
         // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
         .accessibilityElement(children: .contain)
@@ -411,6 +457,8 @@ struct RootView: View {
                     showSettings = true // pragma: allowlist secret
                 }
             )
+            // 侧栏自己画顶栏。系统导航栏会把「会话库」往下推，横屏时标题和搜索框都对不齐。
+            .toolbar(.hidden, for: .navigationBar)
             // 限制侧栏宽度，给中间对话列留下可用空间，避免 Duo 内屏被挤扁。
             .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
             // 容器标识不能盖掉侧栏里的设置、搜索和新建按钮，否则端到端测试点不到这些入口。
@@ -434,6 +482,8 @@ struct RootView: View {
                             showSettings = true // pragma: allowlist secret
                         }
                     )
+                    // 侧栏自己画顶栏。空导航栏会把「会话库」往下推，搜索框就对不上模式栏。
+                    .toolbar(.hidden, for: .navigationBar)
                 }
                 // 侧栏固定宽度，把剩下的空间留给对话列。
                 .frame(width: 300)
@@ -444,17 +494,6 @@ struct RootView: View {
             }
             NavigationStack {
                 iOSSplitDetail
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            // 窄窗口也保留收起侧栏，对话列可以暂时占满内屏。
-                            Button {
-                                columnVisibility = manualSidebarVisible ? .detailOnly : .all
-                            } label: {
-                                Image(systemName: "sidebar.left")
-                            }
-                            .accessibilityLabel(manualSidebarVisible ? "Hide Sidebar" : "Show Sidebar")
-                        }
-                    }
             }
         }
     }
@@ -471,16 +510,44 @@ struct RootView: View {
             },
             onOpenVoiceJournal: {
                 showVoiceJournal = true // pragma: allowlist secret
+            },
+            onToggleSidebar: {
+                columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+            },
+            sidebarVisible: columnVisibility != .detailOnly,
+            onLandscapeTrailingMargin: { margin in
+                // 对话列报的是补齐后的右边距。左侧补齐不改变右边距，可以直接拿来对齐。
+                if abs(splitChatTrailingMargin - margin) > 0.5 {
+                    splitChatTrailingMargin = margin
+                    refreshSplitLandscapeLeadingBalance()
+                }
             }
         )
         .inspector(isPresented: artifactInspectorPresented) {
             ArtifactPreviewPanel(viewModel: viewModel)
                 .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
         }
+        // 分栏标题收进导航栏，不再用大标题把模式栏压到搜索框下面。
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        // 对话列改用和侧栏同高的自绘顶栏。系统导航栏留着会把标题和模式栏整体错开。
+        .toolbar(.hidden, for: .navigationBar)
+        // 分栏对话列仍保留导航栏占位。去掉尾部按钮后，窄分栏会把标题挤到模式栏上。
         .toolbar {
-            // 分栏对话列同样只留新建；更多工具在「更多操作」菜单里。
-            ToolbarItem(placement: .topBarTrailing) {
-                newConversationButton
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityHidden(true) // pragma: allowlist secret
+                }
+                // 占位不要画出系统按钮底，否则横屏右上角会多一个空圆。
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .accessibilityHidden(true) // pragma: allowlist secret
+                }
             }
         }
     }
@@ -543,7 +610,7 @@ struct RootView: View {
     // [MeetingNotes] 工具栏按钮:打开录音/会议转写工具。
     private var meetingNotesButton: some View {
         Button {
-            showMeetingNotes = true
+            showMeetingNotes = true // pragma: allowlist secret
         } label: {
             Image(systemName: "waveform.badge.mic")
                 #if os(iOS)
@@ -559,7 +626,7 @@ struct RootView: View {
     // [VoiceJournal] 工具栏按钮:打开语音随手记。
     private var voiceJournalButton: some View {
         Button {
-            showVoiceJournal = true
+            showVoiceJournal = true // pragma: allowlist secret
         } label: {
             Image(systemName: "mic.badge.plus")
                 #if os(iOS)
@@ -576,7 +643,7 @@ struct RootView: View {
     // [ScreenCopilot] 工具栏按钮:打开实时屏幕副驾(macOS)。
     private var screenCopilotButton: some View {
         Button {
-            showScreenCopilot = true
+            showScreenCopilot = true // pragma: allowlist secret
         } label: {
             Image(systemName: "eye")
         }
@@ -586,7 +653,7 @@ struct RootView: View {
 
     private var settingsButton: some View {
         Button {
-            showSettings = true
+            showSettings = true // pragma: allowlist secret
         } label: {
             Image(systemName: "gearshape")
                 #if os(iOS)
@@ -607,7 +674,7 @@ struct RootView: View {
 
     private var commandPaletteButton: some View {
         Button {
-            viewModel.showCommandPalette = true
+            viewModel.showCommandPalette = true // pragma: allowlist secret
         } label: {
             Image(systemName: "command")
                 #if os(iOS)
@@ -628,13 +695,13 @@ struct RootView: View {
 
     private var conversationsButton: some View {
         Button {
-            showConversations = true
+            showConversations = true // pragma: allowlist secret
         } label: {
             Image(systemName: "sidebar.left")
                 #if os(iOS)
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(.primary)
-                .frame(width: 36, height: 36)
+                .frame(width: 44, height: 44)
                 .background(.thinMaterial, in: Circle())
                 .overlay {
                     Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
@@ -652,29 +719,29 @@ struct RootView: View {
     private var utilityMenuButton: some View {
         Menu {
             Button {
-                viewModel.showCommandPalette = true
+                viewModel.showCommandPalette = true // pragma: allowlist secret
             } label: {
                 Label("命令面板", systemImage: "command")
             }
             Button {
-                viewModel.showArtifactPanel = true
+                viewModel.showArtifactPanel = true // pragma: allowlist secret
             } label: {
                 Label("Artifacts 预览", systemImage: "rectangle.righthalf.inset.filled")
             }
             // [MeetingNotes] iOS「更多操作」菜单入口。
             Button {
-                showMeetingNotes = true
+                showMeetingNotes = true // pragma: allowlist secret
             } label: {
                 Label("会议纪要", systemImage: "waveform.badge.mic")
             }
             // [VoiceJournal] iOS「更多操作」菜单入口。
             Button {
-                showVoiceJournal = true
+                showVoiceJournal = true // pragma: allowlist secret
             } label: {
                 Label("语音随手记", systemImage: "mic.badge.plus")
             }
             Button {
-                showSettings = true
+                showSettings = true // pragma: allowlist secret
             } label: {
                 Label("厂商配置", systemImage: "gearshape")
             }
@@ -692,35 +759,6 @@ struct RootView: View {
         .help("更多操作")
     }
     #endif
-
-    private var newConversationButton: some View {
-        Button {
-            viewModel.newConversation(mode: viewModel.currentMode)
-        } label: {
-            Image(systemName: "square.and.pencil")
-                #if os(iOS)
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
-                .background(
-                    LinearGradient(
-                        colors: [iOSModeTint.opacity(0.98), viewModel.currentMode.kownSecondaryTint.opacity(0.78)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: Circle()
-                )
-                .overlay {
-                    Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
-                }
-                .shadow(color: iOSModeTint.opacity(0.20), radius: 10, x: 0, y: 5)
-                #endif
-        }
-        #if os(iOS)
-        .buttonStyle(.plain)
-        #endif
-        .help("新建会话")
-    }
 
     #if os(iOS)
     private var iOSModeTint: Color { viewModel.currentMode.kownTint }

@@ -14,6 +14,12 @@ struct MainContentView: View {
     var onOpenMeetingNotes: () -> Void = {}
     /// iOS 合并菜单里打开语音随手记。
     var onOpenVoiceJournal: () -> Void = {}
+    /// 分栏时收起或展开侧栏。导航栏隐藏后，开关改画在对话列顶栏里。
+    var onToggleSidebar: (() -> Void)? = nil
+    /// 侧栏当前是否展开。只用来切换开关的辅助功能名称。
+    var sidebarVisible: Bool = true // pragma: allowlist secret
+    /// 分栏横屏时把对话列右侧内容边距报给外层，左侧才能补上同样的外边距。
+    var onLandscapeTrailingMargin: ((CGFloat) -> Void)? = nil
     /// 正在编辑/重发的历史轮(nil = 未打开)。
     @State private var editRequest: EditTurnRequest?
     /// 会话内查找状态。
@@ -23,6 +29,10 @@ struct MainContentView: View {
     @FocusState private var findFocused: Bool
     /// 批量执行 / 提示词队列 sheet 开关。
     @State private var showBatch = false
+    #if os(iOS)
+    /// 很矮的窗口里，更多操作改用可滚动列表，避免菜单底部的导出项落到屏幕外。
+    @State private var showSessionActionsSheet = false
+    #endif
     #if os(iOS)
     /// iOS 导出时待分享的文件(包成 Identifiable 以驱动 .sheet(item:))。
     @State private var shareSheet: ShareSheetPayload?
@@ -42,16 +52,125 @@ struct MainContentView: View {
     #endif
     /// 对话列实测宽度。分栏后聊天列可能远窄于窗口，回答面板要按这一列来决定是否堆叠。
     @State private var chatColumnWidth: CGFloat = 0
+    #if os(iOS)
+    /// 模式栏实测宽度。用来决定模式按钮显示文字还是图标。
+    @State private var modeBarWidth: CGFloat = 0
+    /// 模式按钮这一段实际分到的宽度。比整条模式栏更准，窄对话列才不会把图标画到更多和新建下面。
+    @State private var modeTabSlotWidth: CGFloat = 0
+    /// 空会话滚动区的高度。输入坞变高时，用这块高度决定要不要收紧示例提问。
+    @State private var emptyStateViewportHeight: CGFloat = 0
+    /// 键盘盖住对话列时额外抬起的高度。Duo 外屏横屏的键盘会浮在输入框上，系统安全区不会自己让开。
+    @State private var keyboardBottomInset: CGFloat = 0
+    /// 对话列当前在屏幕上的位置。用来判断键盘有没有盖住列底。
+    @State private var composerColumnFrame: CGRect = .zero
+    /// 最近一次键盘框。列高变化时用它重新计算要抬起多少。
+    @State private var lastKeyboardFrame: CGRect = .null
+    /// 对话列当前尺寸。旋转后滚动区高度可能还停在上一个方向，尺寸一变就丢掉旧高度重新测。
+    @State private var columnLayoutSize: CGSize = .zero
+    /// 横屏时状态图标那一侧要额外让开的宽度。系统安全区已经够宽时保持 0。
+    @State private var leadingStatusClearance: CGFloat = 0
+    @State private var trailingStatusClearance: CGFloat = 0
+    /// 对话列自己收到的安全区。窗口安全区报 0 时，用它判断系统是不是已经让开。
+    @State private var columnSafeAreaLeading: CGFloat = 0
+    @State private var columnSafeAreaTrailing: CGFloat = 0
+    /// 对话列在补白之前离窗口左右边缘的距离。导航容器有时会先让开一侧，安全区却仍报 0。
+    @State private var columnMeasuredLeading: CGFloat = 0
+    @State private var columnMeasuredTrailing: CGFloat = 0
+    /// 横屏左右边距补齐。系统有时只把一侧推开，模式栏和输入坞会看起来偏到一边。
+    @State private var leadingMarginBalance: CGFloat = 0
+    @State private var trailingMarginBalance: CGFloat = 0
+    #endif
 
     var body: some View {
         ZStack {
             MainWorkspaceBackdrop(mode: viewModel.currentMode)
+            #if os(iOS)
+            // 输入坞放回纵向排列，键盘升起时整列跟着上移，输入框不会被键盘盖住。
+            // 叠在底部的写法量不到键盘安全区，Duo 外屏横屏会把问题框压进键盘里。
             VStack(spacing: 0) {
-                #if os(iOS)
+                // 分栏时系统导航栏和侧栏顶栏不在同一高度。自己画标题行，搜索框才能和模式栏对齐。
+                if !usesCompactPhoneChrome {
+                    splitSessionHeader
+                }
                 mobileModeBar
-                #else
+                workspacePathBar
+                if viewModel.showFind { findBar }
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .environment(\.chatColumnWidth, chatColumnWidth)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { width in
+                        chatColumnWidth = width
+                    }
+                mobileComposerDock
+            }
+            // 列底量在键盘留白之前。留白加在外层后外框底边不动，再用旧底边计算会把主线程拖进布局循环。
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                if composerColumnFrame != frame {
+                    composerColumnFrame = frame
+                }
+                refreshKeyboardBottomInset(keyboardFrame: lastKeyboardFrame)
+            }
+            // 只抬起仍被键盘盖住的高度。系统安全区已经让开时，这里保持 0。
+            .padding(.bottom, keyboardBottomInset)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { size in
+                // 旋转或折叠后，上一方向的滚动区高度和模式条宽度都不能继续用。
+                if columnLayoutSize != .zero && columnLayoutSize != size {
+                    emptyStateViewportHeight = 0
+                    modeTabSlotWidth = 0
+                    modeBarWidth = 0
+                }
+                if columnLayoutSize != size {
+                    columnLayoutSize = size
+                }
+                refreshLandscapeStatusClearance()
+            }
+            // 先量系统安全区和列的位置，再决定还要补多少。量在补白之前，补白不会反过来改测量结果。
+            .onGeometryChange(for: EdgeInsets.self) { proxy in
+                proxy.safeAreaInsets
+            } action: { insets in
+                if abs(columnSafeAreaLeading - insets.leading) > 0.5 {
+                    columnSafeAreaLeading = insets.leading
+                }
+                if abs(columnSafeAreaTrailing - insets.trailing) > 0.5 {
+                    columnSafeAreaTrailing = insets.trailing
+                }
+                refreshLandscapeStatusClearance()
+            }
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                updateMeasuredColumnInsets(frame)
+            }
+            // 横屏状态图标可能落在左侧或右侧。系统安全区不够时，整列一起让开，模式栏和输入坞仍对齐。
+            .padding(.leading, leadingStatusClearance)
+            .padding(.trailing, trailingStatusClearance)
+            // 量的是补齐之前的内容边缘。补齐加在外层，测量结果不会跟着来回变。
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                refreshLandscapeMarginBalance(contentFrame: frame)
+            }
+            .padding(.leading, leadingMarginBalance)
+            .padding(.trailing, trailingMarginBalance)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+                let frame = keyboardFrame(from: notification)
+                lastKeyboardFrame = frame
+                refreshKeyboardBottomInset(keyboardFrame: frame)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                lastKeyboardFrame = .null
+                keyboardBottomInset = 0
+            }
+            #else
+            VStack(spacing: 0) {
                 desktopSessionHeader
-                #endif
                 workspacePathBar
                 if viewModel.showFind { findBar }
                 content
@@ -63,22 +182,21 @@ struct MainContentView: View {
                     } action: { width in
                         chatColumnWidth = width
                     }
-                #if os(iOS)
-                mobileComposerDock
-                #else
                 PendingFileWritesView()
                     .padding(.horizontal, 14)
                     .padding(.bottom, 6)
-                ActiveProviderBar(viewModel: viewModel, onOpenSettings: { showSettings = true })
+                ActiveProviderBar(viewModel: viewModel, onOpenSettings: { showSettings = true }) // pragma: allowlist secret
                 InputBarView(
                     viewModel: viewModel,
                     showSystemPromptDrawer: $showSystemPromptDrawer,
                     inputFocused: $inputFocused,
                     onOpenSettings: { showSettings = true } // pragma: allowlist secret
                 )
-                #endif
             }
+            #endif
         }
+        // 对话列跟着当前窗口宽度走。旋转后如果子视图还停在旧宽度，这里把它收回窗口内。
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(currentConversationTitle)
         // Duo 的导航栏会把额外按钮挤出工具栏、叠到内容上。更多操作改画在模式栏里，位置由当前窗口宽度决定。
         .sheet(isPresented: $showBatch) {
@@ -92,7 +210,7 @@ struct MainContentView: View {
         .sheet(item: $editRequest) { req in
             EditTurnSheet(viewModel: viewModel, turnID: req.id, initialText: req.text)
         }
-        .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding(
+        .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding( // pragma: allowlist secret
             get: { viewModel.budgetGate != nil },
             set: { if !$0 { viewModel.budgetGate = nil } }
         ), presenting: viewModel.budgetGate) { gate in
@@ -113,12 +231,12 @@ struct MainContentView: View {
             #if !os(iOS)
             // iOS 上不 auto-focus(避免 NavigationStack push 动画与 @FocusState 抢占),
             // 让用户点输入框自然唤起键盘
-            inputFocused = true
+            inputFocused = true // pragma: allowlist secret
             #endif
         }
         .onChange(of: viewModel.showFind) { _, showing in
             if showing {
-                DispatchQueue.main.async { findFocused = true }
+                DispatchQueue.main.async { findFocused = true } // pragma: allowlist secret
             } else {
                 findQuery = ""
                 findFocused = false
@@ -126,10 +244,11 @@ struct MainContentView: View {
         }
     }
 
-    /// 传给空会话页的可用高度。macOS 不使用这项，保持原来的空状态。
+    /// 传给空会话页的可用高度。优先用滚动区实测高度；还没测到时退回整页高度。
+    /// macOS 不使用这项，保持原来的空状态。
     private var emptyStateHeightForLayout: CGFloat {
         #if os(iOS)
-        emptyStateAvailableHeight
+        emptyStateViewportHeight > 0 ? emptyStateViewportHeight : emptyStateAvailableHeight
         #else
         0
         #endif
@@ -171,10 +290,10 @@ struct MainContentView: View {
                     withAnimation(.easeInOut(duration: 0.18)) { viewModel.showFind.toggle() }
                 }
                 desktopHeaderButton("command", tint: tint, help: "命令面板") {
-                    viewModel.showCommandPalette = true
+                    viewModel.showCommandPalette = true // pragma: allowlist secret
                 }
                 desktopExportMenu(tint: tint)
-                desktopHeaderButton("square.and.pencil", tint: tint, filled: true, help: "新建会话") {
+                desktopHeaderButton("square.and.pencil", tint: tint, filled: true, help: "新建会话") { // pragma: allowlist secret
                     viewModel.newConversation(mode: viewModel.currentMode)
                 }
             }
@@ -271,10 +390,10 @@ struct MainContentView: View {
         let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard q.count >= 1, let turns = viewModel.selectedConversation?.turns else { return [] }
         return turns.filter { turn in
-            if turn.prompt.lowercased().contains(q) { return true }
-            if turn.responses.values.contains(where: { $0.lowercased().contains(q) }) { return true }
-            if (turn.chairSummary ?? "").lowercased().contains(q) { return true }
-            if (turn.summaryText ?? "").lowercased().contains(q) { return true }
+            if turn.prompt.lowercased().contains(q) { return true } // pragma: allowlist secret
+            if turn.responses.values.contains(where: { $0.lowercased().contains(q) }) { return true } // pragma: allowlist secret
+            if (turn.chairSummary ?? "").lowercased().contains(q) { return true } // pragma: allowlist secret
+            if (turn.summaryText ?? "").lowercased().contains(q) { return true } // pragma: allowlist secret
             return false
         }.map(\.id)
     }
@@ -304,7 +423,7 @@ struct MainContentView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+                .accessibilityHidden(true) // pragma: allowlist secret
             TextField("在本会话内查找", text: $findQuery)
                 .textFieldStyle(.plain)
                 .focused($findFocused)
@@ -321,7 +440,7 @@ struct MainContentView: View {
             if !findQuery.isEmpty {
                 Button {
                     findQuery = ""
-                    findFocused = true
+                    findFocused = true // pragma: allowlist secret
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -386,7 +505,7 @@ struct MainContentView: View {
         if let conv = viewModel.selectedConversation, conv.turns.last?.id != turnID {
             viewModel.forkConversation(fromTurnID: turnID)
         }
-        inputFocused = true
+        inputFocused = true // pragma: allowlist secret
     }
 
     /// 导出单轮报告:复用整会话导出的存盘 / 分享管线。
@@ -395,7 +514,7 @@ struct MainContentView: View {
         #if os(macOS)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = report.fileName
-        panel.canCreateDirectories = true
+        panel.canCreateDirectories = true // pragma: allowlist secret
         panel.isExtensionHidden = false
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
@@ -424,63 +543,144 @@ struct MainContentView: View {
     // MARK: - 整会话导出
 
     #if os(iOS)
+    /// 窗口够高时用系统菜单；外屏横屏这类矮窗口改用可滚动列表，导出项不会掉到屏幕下面。
+    private var usesScrollableSessionActions: Bool {
+        EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight)
+    }
+
     private var sessionActionsMenu: some View {
-        Menu {
+        Group {
+            if usesScrollableSessionActions {
+                Button {
+                    showSessionActionsSheet = true // pragma: allowlist secret
+                } label: {
+                    sessionActionsLabel
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更多操作")
+                .sheet(isPresented: $showSessionActionsSheet) {
+                    sessionActionsSheet
+                }
+            } else {
+                Menu {
+                    sessionActionButtons
+                    Divider()
+                    exportMenuItems(conversation: viewModel.selectedConversation)
+                } label: {
+                    sessionActionsLabel
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更多操作")
+            }
+        }
+    }
+
+    private var sessionActionsLabel: some View {
+        Image(systemName: "ellipsis.circle")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(.primary)
+            // 更多操作和模式切换一样，点击区域提到 44 点。
+            .frame(width: 44, height: 44)
+            .background(.thinMaterial, in: Circle())
+            .overlay {
+                Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
+            }
+    }
+
+    /// 先关掉矮窗口的操作列表，再打开下一层，避免两个 sheet 叠在一起。
+    private func runSessionAction(_ action: @escaping () -> Void) {
+        if showSessionActionsSheet {
+            showSessionActionsSheet = false
+            DispatchQueue.main.async(execute: action)
+        } else {
+            action()
+        }
+    }
+
+    @ViewBuilder
+    private var sessionActionButtons: some View {
             // 窄窗口放不下两个尾部菜单，会话操作和更多工具收进同一个菜单，避免按钮掉到内容上。
             Button {
-                viewModel.showCommandPalette = true // pragma: allowlist secret
+                runSessionAction { viewModel.showCommandPalette = true } // pragma: allowlist secret
             } label: {
                 Label("命令面板", systemImage: "command")
             }
             Button {
-                viewModel.showArtifactPanel = true // pragma: allowlist secret
+                runSessionAction { viewModel.showArtifactPanel = true } // pragma: allowlist secret
             } label: {
                 Label("Artifacts 预览", systemImage: "rectangle.righthalf.inset.filled")
             }
             Button {
-                onOpenMeetingNotes()
+                runSessionAction { onOpenMeetingNotes() }
             } label: {
                 Label("会议纪要", systemImage: "waveform.badge.mic")
             }
             Button {
-                onOpenVoiceJournal()
+                runSessionAction { onOpenVoiceJournal() }
             } label: {
                 Label("语音随手记", systemImage: "mic.badge.plus")
             }
             Button {
-                showSettings = true // pragma: allowlist secret
+                runSessionAction { showSettings = true } // pragma: allowlist secret
             } label: {
                 Label("厂商配置", systemImage: "gearshape")
             }
             Divider()
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    viewModel.showFind.toggle()
-                    if !viewModel.showFind { findQuery = "" }
+                runSessionAction {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        viewModel.showFind.toggle()
+                        if !viewModel.showFind { findQuery = "" }
+                    }
                 }
             } label: {
                 Label(viewModel.showFind ? "关闭会话内查找" : "会话内查找",
                       systemImage: viewModel.showFind ? "xmark.circle" : "magnifyingglass")
             }
             Button {
-                showBatch = true
+                runSessionAction { showBatch = true } // pragma: allowlist secret
             } label: {
                 Label("批量执行 / 提示词队列", systemImage: "square.grid.3x3.fill.square")
             }
-            Divider()
-            exportMenuItems(conversation: viewModel.selectedConversation)
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(.primary)
-                .frame(width: 36, height: 36)
-                .background(.thinMaterial, in: Circle())
-                .overlay {
-                    Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
+    }
+
+    /// 矮窗口的更多操作列表。内容可以滚动，底部导出不会被屏幕裁掉。
+    /// 关闭按钮放在列表外面，滚动到导出时仍留在顶部。
+    private var sessionActionsSheet: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("更多操作")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    showSessionActionsSheet = false
+                } label: {
+                    Text("完成")
+                        .font(.body.weight(.semibold))
+                        // 文字按钮本身偏矮，补上内边距后点击区域接近 44 点。
+                        .padding(.horizontal, 8)
+                        .frame(minWidth: 52, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("完成")
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 8)
+            List {
+                sessionActionButtons
+                Section("导出") {
+                    exportMenuItems(conversation: viewModel.selectedConversation)
+                }
+            }
+            // 端到端直接滑这张列表。矮窗口里对整个窗口上滑带不动它。
+            .accessibilityIdentifier("kown.sessionActionsList")
+            .listSectionSpacing(10)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("更多操作")
+        // 外屏横屏这类矮窗口直接拉到最高，导出项少滚一段就能看到。
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
     }
     #endif
 
@@ -546,7 +746,7 @@ struct MainContentView: View {
         #if os(macOS)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = fileName
-        panel.canCreateDirectories = true
+        panel.canCreateDirectories = true // pragma: allowlist secret
         panel.isExtensionHidden = false
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
@@ -564,7 +764,7 @@ struct MainContentView: View {
         #if os(macOS)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = fileName
-        panel.canCreateDirectories = true
+        panel.canCreateDirectories = true // pragma: allowlist secret
         panel.isExtensionHidden = false
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
@@ -714,7 +914,7 @@ struct MainContentView: View {
             Text(err)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
         }
         if let revision = turn.selfRevision {
             SelfRevisionCard(revision: revision,
@@ -769,6 +969,20 @@ struct MainContentView: View {
         }
     }
 
+    /// 示例提问或场景模板写入后，把焦点交回输入框。
+    /// 按钮点击的同一帧里直接聚焦时，输入框会亮起光标，但软件键盘经常不出来。下一拍再聚焦，键盘才能跟上。
+    private func focusComposerAfterSample() {
+        inputFocused = true // pragma: allowlist secret
+        viewModel.focusInputRequest &+= 1
+        #if os(iOS)
+        // 按钮点击结束前键盘可能被系统收起。稍后再要一次焦点，让软件键盘跟上。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            inputFocused = true // pragma: allowlist secret
+            viewModel.focusInputRequest &+= 1
+        }
+        #endif
+    }
+
     @ViewBuilder
     private var content: some View {
         let conv = viewModel.selectedConversation
@@ -800,22 +1014,32 @@ struct MainContentView: View {
                 EmptyStateCard(
                     mode: viewModel.currentMode,
                     providers: viewModel.providers,
-                    onOpenSettings: { showSettings = true },
+                    onOpenSettings: { showSettings = true }, // pragma: allowlist secret
                     onUseSamplePrompt: { prompt in
                         viewModel.prompt = prompt
-                        inputFocused = true
-                        viewModel.focusInputRequest &+= 1
+                        focusComposerAfterSample()
                     },
                     onUseScenario: { s in
                         viewModel.startScenario(mode: s.mode, systemPrompt: s.systemPrompt)
-                        inputFocused = true
+                        focusComposerAfterSample()
                     },
                     availableHeight: emptyStateHeightForLayout
                 )
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
-            .contentMargins(.bottom, 10, for: .scrollContent)
+            // 底部多留一点，最后一条示例提问可以完整滚到输入坞上方。
+            .contentMargins(.bottom, 16, for: .scrollContent)
+            .clipped()
+            // 量滚动区自己的高度。整页高度包含模式栏和输入坞，会高估空会话页能放下的内容。
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                emptyStateViewportHeight = height
+            }
+            // 旋转后重建滚动区，避免继续用竖屏测到的高度，横屏介绍卡才收得起来。
+            // 布局过程中宽高可能是无穷大，这时不能转成 Int，否则会直接崩掉。
+            .id(emptyStateScrollID)
             #endif
         } else {
             ScrollViewReader { proxy in
@@ -1111,33 +1335,109 @@ struct MainContentView: View {
     }
 
     #if os(iOS)
+    /// 分栏对话列顶栏。高度和侧栏「会话库」一致，标题和侧栏标题落在同一条水平线上。
+    private var splitSessionHeader: some View {
+        HStack(spacing: 12) {
+            if let onToggleSidebar {
+                Button(action: onToggleSidebar) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(modeTint)
+                        .frame(width: 40, height: 40)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(modeTint.opacity(0.18), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+            }
+            Text(currentConversationTitle)
+                .font(.headline.weight(.black))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, phoneContentInset)
+        .frame(height: AdaptiveLayoutPolicy.splitHeaderHeight)
+        .frame(maxWidth: .infinity)
+        .background {
+            ZStack {
+                Rectangle().fill(.thinMaterial)
+                LinearGradient(
+                    colors: [modeTint.opacity(0.14), viewModel.currentMode.kownSecondaryTint.opacity(0.08), Color.clear],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.07))
+                .frame(height: 1)
+        }
+        .accessibilityIdentifier("kown.splitTitle")
+    }
+
     private var mobileModeBar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .center, spacing: 8) {
-                ModeTabsView(viewModel: viewModel)
-                // 不走导航栏：Duo 外屏和内屏都会把工具栏按钮甩到内容区。
-                sessionActionsMenu
+            // 更多和新建叠在右侧。模式条先裁进自己的宽度，再给这两个按钮留出空位。
+            // Duo 上宽度测量可能晚一帧，留白不依赖测量，图标就不会先画到按钮下面。
+            ModeTabsView(
+                viewModel: viewModel,
+                offeredWidth: resolvedModeTabSlotWidth
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // 横滑图标会画到格子外面。clipped 在 Duo 上挡不住，改用矩形遮罩把多出来的图标裁掉。
+            .mask(Rectangle())
+            .padding(.trailing, 104)
+            .overlay(alignment: .trailing) {
+                HStack(spacing: 8) {
+                    // 不走导航栏：Duo 外屏和内屏都会把工具栏按钮甩到内容区。
+                    sessionActionsMenu
+                        .fixedSize()
+                    // 新建也放进模式栏。导航栏右上角在 Duo 横屏和内屏竖屏都会压住时间和 Wi-Fi。
+                    newConversationButton
+                        .fixedSize()
+                }
             }
-            HStack(spacing: 5) {
-                Text("当前")
-                    .font(.caption2.weight(.black))
-                    .foregroundStyle(modeTint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(modeTint.opacity(0.12), in: Capsule())
-                Text("\(viewModel.currentMode.localizedDisplayName) · \(viewModel.currentMode.kownModeDescription)")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
+            .frame(height: 44)
+            .clipped()
+            // 外屏横屏高度不够时收起模式说明，把首屏留给示例提问。
+            // 分栏时侧栏已经写了当前模式，这里再留一行会把介绍卡压到会话卡片下面。
+            if usesCompactPhoneChrome && !EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight) {
+                HStack(spacing: 5) {
+                    Text("当前")
+                        .font(.caption2.weight(.black))
+                        .foregroundStyle(modeTint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(modeTint.opacity(0.12), in: Capsule())
+                    Text("\(viewModel.currentMode.localizedDisplayName) · \(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)")
         }
-        .padding(.horizontal, usesCompactPhoneChrome ? 10 : 18)
-        .padding(.vertical, usesCompactPhoneChrome ? 5 : 8)
-        // Duo 外屏右侧有时间与状态图标，模式栏要让出这块安全区，避免最后一个模式被挡住。
-        .safeAreaPadding(.horizontal)
+        // 左右内边距和示例提问、输入坞用同一个值，避免模式栏比下面的内容更靠里或更靠外。
+        .padding(.horizontal, phoneContentInset)
+        .padding(.vertical, usesCompactPhoneChrome ? 5 : AdaptiveLayoutPolicy.splitControlVerticalPadding)
+        .frame(maxWidth: .infinity)
+        // 端到端测试用量这块模式栏，确认它和侧栏搜索框顶边对齐。
+        .accessibilityIdentifier("kown.modeBar")
+        // 模式栏跟示例卡片、输入坞走同一列宽。整列已经在安全区里，这里再让一次会把更多和新建收得比下面的卡片更靠里。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if abs(modeBarWidth - width) > 0.5 {
+                modeBarWidth = width
+            }
+        }
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
@@ -1159,32 +1459,231 @@ struct MainContentView: View {
         }
     }
 
+    /// 模式栏里的新建会话。放在这里是为了离开导航栏右上角的状态图标。
+    private var newConversationButton: some View {
+        Button {
+            viewModel.newConversation(mode: viewModel.currentMode)
+        } label: {
+            Image(systemName: "square.and.pencil")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(
+                    LinearGradient(
+                        colors: [modeTint.opacity(0.98), viewModel.currentMode.kownSecondaryTint.opacity(0.78)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: Circle()
+                )
+                .overlay {
+                    Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("新建会话")
+        .accessibilityIdentifier("kown.newConversation")
+        .help("新建会话")
+    }
+
+    /// 对话列左右边距。模式栏、空会话页和输入坞共用。
+    private var phoneContentInset: CGFloat {
+        AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: usesCompactPhoneChrome)
+    }
+
+    /// 模式按钮这一段的宽度。优先用这一行的实测宽度，扣掉更多和新建。
+    private var resolvedModeTabSlotWidth: CGFloat {
+        let measured = modeTabSlotWidth
+        // 模式栏还没量到时，先用对话列宽度估算，首帧也不要把图标画到更多下面。
+        let barWidth = modeBarWidth > 0 ? modeBarWidth : chatColumnWidth
+        let estimated = ModeTabBarLayout.slotWidth(
+            // 模式栏宽度含左右内边距，先扣掉再留给更多和新建。
+            barWidth: max(0, barWidth - phoneContentInset * 2),
+            trailingControlsWidth: 88,
+            spacing: 16
+        )
+        // 实测槽位如果比估算还宽，说明上一轮把图标行量宽了，改回估算，避免继续叠住按钮。
+        if measured > 0, estimated > 0 {
+            return min(measured, estimated)
+        }
+        return measured > 0 ? measured : estimated
+    }
+
+    /// 横屏时按对话列实际安全区决定左右要再让开多少。竖屏状态栏在顶部，这里保持 0。
+    /// 窗口安全区报 0 时，仍看对话列自己收到的安全区，避免和系统已经让开的边距叠两次。
+    private func refreshLandscapeStatusClearance() {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
+        let size = window.bounds.size
+        let leading = AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+            windowSize: size,
+            measuredInset: max(columnSafeAreaLeading, columnMeasuredLeading),
+            safeArea: window.safeAreaInsets.left
+        )
+        let trailing = AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+            windowSize: size,
+            measuredInset: max(columnSafeAreaTrailing, columnMeasuredTrailing),
+            safeArea: window.safeAreaInsets.right
+        )
+        if abs(leadingStatusClearance - leading) > 0.5 {
+            leadingStatusClearance = leading
+        }
+        if abs(trailingStatusClearance - trailing) > 0.5 {
+            trailingStatusClearance = trailing
+        }
+        reportLandscapeTrailingMargin(window: window, size: size)
+    }
+
+    /// 对话列内容右边缘离窗口右边的距离。分栏横屏用它决定左侧要补多少。
+    private func reportLandscapeTrailingMargin(window: UIWindow, size: CGSize) {
+        guard let onLandscapeTrailingMargin else { return }
+        // 竖屏状态栏在顶部，右侧不用额外让位，边距回到普通内边距。
+        guard size.width > size.height, size.height > 0 else {
+            onLandscapeTrailingMargin(phoneContentInset)
+            return
+        }
+        let reserved = AdaptiveLayoutPolicy.landscapeReservedInset(
+            measuredInset: max(columnSafeAreaTrailing, columnMeasuredTrailing),
+            safeArea: window.safeAreaInsets.right
+        )
+        // 内容边距 = 已经让开的宽度 + 状态条补齐 + 对话列自己的 16 点内边距。
+        let margin = reserved + trailingStatusClearance + phoneContentInset
+        onLandscapeTrailingMargin(margin)
+    }
+
+    /// 单栏横屏时把左右边距补齐。分栏对话列不贴窗口左边，不能按窗口边缘去补。
+    private func refreshLandscapeMarginBalance(contentFrame: CGRect) {
+        guard usesCompactPhoneChrome else {
+            if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
+            if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
+            return
+        }
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
+        let size = window.bounds.size
+        guard size.width > size.height, contentFrame.width > 1 else {
+            if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
+            if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
+            return
+        }
+        let local = window.convert(contentFrame, from: nil) // pragma: allowlist secret
+        // 测量含当前补齐。先减掉，再用补齐前的边距计算，避免每次回调都继续往上加。
+        let leadingMargin = max(0, local.minX - window.bounds.minX) - leadingMarginBalance // pragma: allowlist secret
+        let trailingMargin = max(0, window.bounds.maxX - local.maxX) - trailingMarginBalance // pragma: allowlist secret
+        let balance = AdaptiveLayoutPolicy.landscapeMarginBalance(
+            windowSize: size,
+            leadingMargin: leadingMargin,
+            trailingMargin: trailingMargin
+        )
+        if abs(leadingMarginBalance - balance.leading) > 0.5 {
+            leadingMarginBalance = balance.leading
+        }
+        if abs(trailingMarginBalance - balance.trailing) > 0.5 {
+            trailingMarginBalance = balance.trailing
+        }
+    }
+
+    /// 把对话列外框换成离窗口左右边缘的距离。外框还没量到时保持 0，先按安全区让位。
+    private func updateMeasuredColumnInsets(_ frame: CGRect) {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
+        guard frame.width > 1 else { return }
+        let local = window.convert(frame, from: nil) // pragma: allowlist secret
+        let leading = max(0, local.minX - window.bounds.minX) // pragma: allowlist secret
+        let trailing = max(0, window.bounds.maxX - local.maxX) // pragma: allowlist secret
+        var changed = false
+        if abs(columnMeasuredLeading - leading) > 0.5 {
+            columnMeasuredLeading = leading
+            changed = true // pragma: allowlist secret
+        }
+        if abs(columnMeasuredTrailing - trailing) > 0.5 {
+            columnMeasuredTrailing = trailing
+            changed = true // pragma: allowlist secret
+        }
+        if changed {
+            refreshLandscapeStatusClearance()
+        }
+    }
+
+    /// 空会话滚动区的身份。尺寸还没测到、不是有限值，或大到 Int 装不下时，先用固定名字。
+    private var emptyStateScrollID: String {
+        guard let width = AdaptiveLayoutPolicy.layoutIdentityComponent(columnLayoutSize.width),
+              let height = AdaptiveLayoutPolicy.layoutIdentityComponent(columnLayoutSize.height) else {
+            return "empty-unmeasured"
+        }
+        return "empty-\(width)x\(height)"
+    }
+
+    /// 把屏幕坐标里的键盘框换到当前窗口。Duo 横屏时屏幕坐标和窗口坐标可能对不上。
+    private func keyboardFrame(from notification: Notification) -> CGRect {
+        guard let screenFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return .null
+        }
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else {
+            return screenFrame
+        }
+        return window.convert(screenFrame, from: window.screen.coordinateSpace) // pragma: allowlist secret
+    }
+
+    /// 按键盘和对话列的重叠高度抬起输入坞。列还没量到时先不抬，等几何回调再算一次。
+    private func refreshKeyboardBottomInset(keyboardFrame: CGRect) {
+        let next = AdaptiveLayoutPolicy.keyboardBottomInset(
+            containerMaxY: composerColumnFrame.maxY,
+            appliedInset: keyboardBottomInset,
+            keyboardMinY: keyboardFrame.minY,
+            keyboardHeight: keyboardFrame.isNull ? 0 : keyboardFrame.height
+        )
+        if abs(next - keyboardBottomInset) > 0.5 {
+            keyboardBottomInset = next
+        }
+    }
+
     private var mobileComposerDock: some View {
         VStack(spacing: 0) {
-            ActiveProviderBar(viewModel: viewModel, onOpenSettings: { showSettings = true })
+            // 矮窗口收紧模型条和输入栏，翻译模式的第二条示例提问才能整颗露出来。
+            ActiveProviderBar(
+                viewModel: viewModel,
+                onOpenSettings: { showSettings = true }, // pragma: allowlist secret
+                compactChrome: EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight)
+            )
             InputBarView(
                 viewModel: viewModel,
                 showSystemPromptDrawer: $showSystemPromptDrawer,
                 inputFocused: $inputFocused,
-                onOpenSettings: { showSettings = true } // pragma: allowlist secret
+                onOpenSettings: { showSettings = true }, // pragma: allowlist secret
+                compactChrome: EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight)
             )
         }
         .background {
-            ZStack(alignment: .top) {
-                Rectangle().fill(.ultraThinMaterial)
-                LinearGradient(
-                    colors: [modeTint.opacity(0.10), Color.clear],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-            .ignoresSafeArea(edges: .bottom)
+            // 输入坞整块铺不透明底。材质本身会透出底下的示例提问，矮窗口里下一颗提问会看起来被输入框切断。
+            Rectangle()
+                .fill(Color.platformWindowBackground)
+                .overlay {
+                    LinearGradient(
+                        colors: [modeTint.opacity(0.10), Color.clear],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+                .ignoresSafeArea(edges: .bottom)
         }
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
         }
+        // 端到端用这个标识确认示例提问没有被输入坞盖住。
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.composerDock")
     }
     #endif
 }

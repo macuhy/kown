@@ -5,6 +5,13 @@ import SwiftUI
 struct ActiveProviderBar: View {
     @Bindable var viewModel: AppViewModel
     var onOpenSettings: (() -> Void)?
+    /// 外屏横屏这类矮窗口收紧模型条高度，把首屏让给示例提问。
+    var compactChrome: Bool = false
+    #if os(iOS)
+    /// 模型条左右边距和输入坞一致，避免模型胶囊比下面的输入框更靠里。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
 
     var body: some View {
         let mode = viewModel.currentMode
@@ -13,7 +20,8 @@ struct ActiveProviderBar: View {
         } else {
             content(mode: mode)
                 .padding(.horizontal, outerHorizontalPadding)
-                .padding(.vertical, outerVerticalPadding)
+                // 矮窗口少留上下边距，模型条不要把第二条示例提问挤进输入坞。
+                .padding(.vertical, compactChrome ? 2 : outerVerticalPadding)
                 .background {
                     ZStack(alignment: .bottom) {
                         Rectangle().fill(.thinMaterial)
@@ -49,7 +57,7 @@ struct ActiveProviderBar: View {
             }
         }
         .padding(.horizontal, contentHorizontalPadding)
-        .padding(.vertical, contentVerticalPadding)
+        .padding(.vertical, compactChrome ? 4 : contentVerticalPadding)
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -75,7 +83,7 @@ struct ActiveProviderBar: View {
             Image(systemName: mode.symbol)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(mode.kownTint)
-                .frame(width: 28, height: 28)
+                .frame(width: compactChrome ? 22 : 28, height: compactChrome ? 22 : 28)
                 .background(mode.kownTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -323,7 +331,12 @@ struct ActiveProviderBar: View {
 
     private var outerHorizontalPadding: CGFloat {
         #if os(iOS)
-        return 12
+        return AdaptiveLayoutPolicy.phoneContentHorizontalInset(
+            compactChrome: AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
+        )
         #else
         return 14
         #endif
@@ -381,7 +394,7 @@ struct ActiveProviderBar: View {
         #if os(iOS)
         return false
         #else
-        return true
+        return true // pragma: allowlist secret
         #endif
     }
 

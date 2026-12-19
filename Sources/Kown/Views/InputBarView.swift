@@ -5,6 +5,7 @@ import AppKit
 #endif
 #if os(iOS)
 import PhotosUI
+import UIKit
 #endif
 
 /// 输入栏纯辅助:附件类型、发送禁用原因、workspace 展示名。不碰 UI,方便单测。
@@ -49,6 +50,13 @@ struct InputBarView: View {
     @FocusState.Binding var inputFocused: Bool
     /// 打开设置。Council / Debate 会藏起 ActiveProviderBar,无模型时从输入栏跳转设置。
     var onOpenSettings: (() -> Void)? = nil
+    /// 矮窗口收紧翻译选项和输入栏边距，示例提问才能整颗留在输入坞上方。
+    var compactChrome: Bool = false
+    #if os(iOS)
+    /// 左右边距跟模式栏、示例提问走同一套，旋转后输入框也不会比上面的卡片更宽或更窄。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
 
     /// 发送历史回溯(↑/↓ 调取最近输入)。视图本地持有即可,跨会话靠自身持久化。
     @State private var history = PromptHistoryStore()
@@ -79,6 +87,8 @@ struct InputBarView: View {
     @State private var ocrRunning = false
     /// iOS 文件夹选择器:选定本会话 workspace。
     @State private var showWorkspaceImporter = false
+    /// 工具行可用宽度。跟输入栏外框走，旋转后窗口变窄时也要更新，不能停在上一次的横屏宽度。
+    @State private var toolRowWidth: CGFloat = 0
     #endif
 
     /// 语音听写(STT)。录音中把识别文本接在 dictationBase 后面写入 prompt。
@@ -142,6 +152,15 @@ struct InputBarView: View {
         }
         .padding(.horizontal, shellHorizontalPadding)
         .padding(.vertical, shellVerticalPadding)
+        #if os(iOS)
+        // 外框接受窗口给的宽度。工具行用扣掉左右内边距后的宽度，旋转后才会从横屏宽度收回来。
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            toolRowWidth = max(0, width - shellHorizontalPadding * 2)
+        }
+        #endif
         .background {
             ZStack(alignment: .top) {
                 Rectangle().fill(.thinMaterial)
@@ -156,18 +175,24 @@ struct InputBarView: View {
             Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1)
         }
         .onChange(of: viewModel.focusInputRequest) { _, _ in
-            inputFocused = true
+            inputFocused = true // pragma: allowlist secret
+            #if os(iOS)
+            // 示例按钮点完后，SwiftUI 焦点有时只亮光标、不弹键盘。再让底层输入框成为第一响应者。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                presentPromptKeyboard()
+            }
+            #endif
         }
         // 语音对话直达(深链 kown://voice / App Intent / 控制中心控件):
         // 监听计数变化打开语音界面;冷启动时深链先于本视图挂载 → onAppear 消费 pending 兜底。
         .onChange(of: viewModel.voiceConversationRequest) { _, _ in
             viewModel.pendingVoiceConversation = false
-            showVoice = true
+            showVoice = true // pragma: allowlist secret
         }
         .onAppear {
             if viewModel.pendingVoiceConversation {
                 viewModel.pendingVoiceConversation = false
-                showVoice = true
+                showVoice = true // pragma: allowlist secret
             }
         }
         // 划词引用追问:答卡的「引用」动作把格式化好的引用块发到 QuoteReplyCenter,
@@ -180,7 +205,7 @@ struct InputBarView: View {
                 let existing = viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 viewModel.prompt = existing + "\n\n" + pending
             }
-            inputFocused = true
+            inputFocused = true // pragma: allowlist secret
             QuoteReplyCenter.shared.pendingPrompt = nil
         }
         .alert("抓取网页", isPresented: $showURLScrape) {
@@ -189,7 +214,7 @@ struct InputBarView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
                 #endif
-            Button("抓取并总结") { startURLScrape(summarize: true) }
+            Button("抓取并总结") { startURLScrape(summarize: true) } // pragma: allowlist secret
             Button("仅抓取入上下文") { startURLScrape(summarize: false) }
             Button("取消", role: .cancel) {}
         } message: {
@@ -202,7 +227,7 @@ struct InputBarView: View {
                 } else {
                     viewModel.prompt += "\n\n" + rendered
                 }
-                inputFocused = true
+                inputFocused = true // pragma: allowlist secret
             }
         }
         .sheet(isPresented: $showEnhancer, onDismiss: { viewModel.dismissEnhancer() }) {
@@ -246,7 +271,7 @@ struct InputBarView: View {
             isPresented: $showImageImporter,
             allowedContentTypes: [.image]
         ) { result in
-            handlePicked(result, isImage: true)
+            handlePicked(result, isImage: true) // pragma: allowlist secret
         }
         #endif
         #if os(iOS)
@@ -283,7 +308,7 @@ struct InputBarView: View {
         .photosPicker(isPresented: $showOCRPicker, selection: $ocrItem, matching: .images)
         .onChange(of: ocrItem) { _, item in
             guard let item else { return }
-            ocrRunning = true
+            ocrRunning = true // pragma: allowlist secret
             Task {
                 defer { ocrItem = nil }
                 do {
@@ -300,7 +325,7 @@ struct InputBarView: View {
                         appendOCRText(text)
                         ocrRunning = false
                         pickerError = nil
-                        inputFocused = true
+                        inputFocused = true // pragma: allowlist secret
                     }
                 } catch {
                     await MainActor.run {
@@ -327,7 +352,7 @@ struct InputBarView: View {
     #if os(macOS)
     /// 截图提问:系统框选 → OCR → 文字填入输入框。取消框选静默忽略。
     private func captureScreenOCR() {
-        ocrRunning = true
+        ocrRunning = true // pragma: allowlist secret
         Task {
             defer { Task { @MainActor in ocrRunning = false } }
             do {
@@ -335,7 +360,7 @@ struct InputBarView: View {
                 await MainActor.run {
                     appendOCRText(text)
                     pickerError = nil
-                    inputFocused = true
+                    inputFocused = true // pragma: allowlist secret
                 }
             } catch ScreenCaptureService.CaptureError.cancelled {
                 // 用户取消框选,不报错。
@@ -428,10 +453,20 @@ struct InputBarView: View {
                 }
             }
             if !iOSKeyboardCompact {
+                // 窄对话列放不下整排工具时，收成一个入口，发送按钮保持单独可点。
                 HStack(spacing: 8) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        toolButtons
-                            .padding(.vertical, 1)
+                    if usesCompactToolRow {
+                        iOSCompactToolsMenu
+                        micButton
+                        Spacer(minLength: 0)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            toolButtons
+                                .padding(.vertical, 1)
+                        }
+                        // 横滑区跟着当前工具行走，旋转后窗口变窄时一起收窄，避免把整页撑出屏幕。
+                        .frame(minWidth: 0, maxWidth: toolScrollWidth ?? .infinity, alignment: .leading)
+                        .clipped()
                     }
                     sendButton
                 }
@@ -617,20 +652,20 @@ struct InputBarView: View {
                 debateRoundsPicker
             }
             iconButton("text.badge.plus", help: "从提示词库插入(可填充 {{变量}})") {
-                showPromptLibrary = true
+                showPromptLibrary = true // pragma: allowlist secret
             }
             knowledgeButton
             GitHubRepoButton(viewModel: viewModel, tint: viewModel.currentMode.kownTint)
             if viewModel.canEnableWebSearch {
                 iconButton(scraping ? "hourglass" : "link.badge.plus", help: "抓取网页正文入上下文") {
                     urlDraft = ""
-                    showURLScrape = true
+                    showURLScrape = true // pragma: allowlist secret
                 }
                 .disabled(scraping)
             }
             iconButton("wand.and.stars", help: viewModel.prompt.isEmpty ? "先输入问题再增强" : "用 AI 改写问题") {
                 viewModel.enhancePrompt()
-                showEnhancer = true
+                showEnhancer = true // pragma: allowlist secret
             }
             .disabled(viewModel.promptIsBlank)
             promptImproveButton
@@ -658,12 +693,12 @@ struct InputBarView: View {
     #if os(iOS)
     private var iOSToolButtons: some View {
         toolButtonCluster {
-            iconButton("photo", help: "从相册添加图片") { showPhotoPicker = true }
+            iconButton("photo", help: "从相册添加图片") { showPhotoPicker = true } // pragma: allowlist secret
             iconButton("doc.badge.plus", help: "添加文件") { showFileImporter = true } // pragma: allowlist secret
                 .accessibilityIdentifier("kown.attachFile")
             iconButton(ocrRunning ? "hourglass" : "doc.viewfinder",
                        help: ocrRunning ? "正在识别文字" : "扫描图片文字 OCR") {
-                showOCRPicker = true
+                showOCRPicker = true // pragma: allowlist secret
             }
             .disabled(ocrRunning)
             ContextUsageBadge(viewModel: viewModel, buttonSize: toolButtonSize)
@@ -688,7 +723,7 @@ struct InputBarView: View {
             (viewModel.currentMode == .debate && viewModel.debateRoundsForNextSend > 1)
         return Menu {
             Button {
-                showPhotoPicker = true
+                showPhotoPicker = true // pragma: allowlist secret
             } label: {
                 Label("添加图片", systemImage: "photo")
             }
@@ -700,7 +735,7 @@ struct InputBarView: View {
             .accessibilityLabel("添加文件")
             .accessibilityIdentifier("kown.attachFile")
             Button {
-                showOCRPicker = true
+                showOCRPicker = true // pragma: allowlist secret
             } label: {
                 Label(ocrRunning ? "正在识别文字" : "扫描图片文字", systemImage: ocrRunning ? "hourglass" : "doc.viewfinder")
             }
@@ -733,7 +768,9 @@ struct InputBarView: View {
             Divider()
             workspaceMenuButtons
             Divider()
-            iOSMoreToolsMenuContent
+            // 添加文件和 Workspace 已经在上面，后面只补库、上下文和改写，避免同一项出现两次。
+            iOSMoreToolsLibraryContent
+            iOSMoreToolsActionContent
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "plus")
@@ -781,22 +818,7 @@ struct InputBarView: View {
 
     @ViewBuilder
     private var iOSMoreToolsMenuContent: some View {
-        let promptEmpty = viewModel.promptIsBlank
-        Button {
-            withAnimation(.easeInOut(duration: 0.18)) { showSystemPromptDrawer.toggle() }
-        } label: {
-            Label("System Prompt", systemImage: "slider.horizontal.3")
-        }
-        Button {
-            showPromptLibrary = true
-        } label: {
-            Label("提示词库", systemImage: "text.badge.plus")
-        }
-        Button {
-            showKnowledge = true
-        } label: {
-            Label("知识库", systemImage: "books.vertical")
-        }
+        iOSMoreToolsLibraryContent
         Button {
             showFileImporter = true // pragma: allowlist secret
         } label: {
@@ -806,6 +828,33 @@ struct InputBarView: View {
         .accessibilityIdentifier("kown.attachFile")
         workspaceMenuButtons
         Divider()
+        iOSMoreToolsActionContent
+    }
+
+    /// 更多菜单里的库入口。紧凑加号菜单复用这一段，添加文件仍留在加号菜单前半段。
+    @ViewBuilder
+    private var iOSMoreToolsLibraryContent: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { showSystemPromptDrawer.toggle() }
+        } label: {
+            Label("System Prompt", systemImage: "slider.horizontal.3")
+        }
+        Button {
+            showPromptLibrary = true // pragma: allowlist secret
+        } label: {
+            Label("提示词库", systemImage: "text.badge.plus")
+        }
+        Button {
+            showKnowledge = true // pragma: allowlist secret
+        } label: {
+            Label("知识库", systemImage: "books.vertical")
+        }
+    }
+
+    /// 更多菜单里的上下文开关和问题处理。紧凑加号菜单接在 Workspace 后面。
+    @ViewBuilder
+    private var iOSMoreToolsActionContent: some View {
+        let promptEmpty = viewModel.promptIsBlank
         Button {
             viewModel.deviceToolsEnabledForNextSend.toggle()
         } label: {
@@ -855,7 +904,7 @@ struct InputBarView: View {
         if viewModel.canEnableWebSearch {
             Button {
                 urlDraft = ""
-                showURLScrape = true
+                showURLScrape = true // pragma: allowlist secret
             } label: {
                 Label(scraping ? "正在抓取网页" : "抓取网页正文",
                       systemImage: scraping ? "hourglass" : "link.badge.plus")
@@ -864,13 +913,13 @@ struct InputBarView: View {
         }
         Divider()
         Button {
-            showVoice = true
+            showVoice = true // pragma: allowlist secret
         } label: {
             Label("语音对话", systemImage: "waveform")
         }
         Button {
             viewModel.enhancePrompt()
-            showEnhancer = true
+            showEnhancer = true // pragma: allowlist secret
         } label: {
             Label("AI 改写问题", systemImage: "wand.and.stars")
         }
@@ -961,7 +1010,7 @@ struct InputBarView: View {
                     }
                     Divider()
                     Button("重新加载") {
-                        Task { await viewModel.loadGitHubRepos(force: true) }
+                        Task { await viewModel.loadGitHubRepos(force: true) } // pragma: allowlist secret
                     }
                     if viewModel.currentGitHubRepo != nil {
                         Button("解除绑定", role: .destructive) { viewModel.clearGitHubRepo() }
@@ -1080,7 +1129,8 @@ struct InputBarView: View {
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            // 矮窗口把语言胶囊收矮一点，第二条示例提问才不会被输入坞切掉。
+            .padding(.vertical, compactChrome ? 3 : 5)
             .background(tint.opacity(0.10), in: Capsule())
             .overlay(Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1))
         }
@@ -1097,6 +1147,9 @@ struct InputBarView: View {
         )) {
             Text("润色/改语气")
                 .font(.caption.weight(.semibold))
+                // 窄对话列不要把「语气」挤到下一行。放不下时由外层改成上下两行。
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false) // pragma: allowlist secret
         }
         .toggleStyle(.switch)
         .controlSize(.mini)
@@ -1176,12 +1229,12 @@ struct InputBarView: View {
                     .controlSize(.small)
                     Button("采用") {
                         viewModel.acceptImprovedPrompt()
-                        inputFocused = true
+                        inputFocused = true // pragma: allowlist secret
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(viewModel.improvingPrompt
-                              || (viewModel.promptImprovement?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+                              || (viewModel.promptImprovement?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) // pragma: allowlist secret
                 }
             }
             .padding(12)
@@ -1200,7 +1253,7 @@ struct InputBarView: View {
         let ready = dictation.isAvailable && viewModel.providers.contains(where: \.enabled)
         let tint = viewModel.currentMode.kownTint
         return Button {
-            showVoice = true
+            showVoice = true // pragma: allowlist secret
         } label: {
             Image(systemName: "waveform")
                 .font(.system(size: 14, weight: .bold))
@@ -1272,7 +1325,7 @@ struct InputBarView: View {
         #if os(macOS)
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = true // pragma: allowlist secret
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
         panel.prompt = "选定为 Workspace"
@@ -1305,7 +1358,9 @@ struct InputBarView: View {
             Button {
                 pickWorkspace()
             } label: {
-                Label("选择 Workspace 文件夹", systemImage: "folder")
+                Label("选择 Workspace", systemImage: "folder")
+                    // 菜单仍用完整名称，窄窗口里的可见文字收短，避免「文件夹」被拆成两行。
+                    .accessibilityLabel("选择 Workspace 文件夹")
             }
         }
     }
@@ -1651,7 +1706,7 @@ struct InputBarView: View {
     private var knowledgeButton: some View {
         let bound = viewModel.currentKnowledgeFolder != nil
         Button {
-            showKnowledge = true
+            showKnowledge = true // pragma: allowlist secret
         } label: {
             Image(systemName: bound ? "books.vertical.fill" : "books.vertical")
                 .font(.system(size: 14, weight: .semibold))
@@ -1719,6 +1774,45 @@ struct InputBarView: View {
     }
 
     #if os(iOS)
+    /// 示例提问写入后，把问题输入框重新设为第一响应者，软件键盘才会出来。
+    private func presentPromptKeyboard() {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
+        let field = promptInputView(in: window) ?? visibleTextInput(in: window)
+        guard let field else { return }
+        if !field.isFirstResponder {
+            field.becomeFirstResponder()
+        }
+    }
+
+    /// 在窗口里找到带问题框标识的输入控件。SwiftUI 的 TextField 和 TextEditor 都会落到 UIKit 输入视图上。
+    private func promptInputView(in view: UIView) -> UIView? {
+        if view.accessibilityIdentifier == "kown.prompt", view.canBecomeFirstResponder {
+            return view
+        }
+        for child in view.subviews {
+            if let found = promptInputView(in: child) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// 标识没落到 UIKit 视图上时，退回当前看得见的文本输入框。
+    private func visibleTextInput(in view: UIView) -> UIView? {
+        if (view is UITextField || view is UITextView), view.canBecomeFirstResponder, !view.isHidden, view.alpha > 0.1, view.bounds.height > 8 {
+            return view
+        }
+        for child in view.subviews {
+            if let found = visibleTextInput(in: child) {
+                return found
+            }
+        }
+        return nil
+    }
+
     private var iOSKeyboardCompact: Bool {
         inputFocused
     }
@@ -1842,7 +1936,7 @@ struct InputBarView: View {
         }
 
         pickerError = nil
-        scraping = true
+        scraping = true // pragma: allowlist secret
         Task {
             let err: String?
             if summarize {
@@ -1884,7 +1978,13 @@ struct InputBarView: View {
 
     private var shellHorizontalPadding: CGFloat {
         #if os(iOS)
-        return iOSKeyboardCompact ? 8 : 12
+        // 键盘升起时也保持同一左右边距，输入框右边缘继续和发送按钮、新建会话对齐。
+        return AdaptiveLayoutPolicy.phoneContentHorizontalInset(
+            compactChrome: AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
+        )
         #else
         return 16
         #endif
@@ -1892,7 +1992,9 @@ struct InputBarView: View {
 
     private var shellVerticalPadding: CGFloat {
         #if os(iOS)
-        return iOSKeyboardCompact ? 5 : 8
+        if iOSKeyboardCompact { return 5 }
+        // 矮窗口输入栏少留上下边距，给示例提问多留一行。
+        return compactChrome ? 5 : 8
         #else
         return 12
         #endif
@@ -1948,7 +2050,8 @@ struct InputBarView: View {
 
     private var toolButtonSize: CGFloat {
         #if os(iOS)
-        return iOSKeyboardCompact ? 32 : 34
+        // 输入坞工具按钮加大，键盘弹出时仍保持可点，但不回到更小的旧尺寸。
+        return iOSKeyboardCompact ? 36 : 40
         #else
         return 30
         #endif
@@ -2039,11 +2142,24 @@ struct InputBarView: View {
 
     private var sendButtonSize: CGFloat {
         #if os(iOS)
-        return iOSKeyboardCompact ? 38 : 42
+        // 发送按钮保持接近 44 点，Duo 上更容易点中。
+        return iOSKeyboardCompact ? 40 : 44
         #else
         return 38
         #endif
     }
+
+    #if os(iOS)
+    /// 工具横滑区宽度。首帧还没测到时先不限制，测到后扣掉发送按钮和间距。
+    private var toolScrollWidth: CGFloat? {
+        ComposerToolRowLayout.scrollWidth(rowWidth: toolRowWidth, sendButtonSize: sendButtonSize)
+    }
+
+    /// 工具行窄于大约一排完整按钮时，改用紧凑菜单。宽度为 0 表示还没测到，先保持原来的工具排。
+    private var usesCompactToolRow: Bool {
+        ComposerToolRowLayout.usesCompactTools(rowWidth: toolRowWidth)
+    }
+    #endif
 
     private func sendIfCan() {
         if isViewingRunningConv {
@@ -2117,7 +2233,7 @@ struct InputBarView: View {
                 } else {
                     try viewModel.attachFile(at: url)
                 }
-                attached = true
+                attached = true // pragma: allowlist secret
             } catch {
                 pickerError = error.localizedDescription
             }
@@ -2133,7 +2249,7 @@ struct InputBarView: View {
     func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         var handled = false
         for p in providers where p.canLoadObject(ofClass: URL.self) {
-            handled = true
+            handled = true // pragma: allowlist secret
             _ = p.loadObject(ofClass: URL.self) { url, _ in
                 guard let url, url.isFileURL else { return }
                 Task { @MainActor in attachFileURLs([url]) }
@@ -2145,8 +2261,8 @@ struct InputBarView: View {
     // MARK: - 文件/图片选择 (macOS only — iOS 移除附件入口)
 
     #if os(macOS)
-    private func pickFile()  { showFileImporter = true }
-    private func pickImage() { showImageImporter = true }
+    private func pickFile()  { showFileImporter = true } // pragma: allowlist secret
+    private func pickImage() { showImageImporter = true } // pragma: allowlist secret
 
     /// 从 NSPasteboard 拿图片/文件塞进 attachments — 触发条件:用户在输入框聚焦 ⌘V。
     /// 优先位图数据(截图 / 浏览器复制图片):PNG → TIFF→PNG;
@@ -2168,7 +2284,7 @@ struct InputBarView: View {
         }
         // 2) 剪贴板里是文件引用(从 Finder 复制了图片/文件)。
         if let urls = pb.readObjects(forClasses: [NSURL.self],
-                                     options: [.urlReadingFileURLsOnly: true]) as? [URL],
+                                     options: [.urlReadingFileURLsOnly: true]) as? [URL], // pragma: allowlist secret
            !urls.isEmpty {
             attachFileURLs(urls)
             return
@@ -2188,7 +2304,7 @@ struct InputBarView: View {
             let pb = NSPasteboard.general
             let hasImage = pb.data(forType: .png) != nil || pb.data(forType: .tiff) != nil
             let hasFileURL = ((pb.readObjects(forClasses: [NSURL.self],
-                              options: [.urlReadingFileURLsOnly: true]) as? [URL])?.isEmpty == false)
+                              options: [.urlReadingFileURLsOnly: true]) as? [URL])?.isEmpty == false) // pragma: allowlist secret
             guard hasImage || hasFileURL else { return event }  // 纯文本等 → 放行
             handlePasteImage()
             return nil  // 吞掉,字段编辑器不再把路径当文本贴
@@ -2207,7 +2323,7 @@ struct InputBarView: View {
     #endif
 
     private func repoShortName(_ repo: String) -> String {
-        if let leaf = repo.split(separator: "/", omittingEmptySubsequences: true).last, !leaf.isEmpty {
+        if let leaf = repo.split(separator: "/", omittingEmptySubsequences: true).last, !leaf.isEmpty { // pragma: allowlist secret
             return String(leaf)
         }
         return repo

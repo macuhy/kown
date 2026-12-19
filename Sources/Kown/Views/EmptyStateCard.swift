@@ -34,6 +34,11 @@ struct EmptyStateCard: View {
     var onUseScenario: (ScenarioTemplate) -> Void = { _ in }
     /// 父视图测到的可用高度。0 表示还没测到，iOS 先保持原来的高窗口排版。
     var availableHeight: CGFloat = 0
+    #if os(iOS)
+    /// 和模式栏、输入坞用同一套左右边距，卡片外沿才不会一边宽一边窄。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
 
     private var enabledProviders: [ProviderConfig] { providers.filter(\.enabled) }
     private var modeTint: Color { mode.kownTint }
@@ -128,30 +133,54 @@ struct EmptyStateCard: View {
         EmptyStateLayout.usesShortWindowOrder(availableHeight: availableHeight)
     }
 
+    /// 外屏横屏这类更矮的窗口，介绍卡再收一层，让示例提问留在输入坞上方。
+    private var usesDenseShortWindow: Bool {
+        EmptyStateLayout.usesDenseShortWindow(availableHeight: availableHeight)
+    }
+
+    /// 输入坞变高、滚动区只剩一条缝时，介绍卡先让位给示例提问。
+    private var hidesHero: Bool {
+        EmptyStateLayout.hidesEmptyStateHero(availableHeight: availableHeight)
+    }
+
+    /// 空会话页左右边距。和输入框、发送按钮、新建会话落在同一条竖线上。
+    private var contentHorizontalInset: CGFloat {
+        AdaptiveLayoutPolicy.phoneContentHorizontalInset(
+            compactChrome: AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
+        )
+    }
+
     private var mobileBody: some View {
         let compact = usesShortWindowLayout
-        return VStack(spacing: compact ? 6 : 10) {
-            mobileHeroCard(compact: compact)
+        let dense = usesDenseShortWindow
+        return VStack(spacing: dense ? 4 : (compact ? 6 : 10)) {
+            // 滚动区太矮时先不画介绍卡。翻译模式的模型条会把外屏横屏压到只剩标题，示例提问会整段看不见。
+            if !hidesHero {
+                mobileHeroCard(compact: compact, dense: dense)
+            }
             // 矮窗口先给可点的示例提问，场景模板仍保留，只是排到后面。
             if compact {
-                samplePromptSection(compact: true) // pragma: allowlist secret
+                samplePromptSection(compact: true, dense: dense) // pragma: allowlist secret
                 scenarioSection(compact: true) // pragma: allowlist secret
             } else {
                 scenarioSection(compact: false)
-                samplePromptSection(compact: false)
+                samplePromptSection(compact: false, dense: false)
             }
             mobileQuickStartCard
             mobileProviderSummaryCard
         }
-        .padding(.horizontal, compact ? 12 : 14)
-        .padding(.top, compact ? 4 : 10)
+        .padding(.horizontal, contentHorizontalInset)
+        .padding(.top, dense ? 2 : (compact ? 4 : 10))
         .padding(.bottom, compact ? 8 : 14)
         .frame(maxWidth: .infinity, alignment: .top)
     }
 
-    private func mobileHeroCard(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
-            HStack(alignment: .top, spacing: compact ? 10 : 12) {
+    private func mobileHeroCard(compact: Bool, dense: Bool) -> some View {
+        VStack(alignment: .leading, spacing: dense ? 4 : (compact ? 6 : 10)) {
+            HStack(alignment: .center, spacing: dense ? 8 : (compact ? 10 : 12)) {
                 ZStack {
                     RoundedRectangle(cornerRadius: compact ? 14 : 18, style: .continuous)
                         .fill(
@@ -164,63 +193,57 @@ struct EmptyStateCard: View {
                     Image("AppIcon")
                         .resizable()
                         .scaledToFill()
-                        .frame(width: compact ? 36 : 46, height: compact ? 36 : 46)
+                        .frame(width: dense ? 28 : (compact ? 36 : 46), height: dense ? 28 : (compact ? 36 : 46))
                         .clipShape(RoundedRectangle(cornerRadius: compact ? 10 : 13, style: .continuous))
                         .shadow(color: modeTint.opacity(0.16), radius: compact ? 8 : 14, x: 0, y: compact ? 4 : 8)
                 }
-                .frame(width: compact ? 46 : 60, height: compact ? 46 : 60)
+                .frame(width: dense ? 36 : (compact ? 46 : 60), height: dense ? 36 : (compact ? 46 : 60))
                 .overlay {
                     RoundedRectangle(cornerRadius: compact ? 14 : 18, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
                 }
 
                 VStack(alignment: .leading, spacing: compact ? 4 : 6) {
-                    modeBadge
+                    if !dense {
+                        modeBadge
+                    }
                     Text(mode.emptyStateTitle)
-                        .font(.system(size: compact ? 20 : 22, weight: .black, design: .rounded))
+                        .font(.system(size: dense ? 17 : (compact ? 20 : 22), weight: .black, design: .rounded))
                         .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(dense ? 1 : 2)
+                        .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                // 很矮的窗口把启用入口收进标题行，下面才能露出示例提问。
+                if dense {
+                    settingsHeroButton
+                }
             }
 
-            Text(mode.emptyStateSubtitle)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .lineLimit(compact ? 2 : nil)
-                .fixedSize(horizontal: false, vertical: true)
+            if !dense {
+                Text(mode.emptyStateSubtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(compact ? 2 : nil)
+                    .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
 
-            HStack(spacing: 10) {
-                Label("底部输入即可开始", systemImage: "arrow.down.circle.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(modeTint)
-                    .lineLimit(1)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(modeTint.opacity(0.12), in: Capsule())
-
-                Spacer(minLength: 0)
-
-                Button(action: onOpenSettings) {
-                    Label(enabledProviders.isEmpty ? "启用模型" : "配置模型", systemImage: "slider.horizontal.3")
-                        .font(.caption.weight(.black))
-                        .foregroundStyle(.white)
+                HStack(spacing: 10) {
+                    Label("底部输入即可开始", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(modeTint)
                         .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(
-                            LinearGradient(
-                                colors: [modeTint.opacity(0.98), modeTint.opacity(0.72)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            in: Capsule()
-                        )
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(modeTint.opacity(0.12), in: Capsule())
+
+                    Spacer(minLength: 0)
+
+                    settingsHeroButton
                 }
-                .buttonStyle(.plain)
             }
         }
-        .padding(compact ? 10 : 14)
+        .padding(dense ? 8 : (compact ? 10 : 14))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground(tint: modeTint, cornerRadius: compact ? 18 : 22))
         .overlay {
@@ -228,6 +251,29 @@ struct EmptyStateCard: View {
                 .strokeBorder(modeTint.opacity(0.18), lineWidth: 1)
         }
         .shadow(color: modeTint.opacity(0.08), radius: compact ? 8 : 14, x: 0, y: compact ? 5 : 9)
+        // 分栏时用这张介绍卡的顶边，对照侧栏第一条会话卡片。
+        .accessibilityIdentifier("kown.emptyState.hero")
+    }
+
+    /// 空会话介绍卡上的模型入口。很矮的窗口把它放进标题行，普通矮窗口仍放在说明下面。
+    private var settingsHeroButton: some View {
+        Button(action: onOpenSettings) {
+            Label(enabledProviders.isEmpty ? "启用模型" : "配置模型", systemImage: "slider.horizontal.3")
+                .font(.caption.weight(.black))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    LinearGradient(
+                        colors: [modeTint.opacity(0.98), modeTint.opacity(0.72)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private var mobileQuickStartCard: some View {
@@ -280,7 +326,7 @@ struct EmptyStateCard: View {
                 Text("打开设置后启用 OpenAI Compatible、Anthropic、Gemini 或 CLI Provider。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -321,7 +367,7 @@ struct EmptyStateCard: View {
             Text(text)
                 .font(.footnote)
                 .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
             Spacer(minLength: 0)
         }
         .padding(8)
@@ -362,7 +408,7 @@ struct EmptyStateCard: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                     .frame(maxWidth: 560)
             }
         }
@@ -529,22 +575,44 @@ struct EmptyStateCard: View {
     }
 
     /// 示例提问区块。矮窗口收紧内边距，内容仍全部保留，可继续滚动查看。
-    private func samplePromptSection(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
-            sectionHeader(
-                title: "试试这些提问",
-                subtitle: "点一下填入输入框,可继续编辑后发送",
-                icon: "bolt.fill",
-                tint: modeTint
-            )
+    private func samplePromptSection(compact: Bool, dense: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: dense ? 6 : (compact ? 8 : 12)) {
+            if dense {
+                // 外屏横屏高度只够标题和示例提问，大图标标题会把第二条提问挤进输入坞。
+                Text("试试这些提问")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.primary)
+            } else {
+                sectionHeader(
+                    title: "试试这些提问",
+                    // 很矮的窗口去掉说明行，示例提问本身要完整露在输入坞上方。
+                    subtitle: "点一下填入输入框,可继续编辑后发送",
+                    icon: "bolt.fill",
+                    tint: modeTint
+                )
+            }
 
+            #if os(iOS)
+            // 手机和 Duo 上每条示例提问拉满同一宽度，左右边缘才和介绍卡、输入坞对齐。
+            VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+                ForEach(samplePrompts, id: \.self) { prompt in
+                    samplePromptChip(prompt)
+                }
+            }
+            #else
             FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(samplePrompts, id: \.self) { prompt in
                     samplePromptChip(prompt)
                 }
             }
+            #endif
         }
-        .padding(compact ? 10 : 14)
+        #if os(iOS)
+        // 示例提问拉满内容列。左右不再额外内缩，右边缘才能和输入框、发送按钮对齐。
+        .padding(.vertical, dense ? 8 : (compact ? 10 : 14))
+        #else
+        .padding(dense ? 8 : (compact ? 10 : 14))
+        #endif
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: compact ? 18 : 22))
         .overlay {
@@ -618,7 +686,12 @@ struct EmptyStateCard: View {
                     .truncationMode(.tail)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            // 示例提问是空会话的主操作，上下多留一点，手指更好点中。
+            .padding(.vertical, 10)
+            #if os(iOS)
+            // 标题长短不一。拉满一行后，每条提问的右边缘落在同一条线上。
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #endif
             .background(modeTint.opacity(0.10), in: Capsule())
             .overlay {
                 Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1)
@@ -644,9 +717,12 @@ struct EmptyStateCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.headline)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                // 很矮的窗口可以不放说明，避免示例提问被挤到输入坞下面。
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -662,7 +738,7 @@ struct EmptyStateCard: View {
             Text(text)
                 .font(.callout)
                 .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
             Spacer(minLength: 0)
         }
         .padding(10)
@@ -735,7 +811,7 @@ struct EmptyStateCard: View {
                     }
                     if let chair {
                         Divider().opacity(0.5).padding(.horizontal, 18).padding(.top, 8)
-                        councilRow(cfg: chair, showChairBadge: true)
+                        councilRow(cfg: chair, showChairBadge: true) // pragma: allowlist secret
                             .padding(.top, 4)
                     }
                 }

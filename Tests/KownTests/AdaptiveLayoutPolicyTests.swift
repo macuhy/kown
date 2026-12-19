@@ -169,6 +169,314 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
+    /// 对话列放不下完整模式名时改显示图标，避免 Duo 内屏侧栏打开后文字被挤成半截。
+    func testModeBarShowsLabelsOnlyWhenTheyFit() {
+        XCTAssertFalse(
+            ModeTabBarLayout.showsLabels(availableWidth: 0)
+        )
+        XCTAssertFalse(
+            ModeTabBarLayout.showsLabels(availableWidth: 420)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            ModeTabBarLayout.showsLabels(availableWidth: 500)
+        )
+        XCTAssertEqual(ModeTabBarLayout.minimumLabeledRowWidth, 500)
+    }
+
+    /// 横屏且右侧安全区不够时，尾部按钮要让开状态图标；竖屏和已有安全区时不加间距。
+    func testLandscapeTrailingClearanceAvoidsStatusIcons() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraTrailingStatusClearance(
+                windowSize: CGSize(width: 951, height: 669),
+                safeAreaTrailing: 0
+            ),
+            AdaptiveLayoutPolicy.trailingStatusClearanceWidth
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraTrailingStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                safeAreaTrailing: 0
+            ),
+            AdaptiveLayoutPolicy.trailingStatusClearanceWidth
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraTrailingStatusClearance(
+                windowSize: CGSize(width: 669, height: 951),
+                safeAreaTrailing: 0
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraTrailingStatusClearance(
+                windowSize: CGSize(width: 951, height: 669),
+                safeAreaTrailing: 47
+            ),
+            0
+        )
+    }
+
+    /// 窄工具行收成加号菜单；还没测到宽度时先保持原来的工具排。
+    func testNarrowComposerToolRowUsesCompactMenu() {
+        XCTAssertFalse(ComposerToolRowLayout.usesCompactTools(rowWidth: 0))
+        XCTAssertTrue( // pragma: allowlist secret
+            ComposerToolRowLayout.usesCompactTools(rowWidth: 379)
+        )
+        XCTAssertFalse(ComposerToolRowLayout.usesCompactTools(rowWidth: 380))
+        XCTAssertFalse(ComposerToolRowLayout.usesCompactTools(rowWidth: 640))
+        XCTAssertEqual(ComposerToolRowLayout.compactMaximumWidth, 380)
+    }
+
+    /// 键盘盖住列底时要抬起被挡住的高度；系统已经让开键盘时不再重复留白。
+    func testKeyboardBottomInsetLiftsOnlyTheCoveredHeight() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.keyboardBottomInset(
+                containerMaxY: 466,
+                appliedInset: 0,
+                keyboardMinY: 238,
+                keyboardHeight: 228
+            ),
+            228
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.keyboardBottomInset(
+                containerMaxY: 238,
+                appliedInset: 0,
+                keyboardMinY: 238,
+                keyboardHeight: 228
+            ),
+            0
+        )
+        // 已经抬起之后，列底回到键盘上沿，重叠仍按未抬起的列底计算，避免高度来回跳。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.keyboardBottomInset(
+                containerMaxY: 238,
+                appliedInset: 228,
+                keyboardMinY: 238,
+                keyboardHeight: 228
+            ),
+            228
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.keyboardBottomInset(
+                containerMaxY: 466,
+                appliedInset: 0,
+                keyboardMinY: 466,
+                keyboardHeight: 0
+            ),
+            0
+        )
+        // 列底如果没有跟着抬起，也不能把留白加到超过键盘高度，否则布局会一直重算。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.keyboardBottomInset(
+                containerMaxY: 466,
+                appliedInset: 228,
+                keyboardMinY: 238,
+                keyboardHeight: 228
+            ),
+            228
+        )
+    }
+
+    /// 分栏两侧共用同一套行高和边距，搜索框才能和模式按钮对齐。
+    func testSplitChromeMetricsKeepSidebarAndChatRowsTogether() {
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitColumnHorizontalInset, 16)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitHeaderHeight, 64)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitControlHeight, 44)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitControlVerticalPadding, 8)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitControlRowHeight(), 60)
+        // 宽窗口对话列边距和分栏侧栏边距是同一个值，卡片右边缘才对得上。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: false),
+            AdaptiveLayoutPolicy.splitColumnHorizontalInset
+        )
+    }
+
+    /// 对话列左右边距只看手机壳还是宽窗口，模式栏和输入坞才能共用同一个值。
+    func testPhoneContentInsetFollowsCompactChrome() {
+        XCTAssertEqual(AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: true), 12) // pragma: allowlist secret
+        XCTAssertEqual(AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: false), 16)
+    }
+
+    /// 横屏左右两侧都按安全区补间距。竖屏不加，安全区已经够宽时也不加。
+    func testLandscapeStatusClearanceCoversEitherSide() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                safeArea: 0
+            ),
+            AdaptiveLayoutPolicy.trailingStatusClearanceWidth
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                safeArea: 20
+            ),
+            36
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                safeArea: 47
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 466, height: 678),
+                safeArea: 0
+            ),
+            0
+        )
+    }
+
+    /// 窗口安全区报 0 时，仍要认对话列已经被推开的距离。分栏左侧已经有侧栏时，不再给对话列加状态条间距。
+    func testLandscapeClearanceUsesMeasuredColumnInset() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.landscapeReservedInset(measuredInset: 28, safeArea: 0),
+            28
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                measuredInset: 28,
+                safeArea: 0
+            ),
+            28
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                measuredInset: 0,
+                safeArea: 0
+            ),
+            AdaptiveLayoutPolicy.trailingStatusClearanceWidth
+        )
+        // 分栏对话列从侧栏右侧开始，左侧实测距离已经远大于状态条，不能再往里收。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 951, height: 669),
+                measuredInset: 320,
+                safeArea: 0
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 466, height: 678),
+                measuredInset: 28,
+                safeArea: 0
+            ),
+            0
+        )
+    }
+
+    /// 横屏左右边距不一致时，只给较窄的一侧补差额。竖屏和已经对齐时不补。
+    func testLandscapeMarginBalancePadsTheNarrowerSide() {
+        let landscape = AdaptiveLayoutPolicy.landscapeMarginBalance(
+            windowSize: CGSize(width: 678, height: 466),
+            leadingMargin: 68,
+            trailingMargin: 96
+        )
+        XCTAssertEqual(landscape.leading, 28)
+        XCTAssertEqual(landscape.trailing, 0)
+
+        let flipped = AdaptiveLayoutPolicy.landscapeMarginBalance(
+            windowSize: CGSize(width: 678, height: 466),
+            leadingMargin: 96,
+            trailingMargin: 68
+        )
+        XCTAssertEqual(flipped.leading, 0)
+        XCTAssertEqual(flipped.trailing, 28)
+
+        let aligned = AdaptiveLayoutPolicy.landscapeMarginBalance(
+            windowSize: CGSize(width: 678, height: 466),
+            leadingMargin: 68,
+            trailingMargin: 68
+        )
+        XCTAssertEqual(aligned.leading, 0)
+        XCTAssertEqual(aligned.trailing, 0)
+
+        let portrait = AdaptiveLayoutPolicy.landscapeMarginBalance(
+            windowSize: CGSize(width: 466, height: 678),
+            leadingMargin: 12,
+            trailingMargin: 40
+        )
+        XCTAssertEqual(portrait.leading, 0)
+        XCTAssertEqual(portrait.trailing, 0)
+    }
+
+    /// 分栏横屏右侧更宽时，只补左侧差额。竖屏和已经对齐时不补。
+    func testSplitLandscapeLeadingBalanceMatchesTrailingMargin() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitLandscapeLeadingBalance(
+                windowSize: CGSize(width: 951, height: 669),
+                leadingMargin: 16,
+                trailingMargin: 103
+            ),
+            87
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitLandscapeLeadingBalance(
+                windowSize: CGSize(width: 951, height: 669),
+                leadingMargin: 103,
+                trailingMargin: 103
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitLandscapeLeadingBalance(
+                windowSize: CGSize(width: 669, height: 951),
+                leadingMargin: 16,
+                trailingMargin: 103
+            ),
+            0
+        )
+    }
+
+    /// 窄模式条一次只露出放得下的图标。宽度未知时先少露几个，宽到能放下七个时全部露出。
+    func testVisibleModeIconsFitTheSlot() {
+        XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 0), 4)
+        XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 250), 5)
+        XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 430), 7)
+        XCTAssertLessThan(ModeTabBarLayout.visibleIconCount(availableWidth: 250), 7)
+    }
+
+    /// 模式按钮宽度要扣掉更多和新建。栏宽还没测到时先返回 0。
+    func testModeTabSlotWidthReservesTrailingControls() {
+        XCTAssertEqual(ModeTabBarLayout.slotWidth(barWidth: 0, trailingControlsWidth: 88, spacing: 16), 0)
+        XCTAssertEqual(ModeTabBarLayout.slotWidth(barWidth: 358, trailingControlsWidth: 88, spacing: 16), 254)
+        XCTAssertEqual(ModeTabBarLayout.slotWidth(barWidth: 120, trailingControlsWidth: 88, spacing: 16), 16)
+        XCTAssertEqual(ModeTabBarLayout.slotWidth(barWidth: 80, trailingControlsWidth: 88, spacing: 16), 0)
+    }
+
+    /// 滚动区身份只能用装得进 Int 的正尺寸。无穷大和超大有限值都要丢掉，避免布局时崩溃。
+    func testLayoutIdentityRejectsNonFiniteAndOversizedValues() {
+        XCTAssertEqual(AdaptiveLayoutPolicy.layoutIdentityComponent(678.4), 678)
+        XCTAssertEqual(AdaptiveLayoutPolicy.layoutIdentityComponent(466), 466)
+        XCTAssertNil(AdaptiveLayoutPolicy.layoutIdentityComponent(0))
+        XCTAssertNil(AdaptiveLayoutPolicy.layoutIdentityComponent(-12))
+        XCTAssertNil(AdaptiveLayoutPolicy.layoutIdentityComponent(.nan))
+        XCTAssertNil(AdaptiveLayoutPolicy.layoutIdentityComponent(.infinity))
+        XCTAssertNil(AdaptiveLayoutPolicy.layoutIdentityComponent(1e20))
+    }
+
+    /// 横滑区宽度要跟着工具行收窄。窗口还没测到时先不给出固定宽度。
+    func testComposerToolScrollWidthFollowsRowWidth() {
+        XCTAssertNil(ComposerToolRowLayout.scrollWidth(rowWidth: 0, sendButtonSize: 44))
+        XCTAssertEqual(
+            ComposerToolRowLayout.scrollWidth(rowWidth: 358, sendButtonSize: 44),
+            306
+        )
+        XCTAssertEqual(
+            ComposerToolRowLayout.scrollWidth(rowWidth: 570, sendButtonSize: 44),
+            518
+        )
+        // 旋转后行宽变小，横滑区也必须变小，不能继续用横屏宽度。
+        let landscape = ComposerToolRowLayout.scrollWidth(rowWidth: 570, sendButtonSize: 44) ?? 0
+        let portrait = ComposerToolRowLayout.scrollWidth(rowWidth: 358, sendButtonSize: 44) ?? 0
+        XCTAssertLessThan(portrait, landscape)
+    }
+
     /// Duo 内屏横屏高度约 669，闪屏标志要缩小，普通手机竖屏保持原来的大图上限。
     func testLaunchSplashShrinksOnShortDuoInnerLandscape() {
         let innerLandscape = LaunchSplashLayout.logoWidth(in: CGSize(width: 951, height: 669))
