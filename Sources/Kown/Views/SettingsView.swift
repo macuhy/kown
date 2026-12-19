@@ -54,6 +54,12 @@ struct SettingsView: View {
         // MARK: - [PII] end
 
         var id: String { rawValue }
+        /// iOS 胶囊按钮上展示的短标题,与无障碍标签使用同一文案。
+        var pillTitle: String { label }
+        /// 设置页胶囊的稳定无障碍标识,供 UI 测试定位。
+        var settingsTabAccessibilityIdentifier: String { "kown.settings.tab.\(rawValue)" }
+        /// iOS 设置页实际展示的 tab。「软件更新」只在 macOS 出现。
+        static var iOSSettingsTabs: [Tab] { allCases.filter { $0 != .updates } }
         var label: String {
             switch self {
             case .providers:   return "厂商"
@@ -215,7 +221,7 @@ struct SettingsView: View {
         #if os(macOS)
         return Tab.allCases
         #else
-        return Tab.allCases.filter { $0 != .updates }
+        return Tab.iOSSettingsTabs
         #endif
     }
 
@@ -317,11 +323,13 @@ struct SettingsView: View {
                     case .agentRuns:
                         AgentRunCenterView(embeddedInSettings: true)
                     case .meetingWorkflow:
+                        // 设置页仍保留会议闭环样例,但标明这是示例而不是用户自己的会议。
                         MeetingWorkflowView(
-                            title: "会议闭环示例",
-                            attendees: ["我", "团队"],
-                            transcript: "我们决定先上线连接器中心。下周三前补齐 Agent 运行中心。风险是入口太分散,需要统一到设置页。",
-                            embeddedInSettings: true
+                            title: MeetingWorkflowExampleCopy.title,
+                            attendees: MeetingWorkflowExampleCopy.attendees,
+                            transcript: MeetingWorkflowExampleCopy.transcript,
+                            embeddedInSettings: true, // pragma: allowlist secret
+                            isExample: true // pragma: allowlist secret
                         )
                     case .deliverables:
                         DeliverableStudioView(request: DeliverableRequest(title: "路线图交付物", sourceKind: .research, sourceText: "# 结论\nKown 下一步应把连接器、Agent 运行、会议闭环、交付物和技能包串成闭环。"))
@@ -479,10 +487,17 @@ struct SettingsView: View {
                 tab = t
             }
         } label: {
-            Image(systemName: t.symbol)
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(selected ? Color.white : Color.primary)
-                .frame(width: 36, height: 36)
+            // 图标旁显示短中文标签,方便找到「定时任务」「导入/导出」等入口。
+            HStack(spacing: 6) {
+                Image(systemName: t.symbol)
+                    .font(.system(size: 13, weight: .bold))
+                Text(t.pillTitle)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 44, minHeight: 44)
             .background {
                 Capsule(style: .continuous)
                     .fill(Color.platformControlBackground.opacity(selected ? 0 : 0.72))
@@ -507,6 +522,7 @@ struct SettingsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(t.label)
+        .accessibilityIdentifier(t.settingsTabAccessibilityIdentifier)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -1021,11 +1037,13 @@ struct SettingsView: View {
             case .agentRuns:
                 AgentRunCenterView(embeddedInSettings: true)
             case .meetingWorkflow:
+                // 桌面设置同样使用会议闭环样例,并打开示例模式以免误当成真实会议。
                 MeetingWorkflowView(
-                    title: "会议闭环示例",
-                    attendees: ["我", "团队"],
-                    transcript: "我们决定先上线连接器中心。下周三前补齐 Agent 运行中心。风险是入口太分散,需要统一到设置页。",
-                    embeddedInSettings: true
+                    title: MeetingWorkflowExampleCopy.title,
+                    attendees: MeetingWorkflowExampleCopy.attendees,
+                    transcript: MeetingWorkflowExampleCopy.transcript,
+                    embeddedInSettings: true, // pragma: allowlist secret
+                    isExample: true // pragma: allowlist secret
                 )
             case .deliverables:
                 DeliverableStudioView(request: DeliverableRequest(title: "路线图交付物", sourceKind: .research, sourceText: "# 结论\nKown 下一步应把连接器、Agent 运行、会议闭环、交付物和技能包串成闭环。"))
@@ -1464,7 +1482,7 @@ struct SettingsView: View {
         case .projectLaunchpad: return "把当前会话的模型、项目空间、知识库、Workspace 和 Agent 连接器准备度放到一张启动台。"
         case .taskInbox:   return "把 Agent 审批、失败任务、定时任务异常和记忆健康提醒汇成一个可处理的收件箱。"
         case .agentRuns:   return "集中查看长任务、深度研究、定时任务、工具调用和会议任务的运行记录、步骤、审批和成本。"
-        case .meetingWorkflow: return "把会议从会前准备、会中捕获到会后行动项追踪串成闭环。"
+        case .meetingWorkflow: return MeetingWorkflowExampleCopy.settingsSubtitle
         case .deliverables: return "把回答、研究或会议内容整理成 Markdown、HTML、网页、PDF/PPT 大纲。"
         case .skillPackages: return "导入、导出和预览 .kownskill 技能包,包含提示词、变量、示例和所需工具权限。"
         case .personas:    return "Persona = 系统提示词 + 默认模型 + 工具/技能/知识库 打包成档案,输入栏按会话一键切换。"

@@ -7,15 +7,18 @@ import SwiftUI
 struct MeetingWorkflowView: View {
     let workflow: MeetingWorkflow
     let embeddedInSettings: Bool
+    /// 设置页演示使用示例模式:页面标明转写是样例,不是用户自己的会议。
+    let isExample: Bool
     @State private var showingDeliverable = false
 
     private let preTint = Color(red: 0.18, green: 0.48, blue: 0.74)
     private let inTint = Color(red: 0.85, green: 0.42, blue: 0.18)
     private let postTint = Color(red: 0.24, green: 0.58, blue: 0.35)
 
-    init(workflow: MeetingWorkflow, embeddedInSettings: Bool = false) {
+    init(workflow: MeetingWorkflow, embeddedInSettings: Bool = false, isExample: Bool = false) {
         self.workflow = workflow
         self.embeddedInSettings = embeddedInSettings
+        self.isExample = isExample
     }
 
     init(
@@ -23,7 +26,8 @@ struct MeetingWorkflowView: View {
         attendees: [String] = [],
         transcript: String? = nil,
         notes: MeetingNotes? = nil,
-        embeddedInSettings: Bool = false
+        embeddedInSettings: Bool = false,
+        isExample: Bool = false
     ) {
         self.workflow = MeetingWorkflowService.generate(
             title: title,
@@ -32,11 +36,15 @@ struct MeetingWorkflowView: View {
             notes: notes
         )
         self.embeddedInSettings = embeddedInSettings
+        self.isExample = isExample
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if isExample {
+                    exampleNoticeCard
+                }
                 heroCard
                 phaseStrip
                 preMeetingSection
@@ -63,6 +71,28 @@ struct MeetingWorkflowView: View {
 }
 
 private extension MeetingWorkflowView {
+    /// 示例模式横幅:告诉用户当前页是样例转写,不是本人会议。
+    var exampleNoticeCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("示例演示", systemImage: "text.badge.star")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(inTint)
+            Text(MeetingWorkflowExampleCopy.transcriptNotice)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(inTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(inTint.opacity(0.22), lineWidth: 1)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(MeetingWorkflowExampleCopy.transcriptNotice)
+    }
+
     var heroCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
@@ -71,10 +101,10 @@ private extension MeetingWorkflowView {
                     .foregroundStyle(inTint)
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(workflow.title)
+                    Text(isExample ? MeetingWorkflowExampleCopy.title : workflow.title)
                         .font(.title3.weight(.bold))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("会议闭环 2.0 · \(sourceLabel)")
+                    Text(isExample ? "会议闭环 2.0 · 示例 · \(sourceLabel)" : "会议闭环 2.0 · \(sourceLabel)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -526,4 +556,13 @@ private struct FlowLikeTags: View {
             }
         }
     }
+}
+
+/// 设置页会议闭环示例文案。标题、入口副标题和页内说明都标明这是样例。
+enum MeetingWorkflowExampleCopy {
+    static let title = "会议闭环示例"
+    static let attendees = ["我", "团队"]
+    static let transcript = "我们决定先上线连接器中心。下周三前补齐 Agent 运行中心。风险是入口太分散,需要统一到设置页。"
+    static let settingsSubtitle = "示例演示:用样例转写展示会前准备、会中捕获到会后行动项追踪,不是你的真实会议。"
+    static let transcriptNotice = "以下转写是样例文本,不是你自己的会议记录。生成的议程、决策和行动项仅用于演示会议闭环。"
 }
