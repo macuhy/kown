@@ -26,6 +26,30 @@ struct RootView: View {
             vertical: verticalSizeClass
         )
     }
+
+    /// 当前窗口可用宽度。由 background GeometryReader 上报，折叠、旋转、分屏都会更新。
+    /// 初始为 0：首帧还没测到宽度时先不要开 inspector，避免误挤对话列。
+    @State private var availableWindowWidth: CGFloat = 0
+
+    /// Duo 内屏虽然是 regular 分栏，但宽度不够同时放下侧栏、对话和 Artifacts inspector。
+    private var usesArtifactInspector: Bool {
+        AdaptiveLayoutPolicy.usesArtifactInspector(
+            usesSplitNavigation: usesSplitNavigation,
+            availableWidth: availableWindowWidth
+        )
+    }
+
+    /// 分栏但窗口不够宽时，Artifacts 仍走 sheet；够宽时交给 inspector，避免两边同时弹出。
+    private var artifactSheetPresented: Binding<Bool> {
+        Binding(
+            get: { viewModel.showArtifactPanel && !usesArtifactInspector },
+            set: { isPresented in
+                if !isPresented {
+                    viewModel.showArtifactPanel = false
+                }
+            }
+        )
+    }
     #endif
 
     var body: some View {
@@ -41,6 +65,21 @@ struct RootView: View {
             desktopBody
             #endif
         }
+        #if os(iOS)
+        // 用窗口实际宽度决定 Artifacts 走 inspector 还是 sheet；不看设备型号、idiom 或朝向。
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(key: RootWindowWidthKey.self, value: geo.size.width)
+            }
+        }
+        .onPreferenceChange(RootWindowWidthKey.self) { availableWindowWidth = $0 }
+        // 切进内屏分栏时收起外屏打开的会话 sheet，避免折叠回外屏后又冒出来。
+        .onChange(of: usesSplitNavigation) { _, isSplit in
+            if isSplit {
+                showConversations = false
+            }
+        }
+        #endif
         // 设备码授权:从输入栏发起(设置已关)时用这个全局 sheet 展示验证码。
         // 从设置页发起时,设置本身是 sheet,再叠一个 sheet 会被 macOS 排到设置关闭后才显示 ——
         // 那种情况改由设置页 GitHubConnectionCard 内联展示;这里用 !showSettings 门控避免重复弹出。
@@ -272,7 +311,8 @@ struct RootView: View {
         }
     }
 
-    /// 内屏 / iPad 宽窗口：左侧会话栏 + 右侧对话，Artifacts 用 inspector 而不是整页 sheet。
+    /// 内屏 / iPad 宽窗口：左侧会话栏 + 右侧对话。
+    /// 窗口够宽时 Artifacts 用 inspector；Duo 内屏不够宽时改回与紧凑壳相同的 sheet。
     private var iOSRegularBody: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(
@@ -281,13 +321,23 @@ struct RootView: View {
                     showSettings = true // pragma: allowlist secret
                 }
             )
+            // 限制侧栏宽度，给中间对话列留下可用空间，避免 Duo 内屏被挤扁。
+            .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
             .accessibilityIdentifier("kown.sidebar")
         } detail: {
-            MainContentView(viewModel: viewModel, showSettings: $showSettings)
-                .inspector(isPresented: $viewModel.showArtifactPanel) {
-                    ArtifactPreviewPanel(viewModel: viewModel)
-                        .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
+            Group {
+                if usesArtifactInspector {
+                    // 窗口够宽：Artifacts 走右侧 inspector，对话列仍可并排阅读。
+                    MainContentView(viewModel: viewModel, showSettings: $showSettings)
+                        .inspector(isPresented: $viewModel.showArtifactPanel) {
+                            ArtifactPreviewPanel(viewModel: viewModel)
+                                .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
+                        }
+                } else {
+                    // 分栏但不够宽（例如 Duo 内屏）：不挂 inspector，Artifacts 改走 sheet。
+                    MainContentView(viewModel: viewModel, showSettings: $showSettings)
                 }
+            }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         utilityMenuButton
@@ -299,6 +349,13 @@ struct RootView: View {
         }
         .tint(iOSModeTint)
         .accessibilityIdentifier("kown.layout.split")
+        // 窗口不够宽时，Artifacts 与紧凑布局一样用整页 sheet，样式保持一致。
+        .sheet(isPresented: artifactSheetPresented) {
+            ArtifactPreviewPanel(viewModel: viewModel)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+        }
         .sheet(isPresented: $showSettings) {
             SettingsView(viewModel: viewModel)
                 .presentationDetents([.large])
@@ -574,3 +631,14 @@ struct RootView: View {
     private var iOSModeTint: Color { viewModel.currentMode.kownTint }
     #endif
 }
+
+#if os(iOS)
+/// 把 background GeometryReader 测到的窗口宽度传回 RootView。
+/// 用 PreferenceKey 而不是 UIScreen，折叠和分屏时能跟上实际可用宽度。
+private struct RootWindowWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+#endif

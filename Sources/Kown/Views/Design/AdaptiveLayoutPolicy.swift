@@ -28,4 +28,19 @@ enum AdaptiveLayoutPolicy {
     static func stacksResponsePanels(horizontal: UserInterfaceSizeClass?) -> Bool {
         horizontal == .compact
     }
+
+    /// Artifacts inspector 所需的最小窗口宽度。
+    /// iPhone Duo 内屏大约 669 / 951 点：size class 已是 regular，但不够同时放下侧栏、对话和 inspector。
+    /// 阈值只看可用宽度，不看设备型号或朝向。
+    static let artifactInspectorMinimumWidth: CGFloat = 1100
+
+    /// 是否把 Artifacts 做成右侧 inspector。
+    /// 规则：分栏已打开，并且当前窗口可用宽度 ≥ 1100。
+    /// 否则 Artifacts 继续走整页 sheet，和紧凑手机壳一致，避免 Duo 内屏第三列把对话挤扁。
+    static func usesArtifactInspector(
+        usesSplitNavigation: Bool,
+        availableWidth: CGFloat
+    ) -> Bool {
+        usesSplitNavigation && availableWidth >= artifactInspectorMinimumWidth
+    }
 }

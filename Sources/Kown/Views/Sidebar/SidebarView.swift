@@ -409,20 +409,10 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
-            headerIconButton("gearshape.fill", help: "设置", action: onOpenSettings)
-            headerIconButton("arrow.triangle.branch", help: "对话树画布") {
-                showConversationTree = true
-            }
-            headerIconButton("point.3.connected.trianglepath.dotted", help: "知识图谱") {
-                showKnowledgeGraph = true
-            }
-            headerIconButton("folder.badge.plus", help: "新建文件夹") {
-                newFolderName = ""
-                showNewFolder = true
-            }
-            headerIconButton("square.and.pencil", help: "新建会话") {
-                viewModel.newConversation(mode: viewModel.currentMode)
-                onSelectConversation()
+            // 五个按钮在内屏分栏侧栏里排一行会挤爆；放得下就全展开，否则收进更多菜单。
+            ViewThatFits(in: .horizontal) {
+                mobileHeaderFullActions
+                mobileHeaderCompactActions
             }
         }
         .padding(.horizontal, 16)
@@ -437,6 +427,74 @@ struct SidebarView: View {
                 )
             }
         }
+    }
+
+    /// 宽度足够时保留原来的五个独立按钮：设置、对话树、知识图谱、新建文件夹、新建会话。
+    private var mobileHeaderFullActions: some View {
+        HStack(spacing: 12) {
+            headerIconButton("gearshape.fill", help: "设置", action: onOpenSettings)
+            headerIconButton("arrow.triangle.branch", help: "对话树画布") {
+                showConversationTree = true // pragma: allowlist secret
+            }
+            headerIconButton("point.3.connected.trianglepath.dotted", help: "知识图谱") {
+                showKnowledgeGraph = true // pragma: allowlist secret
+            }
+            headerIconButton("folder.badge.plus", help: "新建文件夹") {
+                newFolderName = ""
+                showNewFolder = true // pragma: allowlist secret
+            }
+            headerIconButton("square.and.pencil", help: "新建会话") {
+                viewModel.newConversation(mode: viewModel.currentMode)
+                onSelectConversation()
+            }
+        }
+    }
+
+    /// 侧栏偏窄时只留设置和新建会话，其余入口收到更多菜单，动作都不删除。
+    private var mobileHeaderCompactActions: some View {
+        HStack(spacing: 12) {
+            headerIconButton("gearshape.fill", help: "设置", action: onOpenSettings)
+            mobileHeaderOverflowMenu
+            headerIconButton("square.and.pencil", help: "新建会话") {
+                viewModel.newConversation(mode: viewModel.currentMode)
+                onSelectConversation()
+            }
+        }
+    }
+
+    /// 与桌面 `desktopHeaderMenu` 类似：对话树 / 知识图谱 / 新建文件夹仍可从菜单进入。
+    private var mobileHeaderOverflowMenu: some View {
+        Menu {
+            Button {
+                showConversationTree = true // pragma: allowlist secret
+            } label: {
+                Label("对话树画布", systemImage: "arrow.triangle.branch")
+            }
+            Button {
+                showKnowledgeGraph = true // pragma: allowlist secret
+            } label: {
+                Label("知识图谱", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            Button {
+                newFolderName = ""
+                showNewFolder = true // pragma: allowlist secret
+            } label: {
+                Label("新建文件夹", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(currentModeTint)
+                .frame(width: 34, height: 34)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(currentModeTint.opacity(0.18), lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
+        .help("更多侧栏操作")
+        .accessibilityLabel("更多侧栏操作")
     }
 
     private func headerIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {

@@ -69,4 +69,40 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: nil)
         )
     }
+
+    /// Duo 内屏宽度（约 669 / 951）即使已经分栏，也不够同时放下侧栏、对话和 Artifacts inspector。
+    func testDuoLikeWidthsKeepArtifactsAsSheet() {
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesArtifactInspector(
+                usesSplitNavigation: true, // pragma: allowlist secret
+                availableWidth: 669
+            )
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesArtifactInspector(
+                usesSplitNavigation: true, // pragma: allowlist secret
+                availableWidth: 951
+            )
+        )
+    }
+
+    /// 够宽的 iPad / 大窗口（1180）在分栏打开后才把 Artifacts 做成 inspector。
+    func testWideIPadWidthUsesArtifactInspector() {
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesArtifactInspector(
+                usesSplitNavigation: true, // pragma: allowlist secret
+                availableWidth: 1180
+            )
+        )
+    }
+
+    /// 未开分栏时即使窗口很宽，Artifacts 也继续走 sheet，和紧凑手机壳一致。
+    func testArtifactInspectorRequiresSplitNavigation() {
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesArtifactInspector(
+                usesSplitNavigation: false,
+                availableWidth: 1180
+            )
+        )
+    }
 }

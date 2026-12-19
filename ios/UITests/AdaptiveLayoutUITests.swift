@@ -34,6 +34,11 @@ final class AdaptiveLayoutUITests: XCTestCase {
             XCTAssertFalse(split.exists, "紧凑窗口不应同时挂上分栏壳")
             // 窄窗口：会话列表走按钮 + sheet，不应常驻侧栏。
             XCTAssertTrue(app.buttons["会话列表"].waitForExistence(timeout: 4) || app.buttons["sidebar.left"].exists) // pragma: allowlist secret
+            // 紧凑壳必须继续露出「会话列表」入口，折叠回外屏后用户才能再打开会话。
+            XCTAssertTrue( // pragma: allowlist secret
+                app.buttons["会话列表"].waitForExistence(timeout: 2) || app.buttons["sidebar.left"].exists,
+                "紧凑布局仍应有会话列表"
+            )
             XCTAssertFalse(app.descendants(matching: .any)["kown.sidebar"].exists, "紧凑布局不应常驻会话侧栏")
         }
     }
