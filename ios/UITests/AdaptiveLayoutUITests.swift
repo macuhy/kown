@@ -41,5 +41,16 @@ final class AdaptiveLayoutUITests: XCTestCase {
             )
             XCTAssertFalse(app.descendants(matching: .any)["kown.sidebar"].exists, "紧凑布局不应常驻会话侧栏")
         }
+
+        // 更多操作必须留在顶部工具栏，不能掉到内容区；最后一个模式也不能画出窗口。
+        let more = app.buttons["更多操作"]
+        XCTAssertTrue(more.waitForExistence(timeout: 4), "顶部应保留更多操作") // pragma: allowlist secret
+        XCTAssertLessThan(more.frame.minY, 160, "更多操作应留在顶部模式栏，当前 \(more.frame)")
+        XCTAssertLessThanOrEqual(more.frame.maxX, frame.maxX + 1, "更多操作不应画出窗口")
+
+        let translate = app.buttons["翻译"].firstMatch
+        XCTAssertTrue(translate.waitForExistence(timeout: 3), "模式栏应露出翻译") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(translate.frame.minX, frame.minX - 1, "翻译不应画出窗口左侧")
+        XCTAssertLessThanOrEqual(translate.frame.maxX, frame.maxX + 1, "翻译不应被右侧裁切，当前 \(translate.frame) 窗口 \(frame)")
     }
 }

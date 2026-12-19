@@ -7,9 +7,13 @@ struct ModeTabsView: View {
 
     var body: some View {
         let tint = viewModel.currentMode.kownTint
+        // 先尝试带文字、再尝试纯图标；都放不下时横向滚动，避免 Duo 外屏右侧状态区裁掉最后一个模式。
         ViewThatFits(in: .horizontal) {
             tabs(showLabels: true)
             tabs(showLabels: false)
+            ScrollView(.horizontal, showsIndicators: false) {
+                tabs(showLabels: false)
+            }
         }
         .padding(4)
         #if os(iOS)
@@ -76,7 +80,8 @@ struct ModeTabsView: View {
             .padding(.horizontal, tabHorizontalPadding(showLabel: showLabel))
             .padding(.vertical, tabVerticalPadding)
             #if os(iOS)
-            .frame(maxWidth: .infinity, minHeight: 32)
+            // 保持可点高度，但不再让每个标签无限变宽，否则窄窗口里整行会画出可用区域。
+            .frame(minWidth: 36, minHeight: 32)
             #endif
             .background {
                 if isActive {

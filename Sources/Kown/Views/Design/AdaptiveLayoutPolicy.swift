@@ -44,3 +44,30 @@ enum AdaptiveLayoutPolicy {
         usesSplitNavigation && availableWidth >= artifactInspectorMinimumWidth
     }
 }
+
+/// 模式栏在窄窗口里的排布。只看可用宽度，不看设备型号。
+enum ModeTabBarLayout {
+    /// 七个模式只显示图标时，大约需要的宽度：按钮、间距和左右内边距。
+    static let minimumIconRowWidth: CGFloat = 7 * 36 + 6 * 4 + 24
+
+    /// 可用宽度放不下图标行时，改成横向滚动，避免最后一个模式被裁掉。
+    static func needsHorizontalScroll(availableWidth: CGFloat) -> Bool {
+        availableWidth > 0 && availableWidth < minimumIconRowWidth
+    }
+}
+
+/// 启动闪屏在矮窗口里的尺寸。iPhone Duo 内屏横屏高度大约 669，原来的大图会把底部按钮裁掉。
+enum LaunchSplashLayout {
+    /// 标志宽度同时受窗口宽和高限制，矮窗口优先缩小，给底部按钮留位置。
+    static func logoWidth(in size: CGSize) -> CGFloat {
+        let widthBound = min(size.width * 0.86, 390)
+        // 普通竖屏继续用原来的宽度上限；只有矮窗口才按高度再缩小。
+        guard usesCompactMetrics(height: size.height) else { return widthBound }
+        return min(widthBound, size.height * 0.34)
+    }
+
+    /// 高度不够放下完整闪屏时，缩小间距并允许滚动。
+    static func usesCompactMetrics(height: CGFloat) -> Bool {
+        height > 0 && height < 760
+    }
+}

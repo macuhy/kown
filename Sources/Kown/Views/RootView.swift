@@ -238,7 +238,16 @@ struct RootView: View {
     #if os(iOS)
     private var iOSBody: some View {
         NavigationStack {
-            MainContentView(viewModel: viewModel, showSettings: $showSettings)
+            MainContentView(
+                viewModel: viewModel,
+                showSettings: $showSettings,
+                onOpenMeetingNotes: {
+                    showMeetingNotes = true // pragma: allowlist secret
+                },
+                onOpenVoiceJournal: {
+                    showVoiceJournal = true // pragma: allowlist secret
+                }
+            )
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -247,9 +256,7 @@ struct RootView: View {
                     ToolbarItem(placement: .principal) {
                         iOSNavigationIdentity
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        utilityMenuButton
-                    }
+                    // 更多工具已并进对话列的「更多操作」，窄导航栏只留新建，避免按钮掉出工具栏。
                     ToolbarItem(placement: .topBarTrailing) {
                         newConversationButton
                     }
@@ -341,15 +348,22 @@ struct RootView: View {
         } detail: {
             // 对话列保持同一个 MainContentView。窗口够宽时 inspector 才展开；
             // Duo 内屏不够宽时 inspector 保持关闭，Artifacts 改走下方 sheet。
-            MainContentView(viewModel: viewModel, showSettings: $showSettings)
+            MainContentView(
+                viewModel: viewModel,
+                showSettings: $showSettings,
+                onOpenMeetingNotes: {
+                    showMeetingNotes = true // pragma: allowlist secret
+                },
+                onOpenVoiceJournal: {
+                    showVoiceJournal = true // pragma: allowlist secret
+                }
+            )
                 .inspector(isPresented: artifactInspectorPresented) {
                     ArtifactPreviewPanel(viewModel: viewModel)
                         .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
                 }
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        utilityMenuButton
-                    }
+                    // 分栏对话列同样只留新建；更多工具在「更多操作」菜单里。
                     ToolbarItem(placement: .topBarTrailing) {
                         newConversationButton
                     }

@@ -222,18 +222,21 @@ private struct LaunchSplashView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let markSize = min(proxy.size.width * 0.86, 390)
+            let compact = LaunchSplashLayout.usesCompactMetrics(height: proxy.size.height)
+            let markSize = LaunchSplashLayout.logoWidth(in: proxy.size)
 
             ZStack {
                 SplashBackdrop(appeared: appeared)
 
-                VStack(spacing: 18) {
-                    Spacer(minLength: proxy.size.height * 0.08)
+                // 矮窗口（Duo 内屏横屏）内容高于屏幕时允许滚动，避免底部按钮被裁掉。
+                ScrollView {
+                VStack(spacing: compact ? 10 : 18) {
+                    Spacer(minLength: proxy.size.height * (compact ? 0.04 : 0.08))
 
                     Image("LaunchLogo")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: markSize, height: markSize * 0.78)
+                        .frame(width: markSize, height: markSize * (compact ? 0.62 : 0.78))
                         .scaleEffect(appeared ? 1 : 0.88)
                         .opacity(appeared ? 1 : 0)
                         .shadow(color: Color(red: 0.10, green: 0.40, blue: 0.95).opacity(0.16),
@@ -348,6 +351,9 @@ private struct LaunchSplashView: View {
                     Spacer(minLength: proxy.size.height * 0.06)
                 }
                 .padding(.horizontal, 28)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollIndicators(.hidden)
             }
             .ignoresSafeArea()
             .onAppear {

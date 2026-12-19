@@ -105,4 +105,31 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             )
         )
     }
+
+    /// Duo 外屏扣掉右侧状态区后，模式图标行可能放不下，这时应改成横向滚动。
+    func testNarrowModeBarScrollsInsteadOfClipping() {
+        XCTAssertTrue( // pragma: allowlist secret
+            ModeTabBarLayout.needsHorizontalScroll(availableWidth: 280)
+        )
+        XCTAssertFalse(
+            ModeTabBarLayout.needsHorizontalScroll(availableWidth: 430)
+        )
+        XCTAssertFalse(
+            ModeTabBarLayout.needsHorizontalScroll(availableWidth: 0)
+        )
+    }
+
+    /// Duo 内屏横屏高度约 669，闪屏标志要缩小，普通手机竖屏保持原来的大图上限。
+    func testLaunchSplashShrinksOnShortDuoInnerLandscape() {
+        let innerLandscape = LaunchSplashLayout.logoWidth(in: CGSize(width: 951, height: 669))
+        let phonePortrait = LaunchSplashLayout.logoWidth(in: CGSize(width: 393, height: 852))
+        XCTAssertLessThan(innerLandscape, 280)
+        XCTAssertEqual(phonePortrait, 393 * 0.86, accuracy: 0.1)
+        XCTAssertTrue( // pragma: allowlist secret
+            LaunchSplashLayout.usesCompactMetrics(height: 669)
+        )
+        XCTAssertFalse(
+            LaunchSplashLayout.usesCompactMetrics(height: 852)
+        )
+    }
 }

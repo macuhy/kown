@@ -10,6 +10,10 @@ struct MainContentView: View {
     @State private var showSystemPromptDrawer = false
     @FocusState private var inputFocused: Bool
     @Binding var showSettings: Bool
+    /// iOS 合并菜单里打开会议纪要。macOS 仍走自己的工具栏，默认空操作。
+    var onOpenMeetingNotes: () -> Void = {}
+    /// iOS 合并菜单里打开语音随手记。
+    var onOpenVoiceJournal: () -> Void = {}
     /// 正在编辑/重发的历史轮(nil = 未打开)。
     @State private var editRequest: EditTurnRequest?
     /// 会话内查找状态。
@@ -63,13 +67,7 @@ struct MainContentView: View {
             }
         }
         .navigationTitle(currentConversationTitle)
-        .toolbar {
-            #if os(iOS)
-            ToolbarItem(placement: .topBarTrailing) {
-                sessionActionsMenu
-            }
-            #endif
-        }
+        // Duo 的导航栏会把额外按钮挤出工具栏、叠到内容上。更多操作改画在模式栏里，位置由当前窗口宽度决定。
         .sheet(isPresented: $showBatch) {
             BatchView(viewModel: viewModel)
         }
@@ -398,6 +396,33 @@ struct MainContentView: View {
     #if os(iOS)
     private var sessionActionsMenu: some View {
         Menu {
+            // 窄窗口放不下两个尾部菜单，会话操作和更多工具收进同一个菜单，避免按钮掉到内容上。
+            Button {
+                viewModel.showCommandPalette = true // pragma: allowlist secret
+            } label: {
+                Label("命令面板", systemImage: "command")
+            }
+            Button {
+                viewModel.showArtifactPanel = true // pragma: allowlist secret
+            } label: {
+                Label("Artifacts 预览", systemImage: "rectangle.righthalf.inset.filled")
+            }
+            Button {
+                onOpenMeetingNotes()
+            } label: {
+                Label("会议纪要", systemImage: "waveform.badge.mic")
+            }
+            Button {
+                onOpenVoiceJournal()
+            } label: {
+                Label("语音随手记", systemImage: "mic.badge.plus")
+            }
+            Button {
+                showSettings = true // pragma: allowlist secret
+            } label: {
+                Label("厂商配置", systemImage: "gearshape")
+            }
+            Divider()
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     viewModel.showFind.toggle()
@@ -425,7 +450,7 @@ struct MainContentView: View {
                 }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("会话操作")
+        .accessibilityLabel("更多操作")
     }
     #endif
 
@@ -1057,7 +1082,11 @@ struct MainContentView: View {
     #if os(iOS)
     private var mobileModeBar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ModeTabsView(viewModel: viewModel)
+            HStack(alignment: .center, spacing: 8) {
+                ModeTabsView(viewModel: viewModel)
+                // 不走导航栏：Duo 外屏和内屏都会把工具栏按钮甩到内容区。
+                sessionActionsMenu
+            }
             HStack(spacing: 5) {
                 Text("当前")
                     .font(.caption2.weight(.black))
@@ -1076,6 +1105,8 @@ struct MainContentView: View {
         }
         .padding(.horizontal, usesCompactPhoneChrome ? 10 : 18)
         .padding(.vertical, usesCompactPhoneChrome ? 5 : 8)
+        // Duo 外屏右侧有时间与状态图标，模式栏要让出这块安全区，避免最后一个模式被挡住。
+        .safeAreaPadding(.horizontal)
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
