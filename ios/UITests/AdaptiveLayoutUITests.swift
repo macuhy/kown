@@ -40,18 +40,25 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 "分栏时议会模式应在侧栏右侧，当前议会 \(council.frame) 侧栏 \(sidebar.frame)"
             )
             // 分栏两侧的控制行要对齐：搜索框和模式栏顶边接近，会话卡片和介绍卡顶边接近。
-            let search = app.descendants(matching: .any)["kown.sidebar.search"]
-            let modeBar = app.descendants(matching: .any)["kown.modeBar"]
+            let search = measuredElement(app, identifier: "kown.sidebar.search")
+            let modeBar = measuredElement(app, identifier: "kown.modeBar")
             XCTAssertTrue(search.waitForExistence(timeout: 3), "分栏侧栏应露出搜索框") // pragma: allowlist secret
             XCTAssertTrue(modeBar.waitForExistence(timeout: 3), "分栏对话列应露出模式栏") // pragma: allowlist secret
+            // 搜索框是 44 点，模式栏这一行含上下留白。两边中线对齐，控件才落在同一水平线上。
             XCTAssertEqual(
-                search.frame.minY,
-                modeBar.frame.minY,
+                search.frame.midY,
+                modeBar.frame.midY,
                 accuracy: 3,
-                "分栏搜索框应和模式栏顶边对齐，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
+                "分栏搜索框应和模式栏落在同一条中线上，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
             )
-            let sidebarTitle = app.descendants(matching: .any)["kown.sidebar.title"]
-            let splitTitle = app.descendants(matching: .any)["kown.splitTitle"]
+            XCTAssertEqual(
+                search.frame.height,
+                44,
+                accuracy: 1,
+                "分栏搜索框高度应为 44 点，当前 \(search.frame)"
+            )
+            let sidebarTitle = measuredElement(app, identifier: "kown.sidebar.title")
+            let splitTitle = measuredElement(app, identifier: "kown.splitTitle")
             XCTAssertTrue(sidebarTitle.waitForExistence(timeout: 3), "分栏侧栏应露出「会话库」") // pragma: allowlist secret
             XCTAssertTrue(splitTitle.waitForExistence(timeout: 3), "分栏对话列应露出标题") // pragma: allowlist secret
             XCTAssertEqual(
@@ -66,9 +73,23 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 accuracy: 4,
                 "搜索框左边距应为 16 点，搜索 \(search.frame) 侧栏 \(sidebar.frame)"
             )
-            let conversationCard = app.descendants(matching: .any)["kown.sidebar.conversation"].firstMatch
-            let hero = app.descendants(matching: .any)["kown.emptyState.hero"]
+            // 三张会话卡片共用一个标识。取最上面那张，才能和介绍卡比顶边。
+            let conversationCard = topmostCard(app, identifier: "kown.sidebar.conversation")
+            let hero = measuredElement(app, identifier: "kown.emptyState.hero")
             if conversationCard.waitForExistence(timeout: 2), hero.waitForExistence(timeout: 2) {
+                // 模式栏底色收进和介绍卡相同的左右边距后，两条边缘应落在同一条竖线上。
+                XCTAssertEqual(
+                    modeBar.frame.minX,
+                    hero.frame.minX,
+                    accuracy: 4,
+                    "分栏模式栏左边缘应对齐介绍卡，模式栏 \(modeBar.frame) 介绍卡 \(hero.frame)"
+                )
+                XCTAssertEqual(
+                    modeBar.frame.maxX,
+                    hero.frame.maxX,
+                    accuracy: 4,
+                    "分栏模式栏右边缘应对齐介绍卡，模式栏 \(modeBar.frame) 介绍卡 \(hero.frame)"
+                )
                 XCTAssertEqual(
                     conversationCard.frame.minY,
                     hero.frame.minY,
@@ -166,6 +187,22 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 frame.minX - 1,
                 "示例提问不应画出窗口左侧，当前 \(sample.frame) 窗口 \(frame)"
             )
+            // 模式栏底色和示例提问共用左右边距。底色铺满整列时，外屏横屏会比下面的卡片宽出一截。
+            let alignedModeBar = measuredElement(app, identifier: "kown.modeBar")
+            if alignedModeBar.waitForExistence(timeout: 2) {
+                XCTAssertEqual(
+                    alignedModeBar.frame.minX,
+                    sample.frame.minX,
+                    accuracy: 6,
+                    "模式栏左边缘应对齐示例提问，模式栏 \(alignedModeBar.frame) 提问 \(sample.frame)"
+                )
+                XCTAssertEqual(
+                    alignedModeBar.frame.maxX,
+                    sample.frame.maxX,
+                    accuracy: 6,
+                    "模式栏右边缘应对齐示例提问，模式栏 \(alignedModeBar.frame) 提问 \(sample.frame)"
+                )
+            }
         }
 
         // 矮窗口要把示例提问提前到首屏，不能只露出标题、内容被输入坞挡住。
@@ -356,6 +393,40 @@ final class AdaptiveLayoutUITests: XCTestCase {
         )
     }
 
+    /// 会话列表里每张卡片都叫同一个标识。留下高度够的那几张，再取最上面一张。
+    private func topmostCard(_ app: XCUIApplication, identifier: String) -> XCUIElement {
+        let query = app.descendants(matching: .any).matching(identifier: identifier)
+        var best = query.firstMatch
+        var bestY = CGFloat.greatestFiniteMagnitude
+        for index in 0..<query.count {
+            let candidate = query.element(boundBy: index)
+            guard candidate.frame.height >= 40 else { continue }
+            if candidate.frame.minY < bestY {
+                best = candidate
+                bestY = candidate.frame.minY
+            }
+        }
+        return best
+    }
+
+    /// 同一个标识有时会落到子控件上。取面积最大的那个，量到的才是整条搜索框、模式栏或卡片。
+    private func measuredElement(_ app: XCUIApplication, identifier: String) -> XCUIElement {
+        let query = app.descendants(matching: .any).matching(identifier: identifier)
+        let count = query.count
+        guard count > 1 else { return query.firstMatch }
+        var best = query.element(boundBy: 0)
+        var bestArea = best.frame.width * best.frame.height
+        for index in 1..<count {
+            let candidate = query.element(boundBy: index)
+            let area = candidate.frame.width * candidate.frame.height
+            if area > bestArea {
+                best = candidate
+                bestArea = area
+            }
+        }
+        return best
+    }
+
     /// 模式按钮和场景模板可能同名。只取模式栏高度里的那一个，避免点到下面的场景芯片。
     private func modeButton(_ app: XCUIApplication, label: String, frame: CGRect) -> XCUIElement {
         let matches = app.buttons.matching(NSPredicate(format: "label == %@", label))
@@ -417,7 +488,10 @@ final class AdaptiveLayoutUITests: XCTestCase {
         // 竖屏放不下七个模式时，露出来的模式图标不能压住更多和新建。
         // 横滑出去的模式按钮仍可能留在辅助功能树里，只检查当前能点到的那些。
         let more = app.buttons["更多操作"].firstMatch
-        let newConversation = app.buttons["新建会话"].firstMatch
+        // 分栏侧栏也有「新建会话」。这里要量模式栏里的那一颗，右边缘才能和发送按钮对齐。
+        let newConversation = app.buttons["kown.newConversation"].exists
+            ? app.buttons["kown.newConversation"]
+            : app.buttons["新建会话"].firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 2), "模式栏应保留更多操作") // pragma: allowlist secret
         XCTAssertTrue(newConversation.waitForExistence(timeout: 2), "模式栏应保留新建会话") // pragma: allowlist secret
         XCTAssertFalse(
@@ -502,11 +576,17 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     1,
                     "更多工具里 Workspace 入口应只出现一次"
                 )
-                // 菜单会盖住窗口中间。点右侧空白关掉，避免点到菜单项。
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.32)).tap()
+                // 菜单从输入坞向上展开。分栏时点侧栏上半，单栏时点标题附近，都避开菜单本身。
+                let sidebar = app.descendants(matching: .any)["kown.sidebar"].firstMatch
+                if sidebar.waitForExistence(timeout: 1) {
+                    sidebar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.18)).tap()
+                } else {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.16)).tap()
+                }
+                let workspaceItem = app.buttons["选择 Workspace 文件夹"]
                 XCTAssertFalse(
-                    app.buttons["选择 Workspace 文件夹"].waitForExistence(timeout: 1),
-                    "点空白后应关掉更多工具菜单"
+                    workspaceItem.waitForExistence(timeout: 2),
+                    "点空白后应关掉更多工具菜单，窗口 \(app.windows.firstMatch.frame) 菜单 \(workspaceItem.frame)"
                 )
             } else {
                 XCTFail("输入栏应提供 Workspace 选择")

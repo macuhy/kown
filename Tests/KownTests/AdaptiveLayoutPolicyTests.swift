@@ -305,6 +305,11 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: false),
             AdaptiveLayoutPolicy.splitColumnHorizontalInset
         )
+        // 模式栏底色也走这档边距。铺满整列时，分栏横屏的模式栏会伸到介绍卡外面。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: false),
+            16
+        )
     }
 
     /// 对话列左右边距只看手机壳还是宽窗口，模式栏和输入坞才能共用同一个值。

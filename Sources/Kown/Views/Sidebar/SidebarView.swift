@@ -283,12 +283,15 @@ struct SidebarView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(currentModeTint.opacity(0.14), lineWidth: 1)
         }
+        // 收成一个元素，边框就是搜索框自己。图标和输入框分开时，端到端量不到这条控件的顶边。
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("搜索会话内容")
+        .accessibilityIdentifier("kown.sidebar.search")
         // 左右边距和会话卡片、对话列内容共用 16 点，避免搜索框比下面的卡片更靠外。
         .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
         .padding(.vertical, AdaptiveLayoutPolicy.splitControlVerticalPadding)
         // 搜索行总高度和模式栏相同，下面的会话卡片才能和介绍卡齐平。
         .frame(height: AdaptiveLayoutPolicy.splitControlRowHeight())
-        .accessibilityIdentifier("kown.sidebar.search")
     }
 
     private var header: some View {
@@ -729,6 +732,8 @@ struct SidebarView: View {
                     }
             }
         }
+        // 收成一块，端到端量到的是整张会话卡片，不是里面的标题或图标。
+        .accessibilityElement(children: .contain)
         // 端到端测试用这一行量会话卡片的顶边，确认它和对话列介绍卡对齐。
         .accessibilityIdentifier("kown.sidebar.conversation")
     }

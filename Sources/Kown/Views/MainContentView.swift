@@ -1426,22 +1426,10 @@ struct MainContentView: View {
                 .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
             }
         }
-        // 左右内边距和示例提问、输入坞用同一个值，避免模式栏比下面的内容更靠里或更靠外。
-        .padding(.horizontal, phoneContentInset)
         .padding(.vertical, usesCompactPhoneChrome ? 5 : AdaptiveLayoutPolicy.splitControlVerticalPadding)
         // 分栏时模式栏和搜索行锁成同一高度，介绍卡不会掉到会话卡片下面。
         .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlRowHeight())
-        .frame(maxWidth: .infinity)
-        // 端到端测试用量这块模式栏，确认它和侧栏搜索框顶边对齐。
-        .accessibilityIdentifier("kown.modeBar")
-        // 模式栏跟示例卡片、输入坞走同一列宽。整列已经在安全区里，这里再让一次会把更多和新建收得比下面的卡片更靠里。
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if abs(modeBarWidth - width) > 0.5 {
-                modeBarWidth = width
-            }
-        }
+        // 底色和分割线先画在内容宽度上，再加左右边距。先拉满再上背景时，模式栏会比下面的介绍卡宽出一截。
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
@@ -1460,6 +1448,22 @@ struct MainContentView: View {
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
+        }
+        // 把子控件收进这一块，端到端才能量到模式栏自己的左右边缘，而不是某一颗模式按钮。
+        .accessibilityElement(children: .contain)
+        // 标识放在左右边距里面。放到外层时，量到的是整列宽度，对不上介绍卡。
+        .accessibilityIdentifier("kown.modeBar")
+        // 左右内边距和示例提问、输入坞用同一个值，避免模式栏比下面的内容更靠里或更靠外。
+        .padding(.horizontal, phoneContentInset)
+        .frame(maxWidth: .infinity)
+        // 端到端测试用量这块模式栏，确认它和侧栏搜索框顶边对齐，左右边缘也和介绍卡对齐。
+        // 模式栏跟示例卡片、输入坞走同一列宽。整列已经在安全区里，这里再让一次会把更多和新建收得比下面的卡片更靠里。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if abs(modeBarWidth - width) > 0.5 {
+                modeBarWidth = width
+            }
         }
     }
 

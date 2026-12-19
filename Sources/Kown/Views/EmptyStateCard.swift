@@ -265,6 +265,8 @@ struct EmptyStateCard: View {
                 .strokeBorder(modeTint.opacity(0.18), lineWidth: 1)
         }
         .shadow(color: modeTint.opacity(0.08), radius: compact ? 8 : 14, x: 0, y: compact ? 5 : 9)
+        // 收成一块，端到端量到的是整张介绍卡，不是里面的图标或标题。
+        .accessibilityElement(children: .contain)
         // 分栏时用这张介绍卡的顶边，对照侧栏第一条会话卡片。
         .accessibilityIdentifier("kown.emptyState.hero")
     }
