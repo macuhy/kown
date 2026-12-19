@@ -162,7 +162,14 @@ struct InputBarView: View {
         }
         .sheet(isPresented: $showEnhancer, onDismiss: { viewModel.dismissEnhancer() }) {
             PromptEnhancerSheet(viewModel: viewModel, isPresented: $showEnhancer)
+                #if os(macOS)
+                // 桌面保留 Prompt Enhancer 的最小窗口尺寸,左右对照改写结果。
                 .frame(minWidth: 640, minHeight: 420)
+                #else
+                // iOS 尤其是 iPhone Duo 外屏窄于 640pt,去掉桌面最小宽度。
+                // 只保留可用的最小高度,sheet 跟随当前窗口宽度铺开。
+                .frame(maxWidth: .infinity, minHeight: 360)
+                #endif
         }
         .sheet(isPresented: $showKnowledge) {
             KnowledgeView(viewModel: viewModel)
@@ -897,54 +904,79 @@ struct InputBarView: View {
 
     private var translateOptionsBar: some View {
         let tint = ConversationMode.translate.kownTint
-        return HStack(spacing: 10) {
-            Image(systemName: "globe")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(tint)
-            Menu {
-                ForEach(Self.translateLanguages, id: \.value) { item in
-                    Button {
-                        viewModel.translateTargetLanguage = item.value
-                    } label: {
-                        if currentTranslateLabel == item.label {
-                            Label(item.label, systemImage: "checkmark")
-                        } else {
-                            Text(item.label)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text("译为：\(currentTranslateLabel)")
-                        .font(.caption.weight(.semibold))
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2)
-                }
-                .foregroundStyle(tint)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(tint.opacity(0.10), in: Capsule())
-                .overlay(Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1))
+        // 语言菜单和改写开关保持固有宽度;窄输入栏(如 Duo 外屏)放不下时改成上下两行,
+        // 避免整条选项栏被挤出屏幕。宽度够时仍走原来的单行 HStack。
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                translateGlobeIcon(tint: tint)
+                translateLanguageMenu(tint: tint)
+                translateRewriteToggle(tint: tint)
+                Spacer(minLength: 0)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-
-            Toggle(isOn: Binding(
-                get: { viewModel.translateRewrite },
-                set: { viewModel.translateRewrite = $0 }
-            )) {
-                Text("润色/改语气")
-                    .font(.caption.weight(.semibold))
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    translateGlobeIcon(tint: tint)
+                    translateLanguageMenu(tint: tint)
+                    Spacer(minLength: 0)
+                }
+                translateRewriteToggle(tint: tint)
             }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .fixedSize()
-            .tint(tint)
-
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 4)
+    }
+
+    /// 翻译选项栏左侧的地球图标。
+    private func translateGlobeIcon(tint: Color) -> some View {
+        Image(systemName: "globe")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(tint)
+    }
+
+    /// 目标语言菜单。fixedSize 保证文案不被压扁,放不下时由外层 ViewThatFits 换行。
+    private func translateLanguageMenu(tint: Color) -> some View {
+        Menu {
+            ForEach(Self.translateLanguages, id: \.value) { item in
+                Button {
+                    viewModel.translateTargetLanguage = item.value
+                } label: {
+                    if currentTranslateLabel == item.label {
+                        Label(item.label, systemImage: "checkmark")
+                    } else {
+                        Text(item.label)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("译为：\(currentTranslateLabel)")
+                    .font(.caption.weight(.semibold))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(tint.opacity(0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    /// 「润色/改语气」开关。同样保持固有宽度,窄栏时落到第二行。
+    private func translateRewriteToggle(tint: Color) -> some View {
+        Toggle(isOn: Binding(
+            get: { viewModel.translateRewrite },
+            set: { viewModel.translateRewrite = $0 }
+        )) {
+            Text("润色/改语气")
+                .font(.caption.weight(.semibold))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .fixedSize()
+        .tint(tint)
     }
 
     /// 当前目标语言对应的展示文案(匹配预设;自定义/未命中回退到原值或「自动互译」)。
@@ -2035,21 +2067,39 @@ private struct AttachmentImageThumb: View {
 private struct PromptEnhancerSheet: View {
     @Bindable var viewModel: AppViewModel
     @Binding var isPresented: Bool
+    /// 只看横向 size class,不看设备型号或朝向:compact 上下叠,regular 左右对照。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            HStack(alignment: .top, spacing: 0) {
-                column(title: "原问题", text: viewModel.enhancerOriginal ?? "")
-                Divider()
-                column(title: "改写后", text: viewModel.enhancerOutput,
-                       streaming: viewModel.enhancerRunning,
-                       error: viewModel.enhancerError)
+            // compact(Duo 外屏 / 普通 iPhone)把「原问题」「改写后」上下排列;
+            // regular 宽度继续左右对照。size class 未知时保持原来的并排。
+            if horizontalSizeClass == .compact {
+                VStack(alignment: .leading, spacing: 0) {
+                    column(title: "原问题", text: viewModel.enhancerOriginal ?? "")
+                    Divider()
+                    column(title: "改写后", text: viewModel.enhancerOutput,
+                           streaming: viewModel.enhancerRunning,
+                           error: viewModel.enhancerError)
+                }
+            } else {
+                HStack(alignment: .top, spacing: 0) {
+                    column(title: "原问题", text: viewModel.enhancerOriginal ?? "")
+                    Divider()
+                    column(title: "改写后", text: viewModel.enhancerOutput,
+                           streaming: viewModel.enhancerRunning,
+                           error: viewModel.enhancerError)
+                }
             }
             Divider()
             footer
         }
+        #if os(iOS)
+        // iOS sheet 吃满当前可用尺寸,避免再受桌面 minWidth 约束。
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #endif
     }
 
     private var header: some View {

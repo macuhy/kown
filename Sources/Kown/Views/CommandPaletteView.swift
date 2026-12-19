@@ -28,7 +28,14 @@ struct CommandPaletteView: View {
             Divider()
             results
         }
+        #if os(macOS)
+        // 桌面窗口保留命令面板的最小尺寸,方便键盘操作和结果阅读。
         .frame(minWidth: 460, minHeight: 360)
+        #else
+        // iPhone Duo 外屏窄于 460pt,去掉桌面最小宽度,让 sheet 吃满可用宽度。
+        // 仍保留合理最小高度,结果列表继续可滚动。
+        .frame(maxWidth: .infinity, minHeight: 360)
+        #endif
         .onAppear {
             // 索引重建挪到后台(见 ConversationSearchIndex.rebuild),不卡命令面板的弹出动画。
             Task { await searchIndex.rebuild(viewModel.conversations) }

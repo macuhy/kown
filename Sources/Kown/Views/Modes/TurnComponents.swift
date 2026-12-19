@@ -1724,6 +1724,9 @@ struct ModeTurnCard<Content: View>: View {
 struct AdaptivePanelGrid<Content: View>: View {
     /// 「每行显示几个面板」设置 key(设置 ▸ 性能)。0 = 自动按宽度;>=1 = 固定列数。
     static var panelsPerRowKey: String { "kown.panelsPerRow.v1" }
+    /// 与 GridItem.flexible(minimum:) 对齐的列宽下限。固定列数时用它按实测宽度封顶,
+    /// 避免 Duo 内屏被侧栏吃掉宽度后仍硬塞更多列。
+    nonisolated static var panelMinimumWidth: CGFloat { 220 }
 
     var minColumnWidth: CGFloat = 540
     var spacing: CGFloat = 14
@@ -1749,23 +1752,59 @@ struct AdaptivePanelGrid<Content: View>: View {
         self.content = content()
     }
 
-    /// 解析出的实际列数。固定档直接用;自动档按宽度算能放几列、再封顶到面板数。
-    private var resolvedColumnCount: Int {
-        if panelsPerRow >= 1 { return panelsPerRow }
+    /// 按测得宽度和列宽下限,算出当前聊天列最多能放下几列。宽度未知时返回 1。
+    nonisolated static func maxColumnsFitting(
+        width: CGFloat,
+        spacing: CGFloat,
+        minimumColumnWidth: CGFloat = panelMinimumWidth
+    ) -> Int {
+        guard width > 0 else { return 1 }
+        return max(1, Int((width + spacing) / (minimumColumnWidth + spacing)))
+    }
+
+    /// 解析实际列数。
+    /// 自动档仍按 minColumnWidth 计算,再按面板数封顶,保持原有换列行为。
+    /// 固定档继续尊重用户的 panelsPerRow,但要用实测宽度和 220pt 下限封顶,
+    /// 否则 Duo 内屏在侧栏占宽后会把多列回答挤扁。
+    nonisolated static func resolvedColumnCount(
+        panelsPerRow: Int,
+        measuredWidth: CGFloat,
+        minColumnWidth: CGFloat,
+        spacing: CGFloat,
+        panelCount: Int?
+    ) -> Int {
+        if panelsPerRow >= 1 {
+            let requested = max(1, panelsPerRow)
+            // 首帧还没测到宽度时先用用户档;测到后再按 220pt 下限收列。
+            guard measuredWidth > 0 else { return requested }
+            return min(requested, maxColumnsFitting(width: measuredWidth, spacing: spacing))
+        }
+
         let byWidth: Int
         if measuredWidth > 0 {
             byWidth = max(1, Int((measuredWidth + spacing) / (minColumnWidth + spacing)))
         } else {
             byWidth = 1   // 首帧还没测到宽度,先单列,测到后立刻回流
         }
-        if let count, count > 0 { return min(byWidth, count) }
+        if let panelCount, panelCount > 0 { return min(byWidth, panelCount) }
         return byWidth
+    }
+
+    /// 解析出的实际列数。固定档不再无条件采用用户列数,窄聊天列会按宽度收束。
+    private var resolvedColumnCount: Int {
+        Self.resolvedColumnCount(
+            panelsPerRow: panelsPerRow,
+            measuredWidth: measuredWidth,
+            minColumnWidth: minColumnWidth,
+            spacing: spacing,
+            panelCount: count
+        )
     }
 
     /// flexible 均分填满整宽;minimum 给下限,窗口太窄时面板会偏挤而非压没。
     private var columns: [GridItem] {
         Array(
-            repeating: GridItem(.flexible(minimum: 220), spacing: spacing, alignment: .top),
+            repeating: GridItem(.flexible(minimum: Self.panelMinimumWidth), spacing: spacing, alignment: .top),
             count: max(1, resolvedColumnCount)
         )
     }
