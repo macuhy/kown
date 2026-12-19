@@ -50,6 +50,18 @@ struct RootView: View {
             }
         )
     }
+
+    /// 够宽时才把 Artifacts 交给 inspector。宽度变化时不重建 MainContentView，避免对话滚动和输入状态丢失。
+    private var artifactInspectorPresented: Binding<Bool> {
+        Binding(
+            get: { viewModel.showArtifactPanel && usesArtifactInspector },
+            set: { isPresented in
+                if !isPresented {
+                    viewModel.showArtifactPanel = false
+                }
+            }
+        )
+    }
     #endif
 
     var body: some View {
@@ -77,6 +89,8 @@ struct RootView: View {
         .onChange(of: usesSplitNavigation) { _, isSplit in
             if isSplit {
                 showConversations = false
+                // 进入分栏时展开侧栏，避免 Duo 内屏刚打开时只剩对话列、找不到会话列表。
+                columnVisibility = .all
             }
         }
         #endif
@@ -325,19 +339,13 @@ struct RootView: View {
             .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
             .accessibilityIdentifier("kown.sidebar")
         } detail: {
-            Group {
-                if usesArtifactInspector {
-                    // 窗口够宽：Artifacts 走右侧 inspector，对话列仍可并排阅读。
-                    MainContentView(viewModel: viewModel, showSettings: $showSettings)
-                        .inspector(isPresented: $viewModel.showArtifactPanel) {
-                            ArtifactPreviewPanel(viewModel: viewModel)
-                                .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
-                        }
-                } else {
-                    // 分栏但不够宽（例如 Duo 内屏）：不挂 inspector，Artifacts 改走 sheet。
-                    MainContentView(viewModel: viewModel, showSettings: $showSettings)
+            // 对话列保持同一个 MainContentView。窗口够宽时 inspector 才展开；
+            // Duo 内屏不够宽时 inspector 保持关闭，Artifacts 改走下方 sheet。
+            MainContentView(viewModel: viewModel, showSettings: $showSettings)
+                .inspector(isPresented: artifactInspectorPresented) {
+                    ArtifactPreviewPanel(viewModel: viewModel)
+                        .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
                 }
-            }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         utilityMenuButton
