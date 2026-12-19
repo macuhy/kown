@@ -36,6 +36,9 @@ struct MainContentView: View {
             vertical: verticalSizeClass
         )
     }
+
+    /// 对话列可用高度。由 onGeometryChange 上报；首帧为 0 时，空会话页先保持原来的高窗口排版。
+    @State private var emptyStateAvailableHeight: CGFloat = 0
     #endif
 
     var body: some View {
@@ -88,6 +91,14 @@ struct MainContentView: View {
         } message: { gate in
             Text(gate.message)
         }
+        #if os(iOS)
+        // 用对话列实际高度决定空会话页顺序。不看设备型号；背景 GeometryReader 在 Duo 上会一直报 0。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { height in
+            emptyStateAvailableHeight = height
+        }
+        #endif
         .onAppear {
             #if !os(iOS)
             // iOS 上不 auto-focus(避免 NavigationStack push 动画与 @FocusState 抢占),
@@ -103,6 +114,15 @@ struct MainContentView: View {
                 findFocused = false
             }
         }
+    }
+
+    /// 传给空会话页的可用高度。macOS 不使用这项，保持原来的空状态。
+    private var emptyStateHeightForLayout: CGFloat {
+        #if os(iOS)
+        emptyStateAvailableHeight
+        #else
+        0
+        #endif
     }
 
     #if !os(iOS)
@@ -779,7 +799,8 @@ struct MainContentView: View {
                     onUseScenario: { s in
                         viewModel.startScenario(mode: s.mode, systemPrompt: s.systemPrompt)
                         inputFocused = true
-                    }
+                    },
+                    availableHeight: emptyStateHeightForLayout
                 )
             }
             #if os(iOS)
