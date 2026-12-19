@@ -20,6 +20,8 @@ struct MainContentView: View {
     var sidebarVisible: Bool = true // pragma: allowlist secret
     /// 分栏横屏时把对话列右侧内容边距报给外层，左侧才能补上同样的外边距。
     var onLandscapeTrailingMargin: ((CGFloat) -> Void)? = nil
+    /// 紧凑壳打开会话列表。系统导航栏藏起来后，入口改画在和卡片对齐的顶栏里。
+    var onOpenConversations: () -> Void = {}
     /// 正在编辑/重发的历史轮(nil = 未打开)。
     @State private var editRequest: EditTurnRequest?
     /// 会话内查找状态。
@@ -89,7 +91,10 @@ struct MainContentView: View {
             // 叠在底部的写法量不到键盘安全区，Duo 外屏横屏会把问题框压进键盘里。
             VStack(spacing: 0) {
                 // 分栏时系统导航栏和侧栏顶栏不在同一高度。自己画标题行，搜索框才能和模式栏对齐。
-                if !usesCompactPhoneChrome {
+                // 紧凑壳也自己画顶栏。系统按钮的左右边距和卡片不是同一个值，会话列表按钮会对不齐下面的模式栏。
+                if usesCompactPhoneChrome {
+                    compactSessionHeader
+                } else {
                     splitSessionHeader
                 }
                 mobileModeBar
@@ -1337,6 +1342,58 @@ struct MainContentView: View {
     }
 
     #if os(iOS)
+    /// 紧凑壳顶栏。左右边距和模式栏、介绍卡相同，会话列表按钮的左边缘才能和下面的卡片对齐。
+    /// 标题放在这一列的中间。外屏竖屏右侧让开状态条以后，标题仍跟着内容列走。
+    private var compactSessionHeader: some View {
+        ZStack {
+            HStack(spacing: 0) {
+                Button(action: onOpenConversations) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .background(.thinMaterial, in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(modeTint.opacity(0.12), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("会话列表")
+                .help("会话列表")
+                Spacer(minLength: 8)
+            }
+            // 标题留在内容列正中。左右按钮宽度不同时，也不跟着会话列表按钮偏到一侧。
+            VStack(spacing: 1) {
+                Text(compactSessionTitle)
+                    .font(.subheadline.weight(.heavy))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(viewModel.currentMode.localizedDisplayName) // pragma: allowlist secret
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(modeTint)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: 156)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(modeTint.opacity(0.14), lineWidth: 1)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        // 左右内边距和模式栏、示例提问用同一个值，顶栏按钮不会比下面的卡片更靠里或更靠外。
+        .padding(.horizontal, phoneContentInset)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// 紧凑壳标题。还没改名的新会话继续显示 Kown，和原来的导航栏标题一致。
+    private var compactSessionTitle: String {
+        let title = viewModel.selectedConversation?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return title.isEmpty || title == "New Conversation" ? "Kown" : title
+    }
+
     /// 分栏对话列顶栏。高度和侧栏「会话库」一致，标题和侧栏标题落在同一条水平线上。
     private var splitSessionHeader: some View {
         HStack(spacing: 12) {
@@ -1561,7 +1618,8 @@ struct MainContentView: View {
         onLandscapeTrailingMargin(margin)
     }
 
-    /// 单栏横屏时把左右边距补齐。分栏对话列不贴窗口左边，不能按窗口边缘去补。
+    /// 单栏窗口左右边距补齐。分栏对话列不贴窗口左边，不能按窗口边缘去补。
+    /// 横屏两侧都要比。竖屏只有状态条占掉一侧时才补，普通 iPhone 左右边距本来就齐。
     private func refreshLandscapeMarginBalance(contentFrame: CGRect) {
         guard usesCompactPhoneChrome else {
             if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
@@ -1573,7 +1631,7 @@ struct MainContentView: View {
             .flatMap(\.windows)
         guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
         let size = window.bounds.size
-        guard size.width > size.height, contentFrame.width > 1 else {
+        guard size.width > 0, size.height > 0, contentFrame.width > 1 else {
             if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
             if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
             return

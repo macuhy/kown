@@ -391,7 +391,8 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
-    /// 横屏左右边距不一致时，只给较窄的一侧补差额。竖屏和已经对齐时不补。
+    /// 横屏左右边距不一致时，只给较窄的一侧补差额。已经对齐时不补。
+    /// 普通竖屏左右只差一截时也不补。一侧边距达到状态条宽度时，竖屏也要补齐。
     func testLandscapeMarginBalancePadsTheNarrowerSide() {
         let landscape = AdaptiveLayoutPolicy.landscapeMarginBalance(
             windowSize: CGSize(width: 678, height: 466),
@@ -424,6 +425,15 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
         XCTAssertEqual(portrait.leading, 0)
         XCTAssertEqual(portrait.trailing, 0)
+
+        // 外屏竖屏右侧要给时间和 Wi-Fi 留出位置。左边补上同样的外边距，窗口两侧才对齐。
+        let coverPortrait = AdaptiveLayoutPolicy.landscapeMarginBalance(
+            windowSize: CGSize(width: 466, height: 678),
+            leadingMargin: 12,
+            trailingMargin: 96
+        )
+        XCTAssertEqual(coverPortrait.leading, 84)
+        XCTAssertEqual(coverPortrait.trailing, 0)
     }
 
     /// 分栏横屏右侧更宽时，只补左侧差额。竖屏和已经对齐时不补。

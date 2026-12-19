@@ -134,6 +134,28 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 "紧凑布局仍应有会话列表"
             )
             XCTAssertFalse(app.descendants(matching: .any)["kown.sidebar"].exists, "紧凑布局不应常驻会话侧栏")
+            // 会话列表按钮和模式栏走同一条左边线。系统导航栏的边距和卡片不是同一个值。
+            let sessions = app.buttons["会话列表"]
+            let compactModeBar = measuredElement(app, identifier: "kown.modeBar")
+            if sessions.waitForExistence(timeout: 2), compactModeBar.waitForExistence(timeout: 2) {
+                XCTAssertEqual(
+                    sessions.frame.minX,
+                    compactModeBar.frame.minX,
+                    accuracy: 4,
+                    "会话列表按钮应对齐模式栏左边缘，按钮 \(sessions.frame) 模式栏 \(compactModeBar.frame)"
+                )
+            }
+            // 竖屏两侧边距也要齐。外屏竖屏右侧有状态条时，左侧要补上同样的外边距。
+            if frame.height > frame.width, compactModeBar.exists {
+                let leftMargin = compactModeBar.frame.minX - frame.minX
+                let rightMargin = frame.maxX - compactModeBar.frame.maxX
+                XCTAssertEqual(
+                    leftMargin,
+                    rightMargin,
+                    accuracy: 8,
+                    "紧凑竖屏模式栏左右边距应对齐，左 \(leftMargin) 右 \(rightMargin) 模式栏 \(compactModeBar.frame) 窗口 \(frame)"
+                )
+            }
         }
 
         // 更多操作必须留在顶部工具栏，不能掉到内容区；最后一个模式也不能画出窗口。

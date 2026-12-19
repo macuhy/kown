@@ -307,18 +307,14 @@ struct RootView: View {
                 },
                 onOpenVoiceJournal: {
                     showVoiceJournal = true // pragma: allowlist secret
+                },
+                onOpenConversations: {
+                    showConversations = true // pragma: allowlist secret
                 }
             )
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        conversationsButton
-                    }
-                    ToolbarItem(placement: .principal) {
-                        iOSNavigationIdentity
-                    }
-                    // 新建改到对话列模式栏，避免 Duo 导航栏右上角压住时间和 Wi-Fi。
-                }
+                // 顶栏改由对话列自己画。系统导航栏的左右边距和卡片不一致，会话列表按钮会对不齐模式栏。
+                .toolbar(.hidden, for: .navigationBar)
                 .toolbarBackground(.hidden, for: .navigationBar)
         }
         .tint(iOSModeTint)

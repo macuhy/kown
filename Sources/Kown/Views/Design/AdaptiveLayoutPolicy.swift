@@ -173,15 +173,22 @@ enum AdaptiveLayoutPolicy {
         )
     }
 
-    /// 横屏左右边距不一致时，给较窄的一侧补上差额。
-    /// 只补不减，状态图标那一侧已经让开的宽度保持不变。竖屏或边距已经齐时两边都返回 0。
+    /// 左右边距不一致时，给较窄的一侧补上差额。
+    /// 只补不减，状态图标那一侧已经让开的宽度保持不变。边距已经齐时两边都返回 0。
+    /// 横屏直接比较。竖屏只有一侧边距达到状态条宽度时才补，普通 iPhone 左右都是窄边距，保持原样。
+    /// Duo 外屏竖屏的时间和 Wi-Fi 在右侧，内容右边缘会比左边远一截。
     static func landscapeMarginBalance(
         windowSize: CGSize,
         leadingMargin: CGFloat,
         trailingMargin: CGFloat
     ) -> (leading: CGFloat, trailing: CGFloat) {
-        guard windowSize.width > windowSize.height, windowSize.height > 0 else { return (0, 0) }
+        guard windowSize.width > 0, windowSize.height > 0 else { return (0, 0) }
         guard leadingMargin.isFinite, trailingMargin.isFinite else { return (0, 0) }
+        // 竖屏先确认较宽的一侧真的在给状态条留位置，避免把普通手机的窄边距也拉开。
+        if windowSize.width <= windowSize.height {
+            let wider = max(max(0, leadingMargin), max(0, trailingMargin))
+            guard wider >= trailingStatusClearanceWidth else { return (0, 0) }
+        }
         let leading = max(0, leadingMargin)
         let trailing = max(0, trailingMargin)
         if leading + 0.5 < trailing {
@@ -201,7 +208,9 @@ enum AdaptiveLayoutPolicy {
         leadingMargin: CGFloat,
         trailingMargin: CGFloat
     ) -> CGFloat {
-        landscapeMarginBalance(
+        // 分栏只在横屏补左侧。内屏竖屏左右边距本来就齐，不能因为右侧数字更大就把侧栏推开。
+        guard windowSize.width > windowSize.height, windowSize.height > 0 else { return 0 }
+        return landscapeMarginBalance(
             windowSize: windowSize,
             leadingMargin: leadingMargin,
             trailingMargin: trailingMargin
