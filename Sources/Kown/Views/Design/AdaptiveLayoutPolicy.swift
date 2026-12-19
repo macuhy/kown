@@ -43,6 +43,21 @@ enum AdaptiveLayoutPolicy {
     ) -> Bool {
         usesSplitNavigation && availableWidth >= artifactInspectorMinimumWidth
     }
+
+    /// 系统 NavigationSplitView 开始稳定并排的最小窗口宽度。
+    /// iPhone Duo 内屏竖屏约 669 点，系统会把侧栏叠在对话上并裁掉左侧文字；横屏约 951 点才会并排。
+    /// 阈值只看可用宽度，不看设备型号或朝向。
+    static let splitSideBySideMinimumWidth: CGFloat = 800
+
+    /// 分栏窗口还不够宽时，不用系统叠层，改由我们自己把侧栏和对话并排放。
+    /// 宽度尚未测到（0）时也先并排，避免竖屏内屏首帧先画出被裁切的叠层。
+    static func usesManualSplitColumns(
+        usesSplitNavigation: Bool,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard usesSplitNavigation else { return false }
+        return availableWidth <= 0 || availableWidth < splitSideBySideMinimumWidth
+    }
 }
 
 /// 模式栏在窄窗口里的排布。只看可用宽度，不看设备型号。

@@ -29,6 +29,15 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 app.descendants(matching: .any)["kown.sidebar"].waitForExistence(timeout: 4),
                 "分栏布局下应显示会话侧栏"
             )
+            // 侧栏必须和对话并排。叠在对话上时，模式按钮会落到侧栏宽度以内。
+            let sidebar = app.descendants(matching: .any)["kown.sidebar"]
+            let council = app.buttons["议会"].firstMatch
+            XCTAssertTrue(council.waitForExistence(timeout: 3), "分栏对话列应露出议会模式") // pragma: allowlist secret
+            XCTAssertGreaterThanOrEqual(
+                council.frame.minX,
+                sidebar.frame.maxX - 1,
+                "分栏时议会模式应在侧栏右侧，当前议会 \(council.frame) 侧栏 \(sidebar.frame)"
+            )
         } else {
             XCTAssertTrue(compact.exists, "窄窗口或矮窗口应使用紧凑布局，当前窗口 \(frame.size)") // pragma: allowlist secret
             XCTAssertFalse(split.exists, "紧凑窗口不应同时挂上分栏壳")
@@ -52,5 +61,15 @@ final class AdaptiveLayoutUITests: XCTestCase {
         XCTAssertTrue(translate.waitForExistence(timeout: 3), "模式栏应露出翻译") // pragma: allowlist secret
         XCTAssertGreaterThanOrEqual(translate.frame.minX, frame.minX - 1, "翻译不应画出窗口左侧")
         XCTAssertLessThanOrEqual(translate.frame.maxX, frame.maxX + 1, "翻译不应被右侧裁切，当前 \(translate.frame) 窗口 \(frame)")
+
+        // 空会话页的示例提问必须留在窗口内。窄分栏里长句子以前会画出右边缘。
+        let sample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
+        if sample.waitForExistence(timeout: 2) {
+            XCTAssertLessThanOrEqual(
+                sample.frame.maxX,
+                frame.maxX + 1,
+                "示例提问不应画出窗口，当前 \(sample.frame) 窗口 \(frame)"
+            )
+        }
     }
 }

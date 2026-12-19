@@ -27,9 +27,23 @@ struct RootView: View {
         )
     }
 
-    /// 当前窗口可用宽度。由 background GeometryReader 上报，折叠、旋转、分屏都会更新。
+    /// 当前窗口可用宽度。由 onGeometryChange 上报，折叠、旋转、分屏都会更新。
     /// 初始为 0：首帧还没测到宽度时先不要开 inspector，避免误挤对话列。
+    /// 宽度仍为 0 时，分栏先走并排列，避免 Duo 内屏竖屏先画出叠层侧栏。
     @State private var availableWindowWidth: CGFloat = 0
+
+    /// 窄的 regular 窗口里，系统分栏会叠住对话。这时改用自己的并排列。
+    private var usesManualSplitColumns: Bool {
+        AdaptiveLayoutPolicy.usesManualSplitColumns(
+            usesSplitNavigation: usesSplitNavigation,
+            availableWidth: availableWindowWidth
+        )
+    }
+
+    /// 并排侧栏是否展开。系统分栏用 columnVisibility；窄窗口并排也跟同一个开关。
+    private var manualSidebarVisible: Bool {
+        columnVisibility != .detailOnly
+    }
 
     /// Duo 内屏虽然是 regular 分栏，但宽度不够同时放下侧栏、对话和 Artifacts inspector。
     private var usesArtifactInspector: Bool {
@@ -78,13 +92,13 @@ struct RootView: View {
             #endif
         }
         #if os(iOS)
-        // 用窗口实际宽度决定 Artifacts 走 inspector 还是 sheet；不看设备型号、idiom 或朝向。
-        .background {
-            GeometryReader { geo in
-                Color.clear.preference(key: RootWindowWidthKey.self, value: geo.size.width)
-            }
+        // 用窗口实际宽度决定分栏方式和 Artifacts 走 inspector 还是 sheet；不看设备型号、idiom 或朝向。
+        // 背景 GeometryReader 在 Duo 上会一直报 0，旋转后也不会更新，所以改读当前视图尺寸。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            availableWindowWidth = width
         }
-        .onPreferenceChange(RootWindowWidthKey.self) { availableWindowWidth = $0 }
         // 切进内屏分栏时收起外屏打开的会话 sheet，避免折叠回外屏后又冒出来。
         .onChange(of: usesSplitNavigation) { _, isSplit in
             if isSplit {
@@ -334,42 +348,18 @@ struct RootView: View {
 
     /// 内屏 / iPad 宽窗口：左侧会话栏 + 右侧对话。
     /// 窗口够宽时 Artifacts 用 inspector；Duo 内屏不够宽时改回与紧凑壳相同的 sheet。
+    /// 窄的 regular 窗口不用 NavigationSplitView，避免 iPhone 把侧栏叠在对话上。
     private var iOSRegularBody: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            SidebarView(
-                viewModel: viewModel,
-                onOpenSettings: {
-                    showSettings = true // pragma: allowlist secret
-                }
-            )
-            // 限制侧栏宽度，给中间对话列留下可用空间，避免 Duo 内屏被挤扁。
-            .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
-            .accessibilityIdentifier("kown.sidebar")
-        } detail: {
-            // 对话列保持同一个 MainContentView。窗口够宽时 inspector 才展开；
-            // Duo 内屏不够宽时 inspector 保持关闭，Artifacts 改走下方 sheet。
-            MainContentView(
-                viewModel: viewModel,
-                showSettings: $showSettings,
-                onOpenMeetingNotes: {
-                    showMeetingNotes = true // pragma: allowlist secret
-                },
-                onOpenVoiceJournal: {
-                    showVoiceJournal = true // pragma: allowlist secret
-                }
-            )
-                .inspector(isPresented: artifactInspectorPresented) {
-                    ArtifactPreviewPanel(viewModel: viewModel)
-                        .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
-                }
-                .toolbar {
-                    // 分栏对话列同样只留新建；更多工具在「更多操作」菜单里。
-                    ToolbarItem(placement: .topBarTrailing) {
-                        newConversationButton
-                    }
-                }
+        Group {
+            if usesManualSplitColumns {
+                iOSManualSplitBody
+            } else {
+                iOSNavigationSplitBody
+            }
         }
         .tint(iOSModeTint)
+        // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("kown.layout.split")
         // 窗口不够宽时，Artifacts 与紧凑布局一样用整页 sheet，样式保持一致。
         .sheet(isPresented: artifactSheetPresented) {
@@ -409,6 +399,85 @@ struct RootView: View {
         // [VoiceJournal] 语音随手记(iOS 宽窗口)。
         .sheet(isPresented: $showVoiceJournal) {
             voiceJournalSheet
+        }
+    }
+
+    /// 够宽的分栏窗口继续用系统 NavigationSplitView。
+    private var iOSNavigationSplitBody: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            SidebarView(
+                viewModel: viewModel,
+                onOpenSettings: {
+                    showSettings = true // pragma: allowlist secret
+                }
+            )
+            // 限制侧栏宽度，给中间对话列留下可用空间，避免 Duo 内屏被挤扁。
+            .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+            .accessibilityIdentifier("kown.sidebar")
+        } detail: {
+            iOSSplitDetail
+        }
+        // iPhone 上默认样式可能改回叠层。够宽时也要求并排，避免旋转后侧栏盖住对话。
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    /// 窄的 regular 窗口：侧栏和对话并排，对话列不再被侧栏盖住。
+    private var iOSManualSplitBody: some View {
+        HStack(spacing: 0) {
+            if manualSidebarVisible {
+                NavigationStack {
+                    SidebarView(
+                        viewModel: viewModel,
+                        onOpenSettings: {
+                            showSettings = true // pragma: allowlist secret
+                        }
+                    )
+                }
+                // 侧栏固定宽度，把剩下的空间留给对话列。
+                .frame(width: 300)
+                .accessibilityIdentifier("kown.sidebar")
+                Divider()
+            }
+            NavigationStack {
+                iOSSplitDetail
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            // 窄窗口也保留收起侧栏，对话列可以暂时占满内屏。
+                            Button {
+                                columnVisibility = manualSidebarVisible ? .detailOnly : .all
+                            } label: {
+                                Image(systemName: "sidebar.left")
+                            }
+                            .accessibilityLabel(manualSidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+                        }
+                    }
+            }
+        }
+    }
+
+    /// 分栏右侧的对话列。宽窗口和窄窗口共用，Artifacts 仍按宽度决定 inspector 或 sheet。
+    private var iOSSplitDetail: some View {
+        // 对话列保持同一个 MainContentView。窗口够宽时 inspector 才展开；
+        // Duo 内屏不够宽时 inspector 保持关闭，Artifacts 改走下方 sheet。
+        MainContentView(
+            viewModel: viewModel,
+            showSettings: $showSettings,
+            onOpenMeetingNotes: {
+                showMeetingNotes = true // pragma: allowlist secret
+            },
+            onOpenVoiceJournal: {
+                showVoiceJournal = true // pragma: allowlist secret
+            }
+        )
+        .inspector(isPresented: artifactInspectorPresented) {
+            ArtifactPreviewPanel(viewModel: viewModel)
+                .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
+        }
+        .toolbar {
+            // 分栏对话列同样只留新建；更多工具在「更多操作」菜单里。
+            ToolbarItem(placement: .topBarTrailing) {
+                newConversationButton
+            }
         }
     }
 
@@ -653,14 +722,3 @@ struct RootView: View {
     private var iOSModeTint: Color { viewModel.currentMode.kownTint }
     #endif
 }
-
-#if os(iOS)
-/// 把 background GeometryReader 测到的窗口宽度传回 RootView。
-/// 用 PreferenceKey 而不是 UIScreen，折叠和分屏时能跟上实际可用宽度。
-private struct RootWindowWidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-#endif

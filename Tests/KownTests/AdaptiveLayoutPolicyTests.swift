@@ -106,6 +106,22 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
+    /// 内屏竖屏宽度不够系统并排时，改用手动并排；横屏够宽则继续用系统分栏。
+    func testNarrowSplitWindowUsesManualColumns() {
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 669) // pragma: allowlist secret
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 0) // pragma: allowlist secret
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 951) // pragma: allowlist secret
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: false, availableWidth: 669)
+        )
+    }
+
     /// Duo 外屏扣掉右侧状态区后，模式图标行可能放不下，这时应改成横向滚动。
     func testNarrowModeBarScrollsInsteadOfClipping() {
         XCTAssertTrue( // pragma: allowlist secret

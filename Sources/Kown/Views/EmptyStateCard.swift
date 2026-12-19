@@ -840,7 +840,8 @@ private struct FlowLayout: Layout {
         var totalWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            // 窄列里长提问不能按完整文字宽度占位，否则胶囊会画出对话列。
+            let size = fittedSize(of: subview, maxWidth: maxWidth)
             if rowWidth > 0, rowWidth + spacing + size.width > maxWidth {
                 totalHeight += rowHeight + lineSpacing
                 totalWidth = max(totalWidth, rowWidth)
@@ -865,7 +866,8 @@ private struct FlowLayout: Layout {
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            // 放置时把可用宽度传给子视图，让单行提问在窄列里截断，而不是画出右边缘。
+            let size = fittedSize(of: subview, maxWidth: maxWidth)
             if x > bounds.minX, x + size.width > bounds.minX + maxWidth {
                 x = bounds.minX
                 y += rowHeight + lineSpacing
@@ -879,5 +881,12 @@ private struct FlowLayout: Layout {
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
+    }
+
+    /// 子视图理想宽度超过一行时，改按容器宽度测量，好让文字截断。
+    private func fittedSize(of subview: LayoutSubview, maxWidth: CGFloat) -> CGSize {
+        let ideal = subview.sizeThatFits(.unspecified)
+        guard maxWidth.isFinite, ideal.width > maxWidth else { return ideal }
+        return subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: ideal.height))
     }
 }
