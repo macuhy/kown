@@ -512,6 +512,8 @@ struct SidebarView: View {
         .buttonStyle(.plain)
         .help(help)
         .accessibilityLabel(help)
+        // 设置入口给端到端测试一个稳定标识，避免和页面里其他「设置」按钮撞名。
+        .accessibilityIdentifier(help == "设置" ? "kown.openSettings" : "kown.sidebar.\(help)")
     }
 
     #endif

@@ -413,6 +413,8 @@ struct RootView: View {
             )
             // 限制侧栏宽度，给中间对话列留下可用空间，避免 Duo 内屏被挤扁。
             .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+            // 容器标识不能盖掉侧栏里的设置、搜索和新建按钮，否则端到端测试点不到这些入口。
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("kown.sidebar")
         } detail: {
             iOSSplitDetail
@@ -435,6 +437,8 @@ struct RootView: View {
                 }
                 // 侧栏固定宽度，把剩下的空间留给对话列。
                 .frame(width: 300)
+                // 手动并排时同样把侧栏收成容器，子按钮保留自己的名称和标识。
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("kown.sidebar")
                 Divider()
             }

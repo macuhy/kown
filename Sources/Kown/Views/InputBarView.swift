@@ -470,6 +470,8 @@ struct InputBarView: View {
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .frame(maxHeight: largePromptMaxHeight)   // 超过就内部滚动,不再无限长高
+                        // 标识只挂在真正的输入控件上，避免占位文字也继承同一个标识。
+                        .accessibilityIdentifier("kown.prompt")
                 )
             } else {
                 decoratedPromptEditor(
@@ -481,6 +483,8 @@ struct InputBarView: View {
                         .textFieldStyle(.plain)
                         .font(.body)
                         .lineLimit(1...promptMaxLines)
+                        // 标识只挂在真正的输入控件上，避免占位文字也继承同一个标识。
+                        .accessibilityIdentifier("kown.prompt")
                 )
                 .submitLabel(.send)
                 .onSubmit { sendIfCan() }
@@ -1258,6 +1262,8 @@ struct InputBarView: View {
             iconButton("folder", help: "选 workspace 文件夹 — model 会看到内容,可写回") {
                 pickWorkspace()
             }
+            // 端到端测试靠这个标识找到 Workspace 入口,不依赖较长的 help 文案。
+            .accessibilityIdentifier("kown.workspacePicker")
         }
     }
 
