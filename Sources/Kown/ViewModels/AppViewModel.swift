@@ -1060,7 +1060,37 @@ final class AppViewModel {
         conversations[idx].workspaceDisplayPath = nil
         conversations[idx].updatedAt = Date()
         ConversationStore.save(conversations[idx])
+        #if os(iOS)
+        // 清掉本会话 workspace 时结束当前安全作用域。不落盘额外文件。
+        releaseIOSWorkspaceSecurityScope()
+        #endif
     }
+
+    #if os(iOS)
+    /// iOS 文件夹书签不是 security-scoped。选完后本会话内保持访问,重启后仍可能读失败。
+    private var iosWorkspaceScopedURL: URL?
+
+    /// 记住这次挑选的 workspace 安全作用域,供本会话内扫描/写入。
+    /// `alreadyStarted` 为真时选择器回调已经 `startAccessing`,这里只接手,避免重复 start 把计数抬高。
+    func retainIOSWorkspaceSecurityScope(_ url: URL, alreadyStarted: Bool = false) {
+        if iosWorkspaceScopedURL != url {
+            releaseIOSWorkspaceSecurityScope()
+        }
+        if alreadyStarted {
+            iosWorkspaceScopedURL = url
+            return
+        }
+        if url.startAccessingSecurityScopedResource() {
+            iosWorkspaceScopedURL = url
+        }
+    }
+
+    /// 结束本会话持有的 workspace 安全作用域。
+    func releaseIOSWorkspaceSecurityScope() {
+        iosWorkspaceScopedURL?.stopAccessingSecurityScopedResource()
+        iosWorkspaceScopedURL = nil
+    }
+    #endif
 
     /// 未删除(主列表)与已删除(回收站)的会话。
     var activeConversations: [Conversation] { conversations.filter { $0.deletedAt == nil } }

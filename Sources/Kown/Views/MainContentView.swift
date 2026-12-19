@@ -61,7 +61,8 @@ struct MainContentView: View {
                 InputBarView(
                     viewModel: viewModel,
                     showSystemPromptDrawer: $showSystemPromptDrawer,
-                    inputFocused: $inputFocused
+                    inputFocused: $inputFocused,
+                    onOpenSettings: { showSettings = true } // pragma: allowlist secret
                 )
                 #endif
             }
@@ -1134,7 +1135,8 @@ struct MainContentView: View {
             InputBarView(
                 viewModel: viewModel,
                 showSystemPromptDrawer: $showSystemPromptDrawer,
-                inputFocused: $inputFocused
+                inputFocused: $inputFocused,
+                onOpenSettings: { showSettings = true } // pragma: allowlist secret
             )
         }
         .background {
