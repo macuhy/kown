@@ -407,22 +407,32 @@ struct SidebarView: View {
 
     #if os(iOS)
     private var mobileHeader: some View {
-        HStack(spacing: 12) {
+        // 间距收到 8 点，300 点侧栏里「会话库」才能保持一行，左右按钮也不画出搜索框的边。
+        HStack(spacing: 8) {
             KownModeMark(mode: viewModel.currentMode, size: 40)
+                // 端到端用这个标识确认模式图标没有画出侧栏左缘。
+                .accessibilityIdentifier("kown.sidebar.mark")
 
             // 主标题单独垂直居中，和对话列「新会话」落在同一条中线上。副标题叠在标题下面，不把「会话库」顶上去。
+            // 这一列吃掉剩余宽度。副标题按自身宽度撑开时，顶栏会比 300 点侧栏更宽，图标和新建按钮会被裁掉。
             ZStack(alignment: .leading) {
                 Text("会话库")
                     .font(.headline.weight(.black))
+                    // 标题保持一行。列被压窄时，「会话库」会折成两行，中线也会离开对话标题。
+                    .lineLimit(1)
                     .accessibilityIdentifier("kown.sidebar.title")
-                Text("\(viewModel.activeConversations.count) 个会话 · \(viewModel.currentMode.localizedDisplayName)")
+                Text("\(viewModel.activeConversations.count) 个会话 · \(viewModel.currentMode.localizedDisplayName)") // pragma: allowlist secret
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .offset(y: 20)
             }
+            // 至少留出「会话库」的宽度，剩余空间再给副标题缩小显示。
+            .frame(minWidth: 56, maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
             // 五个按钮在内屏分栏侧栏里排一行会挤爆；放得下就全展开，否则收进更多菜单。
             ViewThatFits(in: .horizontal) {
@@ -453,7 +463,7 @@ struct SidebarView: View {
 
     /// 宽度足够时保留原来的五个独立按钮：设置、对话树、知识图谱、新建文件夹、新建会话。
     private var mobileHeaderFullActions: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             headerIconButton("gearshape.fill", help: "设置", action: onOpenSettings)
             headerIconButton("arrow.triangle.branch", help: "对话树画布") {
                 showConversationTree = true // pragma: allowlist secret
@@ -474,7 +484,7 @@ struct SidebarView: View {
 
     /// 侧栏偏窄时只留设置和新建会话，其余入口收到更多菜单，动作都不删除。
     private var mobileHeaderCompactActions: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             headerIconButton("gearshape.fill", help: "设置", action: onOpenSettings)
             mobileHeaderOverflowMenu
             headerIconButton("square.and.pencil", help: "新建会话") {

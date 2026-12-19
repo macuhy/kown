@@ -103,6 +103,33 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     "会话卡片左边缘应对齐搜索框，卡片 \(conversationCard.frame) 搜索 \(search.frame)"
                 )
             }
+            // 侧栏顶栏要比 300 点栏宽更窄。图标或新建按钮探出左右缘时，内屏竖屏会裁掉一截。
+            let sidebarMark = app.descendants(matching: .any)["kown.sidebar.mark"]
+            let sidebarCompose = app.buttons["kown.sidebar.新建会话"]
+            if sidebarMark.waitForExistence(timeout: 2), sidebarCompose.waitForExistence(timeout: 2) {
+                XCTAssertGreaterThanOrEqual(
+                    sidebarMark.frame.minX,
+                    sidebar.frame.minX + 12,
+                    "侧栏模式图标应完整留在侧栏内，图标 \(sidebarMark.frame) 侧栏 \(sidebar.frame)"
+                )
+                XCTAssertEqual(
+                    sidebarMark.frame.minX,
+                    search.frame.minX,
+                    accuracy: 4,
+                    "侧栏模式图标左边缘应对齐搜索框，图标 \(sidebarMark.frame) 搜索 \(search.frame)"
+                )
+                XCTAssertLessThanOrEqual(
+                    sidebarCompose.frame.maxX,
+                    sidebar.frame.maxX - 12,
+                    "侧栏新建按钮应完整留在侧栏内，按钮 \(sidebarCompose.frame) 侧栏 \(sidebar.frame)"
+                )
+                XCTAssertEqual(
+                    sidebarCompose.frame.maxX,
+                    search.frame.maxX,
+                    accuracy: 4,
+                    "侧栏新建按钮右边缘应对齐搜索框，按钮 \(sidebarCompose.frame) 搜索 \(search.frame)"
+                )
+            }
             // 侧栏已经占住窗口左侧。对话列再让开一整段状态条，模式栏会离侧栏太远。
             let splitSample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
             if splitSample.waitForExistence(timeout: 2) {
