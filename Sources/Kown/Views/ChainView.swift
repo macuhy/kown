@@ -14,7 +14,7 @@ struct ChainView: View {
 
     var body: some View {
         #if os(iOS)
-        if hSizeClass == .compact {
+        if AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass) {
             compactBody
                 .onAppear(perform: reload)
         } else {
@@ -50,7 +50,7 @@ struct ChainView: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif

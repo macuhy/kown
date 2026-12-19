@@ -439,7 +439,7 @@ struct DirectTurnsView: View {
 
     private var usesCompactChatLayout: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif

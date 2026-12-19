@@ -1,0 +1,40 @@
+import XCTest
+
+/// iOS 端到端：启动后必须落到紧凑壳或分栏壳之一，并露出主对话界面。
+final class AdaptiveLayoutUITests: XCTestCase {
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+    }
+
+    /// 启动 App，等启动闪屏结束，按窗口尺寸确认紧凑壳或分栏壳。
+    func testLaunchShowsAdaptiveLayoutShell() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        // 闪屏大约 2 秒；What's New 若弹出也不应挡住布局壳标识。
+        let compact = app.descendants(matching: .any)["kown.layout.compact"]
+        let split = app.descendants(matching: .any)["kown.layout.split"]
+        let appeared = compact.waitForExistence(timeout: 10) || split.waitForExistence(timeout: 2)
+        XCTAssertTrue(appeared, "启动后应出现紧凑布局或分栏布局") // pragma: allowlist secret
+
+        // 用窗口点数近似 size class：
+        // Duo 外屏 / 普通 iPhone 竖屏偏窄；Duo 内屏和 iPad 偏宽。
+        // 大屏手机横屏宽度可能够，但高度不够开侧栏，仍应走单栏。
+        let frame = app.windows.firstMatch.frame
+        let expectSplit = frame.width >= 600 && frame.height >= 500
+        if expectSplit {
+            XCTAssertTrue(split.exists, "宽且够高的窗口应使用分栏布局，当前窗口 \(frame.size)") // pragma: allowlist secret
+            XCTAssertFalse(compact.exists, "分栏窗口不应同时挂上紧凑壳")
+            XCTAssertTrue( // pragma: allowlist secret
+                app.descendants(matching: .any)["kown.sidebar"].waitForExistence(timeout: 4),
+                "分栏布局下应显示会话侧栏"
+            )
+        } else {
+            XCTAssertTrue(compact.exists, "窄窗口或矮窗口应使用紧凑布局，当前窗口 \(frame.size)") // pragma: allowlist secret
+            XCTAssertFalse(split.exists, "紧凑窗口不应同时挂上分栏壳")
+            // 窄窗口：会话列表走按钮 + sheet，不应常驻侧栏。
+            XCTAssertTrue(app.buttons["会话列表"].waitForExistence(timeout: 4) || app.buttons["sidebar.left"].exists) // pragma: allowlist secret
+            XCTAssertFalse(app.descendants(matching: .any)["kown.sidebar"].exists, "紧凑布局不应常驻会话侧栏")
+        }
+    }
+}

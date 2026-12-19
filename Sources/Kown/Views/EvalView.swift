@@ -31,7 +31,7 @@ struct EvalView: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif

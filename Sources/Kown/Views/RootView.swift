@@ -13,11 +13,30 @@ struct RootView: View {
     // [ScreenCopilot] 实时屏幕副驾 sheet 开关(macOS 专属)。
     @State private var showScreenCopilot = false
     #endif
+    #if os(iOS)
+    /// 当前窗口横向 size class。iPhone Duo 外屏是 compact，内屏是 regular。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// 当前窗口纵向 size class。大屏手机横屏常见 compact，这时不开侧栏。
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// 内屏 / iPad 等宽高都够的窗口走分栏；外屏和普通 iPhone 继续单栏。
+    private var usesSplitNavigation: Bool {
+        AdaptiveLayoutPolicy.usesSplitNavigation(
+            horizontal: horizontalSizeClass,
+            vertical: verticalSizeClass
+        )
+    }
+    #endif
 
     var body: some View {
         Group {
             #if os(iOS)
-            iOSBody
+            // 折叠切屏时按 size class 换壳，会话选中状态留在 viewModel 里。
+            if usesSplitNavigation {
+                iOSRegularBody
+            } else {
+                iOSBody
+            }
             #else
             desktopBody
             #endif
@@ -185,6 +204,7 @@ struct RootView: View {
                 .toolbarBackground(.hidden, for: .navigationBar)
         }
         .tint(iOSModeTint)
+        .accessibilityIdentifier("kown.layout.compact")
         .sheet(isPresented: $showConversations) {
             NavigationStack {
                 SidebarView(
@@ -246,6 +266,71 @@ struct RootView: View {
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
         }
+        // [VoiceJournal] 语音随手记(iOS 紧凑布局)。
+        .sheet(isPresented: $showVoiceJournal) {
+            voiceJournalSheet
+        }
+    }
+
+    /// 内屏 / iPad 宽窗口：左侧会话栏 + 右侧对话，Artifacts 用 inspector 而不是整页 sheet。
+    private var iOSRegularBody: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            SidebarView(
+                viewModel: viewModel,
+                onOpenSettings: {
+                    showSettings = true // pragma: allowlist secret
+                }
+            )
+            .accessibilityIdentifier("kown.sidebar")
+        } detail: {
+            MainContentView(viewModel: viewModel, showSettings: $showSettings)
+                .inspector(isPresented: $viewModel.showArtifactPanel) {
+                    ArtifactPreviewPanel(viewModel: viewModel)
+                        .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        utilityMenuButton
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        newConversationButton
+                    }
+                }
+        }
+        .tint(iOSModeTint)
+        .accessibilityIdentifier("kown.layout.split")
+        .sheet(isPresented: $showSettings) {
+            SettingsView(viewModel: viewModel)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
+        }
+        .sheet(isPresented: $viewModel.showCommandPalette) {
+            CommandPaletteView(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
+        }
+        // [生成式 UI] 宽窗口仍用 sheet，避免和 Artifacts inspector 抢同一列。
+        .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
+            GenerativeToolPanel(viewModel: viewModel)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+        }
+        // [MeetingNotes] 录音/会议转写工具(iOS 宽窗口)。
+        .sheet(isPresented: $showMeetingNotes) {
+            MeetingNotesView(viewModel: viewModel)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+        }
+        // [VoiceJournal] 语音随手记(iOS 宽窗口)。
+        .sheet(isPresented: $showVoiceJournal) {
+            voiceJournalSheet
+        }
     }
 
     private var iOSNavigationIdentity: some View {
@@ -274,7 +359,7 @@ struct RootView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .frame(maxWidth: 156, alignment: .leading)
+        .frame(maxWidth: usesSplitNavigation ? 280 : 156, alignment: .leading)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay {
             Capsule().strokeBorder(tint.opacity(0.14), lineWidth: 1)
@@ -406,6 +491,7 @@ struct RootView: View {
         }
         #if os(iOS)
         .buttonStyle(.plain)
+        .accessibilityLabel("会话列表")
         #endif
         .help("会话列表")
     }

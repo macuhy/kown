@@ -340,6 +340,24 @@ targets:
         SWIFT_UPCOMING_FEATURE_STRICT_CONCURRENCY: YES
         ENABLE_USER_SCRIPT_SANDBOXING: NO
 
+  # iOS UI 端到端：启动后检查紧凑壳 / 分栏壳，覆盖普通 iPhone 与 iPhone Duo。
+  KownUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Kown
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xiaobo.kown.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Kown
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        CODE_SIGN_STYLE: Automatic # pragma: allowlist secret
+        DEVELOPMENT_TEAM: 4257SFGRFK
+
 schemes:
   KownWatch:
     build:
@@ -357,6 +375,8 @@ schemes:
       config: Release        # ⌘R 直接跑 Release,启动快 5-10×
     test:
       config: Debug
+      targets:
+        - KownUITests
     profile:
       config: Release
     analyze:

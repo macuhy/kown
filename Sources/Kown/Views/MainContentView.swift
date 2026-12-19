@@ -22,6 +22,16 @@ struct MainContentView: View {
     #if os(iOS)
     /// iOS 导出时待分享的文件(包成 Identifiable 以驱动 .sheet(item:))。
     @State private var shareSheet: ShareSheetPayload?
+    /// 内屏 / iPad 宽窗口时加大边距，外屏继续用紧凑间距。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var usesCompactPhoneChrome: Bool {
+        AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+            horizontal: horizontalSizeClass,
+            vertical: verticalSizeClass
+        )
+    }
     #endif
 
     var body: some View {
@@ -1064,8 +1074,8 @@ struct MainContentView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, usesCompactPhoneChrome ? 10 : 18)
+        .padding(.vertical, usesCompactPhoneChrome ? 5 : 8)
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)

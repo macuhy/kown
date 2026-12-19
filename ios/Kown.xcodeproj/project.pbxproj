@@ -168,6 +168,7 @@
 		7B914434F849088F827B0CC1 /* DeepTaskLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB5D2208E20F176A8B8B8186 /* DeepTaskLiveActivity.swift */; };
 		7C5BB8BFF375E8C3C22E5D67 /* VoiceConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92FA792E1FD684E441AFF1C3 /* VoiceConversationView.swift */; };
 		7CC8A2FDE3D501ABC50F89A8 /* AppViewModel+GenerativeTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = D275B7B75ED53C57EA406D8A /* AppViewModel+GenerativeTool.swift */; };
+		7CCF57C7B81C91FDC2388DF7 /* AdaptiveLayoutPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9C304CA4EF5C22F5D6F76E8 /* AdaptiveLayoutPolicy.swift */; };
 		8011AB7B5BF36614B3CD8F7D /* OCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 330B0594740131BC9AD86870 /* OCRService.swift */; };
 		805ED76EA852C31701257DA1 /* PrivacySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B582CFD690CA8A8575884483 /* PrivacySettingsView.swift */; };
 		8283A133D79D73A6A1670354 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0793E9DE5B268C0C872EC089 /* KeyboardViewController.swift */; };
@@ -226,6 +227,7 @@
 		AF791BFAB16028DB5B5C5679 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6BBFEBEFE06B752D3EBC48F5 /* Assets.xcassets */; };
 		B065092D931DC5DBF4453BA9 /* WrappingHStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = D025C7805F828C5A7D33766C /* WrappingHStack.swift */; };
 		B1C3734602EA607CCB60A9EF /* AskKownIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFDDC6E57D56E5FE87D2E871 /* AskKownIntent.swift */; };
+		B21B2F97F6F51AF822E90EB9 /* AdaptiveLayoutUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6705056D7B7BF9F36A0EB3E6 /* AdaptiveLayoutUITests.swift */; };
 		B2467551DF1EF8B45041BD03 /* MeetingTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14432C880F84E144F9421C14 /* MeetingTranscript.swift */; };
 		B271F97FF39A56821BFA8589 /* KnowledgeGraphView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64834F098A9A6D0EE9E73198 /* KnowledgeGraphView.swift */; };
 		B36477B98FB78E7543AF6C8D /* ConnectorHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 790763A962BEF1330C77982B /* ConnectorHubView.swift */; };
@@ -338,6 +340,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 66F7C4A652D293EC2E8014D0;
 			remoteInfo = KownShare;
+		};
+		EA6B8924C4D8702E1376CDD4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2FB5F782E02C20FD9BB52C97 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 07D0774F136AB105E9D66B84;
+			remoteInfo = Kown;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -507,6 +516,7 @@
 		659CE456B599235C3F87F724 /* StructuredTurnsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StructuredTurnsView.swift; sourceTree = "<group>"; };
 		6652CB52E9921B5880BDFCFB /* OpenAICompatibleClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenAICompatibleClient.swift; sourceTree = "<group>"; };
 		6663CD10F8744DA80CB7B71A /* FavoritesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesSettingsView.swift; sourceTree = "<group>"; };
+		6705056D7B7BF9F36A0EB3E6 /* AdaptiveLayoutUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveLayoutUITests.swift; sourceTree = "<group>"; };
 		671D479F29E08EBEC1F1B685 /* KnowledgeFolder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnowledgeFolder.swift; sourceTree = "<group>"; };
 		67C2675B072A72E2CEB50490 /* MCPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPClient.swift; sourceTree = "<group>"; };
 		69558199BB2BB2921A5F5C3B /* AppViewModel+RedTeam.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppViewModel+RedTeam.swift"; sourceTree = "<group>"; };
@@ -581,6 +591,7 @@
 		AA6FD3F87CC14D2137033982 /* ToolRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolRouter.swift; sourceTree = "<group>"; };
 		ADA92F9F4265F9028E79506A /* WatchWebSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWebSearch.swift; sourceTree = "<group>"; };
 		ADF164D41A452DE898CC5160 /* MCPStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPStore.swift; sourceTree = "<group>"; };
+		AFE441AA74CC159978B4FC31 /* KownUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KownUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B179FA10C385E67FA5D87CC4 /* OperationalExpansionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperationalExpansionViews.swift; sourceTree = "<group>"; };
 		B2C6F7C2EA6E07FF2CE4CB12 /* ModelRoutingSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelRoutingSettingsView.swift; sourceTree = "<group>"; };
 		B4533FAD7ABC9BD4696DE27D /* PersonaStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonaStore.swift; sourceTree = "<group>"; };
@@ -620,6 +631,7 @@
 		D76436AAFFE48E40E499C438 /* ProviderRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderRowView.swift; sourceTree = "<group>"; };
 		D81083A7840915BC31B8ED68 /* TurnComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnComponents.swift; sourceTree = "<group>"; };
 		D9428313B2E90CCC86619EAF /* KownWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = KownWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		D9C304CA4EF5C22F5D6F76E8 /* AdaptiveLayoutPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveLayoutPolicy.swift; sourceTree = "<group>"; };
 		DA0E20CC035E11E0C9615EDB /* ConversationExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationExporter.swift; sourceTree = "<group>"; };
 		DBEF197F032B42027611144C /* WatchRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRootView.swift; sourceTree = "<group>"; };
 		DBFEC89F18F75162E6DE8151 /* ChainRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChainRunner.swift; sourceTree = "<group>"; };
@@ -892,11 +904,20 @@
 				71536D86BD802008C5004F4E /* WatchAssets.xcassets */,
 				09446DB69EA124306F3BF557 /* Keyboard */,
 				74BB0F833B387A1011C971F6 /* kown */,
+				8BCCB7850D43BC10238AD318 /* UITests */,
 				4E58918DF3D33A48D916F8A3 /* WatchWidgets */,
 				C93EC4CA43934A9F9427287B /* Widgets */,
 				F14E23A6610241B45076F500 /* Frameworks */,
 				C6EFD1DDA8489A567D112DC2 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		8BCCB7850D43BC10238AD318 /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				6705056D7B7BF9F36A0EB3E6 /* AdaptiveLayoutUITests.swift */,
+			);
+			path = UITests;
 			sourceTree = "<group>";
 		};
 		8F4E40078F85BFA74867A07A /* ViewModels */ = {
@@ -923,6 +944,7 @@
 		9549264CF8B3DED2676049CD /* Design */ = {
 			isa = PBXGroup;
 			children = (
+				D9C304CA4EF5C22F5D6F76E8 /* AdaptiveLayoutPolicy.swift */,
 				A9291B3B56DB780E4D639C95 /* KownTheme.swift */,
 			);
 			path = Design;
@@ -944,6 +966,7 @@
 				5E078A60A74F157B421B7AF9 /* Kown.app */,
 				15D0C046F529DCD6B7F2817E /* KownKeyboard.appex */,
 				1C217730CFDD0D263F1F4977 /* KownShare.appex */,
+				AFE441AA74CC159978B4FC31 /* KownUITests.xctest */,
 				B89607358BC61C15FF77CAF8 /* KownWatch.app */,
 				6A376E70455B6D82A79A4BFF /* KownWatchWidgets.appex */,
 				D9428313B2E90CCC86619EAF /* KownWidgets.appex */,
@@ -1265,6 +1288,24 @@
 			productReference = B89607358BC61C15FF77CAF8 /* KownWatch.app */;
 			productType = "com.apple.product-type.application";
 		};
+		E6540373415B4AF05356AC39 /* KownUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B0896ECC891D7FB6AA7844AA /* Build configuration list for PBXNativeTarget "KownUITests" */;
+			buildPhases = (
+				89263218B4F6B81321792E5F /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				478E2B9CE8D3D78836AEDE77 /* PBXTargetDependency */,
+			);
+			name = KownUITests;
+			packageProductDependencies = (
+			);
+			productName = KownUITests;
+			productReference = AFE441AA74CC159978B4FC31 /* KownUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 		F3BD8AB9714430B567299F8E /* KownWatchWidgets */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = E9B446A2E7AE0E316D1ACB9B /* Build configuration list for PBXNativeTarget "KownWatchWidgets" */;
@@ -1311,6 +1352,11 @@
 						DevelopmentTeam = 4257SFGRFK;
 						ProvisioningStyle = Automatic;
 					};
+					E6540373415B4AF05356AC39 = {
+						DevelopmentTeam = 4257SFGRFK;
+						ProvisioningStyle = Automatic; /* pragma: allowlist secret */
+						TestTargetID = 07D0774F136AB105E9D66B84;
+					};
 					F3BD8AB9714430B567299F8E = {
 						DevelopmentTeam = 4257SFGRFK;
 						ProvisioningStyle = Automatic;
@@ -1335,11 +1381,12 @@
 			projectRoot = "";
 			targets = (
 				07D0774F136AB105E9D66B84 /* Kown */,
-				18B80EEDBA2DDB116C4A0AF9 /* KownKeyboard */,
-				66F7C4A652D293EC2E8014D0 /* KownShare */,
 				E29CBA786E5C943618D27463 /* KownWatch */,
 				F3BD8AB9714430B567299F8E /* KownWatchWidgets */,
+				18B80EEDBA2DDB116C4A0AF9 /* KownKeyboard */,
+				66F7C4A652D293EC2E8014D0 /* KownShare */,
 				9E3A6ADD5EDB607D6DA61A0F /* KownWidgets */,
+				E6540373415B4AF05356AC39 /* KownUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -1371,6 +1418,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				9BA152E8F7777DC70B8C49D6 /* ActiveProviderBar.swift in Sources */,
+				7CCF57C7B81C91FDC2388DF7 /* AdaptiveLayoutPolicy.swift in Sources */,
 				10AD52A705B831DE26542379 /* AgentRun.swift in Sources */,
 				43A39E9EB50C8D9DD6878E8B /* AgentRunCenterView.swift in Sources */,
 				09C89BCE6985C71BC9F64BF1 /* AgentRunStore.swift in Sources */,
@@ -1646,6 +1694,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		89263218B4F6B81321792E5F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B21B2F97F6F51AF822E90EB9 /* AdaptiveLayoutUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A1D8C09684DB90423635A453 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1694,6 +1750,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		478E2B9CE8D3D78836AEDE77 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 07D0774F136AB105E9D66B84 /* Kown */;
+			targetProxy = EA6B8924C4D8702E1376CDD4 /* PBXContainerItemProxy */;
+		};
 		4C73025DBA488CA0DE762C93 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = E29CBA786E5C943618D27463 /* KownWatch */;
@@ -1768,6 +1829,27 @@
 				SWIFT_UPCOMING_FEATURE_STRICT_CONCURRENCY = YES;
 				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		3D8944C4584065608BCAACB3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic; /* pragma: allowlist secret */
+				DEVELOPMENT_TEAM = 4257SFGRFK;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.uitests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Kown;
 			};
 			name = Debug;
 		};
@@ -2096,6 +2178,27 @@
 			};
 			name = Debug;
 		};
+		D0A6AA97669644600138422A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic; /* pragma: allowlist secret */
+				DEVELOPMENT_TEAM = 4257SFGRFK;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.uitests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Kown;
+			};
+			name = Release;
+		};
 		EBBF87BC1532522C71E1713C /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -2186,6 +2289,15 @@
 			buildConfigurations = (
 				CE88B422137228898B02B245 /* Debug */,
 				0097BAE22FF4E84D046332F3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B0896ECC891D7FB6AA7844AA /* Build configuration list for PBXNativeTarget "KownUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3D8944C4584065608BCAACB3 /* Debug */,
+				D0A6AA97669644600138422A /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

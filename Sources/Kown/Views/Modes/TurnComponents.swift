@@ -201,7 +201,7 @@ struct PromptBubble: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif
@@ -343,7 +343,7 @@ struct HistoricalResponseCard: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif
@@ -908,7 +908,7 @@ struct AppliedWriteCard: View {
     private var canApply: Bool { onApply != nil && write.success && isPending && write.action != .skipped && write.remoteURL == nil }
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif
@@ -1308,7 +1308,7 @@ struct ChairSummaryCard: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif
@@ -1602,7 +1602,7 @@ struct ModeTurnCard<Content: View>: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif

@@ -23,7 +23,7 @@ struct StructuredTurnsView: View {
 
     private var stacksVertically: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif
@@ -264,7 +264,7 @@ private struct StructuredResultCard: View {
 
     private var isCompact: Bool {
         #if os(iOS)
-        return hSizeClass == .compact
+        return AdaptiveLayoutPolicy.stacksResponsePanels(horizontal: hSizeClass)
         #else
         return false
         #endif
