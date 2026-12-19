@@ -621,7 +621,7 @@ struct SidebarView: View {
                 #if os(iOS)
                 // 会话卡片左右边距和搜索框一致，卡片边缘不再比搜索框更靠外。
                 .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
-                // 列表比介绍卡多留 8 点。对话列滚动区自己的留白算进去后，两边顶边才齐平。
+                // 列表顶部留白和介绍卡相同，第一张会话卡片与介绍卡顶边齐平。
                 .padding(.top, AdaptiveLayoutPolicy.splitSidebarContentTopInset)
                 .padding(.bottom, 20)
                 #else

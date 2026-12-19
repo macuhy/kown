@@ -285,7 +285,12 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         XCTAssertEqual(AdaptiveLayoutPolicy.splitControlVerticalPadding, 8)
         XCTAssertEqual(AdaptiveLayoutPolicy.splitControlRowHeight(), 60)
         XCTAssertEqual(AdaptiveLayoutPolicy.splitContentTopInset, 8)
-        XCTAssertEqual(AdaptiveLayoutPolicy.splitSidebarContentTopInset, 16)
+        XCTAssertEqual(AdaptiveLayoutPolicy.splitSidebarContentTopInset, 8)
+        // 会话列表和介绍卡用同一段顶部留白，两边第一张卡片的顶边才能对齐。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitSidebarContentTopInset,
+            AdaptiveLayoutPolicy.splitContentTopInset
+        )
         // 分栏忽略矮窗口自己的顶部间距，改和侧栏卡片共用 8 点。
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitAlignedContentTopInset(compactChrome: false, fallback: 4),

@@ -39,8 +39,8 @@ enum AdaptiveLayoutPolicy {
     static let splitControlVerticalPadding: CGFloat = 8
     /// 分栏介绍卡顶部留白。
     static let splitContentTopInset: CGFloat = 8
-    /// 分栏会话列表顶部留白。对话列滚动区还会再留一段，列表多留 8 点，第一张卡片才能和介绍卡齐平。
-    static let splitSidebarContentTopInset: CGFloat = 16
+    /// 分栏会话列表顶部留白。和介绍卡用同一个 8 点，第一张会话卡片才能和介绍卡顶边齐平。
+    static let splitSidebarContentTopInset: CGFloat = 8
 
     /// 分栏控制行总高度：控件本身加上上下留白。
     static func splitControlRowHeight() -> CGFloat {
