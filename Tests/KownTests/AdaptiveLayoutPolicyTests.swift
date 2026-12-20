@@ -603,6 +603,16 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
+    /// 状态列比模式轨宽时，右侧留白等于多出来的一半。轨才能和状态列里的 Wi-Fi 共用一条中线。
+    func testTrailingModeRailCentersInReservedColumn() {
+        // 外屏竖屏右侧安全区大约 84 点，卡片再收进 12 点，空位是 96 点。
+        XCTAssertEqual(AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: 96), 12)
+        XCTAssertEqual(AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: 84), 6)
+        XCTAssertEqual(AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: 72), 0)
+        XCTAssertEqual(AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: 56), 0)
+        XCTAssertEqual(AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: .nan), 0)
+    }
+
     /// 右侧模式轨从状态图标下面开始。Wi-Fi 圆点大约停在 149 点，轨顶要再低于这条线。
     func testTrailingModeRailStartsBelowStatusIcons() {
         XCTAssertGreaterThanOrEqual(AdaptiveLayoutPolicy.trailingModeRailTopInset, 164)

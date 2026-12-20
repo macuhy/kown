@@ -199,6 +199,13 @@ enum AdaptiveLayoutPolicy {
     /// Wi-Fi 下面的灰色圆点大约停在 149 点。轨顶再往下留出空隙，圆点才不会压在轨的圆角上。
     static let trailingModeRailTopInset: CGFloat = 172
 
+    /// 模式轨在卡片右侧的空位里左右居中。这块空位比轨宽时，两侧留出同样的空隙，按钮中线才能和 Wi-Fi 中线对齐。
+    /// 空位不比轨宽时返回 0，轨继续贴住窗口右侧，避免再往左盖住正文。
+    static func trailingModeRailTrailingInset(reservedWidth: CGFloat) -> CGFloat {
+        guard reservedWidth.isFinite, reservedWidth > trailingModeRailWidth else { return 0 }
+        return (reservedWidth - trailingModeRailWidth) / 2
+    }
+
     /// 竖屏紧凑窗口右侧已经让开一条够宽的状态轨时，模式选择改放到这条轨上。
     /// 主屏不再留模式栏，示例提问能往上挪。横屏不走这条轨，外屏横屏的状态图标不占右侧整列。
     /// 普通 iPhone 右侧让开不够，继续用顶部模式栏。只看窗口尺寸和右侧让开的宽度，不看设备型号。

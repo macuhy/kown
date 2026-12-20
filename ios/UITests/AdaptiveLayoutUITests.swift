@@ -224,6 +224,16 @@ final class AdaptiveLayoutUITests: XCTestCase {
             let compactHero = measuredElement(app, identifier: "kown.emptyState.hero")
             if modeRail.waitForExistence(timeout: 2) {
                 XCTAssertFalse(compactModeBar.exists, "右侧状态轨出现后，主屏不应再留模式栏")
+                // Wi-Fi 落在介绍卡右侧的状态列正中。模式轨中线要和这条列的中线重合。
+                if compactHero.waitForExistence(timeout: 2) {
+                    let columnMid = (compactHero.frame.maxX + frame.maxX) / 2
+                    XCTAssertEqual(
+                        modeRail.frame.midX,
+                        columnMid,
+                        accuracy: 4,
+                        "模式轨应和 Wi-Fi 所在状态列居中对齐，轨 \(modeRail.frame) 介绍卡 \(compactHero.frame) 窗口 \(frame)"
+                    )
+                }
                 XCTAssertGreaterThan(
                     modeRail.frame.minX,
                     frame.midX,

@@ -191,8 +191,10 @@ struct MainContentView: View {
                 keyboardBottomInset = 0
             }
             // 模式轨画进右侧状态列。对话列已经让开这条状态列，轨再往左会盖住示例提问。
+            // 状态列比轨宽时，轨在这条列里居中，按钮中线和上面的 Wi-Fi 对齐。
             if usesTrailingModeRail {
                 trailingModeRail
+                    .padding(.trailing, AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: compactTrailingReserved + phoneContentInset))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .ignoresSafeArea(edges: .trailing)
             }
@@ -1638,9 +1640,11 @@ struct MainContentView: View {
         let headerInWindow = headerFrame.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
         // 会话列表按钮在顶栏左侧。标题左缘要停在这颗按钮右边。
         let leadingLimit = headerInWindow.minX + phoneContentInset + 44
-        // 右侧状态轨出现时，标题右缘停在轨的左边。没有轨时，停在顶栏自己的右内边距里。
+        // 右侧状态轨出现时，标题右缘停在轨的左边。轨在状态列里居中后，这条右缘跟着轨一起左移。
+        // 卡片比对话列再收进一段内边距。Wi-Fi 落在卡片右缘到窗口右缘的正中，居中宽度要把这段内边距算进去。
+        let railTrailingInset = AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: compactTrailingReserved + phoneContentInset)
         let trailingLimit = usesTrailingModeRail
-            ? window.bounds.maxX - AdaptiveLayoutPolicy.trailingModeRailWidth
+            ? window.bounds.maxX - railTrailingInset - AdaptiveLayoutPolicy.trailingModeRailWidth
             : headerInWindow.maxX - phoneContentInset
         // 目标中线是顶栏自己的中线，也就是下面卡片所在列的中线。
         let offset = AdaptiveLayoutPolicy.compactTitleColumnOffset(
