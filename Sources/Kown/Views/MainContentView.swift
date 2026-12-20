@@ -83,6 +83,12 @@ struct MainContentView: View {
     @State private var trailingMarginBalance: CGFloat = 0
     /// 当前窗口尺寸。竖屏且右侧状态轨够宽时，模式选择改放到这条轨上。
     @State private var compactWindowSize: CGSize = .zero
+    /// 紧凑壳标题相对顶栏中线的偏移。左右让开不一样时，标题仍落在窗口正中。
+    @State private var compactTitleOffset: CGFloat = 0
+    /// 紧凑壳标题实测宽度。偏移时用它判断会不会压住会话列表或右侧状态轨。
+    @State private var compactTitleWidth: CGFloat = 156
+    /// 紧凑壳顶栏在屏幕上的位置。标题宽度变化时，用这块位置重新计算偏移。
+    @State private var compactHeaderFrame: CGRect = .zero
     /// 对话列右边缘离窗口右边的距离。含系统已经让开的状态轨。
     @State private var compactTrailingReserved: CGFloat = 0
     #endif
@@ -1359,7 +1365,7 @@ struct MainContentView: View {
 
     #if os(iOS)
     /// 紧凑壳顶栏。左右边距和模式栏、介绍卡相同，会话列表按钮的左边缘才能和下面的卡片对齐。
-    /// 标题放在这一列的中间。外屏竖屏右侧让开状态条以后，标题仍跟着内容列走。
+    /// 标题对齐窗口正中。外屏竖屏右侧有状态轨、横屏只有一侧有状态列时，内容列中线会偏开，标题不再跟着偏。
     private var compactSessionHeader: some View {
         ZStack {
             HStack(spacing: 0) {
@@ -1378,7 +1384,7 @@ struct MainContentView: View {
                 .help("会话列表")
                 Spacer(minLength: 8)
             }
-            // 标题留在内容列正中。左右按钮宽度不同时，也不跟着会话列表按钮偏到一侧。
+            // 标题对齐窗口中线，也就是底部横条的中线。左右按钮宽度不同时，也不跟着会话列表按钮偏到一侧。
             VStack(spacing: 1) {
                 Text(compactSessionTitle)
                     .font(.subheadline.weight(.heavy))
@@ -1397,11 +1403,29 @@ struct MainContentView: View {
                 Capsule().strokeBorder(modeTint.opacity(0.14), lineWidth: 1)
             }
             .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("kown.compactTitle")
+            // 量标题自己的宽度，偏移后仍用这块宽度判断两侧有没有空位。
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                if width > 1, abs(compactTitleWidth - width) > 0.5 {
+                    compactTitleWidth = width
+                    refreshCompactTitleOffset(headerFrame: compactHeaderFrame)
+                }
+            }
+            .offset(x: compactTitleOffset)
         }
         // 左右内边距和模式栏、示例提问用同一个值，顶栏按钮不会比下面的卡片更靠里或更靠外。
         .padding(.horizontal, phoneContentInset)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
+        // 顶栏中线和窗口中线的差，就是标题要挪的距离。量的是顶栏外框，标题偏移不会反过来改这次测量。
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
+            compactHeaderFrame = frame
+            refreshCompactTitleOffset(headerFrame: frame)
+        }
     }
 
     /// 紧凑壳标题。还没改名的新会话继续显示 Kown，和原来的导航栏标题一致。
@@ -1596,6 +1620,33 @@ struct MainContentView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("kown.modeRail")
+    }
+
+    /// 按顶栏在窗口里的位置，把标题挪到窗口正中。左右空位不够时，标题停在顶栏中间。
+    private func refreshCompactTitleOffset(headerFrame: CGRect) {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
+        guard headerFrame.width > 1, headerFrame.midX.isFinite else { return }
+        // 几何回调给的是屏幕坐标。窗口不在屏幕原点时，先换到窗口坐标再和窗口中线比。
+        let headerInWindow = headerFrame.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
+        // 会话列表按钮在顶栏左侧。标题左缘要停在这颗按钮右边。
+        let leadingLimit = headerInWindow.minX + phoneContentInset + 44
+        // 右侧状态轨出现时，标题右缘停在轨的左边。没有轨时，停在顶栏自己的右内边距里。
+        let trailingLimit = usesTrailingModeRail
+            ? window.bounds.maxX - AdaptiveLayoutPolicy.trailingModeRailWidth
+            : headerInWindow.maxX - phoneContentInset
+        let offset = AdaptiveLayoutPolicy.compactTitleWindowOffset(
+            windowMidX: window.bounds.midX,
+            headerMidX: headerInWindow.midX,
+            titleWidth: compactTitleWidth,
+            leadingLimit: leadingLimit,
+            trailingLimit: trailingLimit
+        )
+        if abs(compactTitleOffset - offset) > 0.5 {
+            compactTitleOffset = offset
+        }
     }
 
     /// 记下窗口尺寸和右侧让开的宽度。安全区报 0 时，用对话列实测边距判断状态轨够不够宽。
@@ -1801,6 +1852,7 @@ struct MainContentView: View {
         }
         .background {
             // 输入坞整块铺不透明底。材质本身会透出底下的示例提问，矮窗口里下一颗提问会看起来被输入框切断。
+            // 左右收进和卡片相同的边距，坞的底和顶部分割线才不会比上面的卡片更宽。
             Rectangle()
                 .fill(Color.platformWindowBackground)
                 .overlay {
@@ -1810,12 +1862,14 @@ struct MainContentView: View {
                         endPoint: .bottomTrailing
                     )
                 }
+                .padding(.horizontal, phoneContentInset)
                 .ignoresSafeArea(edges: .bottom)
         }
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
+                .padding(.horizontal, phoneContentInset)
         }
         // 端到端用这个标识确认示例提问没有被输入坞盖住。
         .accessibilityElement(children: .contain)

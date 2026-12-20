@@ -225,6 +225,27 @@ enum AdaptiveLayoutPolicy {
         guard leadingMargin.isFinite, trailingMargin.isFinite else { return 0 }
         return 0
     }
+
+    /// 紧凑壳标题相对顶栏中线要挪多少，才能落到窗口正中。
+    /// 左右让开的宽度不一样时，内容列的中线会离开窗口中线。标题跟着窗口中线走，才能和底部横条对齐。
+    /// 标题还要停在左右控件内侧。窗口或顶栏读数无效时返回 0，标题先留在顶栏中间。
+    static func compactTitleWindowOffset(
+        windowMidX: CGFloat,
+        headerMidX: CGFloat,
+        titleWidth: CGFloat,
+        leadingLimit: CGFloat,
+        trailingLimit: CGFloat
+    ) -> CGFloat {
+        guard windowMidX.isFinite, headerMidX.isFinite, titleWidth.isFinite, titleWidth > 0 else { return 0 }
+        guard leadingLimit.isFinite, trailingLimit.isFinite, trailingLimit > leadingLimit else { return 0 }
+        let half = titleWidth / 2
+        let minCenter = leadingLimit + half
+        let maxCenter = trailingLimit - half
+        // 中间空位不够放下标题时，不再往窗口中线挪，避免压住两侧按钮。
+        guard maxCenter >= minCenter else { return 0 }
+        let center = min(max(windowMidX, minCenter), maxCenter)
+        return center - headerMidX
+    }
 }
 
 private struct ChatColumnWidthKey: EnvironmentKey {

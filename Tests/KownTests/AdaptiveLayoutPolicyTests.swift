@@ -456,6 +456,68 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         XCTAssertEqual(coverPortrait.trailing, 0)
     }
 
+    /// 内容列中线离开窗口中线时，标题要挪回窗口正中。两侧空位不够时保持 0。
+    func testCompactTitleOffsetFollowsWindowCenter() {
+        // 外屏竖屏：内容列中线在 191，窗口中线在 233。标题宽 156，两侧都放得下。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleWindowOffset(
+                windowMidX: 233,
+                headerMidX: 191,
+                titleWidth: 156,
+                leadingLimit: 64,
+                trailingLimit: 394
+            ),
+            42,
+            accuracy: 0.5
+        )
+        // 外屏横屏状态列在左侧：内容列中线偏右，标题往左挪。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleWindowOffset(
+                windowMidX: 339,
+                headerMidX: 381,
+                titleWidth: 156,
+                leadingLimit: 148,
+                trailingLimit: 666
+            ),
+            -42,
+            accuracy: 0.5
+        )
+        // 左右对称时，顶栏中线已经在窗口正中，偏移保持 0。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleWindowOffset(
+                windowMidX: 201,
+                headerMidX: 201,
+                titleWidth: 156,
+                leadingLimit: 64,
+                trailingLimit: 338
+            ),
+            0,
+            accuracy: 0.5
+        )
+        // 中间空位不够放下标题时，不挪，避免压住两侧按钮。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleWindowOffset(
+                windowMidX: 120,
+                headerMidX: 100,
+                titleWidth: 156,
+                leadingLimit: 70,
+                trailingLimit: 150
+            ),
+            0
+        )
+        // 读数无效时也不挪。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleWindowOffset(
+                windowMidX: .nan,
+                headerMidX: 191,
+                titleWidth: 156,
+                leadingLimit: 64,
+                trailingLimit: 394
+            ),
+            0
+        )
+    }
+
     /// 分栏横屏右侧更宽时，左侧也不再补差额。竖屏和已经对齐时同样不补。
     func testSplitLandscapeLeadingBalanceMatchesTrailingMargin() {
         XCTAssertEqual(

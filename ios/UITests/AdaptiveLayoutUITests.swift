@@ -168,8 +168,31 @@ final class AdaptiveLayoutUITests: XCTestCase {
             // 会话列表按钮和模式栏走同一条左边线。系统导航栏的边距和卡片不是同一个值。
             // 右侧状态轨接手模式选择后，主屏不再留模式栏，改和介绍卡比左边线。
             let sessions = app.buttons["会话列表"]
-            let compactModeBar = measuredElement(app, identifier: "kown.modeBar")
+            // 标题对齐窗口正中，也就是底部横条的中线。左右让开不一样时，标题不能跟着内容列偏走。
+            let compactTitle = measuredElement(app, identifier: "kown.compactTitle")
+            XCTAssertTrue(compactTitle.waitForExistence(timeout: 3), "紧凑布局应露出标题") // pragma: allowlist secret
+            XCTAssertEqual(
+                compactTitle.frame.midX,
+                frame.midX,
+                accuracy: 8,
+                "紧凑壳标题应落在窗口正中，标题 \(compactTitle.frame) 窗口 \(frame)"
+            )
+            if sessions.waitForExistence(timeout: 2) {
+                XCTAssertGreaterThanOrEqual(
+                    compactTitle.frame.minX,
+                    sessions.frame.maxX + 4,
+                    "标题不应压住会话列表，标题 \(compactTitle.frame) 会话列表 \(sessions.frame)"
+                )
+            }
             let modeRail = measuredElement(app, identifier: "kown.modeRail")
+            if modeRail.waitForExistence(timeout: 1) {
+                XCTAssertLessThanOrEqual(
+                    compactTitle.frame.maxX,
+                    modeRail.frame.minX - 4,
+                    "标题不应压住右侧模式轨，标题 \(compactTitle.frame) 轨 \(modeRail.frame)"
+                )
+            }
+            let compactModeBar = measuredElement(app, identifier: "kown.modeBar")
             let compactHero = measuredElement(app, identifier: "kown.emptyState.hero")
             if modeRail.waitForExistence(timeout: 2) {
                 XCTAssertFalse(compactModeBar.exists, "右侧状态轨出现后，主屏不应再留模式栏")
@@ -454,9 +477,13 @@ final class AdaptiveLayoutUITests: XCTestCase {
             if !export.waitForExistence(timeout: 1) {
                 _ = actionsList.waitForExistence(timeout: 2)
             }
-            // 系统上滑一次只滚一小段。从列表下部拖到上部，直到导出进入窗口。
+            // 系统上滑一次只滚一小段。导出刚露进辅助功能树时，底边可能还在窗口外，要继续滚到整行都在窗口里。
             var exportScrolls = 0
-            while !export.exists && exportScrolls < 6 {
+            while exportScrolls < 6 {
+                let exportInsideWindow = export.exists
+                    && export.frame.maxY <= frame.maxY + 1
+                    && export.frame.minY > frame.minY
+                if exportInsideWindow { break }
                 if actionsList.exists {
                     let start = actionsList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.86))
                     let end = actionsList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.18))
@@ -622,6 +649,17 @@ final class AdaptiveLayoutUITests: XCTestCase {
         if sample.waitForExistence(timeout: 3) {
             XCTAssertGreaterThanOrEqual(sample.frame.minX, frame.minX - 1, "旋转后示例提问不应画出窗口左侧，当前 \(sample.frame)")
             XCTAssertLessThanOrEqual(sample.frame.maxX, frame.maxX + 1, "旋转后示例提问不应画出窗口右侧，当前 \(sample.frame)")
+        }
+
+        // 紧凑壳标题在旋转后仍应对齐窗口正中，不能停在偏开的内容列中间。
+        let compactTitle = measuredElement(app, identifier: "kown.compactTitle")
+        if compactTitle.waitForExistence(timeout: 2) {
+            XCTAssertEqual(
+                compactTitle.frame.midX,
+                frame.midX,
+                accuracy: 8,
+                "旋转后标题应落在窗口正中，标题 \(compactTitle.frame) 窗口 \(frame)"
+            )
         }
 
         let send = app.buttons["发送"]

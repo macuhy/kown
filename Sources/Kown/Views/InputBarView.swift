@@ -162,6 +162,7 @@ struct InputBarView: View {
         }
         #endif
         .background {
+            // 底色收进和输入框相同的左右边距。铺满整列时，输入坞会比上面的卡片宽出一截。
             ZStack(alignment: .top) {
                 Rectangle().fill(.thinMaterial)
                 LinearGradient(
@@ -170,9 +171,13 @@ struct InputBarView: View {
                     endPoint: .bottomTrailing
                 )
             }
+            .padding(.horizontal, shellHorizontalPadding)
         }
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1)
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 1)
+                .padding(.horizontal, shellHorizontalPadding)
         }
         .onChange(of: viewModel.focusInputRequest) { _, _ in
             inputFocused = true // pragma: allowlist secret

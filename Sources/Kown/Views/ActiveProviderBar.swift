@@ -23,6 +23,7 @@ struct ActiveProviderBar: View {
                 // 矮窗口少留上下边距，模型条不要把第二条示例提问挤进输入坞。
                 .padding(.vertical, compactChrome ? 2 : outerVerticalPadding)
                 .background {
+                    // 模型条底色和下面的输入坞走同一条左右边线，避免这一条比卡片更宽。
                     ZStack(alignment: .bottom) {
                         Rectangle().fill(.thinMaterial)
                         LinearGradient(
@@ -34,6 +35,7 @@ struct ActiveProviderBar: View {
                             .fill(Color.primary.opacity(0.08))
                             .frame(height: 1)
                     }
+                    .padding(.horizontal, outerHorizontalPadding)
                 }
         }
     }
