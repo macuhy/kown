@@ -534,8 +534,21 @@ final class AdaptiveLayoutUITests: XCTestCase {
         app.launch()
         dismissLaunchChrome(app)
 
-        let frame = app.windows.firstMatch.frame
-        // 只在外屏横屏这种矮窗口上检查。更高的窗口本来就放得下介绍卡和示例提问。
+        var frame = app.windows.firstMatch.frame
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original == .unknown ? .portrait : original }
+        // 竖屏窗口高于 520 时，先转到横屏再检查。普通 iPhone 横屏也会低于这条线，第二条示例提问不能被输入坞挡住。
+        if frame.height >= 520 {
+            device.orientation = .landscapeLeft
+            let landscapeReady = expectation(for: NSPredicate { _, _ in
+                let next = app.windows.firstMatch.frame
+                return next.width > next.height && next.height > 0
+            }, evaluatedWith: app)
+            _ = XCTWaiter.wait(for: [landscapeReady], timeout: 4)
+            frame = app.windows.firstMatch.frame
+        }
+        // 转不过去的窗口继续跳过。更高的窗口本来就放得下介绍卡和示例提问。
         guard frame.height > 0 && frame.height < 520 else { return }
 
         let translate = modeButton(app, label: "翻译", frame: frame)

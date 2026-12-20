@@ -84,4 +84,36 @@ final class EmptyStateLayoutTests: XCTestCase {
         )
         XCTAssertEqual(EmptyStateLayout.heroHiddenMaximumHeight, 150)
     }
+
+    /// 高度还是 0 时先保留「试试这些提问」，等滚动区测到高度再决定。
+    func testZeroHeightKeepsSamplePromptHeader() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 0)
+        )
+    }
+
+    /// 普通 iPhone 横屏翻译模式的滚动区大约九十多点，标题要让给两条示例提问。
+    func testVeryShortViewportHidesSamplePromptHeader() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 92)
+        )
+    }
+
+    /// Duo 外屏横屏收起介绍卡后，滚动区仍放得下标题，继续显示「试试这些提问」。
+    func testOuterLandscapeViewportKeepsSamplePromptHeader() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 150)
+        )
+    }
+
+    /// 边界在 128：小于 128 收起标题，128 本身仍显示标题。
+    func testSampleHeaderBoundaryAt128() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 127)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 128)
+        )
+        XCTAssertEqual(EmptyStateLayout.sampleHeaderHiddenMaximumHeight, 128)
+    }
 }

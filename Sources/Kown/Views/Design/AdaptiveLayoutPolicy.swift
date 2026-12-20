@@ -391,4 +391,14 @@ enum EmptyStateLayout {
     static func hidesEmptyStateHero(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < heroHiddenMaximumHeight
     }
+
+    /// 滚动区再矮一截时，标题行也会把第二条示例提问推进输入坞。
+    /// 普通 iPhone 横屏约 402 点，翻译模式的模型条和语言选项会把滚动区压到这条线下面。
+    static let sampleHeaderHiddenMaximumHeight: CGFloat = 128
+
+    /// 高度已测到且小于 128 时，收起「试试这些提问」，把首屏留给两条可点的示例。
+    /// 高度为 0 时先保留标题，等滚动区测到高度再决定。
+    static func hidesSamplePromptHeader(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < sampleHeaderHiddenMaximumHeight
+    }
 }

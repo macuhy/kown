@@ -143,6 +143,11 @@ struct EmptyStateCard: View {
         EmptyStateLayout.hidesEmptyStateHero(availableHeight: availableHeight)
     }
 
+    /// 介绍卡收起后滚动区仍放不下标题和两条示例时，标题也让位。
+    private var hidesSampleHeader: Bool {
+        usesDenseShortWindow && EmptyStateLayout.hidesSamplePromptHeader(availableHeight: availableHeight)
+    }
+
     /// 空会话页左右边距。和输入框、发送按钮、新建会话落在同一条竖线上。
     private var contentHorizontalInset: CGFloat {
         AdaptiveLayoutPolicy.phoneContentHorizontalInset(
@@ -177,7 +182,8 @@ struct EmptyStateCard: View {
             }
             // 矮窗口先给可点的示例提问，场景模板仍保留，只是排到后面。
             if compact {
-                samplePromptSection(compact: true, dense: dense) // pragma: allowlist secret
+                // 滚动区矮到放不下标题时，示例提问自己占住首屏，场景模板仍排在后面。
+                samplePromptSection(compact: true, dense: dense, hidesHeader: hidesSampleHeader) // pragma: allowlist secret
                 scenarioSection(compact: true) // pragma: allowlist secret
             } else {
                 scenarioSection(compact: false)
@@ -591,14 +597,14 @@ struct EmptyStateCard: View {
     }
 
     /// 示例提问区块。矮窗口收紧内边距，内容仍全部保留，可继续滚动查看。
-    private func samplePromptSection(compact: Bool, dense: Bool = false) -> some View {
+    private func samplePromptSection(compact: Bool, dense: Bool = false, hidesHeader: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: dense ? 6 : (compact ? 8 : 12)) {
-            if dense {
+            if dense && !hidesHeader {
                 // 外屏横屏高度只够标题和示例提问，大图标标题会把第二条提问挤进输入坞。
                 Text("试试这些提问")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary)
-            } else {
+            } else if !dense {
                 sectionHeader(
                     title: "试试这些提问",
                     // 很矮的窗口去掉说明行，示例提问本身要完整露在输入坞上方。
@@ -625,7 +631,8 @@ struct EmptyStateCard: View {
         }
         #if os(iOS)
         // 示例提问拉满内容列。左右不再额外内缩，右边缘才能和输入框、发送按钮对齐。
-        .padding(.vertical, dense ? 8 : (compact ? 10 : 14))
+        // 标题让位后上下再收一点，第二条示例才能整颗停在输入坞上方。
+        .padding(.vertical, hidesHeader ? 4 : (dense ? 8 : (compact ? 10 : 14)))
         #else
         .padding(dense ? 8 : (compact ? 10 : 14))
         #endif
