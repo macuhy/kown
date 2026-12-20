@@ -73,13 +73,17 @@ struct QuoteReplyMenu: View {
             }
         } label: {
             let base = Label("引用", systemImage: "text.quote")
-                .font(.caption2.weight(.semibold)).lineLimit(1).foregroundStyle(.secondary)
+                .font(.caption2.weight(.semibold)).lineLimit(1)
+                // 紧凑图标加深前景色，窄回答卡底部的引用按钮才不会淡到看不清。
+                .foregroundStyle(compact ? Color.primary.opacity(0.72) : Color.secondary)
             Group {
                 if compact { base.labelStyle(.iconOnly) }
                 else { base.labelStyle(.titleAndIcon) }
             }
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(Color.secondary.opacity(0.10), in: Capsule()).fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, compact ? 6 : 4)
+            .frame(minWidth: compact ? 32 : nil, minHeight: compact ? 32 : nil)
+            .background(Color.secondary.opacity(compact ? 0.14 : 0.10), in: Capsule()).fixedSize()
+            .accessibilityLabel("引用")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)

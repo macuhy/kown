@@ -1,5 +1,101 @@
 import Foundation
 
+/// 对话页和会话列表共用的中文文案与时间。
+/// 界面其它文案已经是中文，这里不再跟系统语言显示 You、PM 或 Dec 这类英文缩写。
+enum ConversationChromeCopy {
+    /// 提问气泡上的用户称呼。
+    static let userLabel = "你"
+    /// 正在生成时，轮次卡片右上角的状态。
+    static let liveBadge = "生成中"
+
+    /// 气泡旁的时间。固定 24 小时，避免出现 11:59 PM。
+    static func messageTime(_ date: Date, timeZone: TimeZone = .current) -> String {
+        formatter(dateFormat: "HH:mm", timeZone: timeZone).string(from: date)
+    }
+
+    /// 会话列表日期。今天只显示时间，同一年显示月日和时间，跨年再带上年份。
+    static func sidebarDate(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone = .current
+    ) -> String {
+        var cal = calendar
+        cal.timeZone = timeZone
+        if cal.isDate(date, inSameDayAs: now) {
+            return messageTime(date, timeZone: timeZone)
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            return formatter(dateFormat: "M月d日 HH:mm", timeZone: timeZone).string(from: date)
+        }
+        return formatter(dateFormat: "yyyy年M月d日", timeZone: timeZone).string(from: date)
+    }
+
+    /// 导出图片上的日期。和会话列表一样用中文月日，不走系统的英文缩写。
+    static func exportDate(_ date: Date, timeZone: TimeZone = .current) -> String {
+        formatter(dateFormat: "yyyy年M月d日", timeZone: timeZone).string(from: date)
+    }
+
+    /// 对话页时间格式。固定中文区域，避免系统语言把月份写成英文缩写。
+    private static func formatter(dateFormat: String, timeZone: TimeZone) -> DateFormatter {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN") // pragma: allowlist secret
+        fmt.timeZone = timeZone
+        fmt.dateFormat = dateFormat
+        return fmt
+    }
+}
+
+/// 回答卡底部操作的显示方式。
+enum AnswerActionChrome {
+    /// 窄列也显示「复制」「保存」这类短标题。
+    /// 只留图标时，保存会单独换行，和交付挤在一起不好认。
+    static func showsTitles(compactColumn: Bool) -> Bool {
+        // 宽列和窄列都显示短标题。每个按钮自己保持完整宽度，标题不会被拆开。
+        _ = compactColumn
+        return true // pragma: allowlist secret
+    }
+}
+
+
+/// 端到端测试用的固定会话。只有启动参数带上时才写入，普通启动不改用户数据。
+enum UITestChatSeed {
+    static let argument = "-kownUITestSeedChat"
+    static let title = "端到端对话页"
+    static let conversationID = UUID(uuidString: "E2E0C0DE-0000-4000-8000-000000000001")!
+    private static let providerID = UUID(uuidString: "E2E0C0DE-0000-4000-8000-000000000002")!
+
+    /// 启动参数命中时，写入一条带回答的议会会话，方便对话页断言中文标题和时间。
+    @MainActor
+    static func installIfRequested() {
+        guard ProcessInfo.processInfo.arguments.contains(argument) else { return }
+        let provider = ProviderConfig(
+            id: providerID,
+            displayName: "OpenAI",
+            kind: .openAICompatible,
+            model: "gpt-4.1",
+            enabled: false
+        )
+        let turn = Turn(
+            prompt: "对比两种本地数据库，并给出一个默认选择。",
+            systemPrompt: "",
+            responses: [providerID.uuidString: "中小型项目可以先用 SQLite，需要多人同时写入时再换 PostgreSQL。"],
+            providerSnapshot: [providerID.uuidString: provider],
+            panelOrder: [providerID.uuidString]
+        )
+        let now = Date()
+        let conversation = Conversation(
+            id: conversationID,
+            title: title,
+            mode: .council,
+            createdAt: now,
+            updatedAt: now,
+            turns: [turn]
+        )
+        ConversationStore.saveImmediately(conversation)
+    }
+}
+
 enum ConversationMode: String, Codable, CaseIterable, Sendable {
     case council
     case direct
@@ -32,6 +128,9 @@ enum ConversationMode: String, Codable, CaseIterable, Sendable {
         case .translate: return "翻译"
         }
     }
+
+    /// 对话页轮次卡片标题。和模式栏用同一套中文名，避免卡片上还留着 Council 这类英文。
+    var turnCardTitle: String { localizedDisplayName } // pragma: allowlist secret
 
     var symbol: String {
         switch self {

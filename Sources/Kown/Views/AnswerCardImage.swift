@@ -231,14 +231,14 @@ struct ShareTurnCard: View {
     private var promptHeader: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Text("You")
+                Text(ConversationChromeCopy.userLabel)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
-                Text(turn.timestamp, style: .date)
+                Text(ConversationChromeCopy.exportDate(turn.timestamp))
                     .font(.caption2).foregroundStyle(.secondary)
-                Text(turn.timestamp, style: .time)
+                Text(ConversationChromeCopy.messageTime(turn.timestamp))
                     .font(.caption2).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }

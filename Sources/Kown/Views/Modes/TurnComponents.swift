@@ -112,13 +112,17 @@ struct SaveToDeviceMenu: View {
             Button { saveNote() } label: { Label("存为备忘", systemImage: "note.text") }
         } label: {
             let base = Label("保存", systemImage: "tray.and.arrow.down")
-                .font(.caption2.weight(.semibold)).lineLimit(1).foregroundStyle(.secondary)
+                .font(.caption2.weight(.semibold)).lineLimit(1)
+                // 紧凑图标和旁边的朗读、复制用同一档前景色，避免保存按钮看起来像禁用。
+                .foregroundStyle(compact ? Color.primary.opacity(0.72) : Color.secondary)
             Group {
                 if compact { base.labelStyle(.iconOnly) }
                 else { base.labelStyle(.titleAndIcon) }
             }
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(Color.secondary.opacity(0.10), in: Capsule()).fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, compact ? 6 : 4)
+            .frame(minWidth: compact ? 32 : nil, minHeight: compact ? 32 : nil)
+            .background(Color.secondary.opacity(compact ? 0.14 : 0.10), in: Capsule()).fixedSize()
+            .accessibilityLabel("保存")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -236,18 +240,21 @@ struct PromptBubble: View {
 
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Text("You")
+                    Text(ConversationChromeCopy.userLabel)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Color.accentColor.opacity(0.11), in: Capsule())
+                        .accessibilityIdentifier("kown.turn.user")
                     if let timestamp {
                         Text("·")
                             .foregroundStyle(.tertiary)
-                        Text(timestamp, style: .time)
+                        // 时间固定成 24 小时，和状态栏、会话列表用同一套写法。
+                        Text(ConversationChromeCopy.messageTime(timestamp))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                            .accessibilityIdentifier("kown.turn.time")
                     }
                     if hasMenu {
                         Spacer(minLength: 8)
@@ -344,8 +351,9 @@ struct HistoricalResponseCard: View {
     /// 对话列实测宽度。窄聊天列里历史回答卡走紧凑间距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     /// iOS 紧凑宽度:footer 动作按钮只显示图标,避免窄卡片里文字被逐字竖排。
+    /// 窄列也改回短标题。只显示图标时，保存会单独换到下一行，和交付分不清。
     private var compactFooter: Bool {
-        isCompact
+        !AnswerActionChrome.showsTitles(compactColumn: isCompact)
     }
 
     private var isCompact: Bool {
@@ -504,6 +512,7 @@ struct HistoricalResponseCard: View {
         }
         .buttonStyle(.plain)
         .help(bodyCollapsed ? "展开这条回答" : "折叠这条回答")
+        .accessibilityLabel(bodyCollapsed ? "展开这条回答" : "折叠这条回答")
     }
 
     @ViewBuilder
@@ -684,18 +693,21 @@ struct HistoricalResponseCard: View {
                 label: "交付",
                 systemImage: "shippingbox.and.arrow.backward",
                 tint: accentColor,
-                compact: compactFooter
+                // 窄卡片里其它操作只留图标。交付经常单独换到下一行，保留文字才认得出这颗按钮。
+                compact: false
             )
         }
     }
 
     /// footer 动作按钮的统一外观:单行不换行 + 固定尺寸;iOS 紧凑宽度只显示图标。
+    /// 现在窄列也走带标题的样式，图标分支留给以后按宽度再收。
     @ViewBuilder
     private func chipLabel(_ title: String, systemImage: String, tint: Color) -> some View {
         let base = Label(title, systemImage: systemImage)
             .font(.caption2.weight(.semibold))
             .lineLimit(1)
-            .foregroundStyle(tint)
+            // 窄卡片只显示图标时，次要灰色太淡。改用更深的前景色，图标才看得清。
+            .foregroundStyle(compactFooter && tint == Color.secondary ? Color.primary.opacity(0.72) : tint)
         Group {
             if compactFooter {
                 base.labelStyle(.iconOnly)
@@ -704,9 +716,12 @@ struct HistoricalResponseCard: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(tint.opacity(0.10), in: Capsule())
+        .padding(.vertical, compactFooter ? 6 : 4)
+        // 图标按钮至少留出更好点的高度，避免一排操作挤成细条。
+        .frame(minWidth: compactFooter ? 32 : nil, minHeight: compactFooter ? 32 : nil)
+        .background(tint.opacity(compactFooter ? 0.14 : 0.10), in: Capsule())
         .fixedSize()
+        .accessibilityLabel(title)
     }
 
     private var accentColor: Color {
@@ -1294,7 +1309,7 @@ struct ChairSummaryCard: View {
     /// 流式中的 live state（非 nil 时优先显示）
     let liveText: String?
     let isStreaming: Bool
-    /// 角色身份。.chair = "Chair · 综合"; .judge = "Judge · 裁判"; .summary = "Summary · 汇总"; .moderator = "Moderator · 评审"
+        /// 角色身份。.chair = "主席 · 综合"; .judge = "裁判 · 裁判"; .summary = "总结 · 汇总"; .moderator = "主持 · 评审"
     var role: Role = .chair
     /// 失败时的重试回调。nil 表示不显示重试按钮(例如 live 阶段)。
     var onRetry: (() -> Void)? = nil
@@ -1340,10 +1355,10 @@ struct ChairSummaryCard: View {
         case chair, judge, summary, moderator
         var prefix: String {
             switch self {
-            case .chair: return "Chair"
-            case .judge: return "Judge"
-            case .summary: return "Summary"
-            case .moderator: return "Moderator"
+            case .chair: return "主席"
+            case .judge: return "裁判"
+            case .summary: return "总结"
+            case .moderator: return "主持"
             }
         }
         var badge: String {
@@ -1703,7 +1718,7 @@ struct ModeTurnCard<Content: View>: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Live")
+                        Text(ConversationChromeCopy.liveBadge)
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)

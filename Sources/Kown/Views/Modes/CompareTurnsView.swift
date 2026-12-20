@@ -60,8 +60,8 @@ struct CompareTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         return ModeTurnCard(
-            title: "Compare",
-            subtitle: isCollapsed ? TurnFold.preview(turn) : "双模型并排对照，Judge 给出结论",
+            title: ConversationMode.compare.turnCardTitle,
+            subtitle: isCollapsed ? TurnFold.preview(turn) : "双模型并排对照，裁判给出结论",
             icon: "rectangle.split.2x1.fill",
             tint: compareTint,
             collapsed: isCollapsed,
@@ -145,7 +145,7 @@ struct CompareTurnsView: View {
 
     private func liveTurn(prompt: String) -> some View {
         ModeTurnCard(
-            title: "Compare",
+            title: ConversationMode.compare.turnCardTitle,
             subtitle: "\(min(livePanel.count, 2)) 个回答正在对照生成",
             icon: "rectangle.split.2x1.fill",
             tint: compareTint,

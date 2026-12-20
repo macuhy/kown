@@ -148,8 +148,8 @@ struct StructuredTurnsView: View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let schema = conversation.structuredSchema ?? StructuredOutput.defaultSchema
         return ModeTurnCard(
-            title: "Structured",
-            subtitle: isCollapsed ? TurnFold.preview(turn) : "各模型按 schema 返回 JSON,已自动校验",
+            title: ConversationMode.structured.turnCardTitle,
+            subtitle: isCollapsed ? TurnFold.preview(turn) : "各模型按结构约定返回 JSON，已自动校验",
             icon: "curlybraces",
             tint: structuredTint,
             collapsed: isCollapsed,
@@ -186,7 +186,7 @@ struct StructuredTurnsView: View {
     private func liveTurn(prompt: String) -> some View {
         let schema = conversation.structuredSchema ?? StructuredOutput.defaultSchema
         return ModeTurnCard(
-            title: "Structured",
+            title: ConversationMode.structured.turnCardTitle,
             subtitle: "\(livePanel.count) 个模型正在生成结构化结果",
             icon: "curlybraces",
             tint: structuredTint,
