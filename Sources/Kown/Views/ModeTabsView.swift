@@ -4,6 +4,8 @@ struct ModeTabsView: View {
     @Bindable var viewModel: AppViewModel
     /// 父视图量到的模式条可用宽度。大于 0 时以它为准，避免只量到图标内容宽度后一直不显示文字。
     var offeredWidth: CGFloat = 0
+    /// 右侧状态轨里改成竖排。横排模式栏继续用默认方向。
+    var axis: Axis = .horizontal
     @State private var pendingMode: ConversationMode?
     @State private var confirmSwitch = false
     /// 模式条自己量到的宽度。父视图还没给出宽度时作为后备。
@@ -20,7 +22,10 @@ struct ModeTabsView: View {
         let tint = viewModel.currentMode.kownTint
         // 按实测宽度选排版。按内容自适应会把带文字的标签压窄，Duo 内屏侧栏打开时文字只剩半截。
         Group {
-            if ModeTabBarLayout.showsLabels(availableWidth: layoutWidth) {
+            if axis == .vertical {
+                // 右侧状态轨够高时七个模式全部竖排，不用再分页。
+                verticalTabs
+            } else if ModeTabBarLayout.showsLabels(availableWidth: layoutWidth) {
                 tabs(showLabels: true) // pragma: allowlist secret
             } else {
                 // 窄格子只画出放得下的图标。左右拖动切换窗口，后面的模式不会画到更多和新建下面。
@@ -28,10 +33,10 @@ struct ModeTabsView: View {
             }
         }
         // 胶囊内边距算进父视图给的宽度。先加内边距再钉宽度，模式条才不会比格子更宽、盖住更多和新建。
-        .padding(4)
-        // 父视图已经量出剩余宽度时，模式条就用这个宽度。还没量到时先接受父视图提案，minWidth 为 0 才能被压窄。
-        .frame(width: offeredWidth > 0 ? offeredWidth : nil, alignment: .leading)
-        .frame(minWidth: 0, maxWidth: offeredWidth > 0 ? offeredWidth : .infinity, alignment: .leading)
+        .padding(axis == .vertical ? 6 : 4)
+        // 竖排跟状态轨同宽。横排在父视图已经量出剩余宽度时，模式条就用这个宽度。
+        .frame(width: axis == .vertical ? AdaptiveLayoutPolicy.trailingModeRailWidth : (offeredWidth > 0 ? offeredWidth : nil), alignment: axis == .vertical ? .center : .leading)
+        .frame(minWidth: 0, maxWidth: axis == .vertical ? AdaptiveLayoutPolicy.trailingModeRailWidth : (offeredWidth > 0 ? offeredWidth : .infinity), alignment: axis == .vertical ? .center : .leading)
         // 图标行比格子宽时裁掉，横滑仍能看到后面的模式。
         // Duo 上 clipped 不一定裁掉横滑内容，矩形遮罩按当前格子裁切。
         .mask(Rectangle())
@@ -42,20 +47,12 @@ struct ModeTabsView: View {
         }
         .background {
             ZStack {
-                Capsule()
-                    .fill(.regularMaterial)
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [tint.opacity(0.12), viewModel.currentMode.kownSecondaryTint.opacity(0.05), Color.clear],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                // 竖排用圆角矩形，横排继续用胶囊，两端才不会把第一个和最后一个模式裁成半圆。
+                railBackground(tint: tint)
             }
         }
         .overlay {
-            Capsule().strokeBorder(tint.opacity(0.16), lineWidth: 1)
+            railBorder(tint: tint)
         }
         .shadow(color: tint.opacity(0.10), radius: 18, x: 0, y: 9)
         .animation(.spring(response: 0.26, dampingFraction: 0.82), value: viewModel.currentMode)
@@ -78,6 +75,47 @@ struct ModeTabsView: View {
             ForEach(ConversationMode.allCases, id: \.self) { mode in
                 tab(for: mode, showLabel: showLabels)
             }
+        }
+    }
+
+    /// 右侧状态轨里的模式。只显示图标，名称留给辅助功能。
+    private var verticalTabs: some View {
+        VStack(spacing: 4) {
+            ForEach(ConversationMode.allCases, id: \.self) { mode in
+                tab(for: mode, showLabel: false)
+            }
+        }
+    }
+
+    /// 横排模式条的底。竖排改成圆角矩形，避免胶囊两端把按钮挤窄。
+    @ViewBuilder
+    private func railBackground(tint: Color) -> some View {
+        let gradient = LinearGradient(
+            colors: [tint.opacity(0.12), viewModel.currentMode.kownSecondaryTint.opacity(0.05), Color.clear],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if axis == .vertical {
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .fill(.regularMaterial)
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .fill(gradient)
+        } else {
+            Capsule()
+                .fill(.regularMaterial)
+            Capsule()
+                .fill(gradient)
+        }
+    }
+
+    /// 模式条描边。竖排和横排用同一套颜色，形状跟底一致。
+    @ViewBuilder
+    private func railBorder(tint: Color) -> some View {
+        if axis == .vertical {
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
+        } else {
+            Capsule().strokeBorder(tint.opacity(0.16), lineWidth: 1)
         }
     }
 

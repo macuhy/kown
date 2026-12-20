@@ -162,9 +162,38 @@ final class AdaptiveLayoutUITests: XCTestCase {
             )
             XCTAssertFalse(app.descendants(matching: .any)["kown.sidebar"].exists, "紧凑布局不应常驻会话侧栏")
             // 会话列表按钮和模式栏走同一条左边线。系统导航栏的边距和卡片不是同一个值。
+            // 右侧状态轨接手模式选择后，主屏不再留模式栏，改和介绍卡比左边线。
             let sessions = app.buttons["会话列表"]
             let compactModeBar = measuredElement(app, identifier: "kown.modeBar")
-            if sessions.waitForExistence(timeout: 2), compactModeBar.waitForExistence(timeout: 2) {
+            let modeRail = measuredElement(app, identifier: "kown.modeRail")
+            let compactHero = measuredElement(app, identifier: "kown.emptyState.hero")
+            if modeRail.waitForExistence(timeout: 2) {
+                XCTAssertFalse(compactModeBar.exists, "右侧状态轨出现后，主屏不应再留模式栏")
+                XCTAssertGreaterThan(
+                    modeRail.frame.minX,
+                    frame.midX,
+                    "模式选择应停在窗口右侧，当前轨 \(modeRail.frame) 窗口 \(frame)"
+                )
+                XCTAssertLessThanOrEqual(
+                    modeRail.frame.maxX,
+                    frame.maxX + 1,
+                    "模式轨不应画出窗口右侧，当前 \(modeRail.frame) 窗口 \(frame)"
+                )
+                if sessions.waitForExistence(timeout: 2), compactHero.waitForExistence(timeout: 2) {
+                    XCTAssertEqual(
+                        sessions.frame.minX,
+                        compactHero.frame.minX,
+                        accuracy: 6,
+                        "会话列表按钮应对齐介绍卡左边缘，按钮 \(sessions.frame) 介绍卡 \(compactHero.frame)"
+                    )
+                    // 模式栏拿掉后，介绍卡应紧挨标题，主屏多出原来模式栏那一段高度。
+                    XCTAssertLessThan(
+                        compactHero.frame.minY,
+                        sessions.frame.maxY + 28,
+                        "介绍卡应紧挨标题下方，介绍卡 \(compactHero.frame) 会话列表 \(sessions.frame)"
+                    )
+                }
+            } else if sessions.waitForExistence(timeout: 2), compactModeBar.waitForExistence(timeout: 2) {
                 XCTAssertEqual(
                     sessions.frame.minX,
                     compactModeBar.frame.minX,
@@ -182,19 +211,41 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     accuracy: 8,
                     "紧凑竖屏模式栏左右边距应对齐，左 \(leftMargin) 右 \(rightMargin) 模式栏 \(compactModeBar.frame) 窗口 \(frame)"
                 )
+            } else if frame.height > frame.width, compactHero.exists {
+                let leftMargin = compactHero.frame.minX - frame.minX
+                let rightMargin = frame.maxX - compactHero.frame.maxX
+                // 竖屏边距补齐后，介绍卡左右外边距仍然对齐。模式轨落在右侧这条边距里。
+                XCTAssertEqual(
+                    leftMargin,
+                    rightMargin,
+                    accuracy: 8,
+                    "模式轨打开后，介绍卡左右外边距仍应对齐，左 \(leftMargin) 右 \(rightMargin) 介绍卡 \(compactHero.frame)"
+                )
+                // 介绍卡右边缘要停在模式轨左侧，不能伸进状态轨。
+                XCTAssertLessThanOrEqual(
+                    compactHero.frame.maxX,
+                    modeRail.frame.minX + 1,
+                    "介绍卡不应伸进右侧模式轨，介绍卡 \(compactHero.frame) 轨 \(modeRail.frame)"
+                )
             }
         }
 
-        // 更多操作必须留在顶部工具栏，不能掉到内容区；最后一个模式也不能画出窗口。
+        // 更多操作必须留在模式栏或右侧状态轨，不能掉到内容区；最后一个模式也不能画出窗口。
         let more = app.buttons["更多操作"]
-        XCTAssertTrue(more.waitForExistence(timeout: 4), "顶部应保留更多操作") // pragma: allowlist secret
-        XCTAssertLessThan(more.frame.minY, 160, "更多操作应留在顶部模式栏，当前 \(more.frame)")
+        let modeRail = measuredElement(app, identifier: "kown.modeRail")
+        XCTAssertTrue(more.waitForExistence(timeout: 4), "应保留更多操作") // pragma: allowlist secret
+        if modeRail.exists {
+            XCTAssertGreaterThan(more.frame.minX, frame.midX, "更多操作应停在右侧状态轨，当前 \(more.frame)")
+        } else {
+            XCTAssertLessThan(more.frame.minY, 160, "更多操作应留在顶部模式栏，当前 \(more.frame)")
+        }
         XCTAssertLessThanOrEqual(more.frame.maxX, frame.maxX + 1, "更多操作不应画出窗口")
 
         var translate = modeButton(app, label: "翻译", frame: frame)
         // 窄对话列放不下全部模式时，模式条只画出当前这一页。向左拖或点更多模式，直到翻译露出来。
+        // 右侧状态轨会把七个模式全部竖排，不用翻页。
         var modePages = 0
-        while (!translate.exists || translate.frame.maxX > more.frame.minX) && modePages < 6 {
+        while !modeRail.exists && (!translate.exists || translate.frame.maxX > more.frame.minX) && modePages < 6 {
             let moreModes = app.buttons["更多模式"]
             if moreModes.exists && moreModes.isHittable {
                 moreModes.tap()
@@ -209,18 +260,36 @@ final class AdaptiveLayoutUITests: XCTestCase {
         }
         XCTAssertTrue(translate.waitForExistence(timeout: 3), "模式栏应能露出翻译") // pragma: allowlist secret
         XCTAssertGreaterThanOrEqual(translate.frame.minX, frame.minX - 1, "翻译不应画出窗口左侧")
-        XCTAssertLessThanOrEqual(
-            translate.frame.maxX,
-            more.frame.minX + 1,
-            "翻译应能完整停在更多操作左侧，翻译 \(translate.frame) 更多 \(more.frame)"
-        )
+        if modeRail.exists {
+            // 竖排时翻译在更多操作上方，两者都停在右侧状态轨里。
+            XCTAssertLessThanOrEqual(
+                translate.frame.maxY,
+                more.frame.minY + 1,
+                "翻译应停在更多操作上方，翻译 \(translate.frame) 更多 \(more.frame)"
+            )
+            XCTAssertGreaterThan(translate.frame.minX, frame.midX, "翻译应停在窗口右侧，当前 \(translate.frame)")
+        } else {
+            XCTAssertLessThanOrEqual(
+                translate.frame.maxX,
+                more.frame.minX + 1,
+                "翻译应能完整停在更多操作左侧，翻译 \(translate.frame) 更多 \(more.frame)"
+            )
+        }
         let composeInBar = app.buttons["kown.newConversation"]
         if composeInBar.waitForExistence(timeout: 2) {
-            XCTAssertLessThanOrEqual(
-                more.frame.maxX,
-                composeInBar.frame.minX + 1,
-                "更多操作不应压住新建会话，更多 \(more.frame) 新建 \(composeInBar.frame)"
-            )
+            if modeRail.exists {
+                XCTAssertLessThanOrEqual(
+                    more.frame.maxY,
+                    composeInBar.frame.minY + 1,
+                    "更多操作不应压住新建会话，更多 \(more.frame) 新建 \(composeInBar.frame)"
+                )
+            } else {
+                XCTAssertLessThanOrEqual(
+                    more.frame.maxX,
+                    composeInBar.frame.minX + 1,
+                    "更多操作不应压住新建会话，更多 \(more.frame) 新建 \(composeInBar.frame)"
+                )
+            }
         }
 
         // 空会话页的示例提问必须留在窗口内。窄分栏里长句子以前会画出右边缘。
@@ -481,7 +550,10 @@ final class AdaptiveLayoutUITests: XCTestCase {
         let matches = app.buttons.matching(NSPredicate(format: "label == %@", label))
         for index in 0..<matches.count {
             let button = matches.element(boundBy: index)
-            if button.exists && button.frame.minY < 170 && button.frame.maxX <= frame.maxX + 1 {
+            // 顶部模式栏里的按钮靠上。右侧状态轨里的按钮靠右，而且会排到 170 点下面。
+            let inTopBar = button.frame.minY < 170
+            let inTrailingRail = button.frame.minX > frame.midX
+            if button.exists && (inTopBar || inTrailingRail) && button.frame.maxX <= frame.maxX + 1 {
                 return button
             }
         }
@@ -575,18 +647,33 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 accuracy: 3,
                 "示例提问右边缘应对齐发送按钮，提问 \(firstSample.frame) 发送 \(send.frame)"
             )
-            XCTAssertEqual(
-                newConversation.frame.maxX,
-                send.frame.maxX,
-                accuracy: 3,
-                "新建会话右边缘应对齐发送按钮，新建 \(newConversation.frame) 发送 \(send.frame)"
-            )
-            XCTAssertEqual(
-                firstSample.frame.minX,
-                council.frame.minX,
-                accuracy: 8,
-                "示例提问左边缘应靠近模式按钮，提问 \(firstSample.frame) 议会 \(council.frame)"
-            )
+            let rail = measuredElement(app, identifier: "kown.modeRail")
+            if rail.exists {
+                // 新建会话跟着模式轨停在右侧。发送按钮仍和示例提问对齐，主屏内容不被轨挤窄。
+                XCTAssertGreaterThan(
+                    newConversation.frame.minX,
+                    send.frame.maxX,
+                    "新建会话应停在发送按钮右侧的状态轨里，新建 \(newConversation.frame) 发送 \(send.frame)"
+                )
+                XCTAssertGreaterThan(
+                    council.frame.minX,
+                    firstSample.frame.maxX,
+                    "议会模式应停在示例提问右侧的状态轨里，提问 \(firstSample.frame) 议会 \(council.frame)"
+                )
+            } else {
+                XCTAssertEqual(
+                    newConversation.frame.maxX,
+                    send.frame.maxX,
+                    accuracy: 3,
+                    "新建会话右边缘应对齐发送按钮，新建 \(newConversation.frame) 发送 \(send.frame)"
+                )
+                XCTAssertEqual(
+                    firstSample.frame.minX,
+                    council.frame.minX,
+                    accuracy: 8,
+                    "示例提问左边缘应靠近模式按钮，提问 \(firstSample.frame) 议会 \(council.frame)"
+                )
+            }
         }
     }
 

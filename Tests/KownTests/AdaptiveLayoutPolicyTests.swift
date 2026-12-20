@@ -464,6 +464,45 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
+    /// 外屏竖屏右侧状态轨够宽时，模式选择放到轨上。横屏、分栏和普通手机继续用顶部模式栏。
+    func testTrailingModeRailOnlyOnPortraitCompactRail() {
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: true, // pragma: allowlist secret
+                windowSize: CGSize(width: 466, height: 678),
+                trailingReservedWidth: 96
+            )
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: true, // pragma: allowlist secret
+                windowSize: CGSize(width: 402, height: 874),
+                trailingReservedWidth: 12
+            )
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: true, // pragma: allowlist secret
+                windowSize: CGSize(width: 678, height: 466),
+                trailingReservedWidth: 96
+            )
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: false,
+                windowSize: CGSize(width: 466, height: 678),
+                trailingReservedWidth: 96
+            )
+        )
+        XCTAssertFalse(
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: true, // pragma: allowlist secret
+                windowSize: CGSize(width: 466, height: 678),
+                trailingReservedWidth: 40
+            )
+        )
+    }
+
     /// 窄模式条一次只露出放得下的图标。宽度未知时先少露几个，宽到能放下七个时全部露出。
     func testVisibleModeIconsFitTheSlot() {
         XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 0), 4)

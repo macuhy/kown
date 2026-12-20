@@ -200,6 +200,27 @@ enum AdaptiveLayoutPolicy {
         return (0, 0)
     }
 
+    /// 右侧状态轨至少要放下 44 点按钮，两侧再留一点空隙。
+    static let trailingModeRailMinimumWidth: CGFloat = 56
+    /// 右侧模式轨的宽度。轨本身大约 96 点，按钮居中后不会贴住窗口边缘。
+    static let trailingModeRailWidth: CGFloat = 72
+    /// 模式轨从状态图标下面开始。外屏竖屏的时间和 Wi-Fi 大约停在 141 点。
+    static let trailingModeRailTopInset: CGFloat = 148
+
+    /// 竖屏紧凑窗口右侧已经让开一条够宽的状态轨时，模式选择改放到这条轨上。
+    /// 主屏不再留模式栏，示例提问能往上挪。横屏不走这条轨，外屏横屏的状态图标不占右侧整列。
+    /// 普通 iPhone 右侧让开不够，继续用顶部模式栏。只看窗口尺寸和右侧让开的宽度，不看设备型号。
+    static func usesTrailingModeRail(
+        compactChrome: Bool,
+        windowSize: CGSize,
+        trailingReservedWidth: CGFloat
+    ) -> Bool {
+        guard compactChrome else { return false }
+        guard windowSize.width > 0, windowSize.height > windowSize.width else { return false }
+        guard trailingReservedWidth.isFinite else { return false }
+        return trailingReservedWidth >= trailingModeRailMinimumWidth
+    }
+
     /// 分栏横屏时，右侧为了躲开状态图标会留出更大边距。
     /// 左侧补上同样的外边距，侧栏和对话列的外沿才落在对称的位置。
     /// 竖屏、边距已经齐、或右侧并没有更宽时返回 0。只补左侧，右侧让开状态图标的宽度保持不变。

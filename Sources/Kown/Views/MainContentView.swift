@@ -81,6 +81,10 @@ struct MainContentView: View {
     /// 横屏左右边距补齐。系统有时只把一侧推开，模式栏和输入坞会看起来偏到一边。
     @State private var leadingMarginBalance: CGFloat = 0
     @State private var trailingMarginBalance: CGFloat = 0
+    /// 当前窗口尺寸。竖屏且右侧状态轨够宽时，模式选择改放到这条轨上。
+    @State private var compactWindowSize: CGSize = .zero
+    /// 对话列右边缘离窗口右边的距离。含系统已经让开的状态轨。
+    @State private var compactTrailingReserved: CGFloat = 0
     #endif
 
     var body: some View {
@@ -97,7 +101,10 @@ struct MainContentView: View {
                 } else {
                     splitSessionHeader
                 }
-                mobileModeBar
+                // 右侧状态轨够宽时，模式选择改放到轨上，主屏从标题下面直接开始。
+                if !usesTrailingModeRail {
+                    mobileModeBar
+                }
                 workspacePathBar
                 if viewModel.showFind { findBar }
                 content
@@ -135,6 +142,7 @@ struct MainContentView: View {
                     columnLayoutSize = size
                 }
                 refreshLandscapeStatusClearance()
+                refreshTrailingModeRail()
             }
             // 先量系统安全区和列的位置，再决定还要补多少。量在补白之前，补白不会反过来改测量结果。
             .onGeometryChange(for: EdgeInsets.self) { proxy in
@@ -147,11 +155,13 @@ struct MainContentView: View {
                     columnSafeAreaTrailing = insets.trailing
                 }
                 refreshLandscapeStatusClearance()
+                refreshTrailingModeRail()
             }
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
                 updateMeasuredColumnInsets(frame)
+                refreshTrailingModeRail()
             }
             // 横屏状态图标可能落在左侧或右侧。系统安全区不够时，整列一起让开，模式栏和输入坞仍对齐。
             .padding(.leading, leadingStatusClearance)
@@ -172,6 +182,12 @@ struct MainContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
                 lastKeyboardFrame = .null
                 keyboardBottomInset = 0
+            }
+            // 模式轨画进右侧状态列。对话列已经让开这条状态列，轨再往左会盖住示例提问。
+            if usesTrailingModeRail {
+                trailingModeRail
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .ignoresSafeArea(edges: .trailing)
             }
             #else
             VStack(spacing: 0) {
@@ -1556,6 +1572,48 @@ struct MainContentView: View {
         AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: usesCompactPhoneChrome)
     }
 
+    /// 竖屏紧凑窗口右侧状态轨够宽时，模式、更多和新建都放到这条轨上。
+    private var usesTrailingModeRail: Bool {
+        AdaptiveLayoutPolicy.usesTrailingModeRail(
+            compactChrome: usesCompactPhoneChrome,
+            windowSize: compactWindowSize,
+            trailingReservedWidth: compactTrailingReserved
+        )
+    }
+
+    /// 外屏竖屏右侧的模式轨。时间和 Wi-Fi 留在轨的上方，按钮从状态图标下面开始。
+    private var trailingModeRail: some View {
+        VStack(spacing: 8) {
+            ModeTabsView(viewModel: viewModel, axis: .vertical)
+            Spacer(minLength: 8)
+            // 更多和新建跟着模式一起离开主屏，标题下面就不用再留一排按钮。
+            sessionActionsMenu
+            newConversationButton
+        }
+        .padding(.top, AdaptiveLayoutPolicy.trailingModeRailTopInset)
+        .padding(.bottom, 16)
+        .frame(width: AdaptiveLayoutPolicy.trailingModeRailWidth)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.modeRail")
+    }
+
+    /// 记下窗口尺寸和右侧让开的宽度。安全区报 0 时，用对话列实测边距判断状态轨够不够宽。
+    private func refreshTrailingModeRail() {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
+        let size = window.bounds.size
+        if compactWindowSize != size {
+            compactWindowSize = size
+        }
+        let reserved = max(window.safeAreaInsets.right, columnMeasuredTrailing, columnSafeAreaTrailing)
+        if abs(compactTrailingReserved - reserved) > 0.5 {
+            compactTrailingReserved = reserved
+        }
+    }
+
     /// 模式按钮这一段的宽度。优先用这一行的实测宽度，扣掉更多和新建。
     private var resolvedModeTabSlotWidth: CGFloat {
         let measured = modeTabSlotWidth
@@ -1650,6 +1708,14 @@ struct MainContentView: View {
         }
         if abs(trailingMarginBalance - balance.trailing) > 0.5 {
             trailingMarginBalance = balance.trailing
+        }
+        // 边距补齐之前的右侧距离，才是状态轨真正让开的宽度。补齐后左右会变成一样宽。
+        let railWidth = max(trailingMargin, window.safeAreaInsets.right)
+        if abs(compactTrailingReserved - railWidth) > 0.5 {
+            compactTrailingReserved = railWidth
+        }
+        if compactWindowSize != size {
+            compactWindowSize = size
         }
     }
 
