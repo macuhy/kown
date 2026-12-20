@@ -18,7 +18,7 @@ struct MainContentView: View {
     var onToggleSidebar: (() -> Void)? = nil
     /// 侧栏当前是否展开。只用来切换开关的辅助功能名称。
     var sidebarVisible: Bool = true // pragma: allowlist secret
-    /// 分栏横屏时把对话列右侧内容边距报给外层，左侧才能补上同样的外边距。
+    /// 分栏横屏时把对话列右侧内容边距报给外层。左侧不再按这个宽度补齐，右侧让开状态图标的距离保持不变。
     var onLandscapeTrailingMargin: ((CGFloat) -> Void)? = nil
     /// 紧凑壳打开会话列表。系统导航栏藏起来后，入口改画在和卡片对齐的顶栏里。
     var onOpenConversations: () -> Void = {}
@@ -78,7 +78,7 @@ struct MainContentView: View {
     /// 对话列在补白之前离窗口左右边缘的距离。导航容器有时会先让开一侧，安全区却仍报 0。
     @State private var columnMeasuredLeading: CGFloat = 0
     @State private var columnMeasuredTrailing: CGFloat = 0
-    /// 横屏左右边距补齐。系统有时只把一侧推开，模式栏和输入坞会看起来偏到一边。
+    /// 左右边距补齐量。状态条只占一侧，这里保持 0，空着的一侧不再跟着拉开。
     @State private var leadingMarginBalance: CGFloat = 0
     @State private var trailingMarginBalance: CGFloat = 0
     /// 当前窗口尺寸。竖屏且右侧状态轨够宽时，模式选择改放到这条轨上。
@@ -1643,12 +1643,16 @@ struct MainContentView: View {
         let leading = AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
             windowSize: size,
             measuredInset: max(columnSafeAreaLeading, columnMeasuredLeading),
-            safeArea: window.safeAreaInsets.left
+            safeArea: window.safeAreaInsets.left,
+            // 右侧已经留出状态列时，左侧不再额外让开，避免空边叠在系统边距外面。
+            oppositeSafeArea: window.safeAreaInsets.right
         )
         let trailing = AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
             windowSize: size,
             measuredInset: max(columnSafeAreaTrailing, columnMeasuredTrailing),
-            safeArea: window.safeAreaInsets.right
+            safeArea: window.safeAreaInsets.right,
+            // 左侧已经留出状态列时，右侧不再额外让开。外屏横屏的状态列在左侧，右侧安全区是 0。
+            oppositeSafeArea: window.safeAreaInsets.left
         )
         if abs(leadingStatusClearance - leading) > 0.5 {
             leadingStatusClearance = leading
@@ -1676,8 +1680,8 @@ struct MainContentView: View {
         onLandscapeTrailingMargin(margin)
     }
 
-    /// 单栏窗口左右边距补齐。分栏对话列不贴窗口左边，不能按窗口边缘去补。
-    /// 横屏两侧都要比。竖屏只有状态条占掉一侧时才补，普通 iPhone 左右边距本来就齐。
+    /// 单栏窗口记下右侧状态轨宽度。分栏对话列不贴窗口左边，不能按窗口边缘去量。
+    /// 左右不再为了对称互相补齐。状态条占住的那一侧继续让开，另一侧保持普通边距。
     private func refreshLandscapeMarginBalance(contentFrame: CGRect) {
         guard usesCompactPhoneChrome else {
             if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
@@ -1709,7 +1713,7 @@ struct MainContentView: View {
         if abs(trailingMarginBalance - balance.trailing) > 0.5 {
             trailingMarginBalance = balance.trailing
         }
-        // 边距补齐之前的右侧距离，才是状态轨真正让开的宽度。补齐后左右会变成一样宽。
+        // 右侧距离就是状态轨让开的宽度。左侧不再补成和它一样宽。
         let railWidth = max(trailingMargin, window.safeAreaInsets.right)
         if abs(compactTrailingReserved - railWidth) > 0.5 {
             compactTrailingReserved = railWidth

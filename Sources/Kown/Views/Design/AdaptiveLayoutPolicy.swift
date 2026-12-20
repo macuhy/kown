@@ -162,21 +162,24 @@ enum AdaptiveLayoutPolicy {
     }
 
     /// 横屏时这一侧还要再让开多少。已经让开的宽度够放状态图标时返回 0。
+    /// 另一侧安全区已经留出状态列时，这一侧也不再补。Duo 外屏横屏只在左侧留 84 点，右侧安全区是 0；再给右侧补一段，右边会空出一条。
     static func extraLandscapeStatusClearance(
         windowSize: CGSize,
         measuredInset: CGFloat,
-        safeArea: CGFloat
+        safeArea: CGFloat,
+        oppositeSafeArea: CGFloat = 0
     ) -> CGFloat {
-        extraLandscapeStatusClearance(
+        // 另一侧已经是状态列时，状态图标不在这一侧，差额保持 0。
+        if oppositeSafeArea >= 40 { return 0 }
+        return extraLandscapeStatusClearance(
             windowSize: windowSize,
             safeArea: landscapeReservedInset(measuredInset: measuredInset, safeArea: safeArea)
         )
     }
 
-    /// 左右边距不一致时，给较窄的一侧补上差额。
-    /// 只补不减，状态图标那一侧已经让开的宽度保持不变。边距已经齐时两边都返回 0。
-    /// 横屏直接比较。竖屏只有一侧边距达到状态条宽度时才补，普通 iPhone 左右都是窄边距，保持原样。
-    /// Duo 外屏竖屏的时间和 Wi-Fi 在右侧，内容右边缘会比左边远一截。
+    /// 左右边距不一致时，不再给较窄的一侧补差额。
+    /// 状态图标或右侧状态轨只占住它们所在的那一侧。另一侧保持普通内容边距，宽度留给正文。
+    /// 横屏和竖屏都返回 0。Duo 外屏竖屏的时间和 Wi-Fi 在右侧，左边不再跟着空出同样宽的一条。
     static func landscapeMarginBalance(
         windowSize: CGSize,
         leadingMargin: CGFloat,
@@ -184,19 +187,7 @@ enum AdaptiveLayoutPolicy {
     ) -> (leading: CGFloat, trailing: CGFloat) {
         guard windowSize.width > 0, windowSize.height > 0 else { return (0, 0) }
         guard leadingMargin.isFinite, trailingMargin.isFinite else { return (0, 0) }
-        // 竖屏先确认较宽的一侧真的在给状态条留位置，避免把普通手机的窄边距也拉开。
-        if windowSize.width <= windowSize.height {
-            let wider = max(max(0, leadingMargin), max(0, trailingMargin))
-            guard wider >= trailingStatusClearanceWidth else { return (0, 0) }
-        }
-        let leading = max(0, leadingMargin)
-        let trailing = max(0, trailingMargin)
-        if leading + 0.5 < trailing {
-            return (trailing - leading, 0)
-        }
-        if trailing + 0.5 < leading {
-            return (0, leading - trailing)
-        }
+        // 边距读数只用来确认这次测量有效。真正让开状态条的宽度仍由状态条间距负责。
         return (0, 0)
     }
 
@@ -221,21 +212,18 @@ enum AdaptiveLayoutPolicy {
         return trailingReservedWidth >= trailingModeRailMinimumWidth
     }
 
-    /// 分栏横屏时，右侧为了躲开状态图标会留出更大边距。
-    /// 左侧补上同样的外边距，侧栏和对话列的外沿才落在对称的位置。
-    /// 竖屏、边距已经齐、或右侧并没有更宽时返回 0。只补左侧，右侧让开状态图标的宽度保持不变。
+    /// 分栏横屏时，右侧仍为了躲开状态图标留出边距。
+    /// 左侧保持侧栏自己的边距，不再补成和右侧一样宽。补齐会在侧栏左边空出一条，内屏横屏因此浪费宽度。
+    /// 竖屏和横屏都返回 0。右侧让开状态图标的宽度保持不变。
     static func splitLandscapeLeadingBalance(
         windowSize: CGSize,
         leadingMargin: CGFloat,
         trailingMargin: CGFloat
     ) -> CGFloat {
-        // 分栏只在横屏补左侧。内屏竖屏左右边距本来就齐，不能因为右侧数字更大就把侧栏推开。
-        guard windowSize.width > windowSize.height, windowSize.height > 0 else { return 0 }
-        return landscapeMarginBalance(
-            windowSize: windowSize,
-            leadingMargin: leadingMargin,
-            trailingMargin: trailingMargin
-        ).leading
+        // 窗口或边距读数无效时也不补。左侧继续用侧栏原来的内边距。
+        guard windowSize.width > 0, windowSize.height > 0 else { return 0 }
+        guard leadingMargin.isFinite, trailingMargin.isFinite else { return 0 }
+        return 0
     }
 }
 

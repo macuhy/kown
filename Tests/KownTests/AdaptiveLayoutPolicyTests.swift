@@ -389,17 +389,37 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             ),
             0
         )
+        // 外屏横屏左侧已经留出状态列。右侧安全区是 0，也不再额外让开，避免右边再空出一条。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                measuredInset: 0,
+                safeArea: 0,
+                oppositeSafeArea: 84
+            ),
+            0
+        )
+        // 两侧安全区都不够时，仍按原来的规则补上状态条宽度。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+                windowSize: CGSize(width: 678, height: 466),
+                measuredInset: 0,
+                safeArea: 0,
+                oppositeSafeArea: 0
+            ),
+            AdaptiveLayoutPolicy.trailingStatusClearanceWidth
+        )
     }
 
-    /// 横屏左右边距不一致时，只给较窄的一侧补差额。已经对齐时不补。
-    /// 普通竖屏左右只差一截时也不补。一侧边距达到状态条宽度时，竖屏也要补齐。
+    /// 左右边距不一致时，也不再给较窄的一侧补差额。已经对齐时同样不补。
+    /// 状态条只占它所在的一侧。另一侧保持原来的边距，宽度留给正文。
     func testLandscapeMarginBalancePadsTheNarrowerSide() {
         let landscape = AdaptiveLayoutPolicy.landscapeMarginBalance(
             windowSize: CGSize(width: 678, height: 466),
             leadingMargin: 68,
             trailingMargin: 96
         )
-        XCTAssertEqual(landscape.leading, 28)
+        XCTAssertEqual(landscape.leading, 0)
         XCTAssertEqual(landscape.trailing, 0)
 
         let flipped = AdaptiveLayoutPolicy.landscapeMarginBalance(
@@ -408,7 +428,7 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             trailingMargin: 68
         )
         XCTAssertEqual(flipped.leading, 0)
-        XCTAssertEqual(flipped.trailing, 28)
+        XCTAssertEqual(flipped.trailing, 0)
 
         let aligned = AdaptiveLayoutPolicy.landscapeMarginBalance(
             windowSize: CGSize(width: 678, height: 466),
@@ -426,17 +446,17 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         XCTAssertEqual(portrait.leading, 0)
         XCTAssertEqual(portrait.trailing, 0)
 
-        // 外屏竖屏右侧要给时间和 Wi-Fi 留出位置。左边补上同样的外边距，窗口两侧才对齐。
+        // 外屏竖屏右侧要给时间和 Wi-Fi 留出位置。左边保持 12 点，不再补到和右边一样宽。
         let coverPortrait = AdaptiveLayoutPolicy.landscapeMarginBalance(
             windowSize: CGSize(width: 466, height: 678),
             leadingMargin: 12,
             trailingMargin: 96
         )
-        XCTAssertEqual(coverPortrait.leading, 84)
+        XCTAssertEqual(coverPortrait.leading, 0)
         XCTAssertEqual(coverPortrait.trailing, 0)
     }
 
-    /// 分栏横屏右侧更宽时，只补左侧差额。竖屏和已经对齐时不补。
+    /// 分栏横屏右侧更宽时，左侧也不再补差额。竖屏和已经对齐时同样不补。
     func testSplitLandscapeLeadingBalanceMatchesTrailingMargin() {
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitLandscapeLeadingBalance(
@@ -444,7 +464,7 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
                 leadingMargin: 16,
                 trailingMargin: 103
             ),
-            87
+            0
         )
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitLandscapeLeadingBalance(

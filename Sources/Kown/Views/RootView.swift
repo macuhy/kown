@@ -31,7 +31,7 @@ struct RootView: View {
     /// 初始为 0：首帧还没测到宽度时先不要开 inspector，避免误挤对话列。
     /// 宽度仍为 0 时，分栏先走并排列，避免 Duo 内屏竖屏先画出叠层侧栏。
     @State private var availableWindowWidth: CGFloat = 0
-    /// 当前窗口可用高度。和宽度一起判断是不是横屏，横屏分栏才补左侧外边距。
+    /// 当前窗口可用高度。和宽度一起判断是不是横屏。分栏左侧不再按右侧状态条补外边距。
     @State private var availableWindowHeight: CGFloat = 0
     /// 窗口左右安全区。Duo 横屏有时把安全区报成 0，后面再用对话列实测距离补。
     @State private var windowSafeAreaLeading: CGFloat = 0
@@ -74,7 +74,7 @@ struct RootView: View {
         )
     }
 
-    /// 按左右内容边距补齐分栏横屏的左侧。竖屏或已经对齐时清零。
+    /// 分栏左侧不再按右侧内容边距补齐。右侧状态图标仍由对话列自己让开。
     private func refreshSplitLandscapeLeadingBalance() {
         guard usesSplitNavigation else {
             if splitLeadingBalance != 0 { splitLeadingBalance = 0 }
@@ -397,7 +397,7 @@ struct RootView: View {
                 iOSNavigationSplitBody
             }
         }
-        // 横屏右侧要躲开状态图标。左侧补上同样的外边距，分栏两侧外沿才对齐。
+        // 横屏右侧要躲开状态图标。左侧保持侧栏原来的边距，不再跟着空出同样宽的一条。
         .padding(.leading, splitLeadingBalance)
         .tint(iOSModeTint)
         // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。

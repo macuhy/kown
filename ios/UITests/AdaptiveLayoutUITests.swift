@@ -138,15 +138,19 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     40,
                     "分栏示例提问应靠近侧栏，提问 \(splitSample.frame) 侧栏 \(sidebar.frame)"
                 )
-                // 横屏右侧要躲开状态图标。左侧外边距要跟上，窗口两侧才对齐。
+                // 横屏右侧仍躲开状态图标。左侧只留侧栏自己的边距，不再空出和右侧一样宽的一条。
                 if frame.width > frame.height {
                     let leadingMargin = search.frame.minX - frame.minX
                     let trailingMargin = frame.maxX - splitSample.frame.maxX
-                    XCTAssertEqual(
+                    XCTAssertLessThan(
                         leadingMargin,
+                        36,
+                        "分栏横屏搜索框应靠近窗口左边，左 \(leadingMargin) 搜索 \(search.frame) 窗口 \(frame)"
+                    )
+                    XCTAssertGreaterThan(
                         trailingMargin,
-                        accuracy: 8,
-                        "分栏横屏左右外边距应对齐，左 \(leadingMargin) 右 \(trailingMargin) 提问 \(splitSample.frame) 搜索 \(search.frame)"
+                        40,
+                        "分栏横屏示例提问应停在右侧状态图标内侧，右 \(trailingMargin) 提问 \(splitSample.frame) 窗口 \(frame)"
                     )
                 }
             }
@@ -201,7 +205,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     "会话列表按钮应对齐模式栏左边缘，按钮 \(sessions.frame) 模式栏 \(compactModeBar.frame)"
                 )
             }
-            // 竖屏两侧边距也要齐。外屏竖屏右侧有状态条时，左侧要补上同样的外边距。
+            // 没有右侧状态轨时，竖屏两侧边距仍然对齐。有状态轨时，左侧保持普通边距。
             if frame.height > frame.width, compactModeBar.exists {
                 let leftMargin = compactModeBar.frame.minX - frame.minX
                 let rightMargin = frame.maxX - compactModeBar.frame.maxX
@@ -214,12 +218,16 @@ final class AdaptiveLayoutUITests: XCTestCase {
             } else if frame.height > frame.width, compactHero.exists {
                 let leftMargin = compactHero.frame.minX - frame.minX
                 let rightMargin = frame.maxX - compactHero.frame.maxX
-                // 竖屏边距补齐后，介绍卡左右外边距仍然对齐。模式轨落在右侧这条边距里。
-                XCTAssertEqual(
+                // 左侧保持普通边距。右侧状态轨更宽，介绍卡停在轨的左边，左边不再空出同样宽的一条。
+                XCTAssertLessThan(
                     leftMargin,
+                    28,
+                    "模式轨打开后，介绍卡应靠近窗口左边，左 \(leftMargin) 介绍卡 \(compactHero.frame) 窗口 \(frame)"
+                )
+                XCTAssertGreaterThan(
                     rightMargin,
-                    accuracy: 8,
-                    "模式轨打开后，介绍卡左右外边距仍应对齐，左 \(leftMargin) 右 \(rightMargin) 介绍卡 \(compactHero.frame)"
+                    leftMargin + 40,
+                    "模式轨打开后，介绍卡右侧应留给状态轨，左 \(leftMargin) 右 \(rightMargin) 介绍卡 \(compactHero.frame)"
                 )
                 // 介绍卡右边缘要停在模式轨左侧，不能伸进状态轨。
                 XCTAssertLessThanOrEqual(
@@ -359,16 +367,22 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 )
                 XCTAssertGreaterThanOrEqual(sample.frame.minY, frame.minY - 1, "示例提问不应画出窗口顶部")
             }
-            // 外屏横屏左右都要给状态条留位置。一侧多让、一侧少让时，整列会看起来没对齐。
+            // 外屏横屏的系统状态列只占一侧。另一侧回到普通边距，不再为了左右一样宽把空边补齐。
             if frame.width > frame.height, frame.width < 800 {
                 let leftMargin = sample.frame.minX - frame.minX
                 let rightMargin = frame.maxX - sample.frame.maxX
-                XCTAssertEqual(
-                    leftMargin,
-                    rightMargin,
-                    accuracy: 6,
-                    "外屏横屏示例提问左右边距应对齐，左 \(leftMargin) 右 \(rightMargin) 提问 \(sample.frame) 窗口 \(frame)"
+                XCTAssertLessThan(
+                    min(leftMargin, rightMargin),
+                    28,
+                    "外屏横屏空着的一侧应回到普通边距，左 \(leftMargin) 右 \(rightMargin) 提问 \(sample.frame) 窗口 \(frame)"
                 )
+                XCTAssertGreaterThan(
+                    max(leftMargin, rightMargin),
+                    min(leftMargin, rightMargin) + 20,
+                    "外屏横屏应只让开状态列那一侧，左 \(leftMargin) 右 \(rightMargin) 提问 \(sample.frame)"
+                )
+                XCTAssertGreaterThanOrEqual(leftMargin, 8, "外屏横屏提问不应贴住窗口左边，提问 \(sample.frame)")
+                XCTAssertGreaterThanOrEqual(rightMargin, 8, "外屏横屏提问不应贴住窗口右边，提问 \(sample.frame)")
                 XCTAssertEqual(
                     send.frame.maxX,
                     sample.frame.maxX,
@@ -384,8 +398,18 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 ? app.buttons["kown.newConversation"]
                 : app.buttons["新建会话"]
             XCTAssertTrue(compose.waitForExistence(timeout: 2), "横屏应露出新建会话") // pragma: allowlist secret
-            // 新建在模式栏里，位置应低于状态栏，并且完整落在窗口内。
-            XCTAssertGreaterThan(compose.frame.minY, 70, "新建会话应离开顶部状态区，当前 \(compose.frame)")
+            // 外屏横屏的新建停在标题下面的模式栏里，顶边大约 57 点。内屏横屏的顶栏更高，按钮会再往下一点。
+            // 两种横屏都要完整留在窗口内，并且让开左右边缘。
+            XCTAssertGreaterThanOrEqual(
+                compose.frame.minY,
+                frame.minY + 44,
+                "新建会话应停在标题下方，当前 \(compose.frame) 窗口 \(frame)"
+            )
+            XCTAssertGreaterThanOrEqual(
+                compose.frame.minX,
+                frame.minX + 8,
+                "新建会话不应贴住窗口左边，当前 \(compose.frame) 窗口 \(frame)"
+            )
             XCTAssertLessThanOrEqual(
                 compose.frame.maxX,
                 frame.maxX - 8,
