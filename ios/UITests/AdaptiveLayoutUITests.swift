@@ -39,36 +39,37 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 sidebar.frame.maxX - 1,
                 "分栏时议会模式应在侧栏右侧，当前议会 \(council.frame) 侧栏 \(sidebar.frame)"
             )
-            // 分栏两侧的控制行要对齐：搜索框和模式栏顶边接近，会话卡片和介绍卡顶边接近。
+            // 分栏模式改到右侧轨。搜索框改和对面的当前模式行对齐，会话卡片仍和介绍卡顶边对齐。
             let search = measuredElement(app, identifier: "kown.sidebar.search")
             let modeBar = measuredElement(app, identifier: "kown.modeBar")
+            let modeRail = measuredElement(app, identifier: "kown.modeRail")
+            let modeStatus = measuredElement(app, identifier: "kown.splitModeStatus")
             XCTAssertTrue(search.waitForExistence(timeout: 3), "分栏侧栏应露出搜索框") // pragma: allowlist secret
-            XCTAssertTrue(modeBar.waitForExistence(timeout: 3), "分栏对话列应露出模式栏") // pragma: allowlist secret
-            // 搜索框和模式栏都是 44 点。顶边、底边和中线都对齐，两条控件才落在同一条水平带上。
+            XCTAssertTrue(modeRail.waitForExistence(timeout: 3), "分栏大屏应把模式放到右侧轨") // pragma: allowlist secret
+            XCTAssertFalse(modeBar.exists, "右侧模式轨出现后，分栏对话列不应再留顶部模式栏")
+            XCTAssertTrue(modeStatus.waitForExistence(timeout: 3), "分栏标题下应留当前模式行，好和搜索框对齐") // pragma: allowlist secret
+            XCTAssertGreaterThan(
+                modeRail.frame.minX,
+                frame.midX,
+                "分栏模式选择应停在窗口右侧，当前轨 \(modeRail.frame) 窗口 \(frame)"
+            )
+            XCTAssertLessThanOrEqual(
+                modeRail.frame.maxX,
+                frame.maxX + 1,
+                "分栏模式轨不应画出窗口右侧，当前 \(modeRail.frame) 窗口 \(frame)"
+            )
+            // 状态图标在顶栏。轨顶低于 164，时间和 Wi-Fi 才不会压在轨上。
+            XCTAssertGreaterThanOrEqual(
+                modeRail.frame.minY,
+                164,
+                "分栏模式轨应停在时间和 Wi-Fi 下面，当前轨 \(modeRail.frame)"
+            )
+            // 说明行的辅助功能框会收成文字大小。中线和搜索框对齐，两条就落在同一条水平带上。
             XCTAssertEqual(
                 search.frame.midY,
-                modeBar.frame.midY,
-                accuracy: 3,
-                "分栏搜索框应和模式栏落在同一条中线上，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
-            )
-            XCTAssertEqual(
-                search.frame.minY,
-                modeBar.frame.minY,
-                accuracy: 3,
-                "分栏搜索框顶边应对齐模式栏，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
-            )
-            XCTAssertEqual(
-                search.frame.maxY,
-                modeBar.frame.maxY,
-                accuracy: 3,
-                "分栏搜索框底边应对齐模式栏，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
-            )
-            // 辅助功能框会比看得见的 44 点边框多出几点。顶边和底边已经跟搜索框对齐时，高度允许这点误差。
-            XCTAssertEqual(
-                modeBar.frame.height,
-                search.frame.height,
-                accuracy: 6,
-                "分栏模式栏高度应对齐搜索框，模式栏 \(modeBar.frame) 搜索 \(search.frame)"
+                modeStatus.frame.midY,
+                accuracy: 4,
+                "分栏搜索框应和当前模式行落在同一条中线上，搜索 \(search.frame) 模式行 \(modeStatus.frame)"
             )
             XCTAssertEqual(
                 search.frame.height,
@@ -96,18 +97,18 @@ final class AdaptiveLayoutUITests: XCTestCase {
             let conversationCard = topmostCard(app, identifier: "kown.sidebar.conversation")
             let hero = measuredElement(app, identifier: "kown.emptyState.hero")
             if conversationCard.waitForExistence(timeout: 2), hero.waitForExistence(timeout: 2) {
-                // 模式栏底色收进和介绍卡相同的左右边距后，两条边缘应落在同一条竖线上。
+                // 说明行文字从介绍卡同一条左边线开始。辅助功能框只包住文字，不拿右边缘和介绍卡比。
                 XCTAssertEqual(
-                    modeBar.frame.minX,
+                    modeStatus.frame.minX,
                     hero.frame.minX,
                     accuracy: 4,
-                    "分栏模式栏左边缘应对齐介绍卡，模式栏 \(modeBar.frame) 介绍卡 \(hero.frame)"
+                    "分栏当前模式行左边缘应对齐介绍卡，模式行 \(modeStatus.frame) 介绍卡 \(hero.frame)"
                 )
-                XCTAssertEqual(
-                    modeBar.frame.maxX,
+                // 介绍卡停在模式轨左侧，不能伸进右侧轨。
+                XCTAssertLessThanOrEqual(
                     hero.frame.maxX,
-                    accuracy: 4,
-                    "分栏模式栏右边缘应对齐介绍卡，模式栏 \(modeBar.frame) 介绍卡 \(hero.frame)"
+                    modeRail.frame.minX + 1,
+                    "分栏介绍卡不应伸进右侧模式轨，介绍卡 \(hero.frame) 轨 \(modeRail.frame)"
                 )
                 XCTAssertEqual(
                     conversationCard.frame.minY,
@@ -542,6 +543,60 @@ final class AdaptiveLayoutUITests: XCTestCase {
             XCTAssertTrue(done.isHittable, "完成按钮应能点到") // pragma: allowlist secret
             done.tap()
         }
+    }
+
+    /// 分栏大屏切换会话时，模式选择继续停在窗口右侧，顶部不再回到模式栏。
+    func testSplitConversationSwitchKeepsModeRailOnTheRight() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissLaunchChrome(app)
+
+        let frame = app.windows.firstMatch.frame
+        let split = app.descendants(matching: .any)["kown.layout.split"]
+        // 窄窗口仍走紧凑壳。这条只检查大屏分栏，紧凑壳的右侧轨由启动用例覆盖。
+        guard frame.width >= 600, frame.height >= 500, split.waitForExistence(timeout: 4) else {
+            throw XCTSkip("当前窗口不是分栏大屏，当前 \(frame.size)")
+        }
+
+        let rail = measuredElement(app, identifier: "kown.modeRail")
+        XCTAssertTrue(rail.waitForExistence(timeout: 4), "分栏大屏应露出右侧模式轨") // pragma: allowlist secret
+        assertModeRailStaysOnTheRight(rail, frame: frame, app: app)
+
+        let cards = app.descendants(matching: .any).matching(identifier: "kown.sidebar.conversation")
+        XCTAssertGreaterThan(cards.count, 0, "分栏侧栏应有可切换的会话")
+        // 标题标识同时落在收起侧栏按钮和标题文字上。只读标题文字，避免一次匹配到两个元素。
+        let firstTitle = app.staticTexts["kown.splitTitle"]
+        let titleBefore = firstTitle.label
+        // 点第二张会话。只有一张时点第一张，确认切换动作本身不会把模式轨收回顶部。
+        let targetIndex = cards.count > 1 ? 1 : 0
+        cards.element(boundBy: targetIndex).tap()
+        XCTAssertTrue(rail.waitForExistence(timeout: 3), "切换会话后右侧模式轨应仍在") // pragma: allowlist secret
+        assertModeRailStaysOnTheRight(rail, frame: app.windows.firstMatch.frame, app: app)
+        if cards.count > 1 {
+            XCTAssertTrue(firstTitle.waitForExistence(timeout: 3), "切换后对话列应仍有标题") // pragma: allowlist secret
+            XCTAssertNotEqual(firstTitle.label, "", "切换后标题不应空白，切换前 \(titleBefore)")
+        }
+
+        // 再切回另一张，模式轨仍停在右侧。
+        if cards.count > 2 {
+            cards.element(boundBy: 0).tap()
+            XCTAssertTrue(rail.waitForExistence(timeout: 3), "再次切换会话后右侧模式轨应仍在") // pragma: allowlist secret
+            assertModeRailStaysOnTheRight(rail, frame: app.windows.firstMatch.frame, app: app)
+        }
+    }
+
+    /// 模式轨在窗口右半边，并且更多、新建也跟着停在轨里。
+    private func assertModeRailStaysOnTheRight(_ rail: XCUIElement, frame: CGRect, app: XCUIApplication) {
+        XCTAssertFalse(app.descendants(matching: .any)["kown.modeBar"].exists, "分栏切换会话时不应再出现顶部模式栏")
+        XCTAssertGreaterThan(rail.frame.minX, frame.midX, "模式轨应停在窗口右侧，轨 \(rail.frame) 窗口 \(frame)")
+        XCTAssertLessThanOrEqual(rail.frame.maxX, frame.maxX + 1, "模式轨不应画出窗口，轨 \(rail.frame) 窗口 \(frame)")
+        XCTAssertGreaterThanOrEqual(rail.frame.minY, 164, "模式轨应停在时间和 Wi-Fi 下面，轨 \(rail.frame)")
+        let more = app.buttons["更多操作"]
+        let compose = app.buttons["kown.newConversation"]
+        XCTAssertTrue(more.waitForExistence(timeout: 2), "右侧模式轨应保留更多操作") // pragma: allowlist secret
+        XCTAssertTrue(compose.waitForExistence(timeout: 2), "右侧模式轨应保留新建会话") // pragma: allowlist secret
+        XCTAssertGreaterThan(more.frame.minX, frame.midX, "更多操作应停在右侧模式轨，当前 \(more.frame)")
+        XCTAssertGreaterThan(compose.frame.minX, frame.midX, "新建会话应停在右侧模式轨，当前 \(compose.frame)")
     }
 
     /// 外屏横屏切到翻译后，模型条和语言选项会抬高输入坞。示例提问仍要留在输入坞上方，不能只剩标题。

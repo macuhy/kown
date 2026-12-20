@@ -92,6 +92,8 @@ struct MainContentView: View {
     @State private var compactHeaderFrame: CGRect = .zero
     /// 对话列右边缘离窗口右边的距离。含系统已经让开的状态轨。
     @State private var compactTrailingReserved: CGFloat = 0
+    /// 分栏对话列在补模式轨之前，右边缘离窗口右边的距离。已经够宽时不再追加留白。
+    @State private var splitContentTrailingGap: CGFloat = 0
     #endif
 
     var body: some View {
@@ -108,9 +110,12 @@ struct MainContentView: View {
                 } else {
                     splitSessionHeader
                 }
-                // 右侧状态轨够宽时，模式选择改放到轨上，主屏从标题下面直接开始。
+                // 右侧状态轨够宽时，模式选择改放到轨上。
+                // 紧凑壳从标题下面直接开始。分栏仍留一行和搜索框同高的当前模式，会话卡片才能和介绍卡齐平。
                 if !usesTrailingModeRail {
                     mobileModeBar
+                } else if !usesCompactPhoneChrome {
+                    splitModeStatusRow
                 }
                 workspacePathBar
                 if viewModel.showFind { findBar }
@@ -181,6 +186,8 @@ struct MainContentView: View {
             }
             .padding(.leading, leadingMarginBalance)
             .padding(.trailing, trailingMarginBalance)
+            // 分栏右侧空位不够时，对话列再让开模式轨。已经够宽的横屏空位不再追加，右侧不会空出第二条。
+            .padding(.trailing, splitModeRailTrailingPadding)
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
                 let frame = keyboardFrame(from: notification)
                 lastKeyboardFrame = frame
@@ -194,7 +201,7 @@ struct MainContentView: View {
             // 状态列比轨宽时，轨在这条列里居中，按钮中线和上面的 Wi-Fi 对齐。
             if usesTrailingModeRail {
                 trailingModeRail
-                    .padding(.trailing, AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: compactTrailingReserved + phoneContentInset))
+                    .padding(.trailing, AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: modeRailCenteringWidth))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .ignoresSafeArea(edges: .trailing)
             }
@@ -1603,7 +1610,7 @@ struct MainContentView: View {
         AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: usesCompactPhoneChrome)
     }
 
-    /// 竖屏紧凑窗口右侧状态轨够宽时，模式、更多和新建都放到这条轨上。
+    /// 竖屏紧凑窗口或分栏大屏把模式、更多和新建放到右侧轨上。切换会话时这条轨留在原位。
     private var usesTrailingModeRail: Bool {
         AdaptiveLayoutPolicy.usesTrailingModeRail(
             compactChrome: usesCompactPhoneChrome,
@@ -1612,7 +1619,75 @@ struct MainContentView: View {
         )
     }
 
-    /// 外屏竖屏右侧的模式轨。时间和 Wi-Fi 留在轨的上方，按钮从状态图标下面开始。
+    /// 分栏对话列还要再让开多少，模式轨才不会盖住介绍卡和输入坞。
+    private var splitModeRailTrailingPadding: CGFloat {
+        guard !usesCompactPhoneChrome else { return 0 }
+        return AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
+            windowSize: compactWindowSize,
+            currentTrailingReserved: splitContentTrailingGap
+        )
+    }
+
+    /// 模式轨居中时用的右侧空位。紧凑壳用状态列宽度；分栏只用对话列右侧已经让开的宽度。
+    private var modeRailCenteringWidth: CGFloat {
+        if usesCompactPhoneChrome {
+            return compactTrailingReserved + phoneContentInset
+        }
+        // 分栏只在右侧让开的空位里居中。再把卡片内边距算进去，轨会往左压住对话列边缘。
+        return splitContentTrailingGap + splitModeRailTrailingPadding
+    }
+
+    /// 分栏模式改到右侧后，标题下面仍留一行和侧栏搜索框同高的说明。
+    /// 搜索框和这一行落在同一条水平带上，下面的会话卡片也继续和介绍卡顶边对齐。
+    private var splitModeStatusRow: some View {
+        HStack(spacing: 6) {
+            Text(viewModel.currentMode.localizedDisplayName) // pragma: allowlist secret
+                .font(.caption.weight(.black))
+                .foregroundStyle(modeTint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(modeTint.opacity(0.12), in: Capsule())
+            Text(viewModel.currentMode.kownModeDescription)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+            Spacer(minLength: 8)
+        }
+        // 标识量的是左右内边距以内的说明行，右边缘才能和介绍卡对齐。
+        .frame(maxWidth: .infinity, minHeight: AdaptiveLayoutPolicy.splitControlHeight, alignment: .leading)
+        .frame(height: AdaptiveLayoutPolicy.splitControlHeight)
+        // 收成容器再挂标识。合成一个元素时，辅助功能框会缩成文字大小，对不上搜索框和介绍卡。
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
+        .accessibilityIdentifier("kown.splitModeStatus")
+        .padding(.horizontal, phoneContentInset)
+        .frame(height: AdaptiveLayoutPolicy.splitControlHeight)
+        .background {
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(
+                    colors: [
+                        modeTint.opacity(0.08),
+                        viewModel.currentMode.kownSecondaryTint.opacity(viewModel.currentMode == .debate ? 0.05 : 0.02),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.07))
+                .frame(height: 1)
+        }
+        // 上下留白和搜索框相同，整行仍是 60 点。
+        .padding(.vertical, AdaptiveLayoutPolicy.splitControlVerticalPadding)
+        .frame(height: AdaptiveLayoutPolicy.splitControlRowHeight())
+    }
+
+    /// 窗口右侧的模式轨。时间和 Wi-Fi 留在轨的上方，按钮从状态图标下面开始。分栏切换会话时这条轨不跟着挪走。
     private var trailingModeRail: some View {
         VStack(spacing: 8) {
             ModeTabsView(viewModel: viewModel, axis: .vertical)
@@ -1642,7 +1717,7 @@ struct MainContentView: View {
         let leadingLimit = headerInWindow.minX + phoneContentInset + 44
         // 右侧状态轨出现时，标题右缘停在轨的左边。轨在状态列里居中后，这条右缘跟着轨一起左移。
         // 卡片比对话列再收进一段内边距。Wi-Fi 落在卡片右缘到窗口右缘的正中，居中宽度要把这段内边距算进去。
-        let railTrailingInset = AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: compactTrailingReserved + phoneContentInset)
+        let railTrailingInset = AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: modeRailCenteringWidth)
         let trailingLimit = usesTrailingModeRail
             ? window.bounds.maxX - railTrailingInset - AdaptiveLayoutPolicy.trailingModeRailWidth
             : headerInWindow.maxX - phoneContentInset
@@ -1658,7 +1733,7 @@ struct MainContentView: View {
         }
     }
 
-    /// 记下窗口尺寸和右侧让开的宽度。安全区报 0 时，用对话列实测边距判断状态轨够不够宽。
+    /// 记下窗口尺寸和右侧让开的宽度。安全区报 0 时，用对话列实测边距判断紧凑壳状态轨够不够宽，也用来决定分栏还要不要补轨宽。
     private func refreshTrailingModeRail() {
         let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
@@ -1746,6 +1821,21 @@ struct MainContentView: View {
         guard usesCompactPhoneChrome else {
             if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
             if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
+            // 分栏也记下对话列右缘离窗口的距离。补白会把右缘往左推，计算时减掉当前留白，空位才不会来回跳。
+            let windows = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+            if let window = windows.first(where: \.isKeyWindow) ?? windows.first, contentFrame.width > 1 {
+                let local = window.convert(contentFrame, from: nil) // pragma: allowlist secret
+                // 外层已经加上模式轨留白时，内容右缘会跟着左移。先减掉当前留白，量到的才是补白前的空位，留白不会在 0 和轨宽之间来回跳。
+                let gap = max(0, window.bounds.maxX - local.maxX - splitModeRailTrailingPadding) // pragma: allowlist secret
+                if abs(splitContentTrailingGap - gap) > 0.5 {
+                    splitContentTrailingGap = gap
+                }
+                if compactWindowSize != window.bounds.size {
+                    compactWindowSize = window.bounds.size
+                }
+            }
             return
         }
         let windows = UIApplication.shared.connectedScenes

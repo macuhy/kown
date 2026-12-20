@@ -206,16 +206,37 @@ enum AdaptiveLayoutPolicy {
         return (reservedWidth - trailingModeRailWidth) / 2
     }
 
-    /// 竖屏紧凑窗口右侧已经让开一条够宽的状态轨时，模式选择改放到这条轨上。
-    /// 主屏不再留模式栏，示例提问能往上挪。横屏不走这条轨，外屏横屏的状态图标不占右侧整列。
-    /// 普通 iPhone 右侧让开不够，继续用顶部模式栏。只看窗口尺寸和右侧让开的宽度，不看设备型号。
+    /// 分栏对话列给右侧模式轨补的宽度。已经让开的边距够放轨时返回 0，避免再往左挤出一条空边。
+    static func splitModeRailTrailingPadding(
+        windowSize: CGSize,
+        currentTrailingReserved: CGFloat
+    ) -> CGFloat {
+        guard usesTrailingModeRail(
+            compactChrome: false,
+            windowSize: windowSize,
+            trailingReservedWidth: currentTrailingReserved
+        ) else { return 0 }
+        guard currentTrailingReserved.isFinite else { return trailingModeRailWidth }
+        // 对话列已经停在窗口右缘内侧时，只补到轨宽。内屏横屏右侧本来就留着状态图标的空位，够放这条轨。
+        return max(0, trailingModeRailWidth - max(0, currentTrailingReserved))
+    }
+
+    /// 竖屏紧凑窗口右侧状态轨够宽时，模式选择改放到这条轨上。
+    /// 分栏大屏同样放到右侧，切换会话时模式轨也留在右边，主屏不再挤一排模式图标。
+    /// 紧凑横屏不走这条轨，外屏横屏的状态图标不占右侧整列。普通 iPhone 右侧让开不够，继续用顶部模式栏。
+    /// 只看窗口尺寸、是否紧凑壳和右侧让开的宽度，不看设备型号。
     static func usesTrailingModeRail(
         compactChrome: Bool,
         windowSize: CGSize,
         trailingReservedWidth: CGFloat
     ) -> Bool {
-        guard compactChrome else { return false }
-        guard windowSize.width > 0, windowSize.height > windowSize.width else { return false }
+        guard windowSize.width > 0, windowSize.height > 0 else { return false }
+        if !compactChrome {
+            // 分栏要够宽够高。对话列让出轨宽后，正文仍留在侧栏右侧。
+            return windowSize.width >= 600 && windowSize.height >= 500
+        }
+        // 紧凑壳只在竖屏使用右侧轨。横屏高度不够竖排七个模式和新建按钮。
+        guard windowSize.height > windowSize.width else { return false }
         guard trailingReservedWidth.isFinite else { return false }
         return trailingReservedWidth >= trailingModeRailMinimumWidth
     }

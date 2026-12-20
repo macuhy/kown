@@ -623,7 +623,7 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
-    /// 外屏竖屏右侧状态轨够宽时，模式选择放到轨上。横屏、分栏和普通手机继续用顶部模式栏。
+    /// 外屏竖屏和分栏大屏把模式放到右侧轨。紧凑横屏和普通手机继续用顶部模式栏。
     func testTrailingModeRailOnlyOnPortraitCompactRail() {
         XCTAssertTrue( // pragma: allowlist secret
             AdaptiveLayoutPolicy.usesTrailingModeRail(
@@ -646,6 +646,7 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
                 trailingReservedWidth: 96
             )
         )
+        // 466 点宽的窗口即使按分栏参数传入，也不够放下侧栏和右侧模式轨。
         XCTAssertFalse(
             AdaptiveLayoutPolicy.usesTrailingModeRail(
                 compactChrome: false,
@@ -659,6 +660,61 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
                 windowSize: CGSize(width: 466, height: 678),
                 trailingReservedWidth: 40
             )
+        )
+        // 内屏竖屏和横屏都是分栏大屏，模式轨留在右侧。
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: false,
+                windowSize: CGSize(width: 669, height: 951),
+                trailingReservedWidth: 16
+            )
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesTrailingModeRail(
+                compactChrome: false,
+                windowSize: CGSize(width: 951, height: 669),
+                trailingReservedWidth: 84
+            )
+        )
+    }
+
+    /// 分栏右侧空位不够时补到模式轨宽度。横屏已经让开的空位够宽时不再追加。
+    func testSplitModeRailPadsOnlyTheMissingTrailingWidth() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
+                windowSize: CGSize(width: 669, height: 951),
+                currentTrailingReserved: 0
+            ),
+            AdaptiveLayoutPolicy.trailingModeRailWidth
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
+                windowSize: CGSize(width: 669, height: 951),
+                currentTrailingReserved: 16
+            ),
+            AdaptiveLayoutPolicy.trailingModeRailWidth - 16
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
+                windowSize: CGSize(width: 951, height: 669),
+                currentTrailingReserved: 84
+            ),
+            0
+        )
+        // 窗口不够分栏时，补宽保持 0。紧凑竖屏继续用自己的状态列。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
+                windowSize: CGSize(width: 466, height: 678),
+                currentTrailingReserved: 96
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
+                windowSize: CGSize(width: 669, height: 951),
+                currentTrailingReserved: .nan
+            ),
+            AdaptiveLayoutPolicy.trailingModeRailWidth
         )
     }
 
