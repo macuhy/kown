@@ -198,6 +198,23 @@ enum AdaptiveLayoutPolicy {
     /// 模式轨从状态图标下面开始。外屏竖屏的时间和 Wi-Fi 大约停在 141 点。
     /// Wi-Fi 下面的灰色圆点大约停在 149 点。轨顶再往下留出空隙，圆点才不会压在轨的圆角上。
     static let trailingModeRailTopInset: CGFloat = 172
+    /// 分栏竖屏的时间和 Wi-Fi 停在窗口顶部，圆点大约停在 65 点。
+    /// 轨从顶栏一带开始，右侧不再空出外屏状态列那么高的一段。
+    static let splitPortraitModeRailTopInset: CGFloat = 88
+    /// 分栏横屏的 Wi-Fi 在窗口右侧，圆点大约停在 97 点。轨从圆点下面开始，标题行右侧不再空一大块。
+    static let splitLandscapeModeRailTopInset: CGFloat = 112
+
+    /// 模式轨顶边离窗口顶部的距离。外屏竖屏继续躲开右侧状态列。
+    /// 分栏竖屏的状态图标在顶部，分栏横屏的圆点比外屏更高，两种都比 172 点更靠上。
+    /// 窗口尺寸还没量到时，先用外屏竖屏的距离，避免轨画到状态图标上。
+    static func modeRailTopInset(compactChrome: Bool, windowSize: CGSize) -> CGFloat {
+        guard windowSize.width > 0, windowSize.height > 0 else { return trailingModeRailTopInset }
+        if compactChrome { return trailingModeRailTopInset }
+        if windowSize.height >= windowSize.width {
+            return splitPortraitModeRailTopInset
+        }
+        return splitLandscapeModeRailTopInset
+    }
 
     /// 模式轨在卡片右侧的空位里左右居中。这块空位比轨宽时，两侧留出同样的空隙，按钮中线才能和 Wi-Fi 中线对齐。
     /// 空位不比轨宽时返回 0，轨继续贴住窗口右侧，避免再往左盖住正文。
@@ -206,16 +223,37 @@ enum AdaptiveLayoutPolicy {
         return (reservedWidth - trailingModeRailWidth) / 2
     }
 
-    /// 竖屏紧凑窗口右侧已经让开一条够宽的状态轨时，模式选择改放到这条轨上。
-    /// 主屏不再留模式栏，示例提问能往上挪。横屏不走这条轨，外屏横屏的状态图标不占右侧整列。
-    /// 普通 iPhone 右侧让开不够，继续用顶部模式栏。只看窗口尺寸和右侧让开的宽度，不看设备型号。
+    /// 分栏对话列给右侧模式轨补的宽度。已经让开的边距够放轨时返回 0，避免再往左挤出一条空边。
+    static func splitModeRailTrailingPadding(
+        windowSize: CGSize,
+        currentTrailingReserved: CGFloat
+    ) -> CGFloat {
+        guard usesTrailingModeRail(
+            compactChrome: false,
+            windowSize: windowSize,
+            trailingReservedWidth: currentTrailingReserved
+        ) else { return 0 }
+        guard currentTrailingReserved.isFinite else { return trailingModeRailWidth }
+        // 对话列已经停在窗口右缘内侧时，只补到轨宽。内屏横屏右侧本来就留着状态图标的空位，够放这条轨。
+        return max(0, trailingModeRailWidth - max(0, currentTrailingReserved))
+    }
+
+    /// 竖屏紧凑窗口右侧状态轨够宽时，模式选择改放到这条轨上。
+    /// 分栏大屏同样放到右侧，切换会话时模式轨也留在右边，主屏不再挤一排模式图标。
+    /// 紧凑横屏不走这条轨，外屏横屏的状态图标不占右侧整列。普通 iPhone 右侧让开不够，继续用顶部模式栏。
+    /// 只看窗口尺寸、是否紧凑壳和右侧让开的宽度，不看设备型号。
     static func usesTrailingModeRail(
         compactChrome: Bool,
         windowSize: CGSize,
         trailingReservedWidth: CGFloat
     ) -> Bool {
-        guard compactChrome else { return false }
-        guard windowSize.width > 0, windowSize.height > windowSize.width else { return false }
+        guard windowSize.width > 0, windowSize.height > 0 else { return false }
+        if !compactChrome {
+            // 分栏要够宽够高。对话列让出轨宽后，正文仍留在侧栏右侧。
+            return windowSize.width >= 600 && windowSize.height >= 500
+        }
+        // 紧凑壳只在竖屏使用右侧轨。横屏高度不够竖排七个模式和新建按钮。
+        guard windowSize.height > windowSize.width else { return false }
         guard trailingReservedWidth.isFinite else { return false }
         return trailingReservedWidth >= trailingModeRailMinimumWidth
     }
@@ -392,21 +430,133 @@ enum EmptyStateLayout {
 
     /// 滚动区低于这个高度时，介绍卡会把示例提问挤到输入坞下面。
     /// 翻译模式会多出模型条和语言选项，Duo 外屏横屏的滚动区经常落到这条线下面。
-    static let heroHiddenMaximumHeight: CGFloat = 150
+    /// 普通 iPhone 横屏议会大约 166。介绍卡留下时，第四条提问会卡在输入坞上沿。
+    /// Duo 外屏横屏议会大约 216，介绍卡和五条提问还能一起停在输入坞上方。
+    static let heroHiddenMaximumHeight: CGFloat = 180
 
-    /// 高度已测到且小于 150 时，先收起介绍卡，让示例提问留在首屏。
+    /// 高度已测到且小于 180 时，先收起介绍卡，让示例提问留在首屏。
     /// 高度为 0 时先保留介绍卡，等滚动区测到高度再决定。
     static func hidesEmptyStateHero(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < heroHiddenMaximumHeight
     }
 
-    /// 滚动区再矮一截时，标题行也会把第二条示例提问推进输入坞。
-    /// 普通 iPhone 横屏约 402 点，翻译模式的模型条和语言选项会把滚动区压到这条线下面。
-    static let sampleHeaderHiddenMaximumHeight: CGFloat = 128
+    /// 滚动区再矮一截时，标题行会把最后一条示例提问推进输入坞。
+    /// Duo 外屏横屏议会大约 216，直接模式大约 175，标题留下时最后一条胶囊会被切开。
+    /// 内屏横屏直接模式大约 342，标题还能留着。
+    static let sampleHeaderHiddenMaximumHeight: CGFloat = 230
 
-    /// 高度已测到且小于 128 时，收起「试试这些提问」，把首屏留给两条可点的示例。
+    /// 高度已测到且小于 230 时，收起「试试这些提问」，最后一条示例才能整颗停在输入坞上方。
     /// 高度为 0 时先保留标题，等滚动区测到高度再决定。
     static func hidesSamplePromptHeader(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < sampleHeaderHiddenMaximumHeight
+    }
+
+    /// 矮窗口里场景模板和示例提问的说明行会把第一排芯片推进输入坞。
+    /// 和矮窗口顺序用同一条高度线：滚动区低于 760 时先收起说明，芯片本身仍保留。
+    static func hidesEmptyStateSectionSubtitle(availableHeight: CGFloat) -> Bool {
+        usesShortWindowOrder(availableHeight: availableHeight)
+    }
+
+    /// 矮窗口的完整介绍卡会把快速开始标题推进输入坞。
+    /// 普通 iPhone 竖屏滚动区大约 541，留下说明后「快速开始」只露出上半截。
+    /// 分栏窄列同样收成标题行，折行提问下面的场景芯片才露得全。
+    /// 高度为 0 时先保持原样，等滚动区测到高度再收。
+    static func usesShortSplitHero(availableHeight: CGFloat, compactChrome: Bool) -> Bool {
+        // 紧凑壳和分栏都按滚动区高度收介绍卡。参数留着，调用处不用改测量方式。
+        _ = compactChrome
+        return usesShortWindowOrder(availableHeight: availableHeight)
+    }
+
+    /// 滚动区低于这条线时，快速开始和模型状态会只露出半截。
+    /// 外屏竖屏议会大约 482，内屏竖屏直接模式大约 513，都还放不下第一条提示。
+    /// 内屏竖屏议会大约 601。窄列里提示会折行，是否收起改由分栏阈值判断。高度为 0 时先保留。
+    static let quickStartHiddenMaximumHeight: CGFloat = 520
+
+    static func hidesEmptyStateQuickStart(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < quickStartHiddenMaximumHeight
+    }
+
+    /// 快速开始只留一条后，模型状态卡会顶上来。普通 iPhone 竖屏大约 541，标题会被输入坞切开。
+    /// 内屏竖屏辩论大约 601，说明行会露出来并被输入坞切开。分栏改用更高的收起线。高度为 0 时先保留。
+    static let providerSummaryHiddenMaximumHeight: CGFloat = 580
+
+    static func hidesEmptyStateProviderSummary(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < providerSummaryHiddenMaximumHeight
+    }
+
+    /// 内屏竖屏议会大约 601。第二条提示放不进首屏时，卡片底边仍会被输入坞切开。
+    /// 低于 700 时只留第一条，整张卡片停在输入坞上方。高度为 0 时先显示三条。
+    static let quickStartTwoTipMaximumHeight: CGFloat = 700
+
+    static func emptyStateQuickStartTipCount(availableHeight: CGFloat) -> Int {
+        if availableHeight > 0 && availableHeight < quickStartTwoTipMaximumHeight {
+            return 1
+        }
+        return 3
+    }
+
+    /// 外屏横屏滚动区大约 141 到 216。辩论只有四条提问，场景模板标题会从输入坞上沿露出来。
+    /// 内屏横屏大约 309，场景芯片还能整排停在输入坞上方。高度为 0 时先保留。
+    static let scenarioHiddenMaximumHeight: CGFloat = 280
+
+    static func hidesEmptyStateScenarios(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < scenarioHiddenMaximumHeight
+    }
+
+    /// 内屏竖屏是分栏窄列，滚动区大约 601。快速开始提示会折成两行，底边被输入坞切开。
+    /// 普通 iPhone 竖屏大约 541，一条提示还能整行留下，所以紧凑壳继续用 520。
+    static let splitQuickStartHiddenMaximumHeight: CGFloat = 640
+
+    static func hidesEmptyStateQuickStart(availableHeight: CGFloat, compactChrome: Bool) -> Bool {
+        guard availableHeight > 0 else { return false }
+        // 分栏窄列比普通手机更早放不下折行后的提示，先把快速开始整块收起。
+        if !compactChrome && availableHeight < splitQuickStartHiddenMaximumHeight {
+            return true // pragma: allowlist secret
+        }
+        return availableHeight < quickStartHiddenMaximumHeight
+    }
+
+    /// 内屏竖屏辩论大约 601。模型状态说明会折行，最后一行被输入坞切开。
+    /// 普通 iPhone 竖屏大约 541，原来的 580 已经能收起这张卡。
+    static let splitProviderSummaryHiddenMaximumHeight: CGFloat = 640
+
+    static func hidesEmptyStateProviderSummary(availableHeight: CGFloat, compactChrome: Bool) -> Bool {
+        guard availableHeight > 0 else { return false }
+        if !compactChrome && availableHeight < splitProviderSummaryHiddenMaximumHeight {
+            return true // pragma: allowlist secret
+        }
+        return availableHeight < providerSummaryHiddenMaximumHeight
+    }
+
+    /// 外屏横屏结构化滚动区大约 176。完整 Schema 编辑器会被模型条切掉下半截。
+    /// 内屏横屏大约 309，编辑器和校验行还能整段留下。高度为 0 时先保持原来的编辑器高度。
+    static let structuredEditorCompactMaximumHeight: CGFloat = 280
+
+    static func usesCompactStructuredEditor(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < structuredEditorCompactMaximumHeight
+    }
+
+    /// 普通 iPhone 横屏结构化滚动区大约 126。紧凑编辑器仍会把「Schema 合法」整行压到输入坞下面。
+    /// Duo 外屏横屏大约 176，紧凑编辑器和校验行还能一起留下。高度为 0 时先不走这一档。
+    static let structuredEditorTightMaximumHeight: CGFloat = 150
+
+    static func usesTightStructuredEditor(availableHeight: CGFloat) -> Bool {
+        availableHeight > 0 && availableHeight < structuredEditorTightMaximumHeight
+    }
+
+    /// 竖屏滚动区大约 480 以上。默认 Schema 会折行，120 点编辑器把最后一行切成半截。
+    /// 内屏横屏大约 309，完整 Schema 已经能放下，加高会把校验行推近输入坞。高度为 0 时先保持原来的高度。
+    static let structuredEditorTallMinimumHeight: CGFloat = 420
+
+    static func usesTallStructuredEditor(availableHeight: CGFloat) -> Bool {
+        availableHeight >= structuredEditorTallMinimumHeight
+    }
+
+    /// 内屏竖屏对话列大约 280 点宽，Schema 折行更多。外屏和普通 iPhone 更宽，少加一截就够。
+    /// 列宽还是 0 时按较宽的一档，避免首帧把校验行顶出输入坞。
+    static let structuredEditorNarrowColumnMaximumWidth: CGFloat = 300
+
+    static func usesNarrowStructuredEditorColumn(columnWidth: CGFloat) -> Bool {
+        columnWidth > 0 && columnWidth < structuredEditorNarrowColumnMaximumWidth
     }
 }

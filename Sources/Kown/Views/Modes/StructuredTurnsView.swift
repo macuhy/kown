@@ -15,6 +15,8 @@ struct StructuredTurnsView: View {
     var onFollowUpTurn: ((UUID) -> Void)? = nil
     var onExportTurn: ((UUID) -> Void)? = nil
     var onShareTurn: ((UUID) -> Void)? = nil
+    /// 空会话滚动区高度。0 表示还没测到，编辑器保持原来的高度。
+    var availableHeight: CGFloat = 0
 
     @State private var collapsedTurns: Set<UUID> = []
     @State private var schemaDraft: String = ""
@@ -36,7 +38,46 @@ struct StructuredTurnsView: View {
 
     private var turnSpacing: CGFloat { stacksVertically ? 16 : 22 }
     private var horizontalPadding: CGFloat { stacksVertically ? 10 : 18 }
-    private var verticalPadding: CGFloat { stacksVertically ? 12 : 18 }
+    private var verticalPadding: CGFloat {
+        // 外屏横屏先收掉上下留白，Schema 校验行才能停在模型条上方。
+        if usesCompactEditor { return 4 }
+        return stacksVertically ? 12 : 18
+    }
+
+    /// 滚动区很矮时收起说明并压低编辑器，避免模型条切掉 JSON 下半截。
+    private var usesCompactEditor: Bool {
+        EmptyStateLayout.usesCompactStructuredEditor(availableHeight: availableHeight)
+    }
+
+    /// 普通 iPhone 横屏比 Duo 外屏横屏更矮。编辑器再收一行，校验结果才能停在模型条上方。
+    private var usesTightEditor: Bool {
+        EmptyStateLayout.usesTightStructuredEditor(availableHeight: availableHeight)
+    }
+
+    /// 竖屏滚动区够高时加高编辑器，默认 Schema 的最后一行不再被切成半截。
+    private var usesTallEditor: Bool {
+        EmptyStateLayout.usesTallStructuredEditor(availableHeight: availableHeight)
+    }
+
+    /// 内屏竖屏列更窄，同一段 Schema 会折成更多行。
+    private var usesNarrowSchemaColumn: Bool {
+        EmptyStateLayout.usesNarrowStructuredEditorColumn(columnWidth: chatColumnWidth)
+    }
+
+    /// 编辑器高度。最矮窗口只留一行，完整 Schema 仍可在框里滚动。
+    private var schemaEditorHeight: CGFloat {
+        if usesTightEditor { return 28 }
+        if usesCompactEditor { return 52 }
+        if usesTallEditor { return usesNarrowSchemaColumn ? 270 : 210 }
+        return 120
+    }
+
+    /// 竖屏加高后仍给编辑器一个上限，避免长 Schema 把校验行推出首屏。
+    private var schemaEditorMaxHeight: CGFloat {
+        if usesCompactEditor { return schemaEditorHeight }
+        if usesTallEditor { return usesNarrowSchemaColumn ? 300 : 240 }
+        return 260
+    }
 
     private var structuredTint: Color {
         Color(red: 0.36, green: 0.42, blue: 0.92)
@@ -61,7 +102,7 @@ struct StructuredTurnsView: View {
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
         .onAppear { loadSchemaIfNeeded() }
-        .onChange(of: conversation.id) { _, _ in loadSchemaIfNeeded(force: true) }
+        .onChange(of: conversation.id) { _, _ in loadSchemaIfNeeded(force: true) } // pragma: allowlist secret
     }
 
     /// 切会话 / 首次出现时,把会话里的 schema 灌进编辑草稿。
@@ -77,11 +118,14 @@ struct StructuredTurnsView: View {
     private var schemaEditorCard: some View {
         ModeTurnCard(
             title: "JSON Schema",
-            subtitle: "定义结构,各模型将严格按此返回 JSON",
+            // 矮窗口去掉说明行，编辑器和校验结果才能整段停在输入坞上方。
+            subtitle: usesCompactEditor ? "" : "定义结构,各模型将严格按此返回 JSON",
             icon: "curlybraces",
             tint: structuredTint
         ) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: usesCompactEditor ? 6 : 10) {
+                // 外屏横屏高度不够同时放下预设和校验行。预设仍可滚动查看，首屏先留给编辑器和校验结果。
+                if !usesCompactEditor {
                 // 预设模板
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -102,13 +146,16 @@ struct StructuredTurnsView: View {
                     }
                     .padding(.vertical, 1)
                 }
+                }
 
                 // schema 文本编辑器
                 TextEditor(text: $schemaDraft)
-                    .font(.system(.callout, design: .monospaced))
-                    .frame(minHeight: 120, maxHeight: 260)
+                    .font(.system(usesCompactEditor ? .caption : .callout, design: .monospaced))
+                    // 外屏横屏只留两行编辑高度。普通 iPhone 横屏再收成一行，校验行才不会落到输入坞下面。
+                    // 完整 Schema 仍可在编辑器里滚动查看。
+                    .frame(minHeight: schemaEditorHeight, maxHeight: schemaEditorMaxHeight)
                     .scrollContentBackground(.hidden)
-                    .padding(8)
+                    .padding(usesTightEditor ? 4 : 8)
                     .background(Color.platformControlBackground.opacity(0.5),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
@@ -190,7 +237,7 @@ struct StructuredTurnsView: View {
             subtitle: "\(livePanel.count) 个模型正在生成结构化结果",
             icon: "curlybraces",
             tint: structuredTint,
-            isLive: true
+            isLive: true // pragma: allowlist secret
         ) {
             PromptBubble(prompt: prompt, timestamp: Date(), images: liveImages)
             panelGrid(count: livePanel.count) {
@@ -224,7 +271,7 @@ struct StructuredTurnsView: View {
     // MARK: - 小工具
 
     private func isStreaming(_ phase: ResponsePhase) -> Bool {
-        if case .streaming = phase { return true }
+        if case .streaming = phase { return true } // pragma: allowlist secret
         return false
     }
 
@@ -426,7 +473,7 @@ private struct StructuredResultCard: View {
                 .font(.system(.callout, design: .monospaced))
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
         }
         HStack {
             Spacer()

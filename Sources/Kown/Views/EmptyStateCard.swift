@@ -138,6 +138,14 @@ struct EmptyStateCard: View {
         EmptyStateLayout.usesDenseShortWindow(availableHeight: availableHeight)
     }
 
+    /// 矮窗口的介绍卡收成标题行。普通手机留下说明时，快速开始标题会被输入坞切开。
+    private var usesShortHero: Bool {
+        EmptyStateLayout.usesShortSplitHero(
+            availableHeight: availableHeight,
+            compactChrome: usesCompactPhoneChrome
+        )
+    }
+
     /// 输入坞变高、滚动区只剩一条缝时，介绍卡先让位给示例提问。
     private var hidesHero: Bool {
         EmptyStateLayout.hidesEmptyStateHero(availableHeight: availableHeight)
@@ -146,6 +154,34 @@ struct EmptyStateCard: View {
     /// 介绍卡收起后滚动区仍放不下标题和两条示例时，标题也让位。
     private var hidesSampleHeader: Bool {
         usesDenseShortWindow && EmptyStateLayout.hidesSamplePromptHeader(availableHeight: availableHeight)
+    }
+
+    /// 矮窗口先收起区块说明。说明行占掉的高度，正好会把场景芯片切在输入坞上沿。
+    private var hidesSectionSubtitle: Bool {
+        EmptyStateLayout.hidesEmptyStateSectionSubtitle(availableHeight: availableHeight)
+    }
+
+    /// 模型条抬高输入坞后，快速开始标题会卡在坞的上沿。这时先不画这块，避免半截标题。
+    /// 分栏窄列还要把折行后的提示算进去，普通手机竖屏继续用原来的高度线。
+    private var hidesQuickStart: Bool {
+        EmptyStateLayout.hidesEmptyStateQuickStart(
+            availableHeight: availableHeight,
+            compactChrome: usesCompactPhoneChrome
+        )
+    }
+
+    /// 快速开始让位后，模型状态卡仍可能被输入坞切掉标题。矮窗口先不画这块。
+    /// 分栏窄列的说明会折行，比普通手机更早收起。
+    private var hidesProviderSummary: Bool {
+        EmptyStateLayout.hidesEmptyStateProviderSummary(
+            availableHeight: availableHeight,
+            compactChrome: usesCompactPhoneChrome
+        )
+    }
+
+    /// 外屏横屏滚动区放不下场景模板时，标题会从输入坞上沿露出来。这时先不画这块。
+    private var hidesScenarios: Bool {
+        EmptyStateLayout.hidesEmptyStateScenarios(availableHeight: availableHeight)
     }
 
     /// 空会话页左右边距。和输入框、发送按钮、新建会话落在同一条竖线上。
@@ -175,22 +211,34 @@ struct EmptyStateCard: View {
     private var mobileBody: some View {
         let compact = usesShortWindowLayout
         let dense = usesDenseShortWindow
-        return VStack(spacing: dense ? 4 : (compact ? 6 : 10)) {
+        // 直接模式会抬高输入坞。矮窗口区块间距再收 2 点，横屏第二排场景芯片才不会被模型条切开。
+        return VStack(spacing: dense ? 4 : (compact ? 4 : 10)) {
             // 滚动区太矮时先不画介绍卡。翻译模式的模型条会把外屏横屏压到只剩标题，示例提问会整段看不见。
             if !hidesHero {
-                mobileHeroCard(compact: compact, dense: dense)
+                // 分栏窄列用收紧后的介绍卡，场景芯片才能整排停在输入坞上方。
+                mobileHeroCard(compact: compact, dense: usesShortHero)
             }
             // 矮窗口先给可点的示例提问，场景模板仍保留，只是排到后面。
             if compact {
                 // 滚动区矮到放不下标题时，示例提问自己占住首屏，场景模板仍排在后面。
                 samplePromptSection(compact: true, dense: dense, hidesHeader: hidesSampleHeader) // pragma: allowlist secret
-                scenarioSection(compact: true) // pragma: allowlist secret
+                // 矮窗口收起场景说明，第一排模板才能整颗停在输入坞上方。
+                // 滚动区再矮到标题都会被输入坞切开时，整块场景模板先让位。
+                if !hidesScenarios {
+                    scenarioSection(compact: true, hidesSubtitle: hidesSectionSubtitle) // pragma: allowlist secret
+                }
             } else {
                 scenarioSection(compact: false)
                 samplePromptSection(compact: false, dense: false)
             }
-            mobileQuickStartCard
-            mobileProviderSummaryCard
+            // 滚动区矮到放不下快速开始标题时，先留给场景芯片，标题不再被输入坞切开。
+            if !hidesQuickStart {
+                mobileQuickStartCard
+            }
+            // 输入坞上已经有模型入口。矮窗口再画状态卡，标题会只剩被模型条切掉的一半。
+            if !hidesProviderSummary {
+                mobileProviderSummaryCard
+            }
         }
         .padding(.horizontal, contentHorizontalInset)
         .padding(.top, contentTopInset)
@@ -230,7 +278,9 @@ struct EmptyStateCard: View {
                     Text(mode.emptyStateTitle)
                         .font(.system(size: dense ? 17 : (compact ? 20 : 22), weight: .black, design: .rounded))
                         .foregroundStyle(.primary)
+                        // 收紧后的介绍卡标题保持一行。窄列先缩小字号，避免折成「开启一次模 / 型议会」。
                         .lineLimit(dense ? 1 : 2)
+                        .minimumScaleFactor(dense ? 0.72 : 1)
                         .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -252,7 +302,9 @@ struct EmptyStateCard: View {
                     Label("底部输入即可开始", systemImage: "arrow.down.circle.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(modeTint)
-                        .lineLimit(1)
+                        // 分栏窄列放不下整句时折到第二行，避免收成「底部输入即可...」。
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
                         .background(modeTint.opacity(0.12), in: Capsule())
@@ -299,21 +351,30 @@ struct EmptyStateCard: View {
     }
 
     private var mobileQuickStartCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        // 矮窗口收紧快速开始的行距。外屏竖屏第一条提示才能整行停在输入坞上方。
+        VStack(alignment: .leading, spacing: hidesSectionSubtitle ? 4 : 9) {
             sectionHeader(
                 title: "快速开始",
-                subtitle: "三个小动作让回答更稳定",
+                // 矮窗口收起说明行，标题不会只露出一半、说明被输入坞切开。
+                subtitle: hidesSectionSubtitle ? "" : "三个小动作让回答更稳定",
                 icon: "sparkles",
                 tint: modeTint
             )
 
-            VStack(spacing: 8) {
+            VStack(spacing: hidesSectionSubtitle ? 4 : 8) {
                 mobileTipRow("1", text: mode == .debate ? "把争议点写清楚，让模型先独立立论" : "直接描述目标、背景和你希望比较的标准")
-                mobileTipRow("2", text: "需要上下文时先附图，再在问题里说明重点")
-                mobileTipRow("3", text: "发送前可用「AI 改写问题」做一次整理")
+                // 矮窗口只留第一条。后面的提示会把整张卡片的底边推进输入坞。
+                if EmptyStateLayout.emptyStateQuickStartTipCount(availableHeight: availableHeight) >= 2 {
+                    mobileTipRow("2", text: "需要上下文时先附图，再在问题里说明重点")
+                }
+                if EmptyStateLayout.emptyStateQuickStartTipCount(availableHeight: availableHeight) >= 3 {
+                    mobileTipRow("3", text: "发送前可用「AI 改写问题」做一次整理")
+                }
             }
         }
-        .padding(12)
+        // 矮窗口卡片上下再收 4 点，第二条提示的底边离开输入坞，卡片底边也不被切开。
+        .padding(.horizontal, hidesSectionSubtitle ? 8 : 12)
+        .padding(.vertical, hidesSectionSubtitle ? 4 : 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground(tint: modeTint.opacity(0.88), cornerRadius: 20))
         .overlay {
@@ -392,7 +453,8 @@ struct EmptyStateCard: View {
                 .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
             Spacer(minLength: 0)
         }
-        .padding(8)
+        // 矮窗口提示行少留 3 点。普通手机第二条提示的底边才能离开输入坞。
+        .padding(hidesSectionSubtitle ? 5 : 8)
         .background(Color.platformControlBackground.opacity(0.38), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 
@@ -605,10 +667,19 @@ struct EmptyStateCard: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary)
             } else if !dense {
+                // 很矮的窗口去掉说明行，示例提问本身要完整露在输入坞上方。
+                // 矮窗口也去掉这行说明，窄列折行后的场景芯片才不会被输入坞切开。
+                // macOS 没有矮窗口收起逻辑，说明行继续保留。
+                let promptSubtitle: String = {
+                    #if os(iOS)
+                    return hidesSectionSubtitle ? "" : "点一下填入输入框,可继续编辑后发送"
+                    #else
+                    return "点一下填入输入框,可继续编辑后发送"
+                    #endif
+                }()
                 sectionHeader(
                     title: "试试这些提问",
-                    // 很矮的窗口去掉说明行，示例提问本身要完整露在输入坞上方。
-                    subtitle: "点一下填入输入框,可继续编辑后发送",
+                    subtitle: promptSubtitle,
                     icon: "bolt.fill",
                     tint: modeTint
                 )
@@ -616,15 +687,17 @@ struct EmptyStateCard: View {
 
             #if os(iOS)
             // 手机和 Duo 上每条示例提问拉满同一宽度，左右边缘才和介绍卡、输入坞对齐。
-            VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+            // 外屏横屏输入坞更高。示例提问间距再收一点，第四条不会只露出半截。
+            VStack(alignment: .leading, spacing: dense ? 2 : (compact ? 4 : 8)) {
                 ForEach(samplePrompts, id: \.self) { prompt in
-                    samplePromptChip(prompt)
+                    // 分栏竖屏不是最紧排版，但窄列提示会折行。提问上下少 2 点，折行提示才能整段停在输入坞上方。
+                    samplePromptChip(prompt, compact: compact, dense: dense)
                 }
             }
             #else
             FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(samplePrompts, id: \.self) { prompt in
-                    samplePromptChip(prompt)
+                    samplePromptChip(prompt, compact: compact)
                 }
             }
             #endif
@@ -632,7 +705,8 @@ struct EmptyStateCard: View {
         #if os(iOS)
         // 示例提问拉满内容列。左右不再额外内缩，右边缘才能和输入框、发送按钮对齐。
         // 标题让位后上下再收一点，第二条示例才能整颗停在输入坞上方。
-        .padding(.vertical, hidesHeader ? 4 : (dense ? 8 : (compact ? 10 : 14)))
+        // 外屏横屏上下再收一点，第四条示例提问整颗停在输入坞上方。
+        .padding(.vertical, hidesHeader ? 4 : (dense ? 4 : (compact ? 8 : 14)))
         #else
         .padding(dense ? 8 : (compact ? 10 : 14))
         #endif
@@ -653,15 +727,17 @@ struct EmptyStateCard: View {
     }
 
     /// 场景模板区块。矮窗口只收紧间距，模板本身不删。
-    private func scenarioSection(compact: Bool) -> some View {
+    private func scenarioSection(compact: Bool, hidesSubtitle: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: compact ? 8 : 12) {
             sectionHeader(
                 title: "场景模板",
-                subtitle: "一键用预设系统提示开聊",
+                // 矮窗口去掉说明行，场景芯片整颗留在输入坞上方，避免只露出半截。
+                subtitle: hidesSubtitle ? "" : "一键用预设系统提示开聊",
                 icon: "square.grid.2x2.fill",
                 tint: modeTint
             )
-            FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
+            // 分栏横屏对话列放得下六个场景。收紧芯片左右内边距，直接模式的「翻译」不用再折到输入坞下面。
+            FlowLayout(spacing: compact ? 4 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(ScenarioTemplate.builtIn) { s in
                     Button { onUseScenario(s) } label: {
                         HStack(spacing: 7) {
@@ -673,7 +749,7 @@ struct EmptyStateCard: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, compact ? 10 : 12)
+                        .padding(.horizontal, compact ? 7 : 12)
                         .padding(.vertical, compact ? 6 : 8)
                         .background(modeTint.opacity(0.10), in: Capsule())
                         .overlay { Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1) }
@@ -685,7 +761,8 @@ struct EmptyStateCard: View {
                 }
             }
         }
-        .padding(compact ? 10 : 14)
+        // 矮窗口场景卡上下少留 2 点，直接模式抬高输入坞后，第二排芯片仍能整颗露出来。
+        .padding(compact ? 8 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: compact ? 18 : 22))
         .overlay {
@@ -694,7 +771,7 @@ struct EmptyStateCard: View {
         }
     }
 
-    private func samplePromptChip(_ prompt: String) -> some View {
+    private func samplePromptChip(_ prompt: String, compact: Bool = false, dense: Bool = false) -> some View {
         Button {
             onUseSamplePrompt(prompt)
         } label: {
@@ -705,12 +782,16 @@ struct EmptyStateCard: View {
                 Text(prompt)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    // 分栏对话列比较窄。示例提问折成两行，整句都能看见。
+                    .lineLimit(2)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
             }
             .padding(.horizontal, 12)
             // 示例提问是空会话的主操作，上下多留一点，手指更好点中。
-            .padding(.vertical, 10)
+            // 矮窗口和最紧窗口都收到 6 点。外屏横屏的最后一条提问才能整颗停在输入坞上方。
+            // 分栏竖屏折行后高度仍高于 40 点，整句继续露出来。
+            .padding(.vertical, compact ? 6 : 10)
             #if os(iOS)
             // 标题长短不一。拉满一行后，每条提问的右边缘落在同一条线上。
             .frame(maxWidth: .infinity, alignment: .leading)

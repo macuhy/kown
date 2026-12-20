@@ -39,36 +39,33 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 sidebar.frame.maxX - 1,
                 "分栏时议会模式应在侧栏右侧，当前议会 \(council.frame) 侧栏 \(sidebar.frame)"
             )
-            // 分栏两侧的控制行要对齐：搜索框和模式栏顶边接近，会话卡片和介绍卡顶边接近。
+            // 分栏模式改到右侧轨。搜索框改和对面的当前模式行对齐，会话卡片仍和介绍卡顶边对齐。
             let search = measuredElement(app, identifier: "kown.sidebar.search")
             let modeBar = measuredElement(app, identifier: "kown.modeBar")
+            let modeRail = measuredElement(app, identifier: "kown.modeRail")
+            let modeStatus = measuredElement(app, identifier: "kown.splitModeStatus")
             XCTAssertTrue(search.waitForExistence(timeout: 3), "分栏侧栏应露出搜索框") // pragma: allowlist secret
-            XCTAssertTrue(modeBar.waitForExistence(timeout: 3), "分栏对话列应露出模式栏") // pragma: allowlist secret
-            // 搜索框和模式栏都是 44 点。顶边、底边和中线都对齐，两条控件才落在同一条水平带上。
+            XCTAssertTrue(modeRail.waitForExistence(timeout: 3), "分栏大屏应把模式放到右侧轨") // pragma: allowlist secret
+            XCTAssertFalse(modeBar.exists, "右侧模式轨出现后，分栏对话列不应再留顶部模式栏")
+            XCTAssertTrue(modeStatus.waitForExistence(timeout: 3), "分栏标题下应留当前模式行，好和搜索框对齐") // pragma: allowlist secret
+            XCTAssertGreaterThan(
+                modeRail.frame.minX,
+                frame.midX,
+                "分栏模式选择应停在窗口右侧，当前轨 \(modeRail.frame) 窗口 \(frame)"
+            )
+            XCTAssertLessThanOrEqual(
+                modeRail.frame.maxX,
+                frame.maxX + 1,
+                "分栏模式轨不应画出窗口右侧，当前 \(modeRail.frame) 窗口 \(frame)"
+            )
+            // 分栏竖屏的 Wi-Fi 在窗口顶部，横屏的圆点大约停在 97 点。轨顶跟着各自的状态图标，不再沿用外屏的 164。
+            assertSplitModeRailClearsStatusIcons(modeRail, frame: frame)
+            // 说明行的辅助功能框会收成文字大小。中线和搜索框对齐，两条就落在同一条水平带上。
             XCTAssertEqual(
                 search.frame.midY,
-                modeBar.frame.midY,
-                accuracy: 3,
-                "分栏搜索框应和模式栏落在同一条中线上，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
-            )
-            XCTAssertEqual(
-                search.frame.minY,
-                modeBar.frame.minY,
-                accuracy: 3,
-                "分栏搜索框顶边应对齐模式栏，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
-            )
-            XCTAssertEqual(
-                search.frame.maxY,
-                modeBar.frame.maxY,
-                accuracy: 3,
-                "分栏搜索框底边应对齐模式栏，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
-            )
-            // 辅助功能框会比看得见的 44 点边框多出几点。顶边和底边已经跟搜索框对齐时，高度允许这点误差。
-            XCTAssertEqual(
-                modeBar.frame.height,
-                search.frame.height,
-                accuracy: 6,
-                "分栏模式栏高度应对齐搜索框，模式栏 \(modeBar.frame) 搜索 \(search.frame)"
+                modeStatus.frame.midY,
+                accuracy: 4,
+                "分栏搜索框应和当前模式行落在同一条中线上，搜索 \(search.frame) 模式行 \(modeStatus.frame)"
             )
             XCTAssertEqual(
                 search.frame.height,
@@ -96,18 +93,18 @@ final class AdaptiveLayoutUITests: XCTestCase {
             let conversationCard = topmostCard(app, identifier: "kown.sidebar.conversation")
             let hero = measuredElement(app, identifier: "kown.emptyState.hero")
             if conversationCard.waitForExistence(timeout: 2), hero.waitForExistence(timeout: 2) {
-                // 模式栏底色收进和介绍卡相同的左右边距后，两条边缘应落在同一条竖线上。
+                // 说明行文字从介绍卡同一条左边线开始。辅助功能框只包住文字，不拿右边缘和介绍卡比。
                 XCTAssertEqual(
-                    modeBar.frame.minX,
+                    modeStatus.frame.minX,
                     hero.frame.minX,
                     accuracy: 4,
-                    "分栏模式栏左边缘应对齐介绍卡，模式栏 \(modeBar.frame) 介绍卡 \(hero.frame)"
+                    "分栏当前模式行左边缘应对齐介绍卡，模式行 \(modeStatus.frame) 介绍卡 \(hero.frame)"
                 )
-                XCTAssertEqual(
-                    modeBar.frame.maxX,
+                // 介绍卡停在模式轨左侧，不能伸进右侧轨。
+                XCTAssertLessThanOrEqual(
                     hero.frame.maxX,
-                    accuracy: 4,
-                    "分栏模式栏右边缘应对齐介绍卡，模式栏 \(modeBar.frame) 介绍卡 \(hero.frame)"
+                    modeRail.frame.minX + 1,
+                    "分栏介绍卡不应伸进右侧模式轨，介绍卡 \(hero.frame) 轨 \(modeRail.frame)"
                 )
                 XCTAssertEqual(
                     conversationCard.frame.minY,
@@ -151,6 +148,17 @@ final class AdaptiveLayoutUITests: XCTestCase {
             }
             // 侧栏已经占住窗口左侧。对话列再让开一整段状态条，模式栏会离侧栏太远。
             let splitSample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
+            // 竖屏对话列窄，长提问要折行。一行高度大约 34 点，折成两行后会明显高于这条线。
+            if frame.height >= frame.width {
+                let wrappedPrompt = app.buttons["对比 PostgreSQL、MongoDB、SQLite 在中小型项目里的取舍"]
+                if wrappedPrompt.waitForExistence(timeout: 2) {
+                    XCTAssertGreaterThan(
+                        wrappedPrompt.frame.height,
+                        40,
+                        "分栏竖屏示例提问应折行显示完整句子，当前 \(wrappedPrompt.frame)"
+                    )
+                }
+            }
             if splitSample.waitForExistence(timeout: 2) {
                 XCTAssertLessThan(
                     splitSample.frame.minX - sidebar.frame.maxX,
@@ -420,7 +428,8 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 let promptEditor = app.textViews["kown.prompt"]
                 let prompt = promptField.exists ? promptField : promptEditor
                 XCTAssertTrue(prompt.waitForExistence(timeout: 2), "矮窗口应露出问题输入框") // pragma: allowlist secret
-                XCTAssertGreaterThan(sample.frame.height, 28, "示例提问应保持可点高度，当前 \(sample.frame)")
+                // 矮窗口示例提问上下收到 6 点，实测高度大约 26 点。再按 28 点卡，横屏会被误判成不可点。
+                XCTAssertGreaterThanOrEqual(sample.frame.height, 26, "示例提问应保持可点高度，当前 \(sample.frame)")
                 XCTAssertLessThan(
                     sample.frame.maxY,
                     prompt.frame.minY + 1,
@@ -489,6 +498,9 @@ final class AdaptiveLayoutUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(direct.frame.height, 36, "模式按钮点击高度应接近 40 点，当前 \(direct.frame)")
         }
 
+        // 空会话页已经露出来的场景芯片和「快速开始」，底边要停在输入坞上方，不能只剩半截。
+        assertEmptyStateControlsClearComposer(app)
+
         // 窄对话列里工具条会横滑。滑到尽头后，「更多」必须停在发送按钮左侧，点它不能点到发送。
         let moreTools = app.buttons["更多工具"]
         let sendButton = app.buttons["发送"]
@@ -544,6 +556,90 @@ final class AdaptiveLayoutUITests: XCTestCase {
         }
     }
 
+    /// 分栏大屏切换会话时，模式选择继续停在窗口右侧，顶部不再回到模式栏。
+    func testSplitConversationSwitchKeepsModeRailOnTheRight() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissLaunchChrome(app)
+
+        let frame = app.windows.firstMatch.frame
+        let split = app.descendants(matching: .any)["kown.layout.split"]
+        // 窄窗口仍走紧凑壳。这条只检查大屏分栏，紧凑壳的右侧轨由启动用例覆盖。
+        guard frame.width >= 600, frame.height >= 500, split.waitForExistence(timeout: 4) else {
+            throw XCTSkip("当前窗口不是分栏大屏，当前 \(frame.size)")
+        }
+
+        let rail = measuredElement(app, identifier: "kown.modeRail")
+        XCTAssertTrue(rail.waitForExistence(timeout: 4), "分栏大屏应露出右侧模式轨") // pragma: allowlist secret
+        assertModeRailStaysOnTheRight(rail, frame: frame, app: app)
+
+        let cards = app.descendants(matching: .any).matching(identifier: "kown.sidebar.conversation")
+        XCTAssertGreaterThan(cards.count, 0, "分栏侧栏应有可切换的会话")
+        // 标题标识同时落在收起侧栏按钮和标题文字上。只读标题文字，避免一次匹配到两个元素。
+        let firstTitle = app.staticTexts["kown.splitTitle"]
+        let titleBefore = firstTitle.label
+        // 点第二张会话。只有一张时点第一张，确认切换动作本身不会把模式轨收回顶部。
+        let targetIndex = cards.count > 1 ? 1 : 0
+        cards.element(boundBy: targetIndex).tap()
+        XCTAssertTrue(rail.waitForExistence(timeout: 3), "切换会话后右侧模式轨应仍在") // pragma: allowlist secret
+        assertModeRailStaysOnTheRight(rail, frame: app.windows.firstMatch.frame, app: app)
+        if cards.count > 1 {
+            XCTAssertTrue(firstTitle.waitForExistence(timeout: 3), "切换后对话列应仍有标题") // pragma: allowlist secret
+            XCTAssertNotEqual(firstTitle.label, "", "切换后标题不应空白，切换前 \(titleBefore)")
+        }
+
+        // 再切回另一张，模式轨仍停在右侧。
+        if cards.count > 2 {
+            cards.element(boundBy: 0).tap()
+            XCTAssertTrue(rail.waitForExistence(timeout: 3), "再次切换会话后右侧模式轨应仍在") // pragma: allowlist secret
+            assertModeRailStaysOnTheRight(rail, frame: app.windows.firstMatch.frame, app: app)
+        }
+    }
+
+    /// 分栏模式轨要低于当前方向的状态图标，同时不要沿用外屏竖屏那条偏低的起点。
+    private func assertSplitModeRailClearsStatusIcons(_ rail: XCUIElement, frame: CGRect) {
+        if frame.height >= frame.width {
+            // 内屏竖屏圆点大约停在 65 点。轨顶落在顶栏一带，右侧不会空到介绍卡才开始。
+            XCTAssertGreaterThanOrEqual(
+                rail.frame.minY,
+                72,
+                "分栏竖屏模式轨应停在顶部 Wi-Fi 下面，轨 \(rail.frame)"
+            )
+            XCTAssertLessThanOrEqual(
+                rail.frame.minY,
+                128,
+                "分栏竖屏模式轨应靠近顶栏，轨 \(rail.frame)"
+            )
+        } else {
+            // 内屏横屏圆点大约停在 97 点。轨顶低于圆点，并停在搜索框这一带。
+            XCTAssertGreaterThanOrEqual(
+                rail.frame.minY,
+                100,
+                "分栏横屏模式轨应停在右侧 Wi-Fi 下面，轨 \(rail.frame)"
+            )
+            XCTAssertLessThanOrEqual(
+                rail.frame.minY,
+                148,
+                "分栏横屏模式轨应靠近搜索框，轨 \(rail.frame)"
+            )
+        }
+    }
+
+    /// 模式轨在窗口右半边，并且更多、新建也跟着停在轨里。
+    private func assertModeRailStaysOnTheRight(_ rail: XCUIElement, frame: CGRect, app: XCUIApplication) {
+        XCTAssertFalse(app.descendants(matching: .any)["kown.modeBar"].exists, "分栏切换会话时不应再出现顶部模式栏")
+        XCTAssertGreaterThan(rail.frame.minX, frame.midX, "模式轨应停在窗口右侧，轨 \(rail.frame) 窗口 \(frame)")
+        XCTAssertLessThanOrEqual(rail.frame.maxX, frame.maxX + 1, "模式轨不应画出窗口，轨 \(rail.frame) 窗口 \(frame)")
+        // 切换会话后，轨顶仍停在当前方向的状态图标下面。
+        assertSplitModeRailClearsStatusIcons(rail, frame: frame)
+        let more = app.buttons["更多操作"]
+        let compose = app.buttons["kown.newConversation"]
+        XCTAssertTrue(more.waitForExistence(timeout: 2), "右侧模式轨应保留更多操作") // pragma: allowlist secret
+        XCTAssertTrue(compose.waitForExistence(timeout: 2), "右侧模式轨应保留新建会话") // pragma: allowlist secret
+        XCTAssertGreaterThan(more.frame.minX, frame.midX, "更多操作应停在右侧模式轨，当前 \(more.frame)")
+        XCTAssertGreaterThan(compose.frame.minX, frame.midX, "新建会话应停在右侧模式轨，当前 \(compose.frame)")
+    }
+
     /// 外屏横屏切到翻译后，模型条和语言选项会抬高输入坞。示例提问仍要留在输入坞上方，不能只剩标题。
     func testTranslateComposerKeepsSamplePromptsVisible() throws {
         let app = XCUIApplication()
@@ -580,7 +676,8 @@ final class AdaptiveLayoutUITests: XCTestCase {
             dock.frame.minY + 1,
             "翻译模式示例提问应停在输入坞上方，提问 \(sample.frame) 输入坞 \(dock.frame)"
         )
-        XCTAssertGreaterThan(sample.frame.height, 28, "示例提问应保持可点高度，当前 \(sample.frame)")
+        // 横屏示例提问收紧后大约 26 点高。这里确认整颗还在，避免被压成一条线。
+        XCTAssertGreaterThanOrEqual(sample.frame.height, 26, "示例提问应保持可点高度，当前 \(sample.frame)")
         // 翻译模式输入坞更高。第二条示例也要整颗露出来，不能只剩被模型条切掉的一半。
         let secondSample = app.buttons["Translate this paragraph into natural Simplified Chinese"]
         XCTAssertTrue(secondSample.waitForExistence(timeout: 3), "翻译模式首屏应露出第二条示例提问") // pragma: allowlist secret
@@ -589,7 +686,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
             dock.frame.minY + 1,
             "翻译模式第二条示例提问应停在输入坞上方，提问 \(secondSample.frame) 输入坞 \(dock.frame)"
         )
-        XCTAssertGreaterThan(secondSample.frame.height, 28, "第二条示例提问应保持可点高度，当前 \(secondSample.frame)")
+        XCTAssertGreaterThanOrEqual(secondSample.frame.height, 26, "第二条示例提问应保持可点高度，当前 \(secondSample.frame)")
 
         // 点示例提问会弹出键盘。外屏横屏的键盘会浮在输入框上，问题框和发送按钮都要停在键盘上方。
         sample.tap()
@@ -647,6 +744,95 @@ final class AdaptiveLayoutUITests: XCTestCase {
         return best
     }
 
+    /// 已经进入首屏的场景芯片和快速开始，不能被输入坞切掉下半截。
+    /// 整颗还在输入坞下面的控件可以继续滚动查看，不算切开。
+    private func assertEmptyStateControlsClearComposer(_ app: XCUIApplication) {
+        let dock = app.descendants(matching: .any)["kown.composerDock"]
+        guard dock.waitForExistence(timeout: 2) else { return }
+        let frame = app.windows.firstMatch.frame
+        let chipLabels = ["代码审查", "写作润色", "头脑风暴", "学习讲解", "决策分析", "翻译"]
+        for label in chipLabels {
+            guard let chip = scenarioChip(app, label: label, frame: frame) else { continue }
+            assertControlClearOfDock(chip, dock: dock, name: label)
+        }
+        // 已经露出来的示例提问也要整颗停在输入坞上方，外屏横屏不能只剩半截胶囊。
+        let promptLabels = [
+            "帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由",
+            "对比 PostgreSQL、MongoDB、SQLite 在中小型项目里的取舍",
+            "用 Swift 写一个带重试和超时的异步网络请求封装",
+            "我想三个月内提升英语口语,请给一份可执行的周计划",
+            "评审这段产品文案,指出问题并给出改写版本",
+            "解释一下 Swift 的 async/await 和 GCD 有什么区别",
+            "帮我把这段需求拆成可执行的开发任务清单",
+            "写一个 Python 脚本,批量重命名目录下的图片文件",
+            "帮我润色这封求职邮件,语气专业且简洁",
+            "把这段产品介绍翻译成地道英文",
+            "Translate this paragraph into natural Simplified Chinese",
+            "帮我把这封邮件翻成日语,语气礼貌得体",
+            "润色这段中文,让它更流畅自然(开启润色)"
+        ]
+        for label in promptLabels {
+            let prompt = app.buttons[label]
+            if prompt.exists {
+                assertControlClearOfDock(prompt, dock: dock, name: label)
+            }
+        }
+        // 场景模板标题露出来时，底边也要停在输入坞上方，外屏横屏辩论不能只剩半截标题。
+        let scenarioTitle = app.staticTexts["场景模板"]
+        if scenarioTitle.exists {
+            assertControlClearOfDock(scenarioTitle, dock: dock, name: "场景模板")
+        }
+        let quickStart = app.staticTexts["快速开始"]
+        if quickStart.exists {
+            assertControlClearOfDock(quickStart, dock: dock, name: "快速开始")
+        }
+        // 快速开始标题下面的第一条提示也要整行露出，不能只剩被输入坞切掉的一半。
+        let firstTip = app.staticTexts["直接描述目标、背景和你希望比较的标准"]
+        if firstTip.exists {
+            assertControlClearOfDock(firstTip, dock: dock, name: "快速开始第一条提示")
+        }
+        // 模型状态卡露出来时，标题也不能被模型条切掉。
+        let providerSummary = app.staticTexts["模型未就绪"]
+        if providerSummary.exists {
+            assertControlClearOfDock(providerSummary, dock: dock, name: "模型未就绪")
+        }
+        // 模型状态说明折行后，最后一行也不能被输入坞切掉。
+        let providerHint = app.staticTexts["先启用一个模型再开始"]
+        if providerHint.exists {
+            assertControlClearOfDock(providerHint, dock: dock, name: "模型状态说明")
+        }
+        // 结构化空会话的校验行要整行停在模型条上方。
+        let schemaStatus = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Schema 合法")).firstMatch
+        if schemaStatus.exists {
+            assertControlClearOfDock(schemaStatus, dock: dock, name: "Schema 校验")
+        }
+    }
+
+    /// 控件顶边已经进到输入坞上方时，底边也必须停在坞的上沿，避免只露出一半。
+    private func assertControlClearOfDock(_ element: XCUIElement, dock: XCUIElement, name: String) {
+        guard element.frame.minY < dock.frame.minY - 1 else { return }
+        XCTAssertLessThanOrEqual(
+            element.frame.maxY,
+            dock.frame.minY + 1,
+            "\(name) 不应被输入坞切开，控件 \(element.frame) 输入坞 \(dock.frame)"
+        )
+    }
+
+    /// 场景芯片停在对话列里。同名的模式按钮在顶部栏或右侧轨，这里要排除掉。
+    private func scenarioChip(_ app: XCUIApplication, label: String, frame: CGRect) -> XCUIElement? {
+        let matches = app.buttons.matching(NSPredicate(format: "label == %@", label))
+        for index in 0..<matches.count {
+            let button = matches.element(boundBy: index)
+            guard button.exists else { continue }
+            let inTrailingRail = button.frame.minX > frame.midX && button.frame.width <= 48
+            let inTopBar = button.frame.maxY < 180 && button.frame.minX < frame.midX
+            if !inTrailingRail && !inTopBar && button.frame.width > 48 {
+                return button
+            }
+        }
+        return nil
+    }
+
     /// 模式按钮和场景模板可能同名。只取模式栏高度里的那一个，避免点到下面的场景芯片。
     private func modeButton(_ app: XCUIApplication, label: String, frame: CGRect) -> XCUIElement {
         let matches = app.buttons.matching(NSPredicate(format: "label == %@", label))
@@ -660,6 +846,71 @@ final class AdaptiveLayoutUITests: XCTestCase {
             }
         }
         return app.buttons[label].firstMatch
+    }
+
+    /// 普通 iPhone 横屏议会和辩论会留下介绍卡时，最后一条示例提问会被输入坞切开。
+    /// 转到横屏后，已经露出来的提问必须整颗停在输入坞上方。
+    func testLandscapeCouncilAndDebateKeepSamplePromptsAboveDock() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissLaunchChrome(app)
+
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original == .unknown ? .portrait : original }
+
+        var frame = app.windows.firstMatch.frame
+        // 竖屏窗口偏高时先转到横屏。已经是横屏的窗口直接检查。
+        if frame.height >= frame.width {
+            device.orientation = .landscapeLeft
+            let landscapeReady = expectation(for: NSPredicate { _, _ in
+                let next = app.windows.firstMatch.frame
+                return next.width > next.height && next.height > 0
+            }, evaluatedWith: app)
+            _ = XCTWaiter.wait(for: [landscapeReady], timeout: 4)
+            frame = app.windows.firstMatch.frame
+        }
+        // 转不过去，或窗口仍然很高时，这条矮横屏规则不适用。
+        guard frame.width > frame.height, frame.height > 0, frame.height < 520 else { return }
+
+        let dock = app.descendants(matching: .any)["kown.composerDock"]
+        XCTAssertTrue(dock.waitForExistence(timeout: 3), "横屏应保留输入坞") // pragma: allowlist secret
+
+        // 议会有五条提问。横屏介绍卡收起后，露出来的每一条都要整颗停在输入坞上方。
+        let council = modeButton(app, label: "议会", frame: frame)
+        XCTAssertTrue(council.waitForExistence(timeout: 4), "横屏应能切到议会") // pragma: allowlist secret
+        council.tap()
+        let councilPrompt = app.buttons["我想三个月内提升英语口语,请给一份可执行的周计划"]
+        XCTAssertTrue(councilPrompt.waitForExistence(timeout: 4), "横屏议会应露出靠后的示例提问") // pragma: allowlist secret
+        assertControlClearOfDock(councilPrompt, dock: dock, name: "横屏议会示例提问")
+
+        // 辩论的最后一条提问同样不能只剩被输入坞切掉的一半。
+        let debate = modeButton(app, label: "辩论", frame: frame)
+        XCTAssertTrue(debate.waitForExistence(timeout: 4), "横屏应能切到辩论") // pragma: allowlist secret
+        debate.tap()
+        let debatePrompt = app.buttons["辩一辩:AI 编程助手会让初级工程师更强还是更弱"]
+        XCTAssertTrue(debatePrompt.waitForExistence(timeout: 4), "横屏辩论应露出最后一条示例提问") // pragma: allowlist secret
+        assertControlClearOfDock(debatePrompt, dock: dock, name: "横屏辩论示例提问")
+
+        // 结构化校验行要整行停在模型条上方。普通 iPhone 横屏以前会把它整行藏到输入坞下面。
+        var structured = modeButton(app, label: "结构化", frame: frame)
+        var structuredPages = 0
+        while (!structured.exists || !structured.isHittable) && structuredPages < 4 {
+            let moreModes = app.buttons["更多模式"]
+            guard moreModes.exists else { break }
+            moreModes.tap()
+            structuredPages += 1
+            structured = modeButton(app, label: "结构化", frame: app.windows.firstMatch.frame)
+        }
+        XCTAssertTrue(structured.waitForExistence(timeout: 4), "横屏应能切到结构化") // pragma: allowlist secret
+        structured.tap()
+        let schemaStatus = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Schema 合法")).firstMatch
+        XCTAssertTrue(schemaStatus.waitForExistence(timeout: 4), "横屏结构化应露出 Schema 校验行") // pragma: allowlist secret
+        XCTAssertLessThanOrEqual(
+            schemaStatus.frame.maxY,
+            dock.frame.minY + 1,
+            "横屏结构化校验行应停在输入坞上方，校验 \(schemaStatus.frame) 输入坞 \(dock.frame)"
+        )
     }
 
     /// 外屏从横屏转回竖屏后，模式、示例提问和发送按钮都要回到窗口内。
