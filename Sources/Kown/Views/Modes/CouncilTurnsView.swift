@@ -65,7 +65,7 @@ struct CouncilTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         return ModeTurnCard(
-            title: "Council",
+            title: ConversationMode.council.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "\(turn.orderedPanelConfigs.count) 位模型成员协作回答",
             icon: "person.3.sequence.fill",
             tint: councilTint,
@@ -171,7 +171,7 @@ struct CouncilTurnsView: View {
 
     private func liveTurn(prompt: String) -> some View {
         ModeTurnCard(
-            title: "Council",
+            title: ConversationMode.council.turnCardTitle,
             subtitle: "\(livePanel.count) 位模型成员正在生成",
             icon: "person.3.sequence.fill",
             tint: councilTint,

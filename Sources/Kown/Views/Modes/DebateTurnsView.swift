@@ -61,7 +61,7 @@ struct DebateTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         return ModeTurnCard(
-            title: "Debate",
+            title: ConversationMode.debate.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "\(max((turn.debateRounds ?? []).count, 1)) 轮立论 / 反驳 / 修正",
             icon: "quote.bubble.fill",
             tint: debateTint,
@@ -163,7 +163,7 @@ struct DebateTurnsView: View {
 
     private func liveTurn(prompt: String) -> some View {
         ModeTurnCard(
-            title: "Debate",
+            title: ConversationMode.debate.turnCardTitle,
             subtitle: liveDebateRounds.isEmpty ? "模型正在立论" : "模型正在阅读彼此观点并修正",
             icon: "quote.bubble.fill",
             tint: debateTint,

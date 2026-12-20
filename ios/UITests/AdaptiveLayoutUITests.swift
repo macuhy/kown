@@ -864,6 +864,90 @@ final class AdaptiveLayoutUITests: XCTestCase {
         XCTAssertFalse(app.buttons["发送"].isEnabled, "没有模型时发送按钮应保持不可用")
     }
 
+    /// 打开一条已有回答的会话后，轮次标题、用户称呼和时间都应是中文界面的写法。
+    func testConversationPageShowsChineseTurnChrome() throws {
+        let app = XCUIApplication()
+        // 启动参数会写入一条固定会话。测完移到回收站，避免后面的空会话用例被这条记录占住。
+        app.launchArguments.append("-kownUITestSeedChat")
+        app.launch()
+        dismissLaunchChrome(app)
+
+        openSeededConversation(app)
+
+        let user = app.descendants(matching: .any)["kown.turn.user"]
+        XCTAssertTrue(user.waitForExistence(timeout: 6), "提问气泡应显示用户称呼") // pragma: allowlist secret
+        XCTAssertEqual(user.label, "你", "提问气泡上的用户称呼应为「你」，当前 \(user.label)")
+        XCTAssertFalse(app.staticTexts["You"].exists, "对话页不应再出现英文 You")
+        XCTAssertFalse(app.staticTexts["Council"].exists, "对话页不应再出现英文 Council")
+        XCTAssertTrue( // pragma: allowlist secret
+            app.staticTexts["议会"].waitForExistence(timeout: 3),
+            "议会会话的轮次卡片应显示中文标题"
+        )
+
+        let time = app.descendants(matching: .any)["kown.turn.time"]
+        XCTAssertTrue(time.waitForExistence(timeout: 3), "提问气泡旁应显示时间") // pragma: allowlist secret
+        let timeText = time.label
+        XCTAssertNotNil(
+            timeText.range(of: #"^\d{2}:\d{2}$"#, options: .regularExpression),
+            "对话时间应为 24 小时的 HH:mm，当前 \(timeText)"
+        )
+        XCTAssertFalse(timeText.contains("PM") || timeText.contains("AM"), "对话时间不应带 AM/PM，当前 \(timeText)")
+
+        // 回答卡片底部至少要能找到复制。窄列里它可能只显示图标，但辅助功能名称仍是「复制」。
+        let copy = app.buttons["复制"]
+        if !copy.waitForExistence(timeout: 3) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(copy.waitForExistence(timeout: 3), "回答卡片底部应露出复制操作") // pragma: allowlist secret
+        // 窄列也要看见「复制」「保存」短标题。只剩图标时，保存会单独换行，不好和交付分开。
+        if !app.staticTexts["保存"].waitForExistence(timeout: 2) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(app.staticTexts["复制"].waitForExistence(timeout: 3), "回答操作应显示「复制」短标题") // pragma: allowlist secret
+        XCTAssertTrue(app.staticTexts["保存"].waitForExistence(timeout: 3), "回答操作应显示「保存」短标题") // pragma: allowlist secret
+
+        removeSeededConversation(app)
+    }
+
+    /// 紧凑壳先打开会话列表；分栏壳直接点侧栏里的固定会话。
+    private func openSeededConversation(_ app: XCUIApplication) {
+        let title = "端到端对话页"
+        if app.staticTexts[title].waitForExistence(timeout: 2) {
+            app.staticTexts[title].tap()
+            return
+        }
+        let list = app.buttons["会话列表"]
+        XCTAssertTrue(list.waitForExistence(timeout: 4), "紧凑布局应能打开会话列表") // pragma: allowlist secret
+        list.tap()
+        let row = app.staticTexts[title]
+        XCTAssertTrue(row.waitForExistence(timeout: 4), "会话列表应出现端到端对话页") // pragma: allowlist secret
+        // 列表日期不应再是英文月份缩写。
+        XCTAssertFalse(app.staticTexts["Dec 19"].exists, "会话列表日期不应再显示英文月份")
+        row.tap()
+    }
+
+    /// 把测试会话移到回收站，后面的用例仍从空会话页开始。
+    private func removeSeededConversation(_ app: XCUIApplication) {
+        let title = "端到端对话页"
+        if !app.staticTexts[title].exists {
+            let list = app.buttons["会话列表"]
+            if list.waitForExistence(timeout: 2) {
+                list.tap()
+            }
+        }
+        let more = app.buttons["\(title) 的更多操作"]
+        guard more.waitForExistence(timeout: 3) else { return }
+        more.tap()
+        let trash = app.buttons["移到回收站"]
+        if trash.waitForExistence(timeout: 2) {
+            trash.tap()
+        }
+        let close = app.buttons["关闭"]
+        if close.waitForExistence(timeout: 2) {
+            close.tap()
+        }
+    }
+
     /// 设置页胶囊要露出中文标签，会议闭环要标明这是示例。
     func testSettingsTabsShowChineseLabelsAndMeetingExample() throws {
         let app = XCUIApplication()

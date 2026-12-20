@@ -344,6 +344,8 @@ final class AppViewModel {
     // MARK: - Init
 
     init() {
+        // 端到端测试带上固定参数时，先写入一条对话，再让后面的加载读到它。
+        UITestChatSeed.installIfRequested()
         // 启动时异步清一次旧 log 文件(保留最近 14 天),后台 queue 跑,毫秒级
         ResponseLogger.rotateOldLogsIfNeeded()
         self.providers = ProviderConfigStore.load()

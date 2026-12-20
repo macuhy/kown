@@ -270,9 +270,11 @@ struct DirectTurnsView: View {
                         .fixedSize()
                         .accessibilityLabel("本轮问题操作")
                     }
-                    Text(timestamp, style: .time)
+                    // 直接模式的时间也固定成 24 小时，避免和状态栏一个 12 小时、一个 24 小时。
+                    Text(ConversationChromeCopy.messageTime(timestamp))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                        .accessibilityIdentifier("kown.turn.time")
                 }
             }
         }

@@ -64,7 +64,7 @@ struct TournamentTurnsView: View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let rounds = (turn.tournamentRounds ?? []).sorted { $0.index < $1.index }
         return ModeTurnCard(
-            title: "Tournament",
+            title: ConversationMode.tournament.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "\(turn.orderedPanelConfigs.count) 位选手 · \(max(rounds.count, 1)) 轮淘汰赛",
             icon: "trophy",
             tint: tournamentTint,
@@ -124,7 +124,7 @@ struct TournamentTurnsView: View {
 
     private func liveTurn(prompt: String) -> some View {
         ModeTurnCard(
-            title: "Tournament",
+            title: ConversationMode.tournament.turnCardTitle,
             subtitle: liveTournamentRounds.isEmpty ? "选手正在各自作答" : "裁判正在裁定对决",
             icon: "trophy",
             tint: tournamentTint,
