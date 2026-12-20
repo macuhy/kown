@@ -213,6 +213,12 @@ final class AdaptiveLayoutUITests: XCTestCase {
                     modeRail.frame.minX - 4,
                     "标题不应压住右侧模式轨，标题 \(compactTitle.frame) 轨 \(modeRail.frame)"
                 )
+                // 外屏竖屏的 Wi-Fi 圆点大约停在 149 点。轨顶低于 164，圆点才不会压在轨上。
+                XCTAssertGreaterThanOrEqual(
+                    modeRail.frame.minY,
+                    164,
+                    "模式轨应停在时间和 Wi-Fi 下面，当前轨 \(modeRail.frame)"
+                )
             }
             let compactModeBar = measuredElement(app, identifier: "kown.modeBar")
             let compactHero = measuredElement(app, identifier: "kown.emptyState.hero")

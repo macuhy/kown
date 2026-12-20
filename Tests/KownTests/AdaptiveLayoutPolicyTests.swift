@@ -603,6 +603,16 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
+    /// 右侧模式轨从状态图标下面开始。Wi-Fi 圆点大约停在 149 点，轨顶要再低于这条线。
+    func testTrailingModeRailStartsBelowStatusIcons() {
+        XCTAssertGreaterThanOrEqual(AdaptiveLayoutPolicy.trailingModeRailTopInset, 164)
+        XCTAssertGreaterThan(
+            AdaptiveLayoutPolicy.trailingModeRailTopInset,
+            149,
+            "模式轨顶边要低于 Wi-Fi 圆点"
+        )
+    }
+
     /// 外屏竖屏右侧状态轨够宽时，模式选择放到轨上。横屏、分栏和普通手机继续用顶部模式栏。
     func testTrailingModeRailOnlyOnPortraitCompactRail() {
         XCTAssertTrue( // pragma: allowlist secret

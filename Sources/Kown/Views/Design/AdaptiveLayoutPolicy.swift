@@ -196,7 +196,8 @@ enum AdaptiveLayoutPolicy {
     /// 右侧模式轨的宽度。轨本身大约 96 点，按钮居中后不会贴住窗口边缘。
     static let trailingModeRailWidth: CGFloat = 72
     /// 模式轨从状态图标下面开始。外屏竖屏的时间和 Wi-Fi 大约停在 141 点。
-    static let trailingModeRailTopInset: CGFloat = 148
+    /// Wi-Fi 下面的灰色圆点大约停在 149 点。轨顶再往下留出空隙，圆点才不会压在轨的圆角上。
+    static let trailingModeRailTopInset: CGFloat = 172
 
     /// 竖屏紧凑窗口右侧已经让开一条够宽的状态轨时，模式选择改放到这条轨上。
     /// 主屏不再留模式栏，示例提问能往上挪。横屏不走这条轨，外屏横屏的状态图标不占右侧整列。
