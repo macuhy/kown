@@ -543,4 +543,20 @@ enum EmptyStateLayout {
     static func usesTightStructuredEditor(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < structuredEditorTightMaximumHeight
     }
+
+    /// 竖屏滚动区大约 480 以上。默认 Schema 会折行，120 点编辑器把最后一行切成半截。
+    /// 内屏横屏大约 309，完整 Schema 已经能放下，加高会把校验行推近输入坞。高度为 0 时先保持原来的高度。
+    static let structuredEditorTallMinimumHeight: CGFloat = 420
+
+    static func usesTallStructuredEditor(availableHeight: CGFloat) -> Bool {
+        availableHeight >= structuredEditorTallMinimumHeight
+    }
+
+    /// 内屏竖屏对话列大约 280 点宽，Schema 折行更多。外屏和普通 iPhone 更宽，少加一截就够。
+    /// 列宽还是 0 时按较宽的一档，避免首帧把校验行顶出输入坞。
+    static let structuredEditorNarrowColumnMaximumWidth: CGFloat = 300
+
+    static func usesNarrowStructuredEditorColumn(columnWidth: CGFloat) -> Bool {
+        columnWidth > 0 && columnWidth < structuredEditorNarrowColumnMaximumWidth
+    }
 }

@@ -360,4 +360,44 @@ final class EmptyStateLayoutTests: XCTestCase {
         )
         XCTAssertEqual(EmptyStateLayout.structuredEditorTightMaximumHeight, 150)
     }
+
+    /// 竖屏滚动区够高时加高编辑器。内屏横屏大约 309，继续用原来的 120，避免校验行靠近输入坞。
+    func testTallViewportRaisesStructuredEditor() {
+        XCTAssertFalse(
+            EmptyStateLayout.usesTallStructuredEditor(availableHeight: 0)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesTallStructuredEditor(availableHeight: 309)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesTallStructuredEditor(availableHeight: 419)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesTallStructuredEditor(availableHeight: 420)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesTallStructuredEditor(availableHeight: 482)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesTallStructuredEditor(availableHeight: 541)
+        )
+        XCTAssertEqual(EmptyStateLayout.structuredEditorTallMinimumHeight, 420)
+    }
+
+    /// 内屏竖屏窄列要再加高一截。列宽还没测到时先按宽列，避免首帧过高。
+    func testNarrowColumnUsesTallerStructuredEditor() {
+        XCTAssertFalse(
+            EmptyStateLayout.usesNarrowStructuredEditorColumn(columnWidth: 0)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesNarrowStructuredEditorColumn(columnWidth: 280)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesNarrowStructuredEditorColumn(columnWidth: 300)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesNarrowStructuredEditorColumn(columnWidth: 342)
+        )
+        XCTAssertEqual(EmptyStateLayout.structuredEditorNarrowColumnMaximumWidth, 300)
+    }
 }

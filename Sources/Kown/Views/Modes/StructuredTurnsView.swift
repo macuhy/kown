@@ -54,11 +54,29 @@ struct StructuredTurnsView: View {
         EmptyStateLayout.usesTightStructuredEditor(availableHeight: availableHeight)
     }
 
+    /// 竖屏滚动区够高时加高编辑器，默认 Schema 的最后一行不再被切成半截。
+    private var usesTallEditor: Bool {
+        EmptyStateLayout.usesTallStructuredEditor(availableHeight: availableHeight)
+    }
+
+    /// 内屏竖屏列更窄，同一段 Schema 会折成更多行。
+    private var usesNarrowSchemaColumn: Bool {
+        EmptyStateLayout.usesNarrowStructuredEditorColumn(columnWidth: chatColumnWidth)
+    }
+
     /// 编辑器高度。最矮窗口只留一行，完整 Schema 仍可在框里滚动。
     private var schemaEditorHeight: CGFloat {
         if usesTightEditor { return 28 }
         if usesCompactEditor { return 52 }
+        if usesTallEditor { return usesNarrowSchemaColumn ? 270 : 210 }
         return 120
+    }
+
+    /// 竖屏加高后仍给编辑器一个上限，避免长 Schema 把校验行推出首屏。
+    private var schemaEditorMaxHeight: CGFloat {
+        if usesCompactEditor { return schemaEditorHeight }
+        if usesTallEditor { return usesNarrowSchemaColumn ? 300 : 240 }
+        return 260
     }
 
     private var structuredTint: Color {
@@ -135,7 +153,7 @@ struct StructuredTurnsView: View {
                     .font(.system(usesCompactEditor ? .caption : .callout, design: .monospaced))
                     // 外屏横屏只留两行编辑高度。普通 iPhone 横屏再收成一行，校验行才不会落到输入坞下面。
                     // 完整 Schema 仍可在编辑器里滚动查看。
-                    .frame(minHeight: schemaEditorHeight, maxHeight: usesCompactEditor ? schemaEditorHeight : 260)
+                    .frame(minHeight: schemaEditorHeight, maxHeight: schemaEditorMaxHeight)
                     .scrollContentBackground(.hidden)
                     .padding(usesTightEditor ? 4 : 8)
                     .background(Color.platformControlBackground.opacity(0.5),
