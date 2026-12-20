@@ -76,13 +76,27 @@ final class EmptyStateLayoutTests: XCTestCase {
         XCTAssertTrue( // pragma: allowlist secret
             EmptyStateLayout.hidesEmptyStateHero(availableHeight: 90)
         )
-        XCTAssertFalse(
+        XCTAssertTrue( // pragma: allowlist secret
             EmptyStateLayout.hidesEmptyStateHero(availableHeight: 150)
         )
-        XCTAssertFalse(
+        // 普通 iPhone 横屏议会滚动区大约 166，介绍卡要让位，最后一条提问才不会被输入坞切开。
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateHero(availableHeight: 166)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
             EmptyStateLayout.hidesEmptyStateHero(availableHeight: 176)
         )
-        XCTAssertEqual(EmptyStateLayout.heroHiddenMaximumHeight, 150)
+        XCTAssertEqual(EmptyStateLayout.heroHiddenMaximumHeight, 180)
+    }
+
+    /// Duo 外屏横屏议会滚动区大约 216，介绍卡还能留下。边界 180 本身也继续显示介绍卡。
+    func testOuterLandscapeViewportKeepsEmptyStateHero() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateHero(availableHeight: 180)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateHero(availableHeight: 216)
+        )
     }
 
     /// 高度还是 0 时先保留「试试这些提问」，等滚动区测到高度再决定。
@@ -99,21 +113,251 @@ final class EmptyStateLayoutTests: XCTestCase {
         )
     }
 
-    /// Duo 外屏横屏收起介绍卡后，滚动区仍放得下标题，继续显示「试试这些提问」。
-    func testOuterLandscapeViewportKeepsSamplePromptHeader() {
-        XCTAssertFalse(
-            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 150)
+    /// Duo 外屏横屏大约 175 到 216，标题会把最后一条提问推进输入坞，要先收起。
+    func testOuterLandscapeViewportHidesSamplePromptHeader() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 175)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 216)
         )
     }
 
-    /// 边界在 128：小于 128 收起标题，128 本身仍显示标题。
-    func testSampleHeaderBoundaryAt128() {
+    /// 内屏横屏直接模式大约 342，标题继续显示。
+    func testInnerLandscapeViewportKeepsSamplePromptHeader() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 342)
+        )
+    }
+
+    /// 边界在 230：小于 230 收起标题，230 本身仍显示标题。
+    func testSampleHeaderBoundaryAt230() {
         XCTAssertTrue( // pragma: allowlist secret
-            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 127)
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 229)
         )
         XCTAssertFalse(
-            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 128)
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 230)
         )
-        XCTAssertEqual(EmptyStateLayout.sampleHeaderHiddenMaximumHeight, 128)
+        XCTAssertEqual(EmptyStateLayout.sampleHeaderHiddenMaximumHeight, 230)
+    }
+
+    /// 高度还是 0 时先保留区块说明，等滚动区测到高度再决定。
+    func testZeroHeightKeepsEmptyStateSectionSubtitle() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateSectionSubtitle(availableHeight: 0)
+        )
+    }
+
+    /// Duo 内屏竖屏的滚动区会落到 760 下面。说明行要收起，场景芯片才不会被输入坞切开。
+    func testShortViewportHidesEmptyStateSectionSubtitle() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateSectionSubtitle(availableHeight: 669)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateSectionSubtitle(availableHeight: 759)
+        )
+    }
+
+    /// 滚动区达到 760 时继续显示说明，高窗口首屏放得下。
+    func testTallViewportKeepsEmptyStateSectionSubtitle() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateSectionSubtitle(availableHeight: 760)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateSectionSubtitle(availableHeight: 951)
+        )
+    }
+
+    /// 高度还是 0 时先不收介绍卡，等滚动区测到高度再决定。
+    func testZeroHeightKeepsFullSplitHero() {
+        XCTAssertFalse(
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 0, compactChrome: false)
+        )
+    }
+
+    /// 分栏滚动区落到矮窗口后，介绍卡收成标题行，折行提问下面的场景芯片才能露全。
+    func testSplitShortViewportUsesShortHero() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 600, compactChrome: false)
+        )
+    }
+
+    /// 普通 iPhone 竖屏滚动区大约 541，也要收起介绍说明，快速开始标题才不会被输入坞切开。
+    func testCompactChromeUsesShortHeroOnShortViewport() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 541, compactChrome: true) // pragma: allowlist secret
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 600, compactChrome: true) // pragma: allowlist secret
+        )
+    }
+
+    /// 紧凑壳滚动区达到 760 时，继续用完整介绍卡。
+    func testCompactChromeKeepsFullHeroOnTallViewport() {
+        XCTAssertFalse(
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 760, compactChrome: true) // pragma: allowlist secret
+        )
+    }
+
+    /// 高窗口继续用完整介绍卡。
+    func testTallSplitViewportKeepsFullHero() {
+        XCTAssertFalse(
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 800, compactChrome: false)
+        )
+    }
+
+    /// 外屏横屏已经低于最紧排版线，紧凑壳也要收起介绍说明。
+    /// 高度还是 0 时先保留快速开始，等滚动区测到高度再决定。
+    func testZeroHeightKeepsEmptyStateQuickStart() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 0)
+        )
+    }
+
+    /// 内屏竖屏直接模式大约 513，外屏竖屏大约 482，快速开始都要先收起。
+    func testShortViewportHidesEmptyStateQuickStart() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 347)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 513)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 482)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 541)
+        )
+    }
+
+    /// 单参数判断仍按紧凑壳高度线。内屏竖屏分栏是否收起，改看带 compactChrome 的判断。
+    func testTallerViewportKeepsEmptyStateQuickStart() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 520)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 601)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 601)
+        )
+        XCTAssertEqual(EmptyStateLayout.providerSummaryHiddenMaximumHeight, 580)
+        XCTAssertEqual(EmptyStateLayout.quickStartHiddenMaximumHeight, 520)
+    }
+
+    /// 高度还是 0 时，模型状态卡也先留着，等滚动区测到高度再决定。
+    func testZeroHeightKeepsEmptyStateProviderSummary() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 0)
+        )
+    }
+
+    func testDenseViewportUsesShortHeroEvenOnCompactChrome() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesShortSplitHero(availableHeight: 466, compactChrome: true) // pragma: allowlist secret
+        )
+    }
+
+    /// 高度还是 0 时先显示三条提示，等滚动区测到高度再收。
+    func testZeroHeightShowsThreeQuickStartTips() {
+        XCTAssertEqual(EmptyStateLayout.emptyStateQuickStartTipCount(availableHeight: 0), 3)
+    }
+
+    /// 普通 iPhone 和内屏竖屏都只留第一条提示，卡片底边才能离开输入坞。
+    func testPhonePortraitShowsTwoQuickStartTips() {
+        XCTAssertEqual(EmptyStateLayout.emptyStateQuickStartTipCount(availableHeight: 541), 1)
+        XCTAssertEqual(EmptyStateLayout.emptyStateQuickStartTipCount(availableHeight: 601), 1)
+        XCTAssertEqual(EmptyStateLayout.quickStartTwoTipMaximumHeight, 700)
+    }
+
+    /// 滚动区到 700 以后，三条提示都留下。
+    func testTallViewportShowsThreeQuickStartTips() {
+        XCTAssertEqual(EmptyStateLayout.emptyStateQuickStartTipCount(availableHeight: 700), 3)
+    }
+
+    /// 高度还是 0 时，场景模板和结构化编辑器都先保持原样。
+    func testZeroHeightKeepsScenariosAndStructuredEditor() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateScenarios(availableHeight: 0)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesCompactStructuredEditor(availableHeight: 0)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 0, compactChrome: false)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 0, compactChrome: false)
+        )
+    }
+
+    /// 外屏横屏辩论滚动区大约 216，场景模板标题会露出来，这时整块收起。
+    /// 内屏横屏大约 309，场景芯片还能整排留下。
+    func testShortLandscapeHidesScenarios() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateScenarios(availableHeight: 216)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateScenarios(availableHeight: 176)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateScenarios(availableHeight: 280)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateScenarios(availableHeight: 309)
+        )
+        XCTAssertEqual(EmptyStateLayout.scenarioHiddenMaximumHeight, 280)
+    }
+
+    /// 分栏窄列在 601 时收起快速开始和模型状态。普通 iPhone 竖屏 541 仍留下快速开始。
+    func testSplitPortraitHidesClippedQuickStartAndProvider() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 601, compactChrome: false)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 601, compactChrome: false)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 541, compactChrome: true) // pragma: allowlist secret
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesEmptyStateProviderSummary(availableHeight: 541, compactChrome: true) // pragma: allowlist secret
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.hidesEmptyStateQuickStart(availableHeight: 640, compactChrome: false)
+        )
+        XCTAssertEqual(EmptyStateLayout.splitQuickStartHiddenMaximumHeight, 640)
+        XCTAssertEqual(EmptyStateLayout.splitProviderSummaryHiddenMaximumHeight, 640)
+    }
+
+    /// 外屏横屏结构化滚动区大约 176，编辑器要收紧。内屏横屏大约 309，继续用原来的高度。
+    func testShortViewportCompactsStructuredEditor() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesCompactStructuredEditor(availableHeight: 176)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesCompactStructuredEditor(availableHeight: 280)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesCompactStructuredEditor(availableHeight: 309)
+        )
+        XCTAssertEqual(EmptyStateLayout.structuredEditorCompactMaximumHeight, 280)
+    }
+
+    /// 普通 iPhone 横屏结构化滚动区大约 126，编辑器要再收一档。Duo 外屏横屏大约 176，继续用紧凑高度。
+    func testPhoneLandscapeTightensStructuredEditor() {
+        XCTAssertFalse(
+            EmptyStateLayout.usesTightStructuredEditor(availableHeight: 0)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.usesTightStructuredEditor(availableHeight: 126)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesTightStructuredEditor(availableHeight: 150)
+        )
+        XCTAssertFalse(
+            EmptyStateLayout.usesTightStructuredEditor(availableHeight: 176)
+        )
+        XCTAssertEqual(EmptyStateLayout.structuredEditorTightMaximumHeight, 150)
     }
 }

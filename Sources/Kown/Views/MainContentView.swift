@@ -1040,12 +1040,20 @@ struct MainContentView: View {
                     onEditTurn: { requestEdit($0) },
                     onFollowUpTurn: { requestFollowUp($0) },
                     onExportTurn: { exportTurnReport($0) },
-                    onShareTurn: { shareTurnImage($0) }
+                    onShareTurn: { shareTurnImage($0) },
+                    availableHeight: emptyStateHeightForLayout
                 )
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             .contentMargins(.bottom, 10, for: .scrollContent)
+            // 结构化空会话也要量滚动区高度。整页高度会高估，外屏横屏编辑器就收不起来。
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                emptyStateViewportHeight = height
+            }
+            .id(emptyStateScrollID)
             #endif
         } else if !hasTurns && !hasLive {
             ScrollView {
