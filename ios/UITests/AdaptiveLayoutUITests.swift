@@ -58,12 +58,8 @@ final class AdaptiveLayoutUITests: XCTestCase {
                 frame.maxX + 1,
                 "分栏模式轨不应画出窗口右侧，当前 \(modeRail.frame) 窗口 \(frame)"
             )
-            // 状态图标在顶栏。轨顶低于 164，时间和 Wi-Fi 才不会压在轨上。
-            XCTAssertGreaterThanOrEqual(
-                modeRail.frame.minY,
-                164,
-                "分栏模式轨应停在时间和 Wi-Fi 下面，当前轨 \(modeRail.frame)"
-            )
+            // 分栏竖屏的 Wi-Fi 在窗口顶部，横屏的圆点大约停在 97 点。轨顶跟着各自的状态图标，不再沿用外屏的 164。
+            assertSplitModeRailClearsStatusIcons(modeRail, frame: frame)
             // 说明行的辅助功能框会收成文字大小。中线和搜索框对齐，两条就落在同一条水平带上。
             XCTAssertEqual(
                 search.frame.midY,
@@ -152,6 +148,17 @@ final class AdaptiveLayoutUITests: XCTestCase {
             }
             // 侧栏已经占住窗口左侧。对话列再让开一整段状态条，模式栏会离侧栏太远。
             let splitSample = app.buttons["帮我头脑风暴一个面向开发者的副业产品,列 5 个方向并各给一句话理由"]
+            // 竖屏对话列窄，长提问要折行。一行高度大约 34 点，折成两行后会明显高于这条线。
+            if frame.height >= frame.width {
+                let wrappedPrompt = app.buttons["对比 PostgreSQL、MongoDB、SQLite 在中小型项目里的取舍"]
+                if wrappedPrompt.waitForExistence(timeout: 2) {
+                    XCTAssertGreaterThan(
+                        wrappedPrompt.frame.height,
+                        40,
+                        "分栏竖屏示例提问应折行显示完整句子，当前 \(wrappedPrompt.frame)"
+                    )
+                }
+            }
             if splitSample.waitForExistence(timeout: 2) {
                 XCTAssertLessThan(
                     splitSample.frame.minX - sidebar.frame.maxX,
@@ -585,12 +592,42 @@ final class AdaptiveLayoutUITests: XCTestCase {
         }
     }
 
+    /// 分栏模式轨要低于当前方向的状态图标，同时不要沿用外屏竖屏那条偏低的起点。
+    private func assertSplitModeRailClearsStatusIcons(_ rail: XCUIElement, frame: CGRect) {
+        if frame.height >= frame.width {
+            // 内屏竖屏圆点大约停在 65 点。轨顶落在顶栏一带，右侧不会空到介绍卡才开始。
+            XCTAssertGreaterThanOrEqual(
+                rail.frame.minY,
+                72,
+                "分栏竖屏模式轨应停在顶部 Wi-Fi 下面，轨 \(rail.frame)"
+            )
+            XCTAssertLessThanOrEqual(
+                rail.frame.minY,
+                128,
+                "分栏竖屏模式轨应靠近顶栏，轨 \(rail.frame)"
+            )
+        } else {
+            // 内屏横屏圆点大约停在 97 点。轨顶低于圆点，并停在搜索框这一带。
+            XCTAssertGreaterThanOrEqual(
+                rail.frame.minY,
+                100,
+                "分栏横屏模式轨应停在右侧 Wi-Fi 下面，轨 \(rail.frame)"
+            )
+            XCTAssertLessThanOrEqual(
+                rail.frame.minY,
+                148,
+                "分栏横屏模式轨应靠近搜索框，轨 \(rail.frame)"
+            )
+        }
+    }
+
     /// 模式轨在窗口右半边，并且更多、新建也跟着停在轨里。
     private func assertModeRailStaysOnTheRight(_ rail: XCUIElement, frame: CGRect, app: XCUIApplication) {
         XCTAssertFalse(app.descendants(matching: .any)["kown.modeBar"].exists, "分栏切换会话时不应再出现顶部模式栏")
         XCTAssertGreaterThan(rail.frame.minX, frame.midX, "模式轨应停在窗口右侧，轨 \(rail.frame) 窗口 \(frame)")
         XCTAssertLessThanOrEqual(rail.frame.maxX, frame.maxX + 1, "模式轨不应画出窗口，轨 \(rail.frame) 窗口 \(frame)")
-        XCTAssertGreaterThanOrEqual(rail.frame.minY, 164, "模式轨应停在时间和 Wi-Fi 下面，轨 \(rail.frame)")
+        // 切换会话后，轨顶仍停在当前方向的状态图标下面。
+        assertSplitModeRailClearsStatusIcons(rail, frame: frame)
         let more = app.buttons["更多操作"]
         let compose = app.buttons["kown.newConversation"]
         XCTAssertTrue(more.waitForExistence(timeout: 2), "右侧模式轨应保留更多操作") // pragma: allowlist secret

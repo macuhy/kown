@@ -203,7 +203,8 @@ struct MainContentView: View {
                 trailingModeRail
                     .padding(.trailing, AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: modeRailCenteringWidth))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .ignoresSafeArea(edges: .trailing)
+                    // 轨顶按窗口顶部计算。分栏竖屏的安全区会把 88 点再往下推，右侧又空出一截。
+                    .ignoresSafeArea(edges: [.top, .trailing])
             }
             #else
             VStack(spacing: 0) {
@@ -1687,6 +1688,14 @@ struct MainContentView: View {
         .frame(height: AdaptiveLayoutPolicy.splitControlRowHeight())
     }
 
+    /// 当前窗口里，模式轨顶边离窗口顶部的距离。
+    private var trailingModeRailTopInset: CGFloat {
+        AdaptiveLayoutPolicy.modeRailTopInset(
+            compactChrome: usesCompactPhoneChrome,
+            windowSize: compactWindowSize
+        )
+    }
+
     /// 窗口右侧的模式轨。时间和 Wi-Fi 留在轨的上方，按钮从状态图标下面开始。分栏切换会话时这条轨不跟着挪走。
     private var trailingModeRail: some View {
         VStack(spacing: 8) {
@@ -1696,7 +1705,7 @@ struct MainContentView: View {
             sessionActionsMenu
             newConversationButton
         }
-        .padding(.top, AdaptiveLayoutPolicy.trailingModeRailTopInset)
+        .padding(.top, trailingModeRailTopInset)
         .padding(.bottom, 16)
         .frame(width: AdaptiveLayoutPolicy.trailingModeRailWidth)
         .frame(maxHeight: .infinity, alignment: .top)

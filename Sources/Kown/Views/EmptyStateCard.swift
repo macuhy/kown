@@ -252,7 +252,9 @@ struct EmptyStateCard: View {
                     Label("底部输入即可开始", systemImage: "arrow.down.circle.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(modeTint)
-                        .lineLimit(1)
+                        // 分栏窄列放不下整句时折到第二行，避免收成「底部输入即可...」。
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
                         .background(modeTint.opacity(0.12), in: Capsule())
@@ -705,8 +707,10 @@ struct EmptyStateCard: View {
                 Text(prompt)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    // 分栏对话列比较窄。示例提问折成两行，整句都能看见。
+                    .lineLimit(2)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
             }
             .padding(.horizontal, 12)
             // 示例提问是空会话的主操作，上下多留一点，手指更好点中。

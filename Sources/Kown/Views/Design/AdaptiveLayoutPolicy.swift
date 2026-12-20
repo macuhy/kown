@@ -198,6 +198,23 @@ enum AdaptiveLayoutPolicy {
     /// 模式轨从状态图标下面开始。外屏竖屏的时间和 Wi-Fi 大约停在 141 点。
     /// Wi-Fi 下面的灰色圆点大约停在 149 点。轨顶再往下留出空隙，圆点才不会压在轨的圆角上。
     static let trailingModeRailTopInset: CGFloat = 172
+    /// 分栏竖屏的时间和 Wi-Fi 停在窗口顶部，圆点大约停在 65 点。
+    /// 轨从顶栏一带开始，右侧不再空出外屏状态列那么高的一段。
+    static let splitPortraitModeRailTopInset: CGFloat = 88
+    /// 分栏横屏的 Wi-Fi 在窗口右侧，圆点大约停在 97 点。轨从圆点下面开始，标题行右侧不再空一大块。
+    static let splitLandscapeModeRailTopInset: CGFloat = 112
+
+    /// 模式轨顶边离窗口顶部的距离。外屏竖屏继续躲开右侧状态列。
+    /// 分栏竖屏的状态图标在顶部，分栏横屏的圆点比外屏更高，两种都比 172 点更靠上。
+    /// 窗口尺寸还没量到时，先用外屏竖屏的距离，避免轨画到状态图标上。
+    static func modeRailTopInset(compactChrome: Bool, windowSize: CGSize) -> CGFloat {
+        guard windowSize.width > 0, windowSize.height > 0 else { return trailingModeRailTopInset }
+        if compactChrome { return trailingModeRailTopInset }
+        if windowSize.height >= windowSize.width {
+            return splitPortraitModeRailTopInset
+        }
+        return splitLandscapeModeRailTopInset
+    }
 
     /// 模式轨在卡片右侧的空位里左右居中。这块空位比轨宽时，两侧留出同样的空隙，按钮中线才能和 Wi-Fi 中线对齐。
     /// 空位不比轨宽时返回 0，轨继续贴住窗口右侧，避免再往左盖住正文。
