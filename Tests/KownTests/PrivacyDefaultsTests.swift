@@ -2,18 +2,9 @@ import XCTest
 @testable import Kown
 
 final class PrivacyDefaultsTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        UserDefaults.standard.removeObject(forKey: ResponseLogger.includeSensitiveContentPrefKey)
-    }
-
-    override func tearDown() {
-        UserDefaults.standard.removeObject(forKey: ResponseLogger.includeSensitiveContentPrefKey)
-        super.tearDown()
-    }
-
+    /// 默认关闭时，日志只保留元数据，不写入提示词和回答正文。
     func testResponseLoggerRedactsBodiesByDefault() {
-        let rendered = ResponseLogger.render(logEntry())
+        let rendered = ResponseLogger.render(logEntry(), includeSensitiveContent: false)
 
         XCTAssertFalse(rendered.contains("VERY_PRIVATE_SYSTEM"))
         XCTAssertFalse(rendered.contains("VERY_PRIVATE_PROMPT"))
@@ -21,14 +12,34 @@ final class PrivacyDefaultsTests: XCTestCase {
         XCTAssertTrue(rendered.contains(ResponseLogger.includeSensitiveContentPrefKey))
     }
 
+    /// 显式打开后，日志才写入系统提示、提问和回答正文。
     func testResponseLoggerIncludesBodiesOnlyAfterOptIn() {
-        UserDefaults.standard.set(true, forKey: ResponseLogger.includeSensitiveContentPrefKey)
+        let rendered = ResponseLogger.render(logEntry(), includeSensitiveContent: true) // pragma: allowlist secret
 
-        let rendered = ResponseLogger.render(logEntry())
+        XCTAssertTrue(rendered.contains("VERY_PRIVATE_SYSTEM")) // pragma: allowlist secret
+        XCTAssertTrue(rendered.contains("VERY_PRIVATE_PROMPT")) // pragma: allowlist secret
+        XCTAssertTrue(rendered.contains("VERY_PRIVATE_RESPONSE")) // pragma: allowlist secret
+    }
 
-        XCTAssertTrue(rendered.contains("VERY_PRIVATE_SYSTEM"))
-        XCTAssertTrue(rendered.contains("VERY_PRIVATE_PROMPT"))
-        XCTAssertTrue(rendered.contains("VERY_PRIVATE_RESPONSE"))
+    /// 不传开关时，渲染仍跟用户偏好走。这条测试自己恢复原先的偏好，避免留给后面的用例。
+    func testResponseLoggerPreferenceControlsDefaultRender() {
+        let key = ResponseLogger.includeSensitiveContentPrefKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertFalse(ResponseLogger.shouldIncludeSensitiveContent())
+        XCTAssertFalse(ResponseLogger.render(logEntry()).contains("VERY_PRIVATE_PROMPT"))
+
+        UserDefaults.standard.set(true, forKey: key) // pragma: allowlist secret
+        XCTAssertTrue(ResponseLogger.shouldIncludeSensitiveContent()) // pragma: allowlist secret
+        XCTAssertTrue(ResponseLogger.render(logEntry()).contains("VERY_PRIVATE_PROMPT")) // pragma: allowlist secret
     }
 
     @MainActor

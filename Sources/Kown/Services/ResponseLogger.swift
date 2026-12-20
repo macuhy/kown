@@ -137,8 +137,10 @@ enum ResponseLogger {
         UserDefaults.standard.bool(forKey: includeSensitiveContentPrefKey)
     }
 
-    static func render(_ e: Entry) -> String {
-        let includeSensitiveContent = shouldIncludeSensitiveContent()
+    /// 把一条回答渲染成日志文本。
+    /// `includeSensitiveContent` 为空时读取用户偏好。测试传入明确开关，避免并行测试互相改同一份 UserDefaults。
+    static func render(_ e: Entry, includeSensitiveContent: Bool? = nil) -> String {
+        let includeSensitiveContent = includeSensitiveContent ?? shouldIncludeSensitiveContent()
         let elapsed = e.elapsedSeconds.map { String(format: "%.2fs", $0) } ?? "—"
         let status  = e.error == nil ? "✅ 完成" : "❌ 失败"
         var out = """
