@@ -226,6 +226,27 @@ enum AdaptiveLayoutPolicy {
         return 0
     }
 
+    /// 紧凑壳标题相对顶栏中线要挪多少，才能落到内容列正中。
+    /// 标题默认就在顶栏中间，顶栏和下面的卡片是同一列，所以偏移保持 0。
+    /// 标题还要停在左右控件内侧。空位不够或读数无效时返回 0，避免压住会话列表和右侧状态轨。
+    static func compactTitleColumnOffset(
+        headerMidX: CGFloat,
+        titleWidth: CGFloat,
+        leadingLimit: CGFloat,
+        trailingLimit: CGFloat
+    ) -> CGFloat {
+        guard headerMidX.isFinite, titleWidth.isFinite, titleWidth > 0 else { return 0 }
+        guard leadingLimit.isFinite, trailingLimit.isFinite, trailingLimit > leadingLimit else { return 0 }
+        let half = titleWidth / 2
+        let minCenter = leadingLimit + half
+        let maxCenter = trailingLimit - half
+        // 中间空位不够放下标题时，不挪，避免压住两侧按钮。
+        guard maxCenter >= minCenter else { return 0 }
+        // 内容列中线已经在左右控件之间时，标题留在这一列的正中，和下面的卡片对齐。
+        let center = min(max(headerMidX, minCenter), maxCenter)
+        return center - headerMidX
+    }
+
     /// 紧凑壳标题相对顶栏中线要挪多少，才能落到窗口正中。
     /// 左右让开的宽度不一样时，内容列的中线会离开窗口中线。标题跟着窗口中线走，才能和底部横条对齐。
     /// 标题还要停在左右控件内侧。窗口或顶栏读数无效时返回 0，标题先留在顶栏中间。

@@ -44,12 +44,31 @@ final class AdaptiveLayoutUITests: XCTestCase {
             let modeBar = measuredElement(app, identifier: "kown.modeBar")
             XCTAssertTrue(search.waitForExistence(timeout: 3), "分栏侧栏应露出搜索框") // pragma: allowlist secret
             XCTAssertTrue(modeBar.waitForExistence(timeout: 3), "分栏对话列应露出模式栏") // pragma: allowlist secret
-            // 搜索框是 44 点，模式栏这一行含上下留白。两边中线对齐，控件才落在同一水平线上。
+            // 搜索框和模式栏都是 44 点。顶边、底边和中线都对齐，两条控件才落在同一条水平带上。
             XCTAssertEqual(
                 search.frame.midY,
                 modeBar.frame.midY,
                 accuracy: 3,
                 "分栏搜索框应和模式栏落在同一条中线上，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
+            )
+            XCTAssertEqual(
+                search.frame.minY,
+                modeBar.frame.minY,
+                accuracy: 3,
+                "分栏搜索框顶边应对齐模式栏，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
+            )
+            XCTAssertEqual(
+                search.frame.maxY,
+                modeBar.frame.maxY,
+                accuracy: 3,
+                "分栏搜索框底边应对齐模式栏，搜索 \(search.frame) 模式栏 \(modeBar.frame)"
+            )
+            // 辅助功能框会比看得见的 44 点边框多出几点。顶边和底边已经跟搜索框对齐时，高度允许这点误差。
+            XCTAssertEqual(
+                modeBar.frame.height,
+                search.frame.height,
+                accuracy: 6,
+                "分栏模式栏高度应对齐搜索框，模式栏 \(modeBar.frame) 搜索 \(search.frame)"
             )
             XCTAssertEqual(
                 search.frame.height,
@@ -168,15 +187,18 @@ final class AdaptiveLayoutUITests: XCTestCase {
             // 会话列表按钮和模式栏走同一条左边线。系统导航栏的边距和卡片不是同一个值。
             // 右侧状态轨接手模式选择后，主屏不再留模式栏，改和介绍卡比左边线。
             let sessions = app.buttons["会话列表"]
-            // 标题对齐窗口正中，也就是底部横条的中线。左右让开不一样时，标题不能跟着内容列偏走。
+            // 标题对齐内容列正中。左右让开不一样时，标题和下面的介绍卡共用这一列的中线。
             let compactTitle = measuredElement(app, identifier: "kown.compactTitle")
             XCTAssertTrue(compactTitle.waitForExistence(timeout: 3), "紧凑布局应露出标题") // pragma: allowlist secret
-            XCTAssertEqual(
-                compactTitle.frame.midX,
-                frame.midX,
-                accuracy: 8,
-                "紧凑壳标题应落在窗口正中，标题 \(compactTitle.frame) 窗口 \(frame)"
-            )
+            let titleColumn = measuredElement(app, identifier: "kown.emptyState.hero")
+            if titleColumn.waitForExistence(timeout: 2) {
+                XCTAssertEqual(
+                    compactTitle.frame.midX,
+                    titleColumn.frame.midX,
+                    accuracy: 8,
+                    "紧凑壳标题应落在介绍卡正中，标题 \(compactTitle.frame) 介绍卡 \(titleColumn.frame)"
+                )
+            }
             if sessions.waitForExistence(timeout: 2) {
                 XCTAssertGreaterThanOrEqual(
                     compactTitle.frame.minX,
@@ -651,14 +673,15 @@ final class AdaptiveLayoutUITests: XCTestCase {
             XCTAssertLessThanOrEqual(sample.frame.maxX, frame.maxX + 1, "旋转后示例提问不应画出窗口右侧，当前 \(sample.frame)")
         }
 
-        // 紧凑壳标题在旋转后仍应对齐窗口正中，不能停在偏开的内容列中间。
+        // 紧凑壳标题在旋转后仍应对齐内容列正中，和下面的介绍卡落在同一条中线上。
         let compactTitle = measuredElement(app, identifier: "kown.compactTitle")
-        if compactTitle.waitForExistence(timeout: 2) {
+        let rotatedHero = measuredElement(app, identifier: "kown.emptyState.hero")
+        if compactTitle.waitForExistence(timeout: 2), rotatedHero.waitForExistence(timeout: 2) {
             XCTAssertEqual(
                 compactTitle.frame.midX,
-                frame.midX,
+                rotatedHero.frame.midX,
                 accuracy: 8,
-                "旋转后标题应落在窗口正中，标题 \(compactTitle.frame) 窗口 \(frame)"
+                "旋转后标题应落在介绍卡正中，标题 \(compactTitle.frame) 介绍卡 \(rotatedHero.frame)"
             )
         }
 

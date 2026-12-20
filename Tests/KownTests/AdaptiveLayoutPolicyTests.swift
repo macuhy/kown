@@ -456,6 +456,63 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         XCTAssertEqual(coverPortrait.trailing, 0)
     }
 
+    /// 内容列中线离开窗口中线时，标题仍留在这一列正中，偏移为 0。两侧空位不够时也保持 0。
+    func testCompactTitleOffsetFollowsColumnCenter() {
+        // 外屏竖屏：内容列中线在 191。标题宽 156，左右都放得下，不用挪。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleColumnOffset(
+                headerMidX: 191,
+                titleWidth: 156,
+                leadingLimit: 64,
+                trailingLimit: 394
+            ),
+            0,
+            accuracy: 0.5
+        )
+        // 外屏横屏状态列在左侧：内容列中线在 381，标题继续停在这一列正中。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleColumnOffset(
+                headerMidX: 381,
+                titleWidth: 156,
+                leadingLimit: 148,
+                trailingLimit: 666
+            ),
+            0,
+            accuracy: 0.5
+        )
+        // 外屏横屏状态列在右侧：内容列中线在 297，标题同样不往窗口中线挪。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleColumnOffset(
+                headerMidX: 297,
+                titleWidth: 156,
+                leadingLimit: 56,
+                trailingLimit: 582
+            ),
+            0,
+            accuracy: 0.5
+        )
+        // 中间空位不够放下标题时，不挪，避免压住两侧按钮。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleColumnOffset(
+                headerMidX: 100,
+                titleWidth: 156,
+                leadingLimit: 70,
+                trailingLimit: 150
+            ),
+            0
+        )
+        // 读数无效时也不挪。
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.compactTitleColumnOffset(
+                headerMidX: .nan,
+                titleWidth: 156,
+                leadingLimit: 64,
+                trailingLimit: 394
+            ),
+            0
+        )
+    }
+
     /// 内容列中线离开窗口中线时，标题要挪回窗口正中。两侧空位不够时保持 0。
     func testCompactTitleOffsetFollowsWindowCenter() {
         // 外屏竖屏：内容列中线在 191，窗口中线在 233。标题宽 156，两侧都放得下。

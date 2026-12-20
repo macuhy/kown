@@ -83,7 +83,8 @@ struct MainContentView: View {
     @State private var trailingMarginBalance: CGFloat = 0
     /// 当前窗口尺寸。竖屏且右侧状态轨够宽时，模式选择改放到这条轨上。
     @State private var compactWindowSize: CGSize = .zero
-    /// 紧凑壳标题相对顶栏中线的偏移。左右让开不一样时，标题仍落在窗口正中。
+    /// 紧凑壳标题相对顶栏中线的偏移。标题留在内容列正中，和下面的卡片对齐。
+    /// 左右让开不一样时，也不再为了窗口中线把标题挪出这一列。
     @State private var compactTitleOffset: CGFloat = 0
     /// 紧凑壳标题实测宽度。偏移时用它判断会不会压住会话列表或右侧状态轨。
     @State private var compactTitleWidth: CGFloat = 156
@@ -1365,7 +1366,7 @@ struct MainContentView: View {
 
     #if os(iOS)
     /// 紧凑壳顶栏。左右边距和模式栏、介绍卡相同，会话列表按钮的左边缘才能和下面的卡片对齐。
-    /// 标题对齐窗口正中。外屏竖屏右侧有状态轨、横屏只有一侧有状态列时，内容列中线会偏开，标题不再跟着偏。
+    /// 标题对齐内容列正中。外屏竖屏右侧有状态轨、横屏只有一侧有状态列时，标题仍和下面的卡片共用这一列的中线。
     private var compactSessionHeader: some View {
         ZStack {
             HStack(spacing: 0) {
@@ -1384,7 +1385,7 @@ struct MainContentView: View {
                 .help("会话列表")
                 Spacer(minLength: 8)
             }
-            // 标题对齐窗口中线，也就是底部横条的中线。左右按钮宽度不同时，也不跟着会话列表按钮偏到一侧。
+            // 标题对齐内容列中线。左右按钮宽度不同时，标题仍停在下面卡片的正中，不跟着会话列表按钮偏到一侧。
             VStack(spacing: 1) {
                 Text(compactSessionTitle)
                     .font(.subheadline.weight(.heavy))
@@ -1419,7 +1420,7 @@ struct MainContentView: View {
         .padding(.horizontal, phoneContentInset)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
-        // 顶栏中线和窗口中线的差，就是标题要挪的距离。量的是顶栏外框，标题偏移不会反过来改这次测量。
+        // 顶栏中线就是内容列中线。标题已经居中时偏移为 0；量的是顶栏外框，标题偏移不会反过来改这次测量。
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { frame in
@@ -1523,9 +1524,10 @@ struct MainContentView: View {
                 .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
             }
         }
-        .padding(.vertical, usesCompactPhoneChrome ? 5 : AdaptiveLayoutPolicy.splitControlVerticalPadding)
-        // 分栏时模式栏和搜索行锁成同一高度，介绍卡不会掉到会话卡片下面。
-        .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlRowHeight())
+        // 紧凑壳继续留上下边距。分栏的留白放到标识外面，模式栏量到的高度才和搜索框一样是 44 点。
+        .padding(.vertical, usesCompactPhoneChrome ? 5 : 0)
+        // 分栏时模式按钮锁成和搜索框一样的 44 点。底色只包住这一行，顶边和底边才能跟搜索框对齐。
+        .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlHeight)
         // 底色和分割线先画在内容宽度上，再加左右边距。先拉满再上背景时，模式栏会比下面的介绍卡宽出一截。
         .background {
             ZStack {
@@ -1550,6 +1552,9 @@ struct MainContentView: View {
         .accessibilityElement(children: .contain)
         // 标识放在左右边距里面。放到外层时，量到的是整列宽度，对不上介绍卡。
         .accessibilityIdentifier("kown.modeBar")
+        // 分栏时再补回上下留白。整行仍是 60 点，介绍卡继续和会话卡片顶边齐平。
+        .padding(.vertical, usesCompactPhoneChrome ? 0 : AdaptiveLayoutPolicy.splitControlVerticalPadding)
+        .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlRowHeight())
         // 左右内边距和示例提问、输入坞用同一个值，避免模式栏比下面的内容更靠里或更靠外。
         .padding(.horizontal, phoneContentInset)
         .frame(maxWidth: .infinity)
@@ -1622,14 +1627,14 @@ struct MainContentView: View {
         .accessibilityIdentifier("kown.modeRail")
     }
 
-    /// 按顶栏在窗口里的位置，把标题挪到窗口正中。左右空位不够时，标题停在顶栏中间。
+    /// 按顶栏在窗口里的位置，把标题留在内容列正中。左右空位不够时，标题停在两侧控件之间。
     private func refreshCompactTitleOffset(headerFrame: CGRect) {
         let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows)
         guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
         guard headerFrame.width > 1, headerFrame.midX.isFinite else { return }
-        // 几何回调给的是屏幕坐标。窗口不在屏幕原点时，先换到窗口坐标再和窗口中线比。
+        // 几何回调给的是屏幕坐标。窗口不在屏幕原点时，先换到窗口坐标再和内容列中线比。
         let headerInWindow = headerFrame.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
         // 会话列表按钮在顶栏左侧。标题左缘要停在这颗按钮右边。
         let leadingLimit = headerInWindow.minX + phoneContentInset + 44
@@ -1637,8 +1642,8 @@ struct MainContentView: View {
         let trailingLimit = usesTrailingModeRail
             ? window.bounds.maxX - AdaptiveLayoutPolicy.trailingModeRailWidth
             : headerInWindow.maxX - phoneContentInset
-        let offset = AdaptiveLayoutPolicy.compactTitleWindowOffset(
-            windowMidX: window.bounds.midX,
+        // 目标中线是顶栏自己的中线，也就是下面卡片所在列的中线。
+        let offset = AdaptiveLayoutPolicy.compactTitleColumnOffset(
             headerMidX: headerInWindow.midX,
             titleWidth: compactTitleWidth,
             leadingLimit: leadingLimit,
