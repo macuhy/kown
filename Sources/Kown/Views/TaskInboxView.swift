@@ -113,7 +113,7 @@ struct TaskInboxView: View {
                 metric("失败", value: failedRuns.count + failedTasks.count, icon: "exclamationmark.triangle.fill", color: .red)
                 metric("运行中", value: activeRuns.count + runningTasks.count, icon: "arrow.triangle.2.circlepath", color: .blue)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 160, spacing: 10) {
                 metric("待处理", value: inboxCount, icon: "tray.full.fill", color: tint)
                 metric("待审批", value: approvalRuns.count, icon: "hand.raised.fill", color: .orange)
                 metric("失败", value: failedRuns.count + failedTasks.count, icon: "exclamationmark.triangle.fill", color: .red)

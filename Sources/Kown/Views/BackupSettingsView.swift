@@ -150,7 +150,7 @@ struct BackupSettingsView: View {
                             color: includeAPIKeys ? .orange : .secondary)
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
+            BalancedMetricLayout(minimumItemWidth: 150, spacing: 12) {
                 metricTile(title: "导出内容",
                            value: "配置",
                            detail: "Provider / Web Search / Preference",
