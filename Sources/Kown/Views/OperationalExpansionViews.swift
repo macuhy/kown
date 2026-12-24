@@ -72,7 +72,7 @@ struct ProjectLaunchpadView: View {
                 }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "启用模型", value: "\(viewModel.providers.filter(\.enabled).count)", detail: "Provider", icon: "bolt.fill", tint: tint)
                 OpsMetricTile(title: "连接器", value: connectorSnapshot.healthSummary, detail: "Agent 可用", icon: "powerplug.fill", tint: warmTint)
                 OpsMetricTile(title: "项目空间", value: "\(viewModel.conversationFolders.count)", detail: "分组配置", icon: "folder.fill", tint: .blue)
@@ -170,7 +170,7 @@ struct KnowledgeIntakeAuditView: View {
                 }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "资料夹", value: "\(viewModel.knowledgeFolders.count)", detail: "Knowledge", icon: "books.vertical.fill", tint: tint)
                 OpsMetricTile(title: "文档", value: "\(docCount)", detail: "可检索", icon: "doc.text.fill", tint: greenTint)
                 OpsMetricTile(title: "字符", value: opsCompactCount(charCount), detail: "总正文", icon: "text.alignleft", tint: .blue)
@@ -239,7 +239,7 @@ struct AutomationTemplateHubView: View {
                 trailing: { EmptyView() }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "模板", value: "\(templates.count)", detail: "可安装", icon: "square.stack.3d.up.badge.plus", tint: tint)
                 OpsMetricTile(title: "已安装", value: "\(templates.filter(isInstalled).count)", detail: "同名去重", icon: "checkmark.circle.fill", tint: .green)
                 OpsMetricTile(title: "Agent 任务", value: "\(scheduler.tasks.filter(\.isAgent).count)", detail: "后台执行", icon: "gearshape.2.fill", tint: blueTint)
@@ -349,7 +349,7 @@ struct PromptQualityView: View {
                 }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "模板", value: "\(store.templates.count)", detail: "Prompt 库", icon: "doc.on.doc.fill", tint: tint)
                 OpsMetricTile(title: "平均分", value: "\(averageScore)", detail: "结构完整度", icon: "gauge.with.dots.needle.50percent", tint: averageScore >= 80 ? .green : .orange)
                 OpsMetricTile(title: "变量", value: "\(store.templates.reduce(0) { $0 + $1.variableNames.count })", detail: "{{占位符}}", icon: "curlybraces", tint: .blue)
@@ -493,7 +493,7 @@ struct CostBudgetCenterView: View {
                 }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "本月", value: CostFormat.usd(monthSpend), detail: "已知成本", icon: "calendar", tint: tint)
                 OpsMetricTile(title: "预算", value: monthlyCapUSD <= 0 ? "未设" : CostFormat.usd(monthlyCapUSD), detail: "\(warnPercent)% 提醒", icon: "gauge.with.dots.needle.67percent", tint: orangeTint)
                 OpsMetricTile(title: "调用", value: "\(store.grandTotal(scope: .all).callCount)", detail: "全部设备", icon: "bolt.fill", tint: .blue)
@@ -603,7 +603,7 @@ struct EvidenceCoverageView: View {
                 }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "已回答轮次", value: "\(analyzedRows.count)", detail: "会话历史", icon: "bubble.left.and.bubble.right.fill", tint: tint)
                 OpsMetricTile(title: "覆盖率", value: "\(coveragePercent)%", detail: "有证据", icon: "checkmark.seal.fill", tint: coveragePercent >= 70 ? .green : .orange)
                 OpsMetricTile(title: "Web 来源", value: "\(analyzedRows.filter(\.hasWebSources).count)", detail: "引用结果", icon: "globe", tint: .blue)
@@ -714,7 +714,7 @@ struct ReleaseReadinessView: View {
                 }
             )
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 156, spacing: 10) {
                 OpsMetricTile(title: "当前版本", value: changelog.currentVersion, detail: "Bundle", icon: "number", tint: tint)
                 OpsMetricTile(title: "检查项", value: "\(checklist.filter { $0.state == .good }.count)/\(checklist.count)", detail: "自动", icon: "checkmark.seal.fill", tint: greenTint)
                 OpsMetricTile(title: "手动项", value: "\(manualDoneCount)/4", detail: "验证", icon: "hammer.fill", tint: manualDoneCount == 4 ? .green : .orange)

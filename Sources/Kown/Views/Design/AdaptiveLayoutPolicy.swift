@@ -94,7 +94,13 @@ enum AdaptiveLayoutPolicy {
     /// 系统 NavigationSplitView 开始稳定并排的最小窗口宽度。
     /// iPhone Duo 内屏竖屏约 669 点，系统会把侧栏叠在对话上并裁掉左侧文字；横屏约 951 点才会并排。
     /// 阈值只看可用宽度，不看设备型号或朝向。
-    static let splitSideBySideMinimumWidth: CGFloat = 800
+    /// Duo 内屏横屏约 951 点也用自己的并排列。折叠、展开和旋转时对话页留在同一套结构里，已经打开的弹窗才不会被关掉。
+    static let splitSideBySideMinimumWidth: CGFloat = artifactInspectorMinimumWidth
+
+    /// 自己并排时的侧栏宽度。内屏横屏留 320 点，内屏竖屏收到 300 点，把宽度让给对话列。
+    static func manualSidebarWidth(availableWidth: CGFloat) -> CGFloat {
+        availableWidth >= 800 ? 320 : 300
+    }
 
     /// 分栏窗口还不够宽时，不用系统叠层，改由我们自己把侧栏和对话并排放。
     /// 宽度尚未测到（0）时也先并排，避免竖屏内屏首帧先画出被裁切的叠层。
@@ -214,6 +220,50 @@ enum AdaptiveLayoutPolicy {
             return splitPortraitModeRailTopInset
         }
         return splitLandscapeModeRailTopInset
+    }
+
+    /// 模式轨从第一个模式到新建按钮，至少要占这么高。
+    static let modeRailMinimumContentHeight: CGFloat = 436
+
+    /// 键盘弹起后，剩下的高度放不下整条轨时，轨留在原位，下半截让键盘盖住。
+    /// 继续跟着键盘收高度，轨会比对话页还高，整页会被顶出屏幕上沿，按钮也会压到时间和 Wi-Fi。
+    static func modeRailIgnoresKeyboard(topInset: CGFloat, visibleHeight: CGFloat) -> Bool {
+        guard visibleHeight.isFinite, visibleHeight > 0 else { return false }
+        return visibleHeight < topInset + modeRailMinimumContentHeight + 16
+    }
+
+    /// 矮窗口弹出键盘后，标题行和模式栏先收起，把剩下的高度留给对话。
+    /// Duo 外屏横屏高约 466 点，两行顶栏会把对话压到只剩 80 点。键盘收起后两行照常回来。
+    /// 外接键盘的快捷栏只有几十点高，不算弹出键盘。
+    static func collapsesChromeForKeyboard(
+        compactChrome: Bool,
+        windowSize: CGSize,
+        keyboardMinY: CGFloat
+    ) -> Bool {
+        guard compactChrome, keyboardMinY.isFinite else { return false }
+        guard windowSize.height > 0, windowSize.height < EmptyStateLayout.denseShortWindowMaximumHeight else { return false }
+        return windowSize.height - keyboardMinY > 100
+    }
+
+    /// 竖屏弹窗的右侧留着状态列时，状态图标只占上面一段。图标下面的正文可以用到右边缘。
+    static func reclaimsTrailingStatusColumn(contentSize: CGSize, trailingSafeArea: CGFloat) -> Bool {
+        guard contentSize.width > 0, contentSize.height > contentSize.width else { return false }
+        return trailingSafeArea.isFinite && trailingSafeArea >= trailingModeRailMinimumWidth
+    }
+
+    /// 竖屏的时间和 Wi-Fi 停在窗口上半段，下面的圆点大约到 150 点。
+    static let trailingStatusIconsBottom: CGFloat = 156
+
+    /// 从底部弹出的会话列表能不能用满右侧。`frame` 是列表在窗口里的位置，不含右侧安全区。
+    /// 半屏时整张弹窗都在状态图标下面，标题、搜索和列表一起放宽。
+    /// 拉到全屏时，标题和搜索仍让开图标，只有下面的列表放宽。横屏的图标可能停在任意高度，不放宽。
+    static func sheetStatusColumnReclaim(
+        frame: CGRect,
+        trailingSafeArea: CGFloat
+    ) -> (header: Bool, list: Bool) {
+        guard trailingSafeArea.isFinite, trailingSafeArea >= trailingModeRailMinimumWidth else { return (false, false) }
+        guard frame.width > 0, frame.maxY > frame.width + trailingSafeArea else { return (false, false) }
+        return (frame.minY >= trailingStatusIconsBottom, true) // pragma: allowlist secret
     }
 
     /// 模式轨在卡片右侧的空位里左右居中。这块空位比轨宽时，两侧留出同样的空隙，按钮中线才能和 Wi-Fi 中线对齐。
@@ -438,6 +488,15 @@ enum EmptyStateLayout {
     /// 高度为 0 时先保留介绍卡，等滚动区测到高度再决定。
     static func hidesEmptyStateHero(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < heroHiddenMaximumHeight
+    }
+
+    /// 示例提问胶囊的最小高度。上下各多 2 点也算点击范围，合起来正好 44 点。
+    static let samplePromptMinimumHeight: CGFloat = 40
+    /// 滚动区低于这个高度时，五条提问加高后放不进首屏，保持原来的高度。
+    static let samplePromptTallMinimumViewport: CGFloat = 300
+
+    static func samplePromptMinimumHeight(availableHeight: CGFloat) -> CGFloat {
+        availableHeight >= samplePromptTallMinimumViewport ? samplePromptMinimumHeight : 0
     }
 
     /// 滚动区再矮一截时，标题行会把最后一条示例提问推进输入坞。

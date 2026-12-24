@@ -92,7 +92,7 @@ struct ModelDoctorView: View {
     }
 
     private var summaryGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
+        BalancedMetricLayout(minimumItemWidth: 160, spacing: 12) {
             metric("Provider", value: "\(viewModel.providers.count)", detail: "已保存配置", icon: "square.stack.3d.up", color: tint)
             metric("已启用", value: "\(viewModel.providers.filter(\.enabled).count)", detail: "会参与发送", icon: "power", color: .green)
             metric("体检可用", value: "\(readyCount)", detail: "最近一次成功/警告", icon: "heart.text.square", color: readyCount == 0 ? .orange : .green)

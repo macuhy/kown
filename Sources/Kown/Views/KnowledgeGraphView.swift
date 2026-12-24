@@ -18,7 +18,13 @@ struct KnowledgeGraphView: View {
     /// 是否打开知识库(点知识节点时)。
     @State private var openKnowledge = false
 
-    private static let canvasSize = CGSize(width: 900, height: 700)
+    /// 图谱可见区域的大小。折叠、旋转或拉伸窗口后重新排一次节点。
+    @State private var viewportSize: CGSize = .zero
+
+    /// 画布大小。节点少时正好铺满可见区域，节点多时再放大并允许滚动。
+    private var canvasSize: CGSize {
+        KnowledgeGraphLayout.canvasSize(viewport: viewportSize, nodeCount: graph.nodes.count)
+    }
 
     var body: some View {
         platformBody
@@ -134,13 +140,24 @@ struct KnowledgeGraphView: View {
         } else if graph.nodes.count < 2 {
             emptyState
         } else {
+            // 节点多到放不下时先停在画布正中，不会只看到左上角。
             ScrollView([.horizontal, .vertical], showsIndicators: true) {
                 graphCanvas
-                    .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
-                    .padding(30)
+                    .frame(width: canvasSize.width, height: canvasSize.height)
+            }
+            .defaultScrollAnchor(.center)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { size in
+                guard viewportSize != size else { return }
+                viewportSize = size
+                positions = Self.computeLayout(graph: graph, canvas: canvasSize)
+            }
+            // 图例单独占一行，最下面的节点不会被它盖住。
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                legend.frame(maxWidth: .infinity)
             }
             .background(backdrop)
-            .overlay(alignment: .bottom) { legend }
         }
     }
 
@@ -163,7 +180,7 @@ struct KnowledgeGraphView: View {
                                                   lineCap: .round))
                 }
             }
-            .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
+            .frame(width: canvasSize.width, height: canvasSize.height)
             .allowsHitTesting(false)
 
             ForEach(graph.nodes) { node in
@@ -173,7 +190,7 @@ struct KnowledgeGraphView: View {
                 }
             }
         }
-        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height, alignment: .topLeading)
+        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
     }
 
     private func nodeView(_ node: GraphNode) -> some View {
@@ -304,7 +321,8 @@ struct KnowledgeGraphView: View {
     private func rebuild(force: Bool) async {
         loading = true
         let g = await viewModel.buildKnowledgeGraph(force: force)
-        let layout = Self.computeLayout(graph: g, canvas: Self.canvasSize)
+        let canvas = KnowledgeGraphLayout.canvasSize(viewport: viewportSize, nodeCount: g.nodes.count)
+        let layout = Self.computeLayout(graph: g, canvas: canvas)
         graph = g
         positions = layout
         selectedNodeID = nil
@@ -339,6 +357,23 @@ struct KnowledgeGraphView: View {
     }
 }
 
+/// 图谱画布大小的计算。只看可见区域和节点数，不看设备型号。
+enum KnowledgeGraphLayout {
+    /// 还没量到可见区域时先用的画布。
+    static let fallbackCanvas = CGSize(width: 900, height: 700)
+    /// 每个节点连同名称大约占用的面积。
+    static let areaPerNode: CGFloat = 12_000
+
+    /// 节点放得下时返回可见区域本身，节点整体居中。放不下时按原来的宽高比放大。
+    static func canvasSize(viewport: CGSize, nodeCount: Int) -> CGSize {
+        guard viewport.width > 1, viewport.height > 1,
+              viewport.width.isFinite, viewport.height.isFinite else { return fallbackCanvas }
+        let needed = CGFloat(max(0, nodeCount)) * areaPerNode
+        let scale = max(1, (needed / (viewport.width * viewport.height)).squareRoot())
+        return CGSize(width: (viewport.width * scale).rounded(.down), height: (viewport.height * scale).rounded(.down))
+    }
+}
+
 // MARK: - 布局算法(纯几何,与 SwiftUI 解耦)
 
 extension KnowledgeGraphView {
@@ -349,7 +384,8 @@ extension KnowledgeGraphView {
         let nodes = graph.nodes
         guard !nodes.isEmpty else { return [:] }
         let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
-        let maxR = min(canvas.width, canvas.height) / 2 - 80
+        // 外屏横屏的画布很矮，半径至少留 40 点，节点不会全部叠在正中。
+        let maxR = max(40, min(canvas.width, canvas.height) / 2 - 80)
 
         // 1) 初始位置:按类型分环,环内均匀铺角度(稳定、可复现)。
         let byKind: [GraphNodeKind: [GraphNode]] = Dictionary(grouping: nodes, by: \.kind)

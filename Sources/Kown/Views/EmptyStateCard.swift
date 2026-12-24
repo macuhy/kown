@@ -688,12 +688,15 @@ struct EmptyStateCard: View {
             #if os(iOS)
             // 手机和 Duo 上每条示例提问拉满同一宽度，左右边缘才和介绍卡、输入坞对齐。
             // 外屏横屏输入坞更高。示例提问间距再收一点，第四条不会只露出半截。
-            VStack(alignment: .leading, spacing: dense ? 2 : (compact ? 4 : 8)) {
+            // 间距平分给上下两条提问当点击范围，手指落在缝里也能点中，胶囊之间看起来仍隔着原来的距离。
+            let chipSpacing: CGFloat = dense ? 2 : (compact ? 4 : 8)
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(samplePrompts, id: \.self) { prompt in
                     // 分栏竖屏不是最紧排版，但窄列提示会折行。提问上下少 2 点，折行提示才能整段停在输入坞上方。
-                    samplePromptChip(prompt, compact: compact, dense: dense)
+                    samplePromptChip(prompt, compact: compact, dense: dense, tapOutset: chipSpacing / 2)
                 }
             }
+            .padding(.vertical, -chipSpacing / 2)
             #else
             FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(samplePrompts, id: \.self) { prompt in
@@ -771,7 +774,7 @@ struct EmptyStateCard: View {
         }
     }
 
-    private func samplePromptChip(_ prompt: String, compact: Bool = false, dense: Bool = false) -> some View {
+    private func samplePromptChip(_ prompt: String, compact: Bool = false, dense: Bool = false, tapOutset: CGFloat = 0) -> some View {
         Button {
             onUseSamplePrompt(prompt)
         } label: {
@@ -795,16 +798,19 @@ struct EmptyStateCard: View {
             #if os(iOS)
             // 标题长短不一。拉满一行后，每条提问的右边缘落在同一条线上。
             .frame(maxWidth: .infinity, alignment: .leading)
+            // 滚动区够高时，单行提问也加高到 40 点。外屏横屏放不下，保持原来的高度。
+            .frame(minHeight: EmptyStateLayout.samplePromptMinimumHeight(availableHeight: availableHeight))
             #endif
             .background(modeTint.opacity(0.10), in: Capsule())
             .overlay {
                 Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1)
             }
+            #if os(iOS)
+            .padding(.vertical, tapOutset)
+            .contentShape(Rectangle())
+            #endif
         }
         .buttonStyle(.plain)
-        #if os(iOS)
-        .contentShape(Capsule())
-        #endif
     }
 
     private func sectionHeader(title: String, subtitle: String, icon: String, tint: Color) -> some View {

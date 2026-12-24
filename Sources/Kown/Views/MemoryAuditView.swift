@@ -112,7 +112,7 @@ struct MemoryAuditView: View {
                 metric("Persona", value: personaOwnedCount, icon: "person.text.rectangle", color: .blue)
                 metric("可优化", value: optimizationCount, icon: "wand.and.stars", color: optimizationCount > 0 ? .red : .green)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 10)], spacing: 10) {
+            BalancedMetricLayout(minimumItemWidth: 160, spacing: 10) {
                 metric("总记忆", value: store.items.count, icon: "brain", color: tint)
                 metric("置顶", value: pinnedCount, icon: "pin.fill", color: .orange)
                 metric("Persona", value: personaOwnedCount, icon: "person.text.rectangle", color: .blue)

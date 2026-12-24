@@ -318,7 +318,7 @@ struct PerformanceSettingsView: View {
                 }
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
+            BalancedMetricLayout(minimumItemWidth: 150, spacing: 12) {
                 metricTile(title: "当前档位",
                            value: "\(current) ms",
                            detail: footerText,

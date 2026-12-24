@@ -70,7 +70,7 @@ struct WebSearchSettingsView: View {
                             color: keyReady ? .green : .orange)
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
+            BalancedMetricLayout(minimumItemWidth: 150, spacing: 12) {
                 metricTile(title: "Base URL",
                            value: shortBaseURL,
                            detail: "Firecrawl endpoint",

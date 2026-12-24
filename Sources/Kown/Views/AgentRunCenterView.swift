@@ -15,6 +15,10 @@ struct AgentRunCenterView: View {
     @State private var statusFilter: AgentRun.Status?
     @State private var kindFilter: AgentRun.Kind?
     @State private var searchText = ""
+    #if os(iOS)
+    /// 设置页里当前推进去看的运行记录。
+    @State private var pushedRunID: UUID?
+    #endif
 
     init(
         store: AgentRunStore = .shared,
@@ -48,25 +52,7 @@ struct AgentRunCenterView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            runList
-                .navigationTitle("Agent 运行中心")
-        } detail: {
-            if let selectedRun {
-                AgentRunDetailView(
-                    run: selectedRun,
-                    tint: tint,
-                    onPause: { handlePause(selectedRun) },
-                    onCancel: { handleCancel(selectedRun) },
-                    onRerun: { handleRerun(selectedRun) },
-                    onForkFromStep: { step in handleForkFromStep(selectedRun, step: step) },
-                    onApprove: { handleApprove(selectedRun) },
-                    onReject: { handleReject(selectedRun) }
-                )
-            } else {
-                emptyState
-            }
-        }
+        platformBody
         #if os(macOS)
         .frame(minWidth: embeddedInSettings ? 0 : 880, minHeight: embeddedInSettings ? 0 : 560)
         #endif
@@ -79,6 +65,112 @@ struct AgentRunCenterView: View {
             guard let selectedRunID, ids.contains(selectedRunID) else {
                 self.selectedRunID = ids.first
                 return
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var platformBody: some View {
+        #if os(iOS)
+        // iOS 设置页自己已经有导航栈。里面再放分栏导航，系统会整页不画，只剩一片空白。
+        if embeddedInSettings {
+            embeddedBody
+        } else {
+            splitBody
+        }
+        #else
+        splitBody
+        #endif
+    }
+
+    #if os(iOS)
+    /// 设置页里的单列布局。概览、筛选和记录一起滚动，外屏横屏也能看到记录；点一条推进到详情。
+    private var embeddedBody: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                overviewBar
+                searchField
+                filterBar
+                kindFilterBar
+                attentionStrip
+                Divider()
+                if store.runs.isEmpty {
+                    emptyState
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("kown.agentRuns.empty")
+                } else if filteredRuns.isEmpty {
+                    Text(emptyListText)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 28)
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(filteredRuns) { run in
+                            Button {
+                                showRun(run.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    AgentRunRow(run: run, tint: color(for: run.status))
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider().padding(.leading, 58)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 20)
+        }
+        .scrollIndicators(.hidden)
+        .navigationDestination(item: $pushedRunID) { id in
+            // 每次都从仓库取最新记录，运行状态变化时详情跟着更新。
+            if let run = store.run(id: id) {
+                detailView(for: run, showsToolbarActions: false)
+            } else {
+                emptyState
+            }
+        }
+    }
+    #endif
+
+    /// 选中一条运行记录。设置页里同时推进到详情。
+    private func showRun(_ id: UUID) {
+        selectedRunID = id
+        #if os(iOS)
+        if embeddedInSettings { pushedRunID = id }
+        #endif
+    }
+
+    private func detailView(for run: AgentRun, showsToolbarActions: Bool = true) -> some View { // pragma: allowlist secret
+        AgentRunDetailView(
+            run: run,
+            tint: tint,
+            showsToolbarActions: showsToolbarActions,
+            onPause: { handlePause(run) },
+            onCancel: { handleCancel(run) },
+            onRerun: { handleRerun(run) },
+            onForkFromStep: { step in handleForkFromStep(run, step: step) },
+            onApprove: { handleApprove(run) },
+            onReject: { handleReject(run) }
+        )
+    }
+
+    private var splitBody: some View {
+        NavigationSplitView {
+            runList
+                .navigationTitle("Agent 运行中心")
+        } detail: {
+            if let selectedRun {
+                detailView(for: selectedRun)
+            } else {
+                emptyState
             }
         }
     }
@@ -126,6 +218,7 @@ struct AgentRunCenterView: View {
                 .foregroundStyle(.secondary)
             TextField("搜索运行、步骤、模型或错误", text: $searchText)
                 .textFieldStyle(.plain)
+                .accessibilityIdentifier("kown.agentRuns.search")
             if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button {
                     searchText = ""
@@ -153,7 +246,7 @@ struct AgentRunCenterView: View {
                     ForEach(cards) { card in
                         AgentRunAttentionCard(
                             card: card,
-                            onSelect: { selectedRunID = card.runID },
+                            onSelect: { showRun(card.runID) },
                             onApprove: {
                                 if let run = store.run(id: card.runID) { handleApprove(run) }
                             },
@@ -312,7 +405,7 @@ struct AgentRunCenterView: View {
         if let onRerun {
             onRerun(run)
         } else if let rerun = store.rerun(run.id) {
-            selectedRunID = rerun.id
+            showRun(rerun.id)
         }
     }
 
@@ -320,7 +413,7 @@ struct AgentRunCenterView: View {
         if let onForkFromStep {
             onForkFromStep(run, step)
         } else if let fork = store.forkFromStep(runID: run.id, stepID: step.id) {
-            selectedRunID = fork.id
+            showRun(fork.id)
         }
     }
 
@@ -505,6 +598,8 @@ private struct AgentRunAttentionCard: View {
 private struct AgentRunDetailView: View {
     let run: AgentRun
     let tint: Color
+    /// 设置页的详情里已经有同一排按钮，导航栏不再重复放一遍。
+    var showsToolbarActions: Bool = true // pragma: allowlist secret
     let onPause: () -> Void
     let onCancel: () -> Void
     let onRerun: () -> Void
@@ -536,18 +631,20 @@ private struct AgentRunDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if run.needsApproval {
-                    Button("批准") { onApprove() }
-                    Button("拒绝", role: .destructive) { onReject() }
+            if showsToolbarActions {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if run.needsApproval {
+                        Button("批准") { onApprove() }
+                        Button("拒绝", role: .destructive) { onReject() }
+                    }
+                    Button(run.canResume ? "继续" : "暂停") { onPause() }
+                        .disabled(!run.canPause && !run.canResume)
+                    Button("取消", role: .destructive) { onCancel() }
+                        .disabled(!run.canCancel)
+                    Button("重跑") { onRerun() }
+                        .disabled(!run.canRerun)
+                    Button(replayCopied ? "已复制回放" : "复制回放") { copyReplay() }
                 }
-                Button(run.canResume ? "继续" : "暂停") { onPause() }
-                    .disabled(!run.canPause && !run.canResume)
-                Button("取消", role: .destructive) { onCancel() }
-                    .disabled(!run.canCancel)
-                Button("重跑") { onRerun() }
-                    .disabled(!run.canRerun)
-                Button(replayCopied ? "已复制回放" : "复制回放") { copyReplay() }
             }
         }
     }
@@ -572,7 +669,8 @@ private struct AgentRunDetailView: View {
                 }
                 Spacer(minLength: 0)
             }
-            HStack(spacing: 10) {
+            // 窄屏一行放不下四到六个按钮时自动换行，按钮文字不会被挤成竖排。
+            BalancedMetricLayout(minimumItemWidth: 96, spacing: 10) {
                 if run.needsApproval {
                     actionButton(title: "批准", systemImage: "hand.thumbsup.fill", roleColor: .green, action: onApprove)
                     actionButton(title: "拒绝", systemImage: "hand.thumbsdown.fill", roleColor: .red, action: onReject)
@@ -631,7 +729,8 @@ private struct AgentRunDetailView: View {
     }
 
     private var metricsGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
+        // 六张卡排成 3+3 或 2+2+2，不会在宽窗口里剩两张单独一行。
+        BalancedMetricLayout(minimumItemWidth: 140, spacing: 12) {
             metric("审批", value: run.approvalStatus.displayName, icon: "hand.raised")
             metric("步骤", value: "\(run.completedStepCount)/\(run.steps.count)", icon: "checklist")
             metric("工具", value: "\(run.toolCalls.count)", icon: "wrench.and.screwdriver")
@@ -973,10 +1072,8 @@ private func formatDuration(_ seconds: TimeInterval) -> String {
 }
 
 private func formatDate(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.dateStyle = .medium
-    formatter.timeStyle = .short
-    return formatter.string(from: date)
+    // 和会话列表用同一套中文日期，系统区域是英文时也不会出现英文月份。
+    ConversationChromeCopy.sidebarDate(date)
 }
 
 private func formatRelative(_ date: Date) -> String {

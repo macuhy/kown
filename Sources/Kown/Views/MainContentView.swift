@@ -105,15 +105,21 @@ struct MainContentView: View {
             VStack(spacing: 0) {
                 // 分栏时系统导航栏和侧栏顶栏不在同一高度。自己画标题行，搜索框才能和模式栏对齐。
                 // 紧凑壳也自己画顶栏。系统按钮的左右边距和卡片不是同一个值，会话列表按钮会对不齐下面的模式栏。
-                if usesCompactPhoneChrome {
-                    compactSessionHeader
-                } else {
-                    splitSessionHeader
+                // 外屏横屏弹出键盘时先收起标题行，剩下的高度留给对话。
+                if !collapsesChromeForKeyboard {
+                    if usesCompactPhoneChrome {
+                        compactSessionHeader
+                    } else {
+                        splitSessionHeader
+                    }
                 }
                 // 右侧状态轨够宽时，模式选择改放到轨上。
                 // 紧凑壳从标题下面直接开始。分栏仍留一行和搜索框同高的当前模式，会话卡片才能和介绍卡齐平。
                 if !usesTrailingModeRail {
-                    mobileModeBar
+                    // 键盘弹起后模式栏和标题行一起让位，键盘收起再回来。
+                    if !collapsesChromeForKeyboard {
+                        mobileModeBar
+                    }
                 } else if !usesCompactPhoneChrome {
                     splitModeStatusRow
                 }
@@ -197,15 +203,6 @@ struct MainContentView: View {
                 lastKeyboardFrame = .null
                 keyboardBottomInset = 0
             }
-            // 模式轨画进右侧状态列。对话列已经让开这条状态列，轨再往左会盖住示例提问。
-            // 状态列比轨宽时，轨在这条列里居中，按钮中线和上面的 Wi-Fi 对齐。
-            if usesTrailingModeRail {
-                trailingModeRail
-                    .padding(.trailing, AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: modeRailCenteringWidth))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    // 轨顶按窗口顶部计算。分栏竖屏的安全区会把 88 点再往下推，右侧又空出一截。
-                    .ignoresSafeArea(edges: [.top, .trailing])
-            }
             #else
             VStack(spacing: 0) {
                 desktopSessionHeader
@@ -233,6 +230,22 @@ struct MainContentView: View {
             }
             #endif
         }
+        #if os(iOS)
+        // 模式轨叠在对话页上，不参与对话页的高度计算。放进同一层时，轨比键盘上方的空间高，会把整页顶出屏幕。
+        .overlay(alignment: .topTrailing) {
+            // 模式轨画进右侧状态列。对话列已经让开这条状态列，轨再往左会盖住示例提问。
+            // 状态列比轨宽时，轨在这条列里居中，按钮中线和上面的 Wi-Fi 对齐。
+            if usesTrailingModeRail {
+                trailingModeRail
+                    .padding(.trailing, AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: modeRailCenteringWidth))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    // 轨顶按窗口顶部计算。分栏竖屏的安全区会把 88 点再往下推，右侧又空出一截。
+                    .ignoresSafeArea(.container, edges: [.top, .trailing])
+                    // 键盘上方放不下整条轨时，轨留在原位。放得下时，更多和新建仍停在键盘上方。
+                    .ignoresSafeArea(.keyboard, edges: modeRailIgnoresKeyboard ? .bottom : [])
+            }
+        }
+        #endif
         // 对话列跟着当前窗口宽度走。旋转后如果子视图还停在旧宽度，这里把它收回窗口内。
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(currentConversationTitle)
@@ -1694,6 +1707,31 @@ struct MainContentView: View {
         // 上下留白和搜索框相同，整行仍是 60 点。
         .padding(.vertical, AdaptiveLayoutPolicy.splitControlVerticalPadding)
         .frame(height: AdaptiveLayoutPolicy.splitControlRowHeight())
+    }
+
+    /// 键盘顶边在窗口里的位置。键盘没有弹起时等于窗口高度。
+    private var keyboardTopInWindow: CGFloat {
+        guard !lastKeyboardFrame.isNull else { return compactWindowSize.height }
+        // 键盘开着时旋转，通知里的键盘框还是上一个方向的。对话列底边已经跟着安全区收好，取更靠上的一个。
+        guard composerColumnFrame.maxY > 0 else { return lastKeyboardFrame.minY }
+        return min(lastKeyboardFrame.minY, composerColumnFrame.maxY)
+    }
+
+    /// 矮窗口弹出键盘时，先收起标题行和模式栏。
+    private var collapsesChromeForKeyboard: Bool {
+        AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
+            compactChrome: usesCompactPhoneChrome,
+            windowSize: compactWindowSize,
+            keyboardMinY: keyboardTopInWindow
+        )
+    }
+
+    /// 键盘上方放不下整条模式轨时，轨不跟着键盘收高度。
+    private var modeRailIgnoresKeyboard: Bool {
+        AdaptiveLayoutPolicy.modeRailIgnoresKeyboard(
+            topInset: trailingModeRailTopInset,
+            visibleHeight: keyboardTopInWindow
+        )
     }
 
     /// 当前窗口里，模式轨顶边离窗口顶部的距离。

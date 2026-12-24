@@ -85,7 +85,7 @@ struct ConversationRowView: View {
 
             #if os(iOS)
             if !isRenaming {
-                HStack(spacing: 6) {
+                HStack(spacing: 0) {
                     rowActionsMenu
                     if !inTrash {
                         Image(systemName: "chevron.right")
@@ -94,7 +94,8 @@ struct ConversationRowView: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .padding(.top, 5)
+                // 按钮点击范围放大到 44 点后，往上收 2 点，圆点仍停在原来的高度。
+                .padding(.top, -2)
             }
             #endif
         }
@@ -141,7 +142,9 @@ struct ConversationRowView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 30, height: 30)
                 .background(Color.primary.opacity(0.05), in: Circle())
-                .contentShape(Circle())
+                // 圆点仍画 30 点，点击范围放大到 44 点，不容易误点成打开会话。
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)

@@ -153,7 +153,7 @@ struct UsageSettingsView: View {
                 }
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
+            BalancedMetricLayout(minimumItemWidth: 150, spacing: 12) {
                 metricTile(title: "调用次数",
                            value: "\(total.callCount)",
                            detail: "LLM 完成响应后记录",

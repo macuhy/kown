@@ -14,6 +14,10 @@ struct RootView: View {
     @State private var showScreenCopilot = false
     #endif
     #if os(iOS)
+    /// 从侧栏打开的工具页。放在最外层，折叠和展开时不会跟着侧栏一起消失。
+    @State private var sidebarSheet: SidebarSheet?
+    /// 工具页关掉后要不要回到会话列表。
+    @State private var reopensConversations = false
     /// 当前窗口横向 size class。iPhone Duo 外屏是 compact，内屏是 regular。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// 当前窗口纵向 size class。大屏手机横屏常见 compact，这时不开侧栏。
@@ -118,11 +122,17 @@ struct RootView: View {
         Group {
             #if os(iOS)
             // 折叠切屏时按 size class 换壳，会话选中状态留在 viewModel 里。
-            if usesSplitNavigation {
-                iOSRegularBody
-            } else {
-                iOSBody
-            }
+            // 外屏和内屏共用同一套结构，只有 iPad 横屏这类更宽的窗口才换成系统分栏。
+            iOSSheets(
+                Group {
+                    if usesSplitNavigation && !usesManualSplitColumns {
+                        iOSRegularBody
+                    } else {
+                        iOSSharedBody
+                    }
+                }
+                .tint(iOSModeTint)
+            )
             #else
             desktopBody
             #endif
@@ -297,28 +307,84 @@ struct RootView: View {
     #endif
 
     #if os(iOS)
-    private var iOSBody: some View {
-        NavigationStack {
-            MainContentView(
-                viewModel: viewModel,
-                showSettings: $showSettings,
-                onOpenMeetingNotes: {
-                    showMeetingNotes = true // pragma: allowlist secret
-                },
-                onOpenVoiceJournal: {
-                    showVoiceJournal = true // pragma: allowlist secret
-                },
-                onOpenConversations: {
-                    showConversations = true // pragma: allowlist secret
+    /// 外屏单栏和内屏并排共用这一套结构，只有左侧会话栏会随窗口宽度出现或收起。
+    /// 对话页始终是同一个视图。折叠、展开和旋转时，编辑到一半的文字、已经打开的弹窗和滚动位置都会留下。
+    private var iOSSharedBody: some View {
+        HStack(spacing: 0) {
+            if usesSplitNavigation && manualSidebarVisible {
+                NavigationStack {
+                    SidebarView(
+                        viewModel: viewModel,
+                        onOpenSettings: {
+                            showSettings = true // pragma: allowlist secret
+                        },
+                        onPresentSheet: { presentSidebarSheet($0) }
+                    )
+                    // 侧栏自己画顶栏。空导航栏会把「会话库」往下推，搜索框就对不上模式栏。
+                    .toolbar(.hidden, for: .navigationBar)
                 }
-            )
+                // 侧栏固定宽度，把剩下的空间留给对话列。
+                .frame(width: AdaptiveLayoutPolicy.manualSidebarWidth(availableWidth: availableWindowWidth))
+                // 手动并排时同样把侧栏收成容器，子按钮保留自己的名称和标识。
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("kown.sidebar")
+                Divider()
+                    .ignoresSafeArea()
+            }
+            NavigationStack {
+                MainContentView(
+                    viewModel: viewModel,
+                    showSettings: $showSettings,
+                    onOpenMeetingNotes: {
+                        showMeetingNotes = true // pragma: allowlist secret
+                    },
+                    onOpenVoiceJournal: {
+                        showVoiceJournal = true // pragma: allowlist secret
+                    },
+                    // 只有分栏时才有侧栏开关。单栏改用会话列表按钮。
+                    onToggleSidebar: usesSplitNavigation ? {
+                        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                    } : nil,
+                    sidebarVisible: columnVisibility != .detailOnly,
+                    onOpenConversations: {
+                        showConversations = true // pragma: allowlist secret
+                    }
+                )
                 .navigationBarTitleDisplayMode(.inline)
                 // 顶栏改由对话列自己画。系统导航栏的左右边距和卡片不一致，会话列表按钮会对不齐模式栏。
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbarBackground(.hidden, for: .navigationBar)
+            }
         }
-        .tint(iOSModeTint)
-        .accessibilityIdentifier("kown.layout.compact")
+        // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(usesSplitNavigation ? "kown.layout.split" : "kown.layout.compact")
+    }
+
+    /// 打开侧栏里的工具页。紧凑布局先收起会话列表，再由最外层弹出，折叠和展开都不会把它关掉。
+    private func presentSidebarSheet(_ sheet: SidebarSheet) {
+        reopensConversations = showConversations && sheet.returnsToConversationList
+        showConversations = false
+        sidebarSheet = sheet
+    }
+
+    @ViewBuilder
+    private func sidebarSheetContent(_ sheet: SidebarSheet) -> some View {
+        switch sheet {
+        case .conversationTree:
+            ConversationTreeView(viewModel: viewModel)
+        case .knowledgeGraph:
+            KnowledgeGraphView(viewModel: viewModel)
+        case .conversationPrompt(let id):
+            ConversationPromptSheet(viewModel: viewModel, conversationID: id)
+        case .projectSettings(let id):
+            ProjectSettingsSheet(viewModel: viewModel, folderID: id)
+        }
+    }
+
+    /// iOS 的弹窗都挂在最外层。挂在某一套布局里时，折叠换布局会把弹窗一起关掉。
+    private func iOSSheets(_ content: some View) -> some View {
+        content
         .sheet(isPresented: $showConversations) {
             NavigationStack {
                 SidebarView(
@@ -329,80 +395,27 @@ struct RootView: View {
                     },
                     onSelectConversation: {
                         showConversations = false
-                    }
+                    },
+                    onClose: { showConversations = false },
+                    onPresentSheet: { presentSidebarSheet($0) }
                 )
-                .navigationTitle("会话")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { showConversations = false }
-                            .font(.callout.weight(.semibold))
-                    }
-                }
+                // 拖动条占住弹窗最上面一小段，顶栏从它下面开始。
+                .padding(.top, 10)
+                // 标题和关闭按钮都在侧栏顶栏里。系统导航栏再写一遍「会话」，会多占一整行。
+                .toolbar(.hidden, for: .navigationBar)
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(28)
             .presentationBackground(.regularMaterial)
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsView(viewModel: viewModel)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.regularMaterial)
+        .sheet(item: $sidebarSheet, onDismiss: {
+            // 改完单条会话的设置后回到会话列表。中途已经展开成分栏时，侧栏本来就在，不用再弹。
+            if reopensConversations && !usesSplitNavigation { showConversations = true } // pragma: allowlist secret
+            reopensConversations = false
+        }) { sheet in
+            sidebarSheetContent(sheet)
         }
-        .sheet(isPresented: $viewModel.showCommandPalette) {
-            CommandPaletteView(viewModel: viewModel)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.regularMaterial)
-        }
-        .sheet(isPresented: $viewModel.showArtifactPanel) {
-            ArtifactPreviewPanel(viewModel: viewModel)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-        }
-        // [生成式 UI] AI 现做交互工具面板(iOS sheet)。
-        .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
-            GenerativeToolPanel(viewModel: viewModel)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-        }
-        // [MeetingNotes] 录音/会议转写工具(iOS)。
-        .sheet(isPresented: $showMeetingNotes) {
-            MeetingNotesView(viewModel: viewModel)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-        }
-        // [VoiceJournal] 语音随手记(iOS 紧凑布局)。
-        .sheet(isPresented: $showVoiceJournal) {
-            voiceJournalSheet
-        }
-    }
-
-    /// 内屏 / iPad 宽窗口：左侧会话栏 + 右侧对话。
-    /// 窗口够宽时 Artifacts 用 inspector；Duo 内屏不够宽时改回与紧凑壳相同的 sheet。
-    /// 窄的 regular 窗口不用 NavigationSplitView，避免 iPhone 把侧栏叠在对话上。
-    private var iOSRegularBody: some View {
-        Group {
-            if usesManualSplitColumns {
-                iOSManualSplitBody
-            } else {
-                iOSNavigationSplitBody
-            }
-        }
-        // 横屏右侧要躲开状态图标。左侧保持侧栏原来的边距，不再跟着空出同样宽的一条。
-        .padding(.leading, splitLeadingBalance)
-        .tint(iOSModeTint)
-        // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("kown.layout.split")
         // 窗口不够宽时，Artifacts 与紧凑布局一样用整页 sheet，样式保持一致。
         .sheet(isPresented: artifactSheetPresented) {
             ArtifactPreviewPanel(viewModel: viewModel)
@@ -424,6 +437,7 @@ struct RootView: View {
                 .presentationCornerRadius(28)
                 .presentationBackground(.regularMaterial)
         }
+        // [生成式 UI] AI 现做交互工具面板(iOS sheet)。
         // [生成式 UI] 宽窗口仍用 sheet，避免和 Artifacts inspector 抢同一列。
         .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
             GenerativeToolPanel(viewModel: viewModel)
@@ -431,17 +445,29 @@ struct RootView: View {
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
         }
-        // [MeetingNotes] 录音/会议转写工具(iOS 宽窗口)。
+        // [MeetingNotes] 录音/会议转写工具(iOS)。
         .sheet(isPresented: $showMeetingNotes) {
             MeetingNotesView(viewModel: viewModel)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
         }
-        // [VoiceJournal] 语音随手记(iOS 宽窗口)。
+        // [VoiceJournal] 语音随手记(iOS)。
         .sheet(isPresented: $showVoiceJournal) {
             voiceJournalSheet
         }
+    }
+
+    /// iPad 横屏这类更宽的窗口：左侧会话栏 + 右侧对话。
+    /// 窗口够宽时 Artifacts 用 inspector；Duo 内屏不够宽时改回与紧凑壳相同的 sheet。
+    /// 窄的 regular 窗口不用 NavigationSplitView，避免 iPhone 把侧栏叠在对话上。
+    private var iOSRegularBody: some View {
+        iOSNavigationSplitBody
+        // 横屏右侧要躲开状态图标。左侧保持侧栏原来的边距，不再跟着空出同样宽的一条。
+        .padding(.leading, splitLeadingBalance)
+        // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.layout.split")
     }
 
     /// 够宽的分栏窗口继续用系统 NavigationSplitView。
@@ -451,7 +477,8 @@ struct RootView: View {
                 viewModel: viewModel,
                 onOpenSettings: {
                     showSettings = true // pragma: allowlist secret
-                }
+                },
+                onPresentSheet: { presentSidebarSheet($0) }
             )
             // 侧栏自己画顶栏。系统导航栏会把「会话库」往下推，横屏时标题和搜索框都对不齐。
             .toolbar(.hidden, for: .navigationBar)
@@ -467,34 +494,7 @@ struct RootView: View {
         .navigationSplitViewStyle(.balanced)
     }
 
-    /// 窄的 regular 窗口：侧栏和对话并排，对话列不再被侧栏盖住。
-    private var iOSManualSplitBody: some View {
-        HStack(spacing: 0) {
-            if manualSidebarVisible {
-                NavigationStack {
-                    SidebarView(
-                        viewModel: viewModel,
-                        onOpenSettings: {
-                            showSettings = true // pragma: allowlist secret
-                        }
-                    )
-                    // 侧栏自己画顶栏。空导航栏会把「会话库」往下推，搜索框就对不上模式栏。
-                    .toolbar(.hidden, for: .navigationBar)
-                }
-                // 侧栏固定宽度，把剩下的空间留给对话列。
-                .frame(width: 300)
-                // 手动并排时同样把侧栏收成容器，子按钮保留自己的名称和标识。
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("kown.sidebar")
-                Divider()
-            }
-            NavigationStack {
-                iOSSplitDetail
-            }
-        }
-    }
-
-    /// 分栏右侧的对话列。宽窗口和窄窗口共用，Artifacts 仍按宽度决定 inspector 或 sheet。
+    /// 系统分栏右侧的对话列。Artifacts 仍按宽度决定 inspector 或 sheet。
     private var iOSSplitDetail: some View {
         // 对话列保持同一个 MainContentView。窗口够宽时 inspector 才展开；
         // Duo 内屏不够宽时 inspector 保持关闭，Artifacts 改走下方 sheet。

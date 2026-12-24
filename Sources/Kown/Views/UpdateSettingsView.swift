@@ -62,7 +62,7 @@ struct UpdateSettingsView: View {
                 .disabled(!updater.canCheckForUpdates)
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
+            BalancedMetricLayout(minimumItemWidth: 150, spacing: 12) {
                 metricTile(title: "当前版本",
                            value: "v\(currentVersion)",
                            detail: "Build \(buildNumber)",
