@@ -1229,6 +1229,111 @@ final class AdaptiveLayoutUITests: XCTestCase {
         )
     }
 
+    /// 弹出软键盘后，标题仍在屏幕里，模式轨不压住时间和 Wi-Fi，对话区还留着能看的高度。
+    func testKeyboardKeepsPageInsideWindow() throws {
+        let app = XCUIApplication()
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            // 每个方向都重新启动，从没有键盘的页面开始量。
+            app.launch()
+            dismissLaunchChrome(app)
+            RunLoop.current.run(until: Date().addingTimeInterval(1.2))
+            let frame = app.windows.firstMatch.frame
+            let rail = measuredElement(app, identifier: "kown.modeRail")
+            let railTop = rail.waitForExistence(timeout: 2) ? rail.frame.minY : nil
+
+            let prompt = focusPrompt(app)
+            let keyboard = app.keyboards.firstMatch
+            guard keyboard.waitForExistence(timeout: 3), keyboard.frame.height > 100 else {
+                throw XCTSkip("模拟器接着外接键盘，没有弹出软键盘")
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+
+            if let railTop {
+                XCTAssertEqual(rail.frame.minY, railTop, accuracy: 2, "键盘弹起后模式轨应留在原位，当前 \(rail.frame)")
+            }
+            let split = app.descendants(matching: .any)["kown.layout.split"].exists
+            if split {
+                let title = measuredElement(app, identifier: "kown.splitTitle")
+                XCTAssertGreaterThanOrEqual(title.frame.minY, 0, "键盘弹起后标题不应被顶出窗口，当前 \(title.frame)")
+            } else if frame.height > 520 {
+                let list = app.buttons["会话列表"]
+                XCTAssertTrue(list.exists, "键盘弹起后会话列表按钮应还在") // pragma: allowlist secret
+                XCTAssertGreaterThanOrEqual(list.frame.minY, 0, "键盘弹起后顶栏不应被顶出窗口，当前 \(list.frame)")
+            } else {
+                XCTAssertFalse(app.buttons["会话列表"].exists, "矮窗口弹出键盘后应收起标题行，把高度让给对话")
+            }
+            // 输入坞的底色会铺到键盘下面，所以只看输入框有没有停在键盘上方。
+            XCTAssertLessThanOrEqual(prompt.frame.maxY, keyboard.frame.minY + 2, "输入框不应被键盘盖住，当前 \(prompt.frame)")
+        }
+    }
+
+    /// 紧凑布局的会话列表只有一行标题，关闭按钮和每一行的更多按钮都不小于 44 点。
+    func testConversationListHasOneHeaderAndLargeTargets() throws {
+        let app = XCUIApplication()
+        app.launchArguments.append("-kownUITestSeedChat")
+        app.launch()
+        dismissLaunchChrome(app)
+
+        let compact = app.descendants(matching: .any)["kown.layout.compact"].exists
+        if compact {
+            app.buttons["会话列表"].tap()
+            let close = app.buttons["kown.sidebar.close"]
+            XCTAssertTrue(close.waitForExistence(timeout: 4), "会话列表应有关闭按钮") // pragma: allowlist secret
+            XCTAssertGreaterThanOrEqual(close.frame.height, 43.5, "关闭按钮高度应够 44 点，当前 \(close.frame)")
+            XCTAssertFalse(app.navigationBars["会话"].exists, "会话列表不应再多一层系统标题")
+        }
+        let more = app.buttons["端到端对话页 的更多操作"]
+        XCTAssertTrue(more.waitForExistence(timeout: 4), "会话行应有更多操作") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(more.frame.width, 43.5, "更多操作宽度应够 44 点，当前 \(more.frame)")
+        XCTAssertGreaterThanOrEqual(more.frame.height, 43.5, "更多操作高度应够 44 点，当前 \(more.frame)")
+        if compact { app.buttons["kown.sidebar.close"].tap() }
+        removeSeededConversation(app)
+    }
+
+    /// 厂商列表的状态标签要露出文字；添加按钮不压住标签栏；Agent 运行中心不能是空白页。
+    func testSettingsPagesStayReadable() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissLaunchChrome(app)
+        openSettings(app)
+
+        let status = app.staticTexts.matching(identifier: "kown.provider.status").firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 6), "厂商行应露出启用状态") // pragma: allowlist secret
+        XCTAssertTrue(["启用", "关闭"].contains(status.label), "状态标签应显示启用或关闭，当前 \(status.label)") // pragma: allowlist secret
+        XCTAssertGreaterThan(status.frame.width, 30, "启用状态不应被压成空标签，当前 \(status.frame)")
+
+        let add = app.buttons["kown.settings.addProvider"]
+        let tab = app.descendants(matching: .any)["kown.settings.tab.providers"].firstMatch
+        if add.exists, tab.exists {
+            XCTAssertFalse(add.frame.intersects(tab.frame), "添加按钮不应压住标签栏，按钮 \(add.frame) 标签 \(tab.frame)")
+        }
+
+        let search = app.textFields["搜索设置或输入关键字"]
+        XCTAssertTrue(search.waitForExistence(timeout: 3), "设置页应能搜索入口") // pragma: allowlist secret
+        search.tap()
+        search.typeText("Agent 运行")
+        let runs = app.descendants(matching: .any)["kown.settings.tab.agentRuns"].firstMatch
+        XCTAssertTrue(runs.waitForExistence(timeout: 4), "搜索后应露出 Agent 运行中心") // pragma: allowlist secret
+        runs.tap()
+        let runSearch = app.textFields["kown.agentRuns.search"]
+        XCTAssertTrue(runSearch.waitForExistence(timeout: 5), "Agent 运行中心应画出内容，不能是空白页") // pragma: allowlist secret
+        XCTAssertGreaterThan(runSearch.frame.width, 150, "运行记录搜索框应有正常宽度，当前 \(runSearch.frame)")
+    }
+
+    /// 点进问题输入框。侧栏搜索框也是输入框，不能直接取第一个。
+    private func focusPrompt(_ app: XCUIApplication) -> XCUIElement {
+        let field = app.textFields["kown.prompt"]
+        let editor = app.textViews["kown.prompt"]
+        _ = field.waitForExistence(timeout: 4) || editor.waitForExistence(timeout: 2)
+        let prompt = field.exists ? field : editor
+        prompt.tap()
+        if !app.keyboards.firstMatch.waitForExistence(timeout: 1.5) { prompt.tap() }
+        return prompt
+    }
+
     /// 分栏从侧栏打开设置；紧凑布局的设置在更多操作里，名称是「厂商配置」。
     /// 空会话页底部也有一个「设置」，矮窗口里它可能点不到，所以紧凑布局不走那个按钮。
     private func openSettings(_ app: XCUIApplication) {
