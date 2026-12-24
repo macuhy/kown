@@ -140,20 +140,98 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
-    /// 内屏竖屏宽度不够系统并排时，改用手动并排；横屏够宽则继续用系统分栏。
+    /// 内屏竖屏和横屏都用自己的并排列，折叠和旋转时对话页才不会重建。iPad 横屏这类更宽的窗口继续用系统分栏。
     func testNarrowSplitWindowUsesManualColumns() {
-        XCTAssertTrue( // pragma: allowlist secret
-            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 669) // pragma: allowlist secret
-        )
-        XCTAssertTrue( // pragma: allowlist secret
-            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 0) // pragma: allowlist secret
-        )
+        for width: CGFloat in [0, 669, 951, 1099] {
+            XCTAssertTrue( // pragma: allowlist secret
+                AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: width), // pragma: allowlist secret
+                "宽 \(width) 的分栏窗口应使用自己的并排列"
+            )
+        }
         XCTAssertFalse(
-            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 951) // pragma: allowlist secret
+            AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: true, availableWidth: 1100) // pragma: allowlist secret
         )
         XCTAssertFalse(
             AdaptiveLayoutPolicy.usesManualSplitColumns(usesSplitNavigation: false, availableWidth: 669)
         )
+    }
+
+    /// 内屏竖屏把侧栏收到 300 点，横屏留 320 点。
+    func testManualSidebarWidthFollowsWindowWidth() {
+        XCTAssertEqual(AdaptiveLayoutPolicy.manualSidebarWidth(availableWidth: 669), 300)
+        XCTAssertEqual(AdaptiveLayoutPolicy.manualSidebarWidth(availableWidth: 951), 320)
+        XCTAssertEqual(AdaptiveLayoutPolicy.manualSidebarWidth(availableWidth: 0), 300)
+    }
+
+    /// 键盘弹起后放不下整条模式轨时，轨留在原位。高度够用时继续跟着键盘走。
+    func testModeRailStaysPutWhenKeyboardLeavesTooLittleHeight() {
+        // 外屏竖屏键盘上方大约剩 373 点，轨从 172 点开始，放不下。
+        XCTAssertTrue(AdaptiveLayoutPolicy.modeRailIgnoresKeyboard(topInset: 172, visibleHeight: 373)) // pragma: allowlist secret
+        // 内屏竖屏键盘上方还有六百多点，整条轨放得下。
+        XCTAssertFalse(AdaptiveLayoutPolicy.modeRailIgnoresKeyboard(topInset: 88, visibleHeight: 640))
+        // 没有键盘或读数无效时不改变原来的行为。
+        XCTAssertFalse(AdaptiveLayoutPolicy.modeRailIgnoresKeyboard(topInset: 172, visibleHeight: 678))
+        XCTAssertFalse(AdaptiveLayoutPolicy.modeRailIgnoresKeyboard(topInset: 172, visibleHeight: 0))
+        XCTAssertFalse(AdaptiveLayoutPolicy.modeRailIgnoresKeyboard(topInset: 172, visibleHeight: .infinity))
+    }
+
+    /// 只有矮的紧凑窗口弹出软键盘时才收起标题行和模式栏。
+    func testChromeCollapsesOnlyForShortCompactWindowWithKeyboard() {
+        let outerLandscape = CGSize(width: 678, height: 466)
+        XCTAssertTrue(AdaptiveLayoutPolicy.collapsesChromeForKeyboard( // pragma: allowlist secret
+            compactChrome: true, windowSize: outerLandscape, keyboardMinY: 238)) // pragma: allowlist secret
+        // 键盘收起，或者只有外接键盘的快捷栏时，两行顶栏都要留着。
+        XCTAssertFalse(AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
+            compactChrome: true, windowSize: outerLandscape, keyboardMinY: .infinity)) // pragma: allowlist secret
+        XCTAssertFalse(AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
+            compactChrome: true, windowSize: outerLandscape, keyboardMinY: 410)) // pragma: allowlist secret
+        // 外屏竖屏和分栏窗口够高，不收起。
+        XCTAssertFalse(AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
+            compactChrome: true, windowSize: CGSize(width: 466, height: 678), keyboardMinY: 373)) // pragma: allowlist secret
+        XCTAssertFalse(AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
+            compactChrome: false, windowSize: outerLandscape, keyboardMinY: 238))
+        XCTAssertFalse(AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
+            compactChrome: true, windowSize: .zero, keyboardMinY: 0)) // pragma: allowlist secret
+    }
+
+    /// 竖屏弹窗右侧留着状态列时才放宽正文。横屏和普通 iPhone 保持系统边距。
+    func testTrailingStatusColumnIsReclaimedOnlyInPortrait() {
+        XCTAssertTrue(AdaptiveLayoutPolicy.reclaimsTrailingStatusColumn( // pragma: allowlist secret
+            contentSize: CGSize(width: 382, height: 660), trailingSafeArea: 84))
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsTrailingStatusColumn(
+            contentSize: CGSize(width: 390, height: 780), trailingSafeArea: 0))
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsTrailingStatusColumn(
+            contentSize: CGSize(width: 594, height: 440), trailingSafeArea: 84))
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsTrailingStatusColumn(
+            contentSize: .zero, trailingSafeArea: 84))
+    }
+
+    /// 半屏弹窗整体在状态图标下面，全部放宽；全屏时只放宽列表；横屏和普通 iPhone 不变。
+    func testConversationSheetReclaimsColumnBelowStatusIcons() {
+        let half = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
+            frame: CGRect(x: 8, y: 290, width: 374, height: 370), trailingSafeArea: 84)
+        XCTAssertTrue(half.header) // pragma: allowlist secret
+        XCTAssertTrue(half.list) // pragma: allowlist secret
+        let full = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
+            frame: CGRect(x: 0, y: 12, width: 382, height: 666), trailingSafeArea: 84)
+        XCTAssertFalse(full.header)
+        XCTAssertTrue(full.list) // pragma: allowlist secret
+        let landscape = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
+            frame: CGRect(x: 0, y: 200, width: 594, height: 266), trailingSafeArea: 84)
+        XCTAssertFalse(landscape.header)
+        XCTAssertFalse(landscape.list)
+        let phone = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
+            frame: CGRect(x: 0, y: 420, width: 390, height: 424), trailingSafeArea: 0)
+        XCTAssertFalse(phone.header)
+        XCTAssertFalse(phone.list)
+    }
+
+    /// 首屏够高时示例提问加高到 40 点，加上上下各 2 点的点击范围正好 44 点。外屏横屏保持原来的高度。
+    func testSamplePromptHeightGrowsOnlyWhenTheViewportFits() {
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 482), 40)
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 300), 40)
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 216), 0)
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 0), 0)
     }
 
     /// Duo 外屏扣掉右侧状态区后，模式图标行可能放不下，这时应改成横向滚动。

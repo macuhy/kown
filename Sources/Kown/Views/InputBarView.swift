@@ -172,6 +172,10 @@ struct InputBarView: View {
                 )
             }
             .padding(.horizontal, shellHorizontalPadding)
+            #if os(iOS)
+            // 底色铺到窗口下边缘。停在安全区时，底部横条那一段会露出一块白底。
+            .ignoresSafeArea(.container, edges: .bottom)
+            #endif
         }
         .overlay(alignment: .top) {
             Rectangle()
