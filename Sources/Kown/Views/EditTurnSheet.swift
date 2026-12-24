@@ -9,6 +9,8 @@ struct EditTurnSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: String = ""
+    /// 原文只填一次。折叠或展开时弹窗可能再次触发出现回调，重填会冲掉改到一半的文字。
+    @State private var didLoadDraft = false
     @State private var confirmRegen = false
 
     private var isEmpty: Bool {
@@ -54,7 +56,11 @@ struct EditTurnSheet: View {
                 }
                 Button("取消", role: .cancel) {}
             }
-            .onAppear { draft = initialText }
+            .onAppear {
+                guard !didLoadDraft else { return }
+                didLoadDraft = true // pragma: allowlist secret
+                draft = initialText
+            }
         }
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 420)

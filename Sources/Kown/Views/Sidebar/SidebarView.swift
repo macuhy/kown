@@ -4,6 +4,10 @@ struct SidebarView: View {
     @Bindable var viewModel: AppViewModel
     let onOpenSettings: () -> Void
     var onSelectConversation: () -> Void = {}
+    /// 会话列表以弹窗打开时，关闭按钮画进侧栏顶栏。系统导航栏再写一遍标题，第一条会话会被往下推一整行。
+    var onClose: (() -> Void)? = nil
+    /// 由外层弹出侧栏里的工具页。侧栏会随折叠重建，弹窗挂在侧栏上会跟着消失。没传时侧栏自己弹出。
+    var onPresentSheet: ((SidebarSheet) -> Void)? = nil
     @State private var renamingID: UUID?
     @State private var renameDraft: String = ""
     /// 正在编辑会话系统提示的会话(nil = 未打开)。包一层以满足 `.sheet(item:)` 的 Identifiable。
@@ -34,12 +38,38 @@ struct SidebarView: View {
     /// [知识图谱] 是否打开知识↔对话↔记忆关系图。
     @State private var showKnowledgeGraph = false
 
+    /// 打开侧栏里的工具页。外层接手时交给外层，否则用侧栏自己的弹窗。
+    private func present(_ sheet: SidebarSheet) {
+        if let onPresentSheet {
+            onPresentSheet(sheet)
+            return
+        }
+        switch sheet {
+        case .conversationTree: showConversationTree = true // pragma: allowlist secret
+        case .knowledgeGraph: showKnowledgeGraph = true // pragma: allowlist secret
+        case .conversationPrompt(let id): promptEditTarget = IdentifiedID(id: id)
+        case .projectSettings(let id): projectSettingsTarget = IdentifiedID(id: id)
+        }
+    }
+
     private typealias BranchRelative = (id: UUID, title: String, isParent: Bool)
 
     private struct FolderConversationGroups {
         let byFolder: [UUID: [Conversation]]
         let ungrouped: [Conversation]
     }
+
+    #if os(iOS)
+    /// 会话列表弹窗在窗口里的位置和右侧安全区。
+    @State private var sheetFrame: CGRect = .zero
+    @State private var sheetTrailingSafeArea: CGFloat = 0
+
+    /// Duo 外屏竖屏右侧留着状态列。状态图标下面的部分放宽到右边缘，不再空出一条。
+    private var sheetReclaim: (header: Bool, list: Bool) {
+        guard onClose != nil else { return (false, false) }
+        return AdaptiveLayoutPolicy.sheetStatusColumnReclaim(frame: sheetFrame, trailingSafeArea: sheetTrailingSafeArea)
+    }
+    #endif
 
     /// 当前是否处于搜索态
     private var isSearching: Bool {
@@ -85,20 +115,43 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            #if os(macOS)
-            // mac 顶栏自己不画底线，这里补一条，列表才和标题分开。
-            Rectangle()
-                .fill(KownTheme.hairline)
-                .frame(height: 1)
-            #endif
-            if !isViewingTrash {
-                searchField
-                tagFilterBar
+            VStack(spacing: 0) {
+                header
+                #if os(macOS)
+                // mac 顶栏自己不画底线，这里补一条，列表才和标题分开。
+                Rectangle()
+                    .fill(KownTheme.hairline)
+                    .frame(height: 1)
+                #endif
+                if !isViewingTrash {
+                    searchField
+                    tagFilterBar
+                }
             }
-            list
-            trashBar
+            #if os(iOS)
+            .ignoresSafeArea(.container, edges: sheetReclaim.header ? .trailing : [])
+            #endif
+            VStack(spacing: 0) {
+                list
+                trashBar
+            }
+            #if os(iOS)
+            .ignoresSafeArea(.container, edges: sheetReclaim.list ? .trailing : [])
+            #endif
         }
+        #if os(iOS)
+        // 只有弹窗里的会话列表才需要量。分栏侧栏的右边是对话列，不碰状态图标。
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
+            sheetFrame = frame
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.safeAreaInsets.trailing
+        } action: { inset in
+            sheetTrailingSafeArea = inset
+        }
+        #endif
         .frame(minWidth: sidebarMinWidth)
         .background(sidebarBackdrop)
         // 懒重建:索引只在搜索时用到,所以仅在开始搜索(空→非空)那一刻建一次,
@@ -346,12 +399,12 @@ struct SidebarView: View {
     private var desktopHeaderMenu: some View {
         Menu {
             Button {
-                showConversationTree = true // pragma: allowlist secret
+                present(.conversationTree) // pragma: allowlist secret
             } label: {
                 Label("对话树画布", systemImage: "arrow.triangle.branch")
             }
             Button {
-                showKnowledgeGraph = true // pragma: allowlist secret
+                present(.knowledgeGraph) // pragma: allowlist secret
             } label: {
                 Label("知识图谱", systemImage: "point.3.connected.trianglepath.dotted")
             }
@@ -409,9 +462,26 @@ struct SidebarView: View {
     private var mobileHeader: some View {
         // 间距收到 8 点，300 点侧栏里「会话库」才能保持一行，左右按钮也不画出搜索框的边。
         HStack(spacing: 8) {
-            KownModeMark(mode: viewModel.currentMode, size: 40)
-                // 端到端用这个标识确认模式图标没有画出侧栏左缘。
-                .accessibilityIdentifier("kown.sidebar.mark")
+            if let onClose {
+                // 弹窗里用关闭按钮代替模式图标，标题只留「会话库」这一行。
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("kown.sidebar.close")
+            } else {
+                KownModeMark(mode: viewModel.currentMode, size: 40)
+                    // 端到端用这个标识确认模式图标没有画出侧栏左缘。
+                    .accessibilityIdentifier("kown.sidebar.mark")
+            }
 
             // 主标题单独垂直居中，和对话列「新会话」落在同一条中线上。副标题叠在标题下面，不把「会话库」顶上去。
             // 这一列吃掉剩余宽度。副标题按自身宽度撑开时，顶栏会比 300 点侧栏更宽，图标和新建按钮会被裁掉。
@@ -452,6 +522,8 @@ struct SidebarView: View {
                     endPoint: .bottomTrailing
                 )
             }
+            // 弹窗里的按钮要让开状态列，顶栏底色仍铺到左右边缘。外屏横屏的状态列在左侧。
+            .ignoresSafeArea(.container, edges: onClose != nil ? .horizontal : [])
         }
         .overlay(alignment: .bottom) {
             // 底线画在 64 点顶栏里面，搜索框的起点才和模式栏一致。
@@ -466,10 +538,10 @@ struct SidebarView: View {
         HStack(spacing: 8) {
             headerIconButton("gearshape.fill", help: "设置", action: onOpenSettings)
             headerIconButton("arrow.triangle.branch", help: "对话树画布") {
-                showConversationTree = true // pragma: allowlist secret
+                present(.conversationTree) // pragma: allowlist secret
             }
             headerIconButton("point.3.connected.trianglepath.dotted", help: "知识图谱") {
-                showKnowledgeGraph = true // pragma: allowlist secret
+                present(.knowledgeGraph) // pragma: allowlist secret
             }
             headerIconButton("folder.badge.plus", help: "新建文件夹") {
                 newFolderName = ""
@@ -498,12 +570,12 @@ struct SidebarView: View {
     private var mobileHeaderOverflowMenu: some View {
         Menu {
             Button {
-                showConversationTree = true // pragma: allowlist secret
+                present(.conversationTree) // pragma: allowlist secret
             } label: {
                 Label("对话树画布", systemImage: "arrow.triangle.branch")
             }
             Button {
-                showKnowledgeGraph = true // pragma: allowlist secret
+                present(.knowledgeGraph) // pragma: allowlist secret
             } label: {
                 Label("知识图谱", systemImage: "point.3.connected.trianglepath.dotted")
             }
@@ -709,7 +781,7 @@ struct SidebarView: View {
                 },
                 onCancelRename: { renamingID = nil },
                 onDelete: { viewModel.deleteConversation(conv.id) },
-                onEditSystemPrompt: { promptEditTarget = IdentifiedID(id: conv.id) },
+                onEditSystemPrompt: { present(.conversationPrompt(conv.id)) },
                 onTogglePin: { viewModel.togglePinned(conv.id) },
                 onEditTags: {
                     tagDraft = conv.tags.joined(separator: ", ")
@@ -828,7 +900,7 @@ struct SidebarView: View {
         } label: {
             Label("在项目中新建会话", systemImage: "square.and.pencil")
         }
-        Button { projectSettingsTarget = IdentifiedID(id: folder.id) } label: {
+        Button { present(.projectSettings(folder.id)) } label: {
             Label("项目设置…", systemImage: "gearshape")
         }
         Divider()
@@ -850,7 +922,9 @@ struct SidebarView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 30, height: 30)
                 .background(Color.primary.opacity(0.05), in: Circle())
-                .contentShape(Circle())
+                // 圆点仍画 30 点，点击范围放大到 44 点。
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -903,6 +977,8 @@ struct SidebarView: View {
                 endRadius: 360
             )
         }
+        // 底色铺到窗口上下边缘。内屏竖屏的状态栏那一段原先是一块白底，和右侧对话列接不上。
+        .ignoresSafeArea()
     }
 
     private var currentModeTint: Color {
@@ -927,6 +1003,31 @@ struct SidebarView: View {
         return Text(pre)
             + Text(match).foregroundColor(.accentColor).fontWeight(.semibold)
             + Text(post)
+    }
+}
+
+/// 侧栏能打开的工具页和设置页。
+enum SidebarSheet: Identifiable, Hashable {
+    case conversationTree
+    case knowledgeGraph
+    case conversationPrompt(UUID)
+    case projectSettings(UUID)
+
+    var id: String {
+        switch self {
+        case .conversationTree: return "conversation-tree"
+        case .knowledgeGraph: return "knowledge-graph"
+        case .conversationPrompt(let id): return "conversation-prompt-\(id.uuidString)"
+        case .projectSettings(let id): return "project-settings-\(id.uuidString)"
+        }
+    }
+
+    /// 单条会话和项目的设置关掉后，紧凑布局回到会话列表，可以接着改下一条。
+    var returnsToConversationList: Bool {
+        switch self {
+        case .conversationTree, .knowledgeGraph: return false
+        case .conversationPrompt, .projectSettings: return true // pragma: allowlist secret
+        }
     }
 }
 
