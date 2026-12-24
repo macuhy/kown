@@ -5,6 +5,16 @@ import AppKit
 import UIKit
 #endif
 
+/// 交付物工作台的排布。只看可用宽度，不看设备型号。
+enum DeliverableStudioLayout {
+    /// 表单 372、预览 540，加上中间 16 点和左右各 18 点。
+    static let sideBySideMinimumWidth: CGFloat = 372 + 16 + 540 + 36
+
+    static func usesSideBySide(availableWidth: CGFloat) -> Bool {
+        availableWidth >= sideBySideMinimumWidth
+    }
+}
+
 struct DeliverableStudioView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var request: DeliverableRequest
@@ -15,6 +25,8 @@ struct DeliverableStudioView: View {
     private let showsCloseButton: Bool
     #if os(iOS)
     @State private var sharePayload: DeliverableSharePayload?
+    /// 工作台实测宽度。够宽才左右并排，否则整页一起滚动。
+    @State private var studioWidth: CGFloat = 0
     #endif
 
     init(request: DeliverableRequest = DeliverableRequest(), showsCloseButton: Bool = false) {
@@ -34,10 +46,14 @@ struct DeliverableStudioView: View {
     var body: some View {
         ZStack {
             studioBackground
+            #if os(iOS)
+            iOSStudioBody
+            #else
             VStack(spacing: 0) {
                 header
                 contentArea
             }
+            #endif
         }
         #if os(macOS)
         .frame(
@@ -203,6 +219,56 @@ struct DeliverableStudioView: View {
         .help("关闭交付物工作台")
     }
 
+    #if os(iOS)
+    /// 窄窗口只留一层滚动。表单和预览各自再套一层滚动时，外屏横屏只剩十几点能编辑，底部也会被切掉。
+    @ViewBuilder
+    private var iOSStudioBody: some View {
+        Group {
+            if DeliverableStudioLayout.usesSideBySide(availableWidth: studioWidth) {
+                VStack(spacing: 0) {
+                    header
+                    HStack(alignment: .top, spacing: 16) {
+                        formPane
+                            .frame(width: 372)
+                        previewPane
+                            .frame(minWidth: 540, maxWidth: .infinity)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 18)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        header
+                        VStack(spacing: 16) {
+                            formContent
+                                .background { panelBackground(tint: studioTint, cornerRadius: 24) }
+                            VStack(spacing: 0) {
+                                previewToolbar
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.07))
+                                    .frame(height: 1)
+                                previewContent
+                            }
+                            .background { panelBackground(tint: studioWarm, cornerRadius: 24) }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 18)
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .accessibilityIdentifier("kown.deliverables.scroll")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            studioWidth = width
+        }
+    }
+    #endif
+
     private var contentArea: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 16) {
@@ -225,48 +291,53 @@ struct DeliverableStudioView: View {
 
     private var formPane: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                sectionCard(title: "输出形态", icon: "square.grid.2x2.fill") {
-                    formatGrid
-                }
-
-                sectionCard(title: "来源", icon: "tray.full.fill") {
-                    Picker("来源", selection: $request.sourceKind) {
-                        ForEach(DeliverableSourceKind.allCases) { kind in
-                            Text(kind.displayName).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                sectionCard(title: "命名与用途", icon: "target") {
-                    VStack(spacing: 10) {
-                        styledTextField("交付物标题", text: $request.title)
-                        styledTextField("受众：产品团队 / 投资人 / 客户", text: $request.audience)
-                        styledTextField("目标：快速对齐结论并推动决策", text: $request.goal)
-                    }
-                }
-
-                sectionCard(title: "原始素材", icon: "text.alignleft") {
-                    TextEditor(text: $request.sourceText)
-                        .font(.system(.callout, design: .monospaced))
-                        .lineSpacing(3)
-                        .frame(minHeight: 220)
-                        .padding(10)
-                        .scrollContentBackground(.hidden)
-                        .background(Color.platformTextBackground.opacity(0.68), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                        }
-                }
-            }
-            .padding(14)
+            formContent
         }
         .background {
             panelBackground(tint: studioTint, cornerRadius: 24)
         }
         .frame(maxHeight: .infinity)
+    }
+
+    /// 表单内容。并排时放进自己的滚动区，窄窗口直接跟着整页滚动。
+    private var formContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sectionCard(title: "输出形态", icon: "square.grid.2x2.fill") {
+                formatGrid
+            }
+
+            sectionCard(title: "来源", icon: "tray.full.fill") {
+                Picker("来源", selection: $request.sourceKind) {
+                    ForEach(DeliverableSourceKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            sectionCard(title: "命名与用途", icon: "target") {
+                VStack(spacing: 10) {
+                    styledTextField("交付物标题", text: $request.title)
+                    styledTextField("受众：产品团队 / 投资人 / 客户", text: $request.audience)
+                    styledTextField("目标：快速对齐结论并推动决策", text: $request.goal)
+                }
+            }
+
+            sectionCard(title: "原始素材", icon: "text.alignleft") {
+                TextEditor(text: $request.sourceText)
+                    .font(.system(.callout, design: .monospaced))
+                    .lineSpacing(3)
+                    .frame(minHeight: 220)
+                    .padding(10)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.platformTextBackground.opacity(0.68), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    }
+            }
+        }
+        .padding(14)
     }
 
     private var formatGrid: some View {
@@ -326,20 +397,25 @@ struct DeliverableStudioView: View {
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let exportStatus {
-                        statusBanner(exportStatus)
-                    }
-                    summaryCard
-                    contentPreviewCard
-                }
-                .padding(16)
+                previewContent
             }
         }
         .background {
             panelBackground(tint: studioWarm, cornerRadius: 24)
         }
         .frame(maxHeight: .infinity)
+    }
+
+    /// 预览内容。并排时放进自己的滚动区，窄窗口直接跟着整页滚动。
+    private var previewContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let exportStatus {
+                statusBanner(exportStatus)
+            }
+            summaryCard
+            contentPreviewCard
+        }
+        .padding(16)
     }
 
     private var previewToolbar: some View {
