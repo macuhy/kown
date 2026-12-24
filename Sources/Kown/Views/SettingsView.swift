@@ -211,6 +211,17 @@ struct SettingsView: View {
     @State private var settingsSearchQuery = ""
     #if os(iOS)
     @Namespace private var mobileTabNamespace
+    /// 设置内容区的尺寸和右侧安全区。竖屏弹窗右侧留着状态列时，用它把正文放宽到右边缘。
+    @State private var mobileContentSize: CGSize = .zero
+    @State private var mobileTrailingSafeArea: CGFloat = 0
+
+    /// Duo 外屏竖屏的时间和 Wi-Fi 在弹窗右上角。标签栏以下已经没有状态图标，正文可以用满整个宽度。
+    private var usesTrailingStatusColumn: Bool {
+        AdaptiveLayoutPolicy.reclaimsTrailingStatusColumn(
+            contentSize: mobileContentSize,
+            trailingSafeArea: mobileTrailingSafeArea
+        )
+    }
     #endif
     private static let desktopWidth: CGFloat = 960
     private static let desktopHeight: CGFloat = 660
@@ -401,6 +412,18 @@ struct SettingsView: View {
                     // MARK: - [PII] end
                     }
                 }
+                // 状态图标停在标签栏上方。正文从标签栏下面开始，右侧空着的那一条也用上。
+                .ignoresSafeArea(.container, edges: usesTrailingStatusColumn ? .trailing : [])
+            }
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { size in
+                mobileContentSize = size
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.safeAreaInsets.trailing
+            } action: { inset in
+                mobileTrailingSafeArea = inset
             }
             .background(SettingsBackdrop())
             .navigationTitle("设置")
@@ -409,7 +432,8 @@ struct SettingsView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
                 }
-                if tab == .providers {
+                // 右侧是状态列时，系统会把这个按钮放到 Wi-Fi 下面，正好压住标签栏。这时改画在标题行里。
+                if tab == .providers && !usesTrailingStatusColumn {
                     ToolbarItem(placement: .primaryAction) {
                         addProviderMenu
                     }
@@ -442,6 +466,17 @@ struct SettingsView: View {
                     }
 
                     Spacer(minLength: 0)
+
+                    if tab == .providers && usesTrailingStatusColumn {
+                        addProviderMenu
+                            .labelStyle(.iconOnly)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(tab.tint)
+                            .frame(width: 44, height: 44)
+                            .background(tab.tint.opacity(0.12), in: Circle())
+                            .contentShape(Circle())
+                            .accessibilityIdentifier("kown.settings.addProvider")
+                    }
                 }
 
                 settingsSearchField
@@ -1312,7 +1347,7 @@ struct SettingsView: View {
         let enabled = viewModel.providers.filter(\.enabled).count
         let chair = viewModel.providers.first(where: \.isChair)?.displayName ?? "未设置"
         let summary = viewModel.providers.first(where: \.isSummary)?.displayName ?? "未设置"
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)], spacing: 12) {
+        return BalancedMetricLayout(minimumItemWidth: 180, spacing: 12) {
             metricTile(
                 title: "已启用",
                 value: "\(enabled)/\(total)",
@@ -1662,6 +1697,9 @@ private struct MobileProviderSummaryRow: View {
 
             VStack(alignment: .trailing, spacing: 8) {
                 statusChip
+                    // 左侧文字优先占宽度。标签不锁住自己的宽度，会被压成一条没有字的灰条。
+                    .fixedSize()
+                    .accessibilityIdentifier("kown.provider.status")
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.tertiary)
