@@ -1798,7 +1798,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "KownWatch-Info.plist";
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.watchkitapp;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Watch AppStore";
 				SDKROOT = watchos;
@@ -1826,7 +1826,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.Share;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Share AppStore";
 				SDKROOT = iphoneos;
@@ -1873,7 +1873,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.watchkitapp.widgets;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Watch Widgets AppStore";
 				SDKROOT = watchos;
@@ -2018,7 +2018,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.widgets;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Widgets AppStore";
 				SDKROOT = iphoneos;
@@ -2044,7 +2044,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.Keyboard;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Keyboard AppStore";
 				SDKROOT = iphoneos;
@@ -2070,7 +2070,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.Share;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Share AppStore";
 				SDKROOT = iphoneos;
@@ -2096,7 +2096,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.widgets;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Widgets AppStore";
 				SDKROOT = iphoneos;
@@ -2122,7 +2122,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.Keyboard;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Keyboard AppStore";
 				SDKROOT = iphoneos;
@@ -2149,7 +2149,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown AppStore";
 				SDKROOT = iphoneos;
@@ -2170,7 +2170,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "KownWatch-Info.plist";
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.watchkitapp;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Watch AppStore";
 				SDKROOT = watchos;
@@ -2219,7 +2219,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown.watchkitapp.widgets;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown Watch Widgets AppStore";
 				SDKROOT = watchos;
@@ -2248,7 +2248,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.36.16;
+				MARKETING_VERSION = 0.36.17;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaobo.kown;
 				PROVISIONING_PROFILE_SPECIFIER = "Kown AppStore";
 				SDKROOT = iphoneos;
