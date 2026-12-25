@@ -99,6 +99,10 @@ struct ProjectSettingsSheet: View {
                 }
             }
             .formStyle(.grouped)
+            #if os(iOS)
+            // 表单顶部还和 Wi-Fi 并排，继续让开右侧，避免控件钻到图标下面。
+            .reclaimsStatusColumn()
+            #endif
             .navigationTitle("项目设置")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

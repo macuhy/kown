@@ -94,6 +94,8 @@ struct AnswerFooterBar: View {
         Label(title, systemImage: systemImage)
             .font(.caption2.weight(.semibold)).lineLimit(1).foregroundStyle(color)
             .padding(.horizontal, 8).padding(.vertical, 4)
+            // iOS 上按钮至少 44 点高，手指更容易点中。
+            .frame(minHeight: TapTarget.chipHeight)
             .background(color.opacity(0.10), in: Capsule()).fixedSize()
     }
 }
@@ -120,7 +122,8 @@ struct SaveToDeviceMenu: View {
                 else { base.labelStyle(.titleAndIcon) }
             }
             .padding(.horizontal, 8).padding(.vertical, compact ? 6 : 4)
-            .frame(minWidth: compact ? 32 : nil, minHeight: compact ? 32 : nil)
+            // iOS 上「保存」和旁边的回答操作一样高，至少 44 点。
+            .frame(minWidth: compact ? 32 : nil, minHeight: TapTarget.chipHeight ?? (compact ? 32 : nil))
             .background(Color.secondary.opacity(compact ? 0.14 : 0.10), in: Capsule()).fixedSize()
             .accessibilityLabel("保存")
         }
@@ -278,7 +281,8 @@ struct PromptBubble: View {
                             Image(systemName: "ellipsis.circle")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 30, height: 30)
+                                // iOS 上点击范围补到 44 点，圆点图标保持原来大小。
+                                .frame(width: TapTarget.iconSide == 22 ? 30 : 44, height: TapTarget.iconSide == 22 ? 30 : 44)
                                 .contentShape(Circle())
                         }
                         .menuStyle(.borderlessButton)
@@ -507,7 +511,8 @@ struct HistoricalResponseCard: View {
             Image(systemName: bodyCollapsed ? "chevron.down" : "chevron.up")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
-                .frame(width: 22, height: 22)
+                // iOS 上点击范围补到 44 点，图标大小不变。
+                .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -717,8 +722,8 @@ struct HistoricalResponseCard: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, compactFooter ? 6 : 4)
-        // 图标按钮至少留出更好点的高度，避免一排操作挤成细条。
-        .frame(minWidth: compactFooter ? 32 : nil, minHeight: compactFooter ? 32 : nil)
+        // 图标按钮至少留出更好点的高度，避免一排操作挤成细条。iOS 上统一到 44 点。
+        .frame(minWidth: compactFooter ? 32 : nil, minHeight: TapTarget.chipHeight ?? (compactFooter ? 32 : nil))
         .background(tint.opacity(compactFooter ? 0.14 : 0.10), in: Capsule())
         .fixedSize()
         .accessibilityLabel(title)
@@ -1565,6 +1570,8 @@ struct ChairSummaryCard: View {
             .lineLimit(1)
             .foregroundStyle(tint)
             .padding(.horizontal, 8).padding(.vertical, 4)
+            // iOS 上按钮至少 44 点高，手指更容易点中。
+            .frame(minHeight: TapTarget.chipHeight)
             .background(tint.opacity(0.10), in: Capsule())
             .fixedSize()
     }
@@ -1678,7 +1685,8 @@ struct ModeTurnCard<Content: View>: View {
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(tint)
-                            .frame(width: 22, height: 22)
+                            // iOS 上点击范围补到 44 点，图标大小不变。
+                            .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

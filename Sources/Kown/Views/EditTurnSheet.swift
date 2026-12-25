@@ -32,6 +32,10 @@ struct EditTurnSheet: View {
                 }
             }
             .formStyle(.grouped)
+            #if os(iOS)
+            // 表单顶部还和 Wi-Fi 并排，输入框继续让开右侧，避免钻到图标下面。
+            .reclaimsStatusColumn()
+            #endif
             .navigationTitle("编辑并重发")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

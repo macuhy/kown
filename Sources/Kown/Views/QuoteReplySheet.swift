@@ -81,7 +81,8 @@ struct QuoteReplyMenu: View {
                 else { base.labelStyle(.titleAndIcon) }
             }
             .padding(.horizontal, 8).padding(.vertical, compact ? 6 : 4)
-            .frame(minWidth: compact ? 32 : nil, minHeight: compact ? 32 : nil)
+            // iOS 上「引用」和旁边的回答操作一样高，至少 44 点。
+            .frame(minWidth: compact ? 32 : nil, minHeight: TapTarget.chipHeight ?? (compact ? 32 : nil))
             .background(Color.secondary.opacity(compact ? 0.14 : 0.10), in: Capsule()).fixedSize()
             .accessibilityLabel("引用")
         }

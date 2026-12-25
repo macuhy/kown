@@ -763,6 +763,8 @@ struct DeliverableStudioSheetButton: View {
             .frame(width: compact ? 28 : nil, height: compact ? 28 : nil)
             .padding(.horizontal, compact ? 0 : 10)
             .padding(.vertical, compact ? 0 : 6)
+            // iOS 上「交付」和旁边的回答操作一样高，至少 44 点。
+            .frame(minHeight: compact ? nil : TapTarget.chipHeight)
             .background(
                 LinearGradient(
                     colors: [tint.opacity(0.16), tint.opacity(0.07)],

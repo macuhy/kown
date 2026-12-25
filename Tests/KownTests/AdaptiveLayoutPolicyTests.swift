@@ -206,6 +206,22 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             contentSize: .zero, trailingSafeArea: 84))
     }
 
+    /// 正文顶部还和状态图标并排时不放宽；已经落到图标下面才用满右侧。
+    func testStatusColumnContentReclaimsOnlyBelowTheIcons() {
+        // 编辑表单从导航栏下面就开始，顶部大约在 82 点，仍和 Wi-Fi 并排。
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: CGRect(x: 0, y: 82, width: 382, height: 560), trailingSafeArea: 84))
+        // 更新日志列表从标题下面开始，顶部已经过了状态图标。
+        XCTAssertTrue(AdaptiveLayoutPolicy.reclaimsStatusColumnContent( // pragma: allowlist secret
+            frame: CGRect(x: 0, y: 170, width: 382, height: 480), trailingSafeArea: 84))
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: CGRect(x: 0, y: 170, width: 594, height: 280), trailingSafeArea: 84))
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: CGRect(x: 0, y: 170, width: 390, height: 640), trailingSafeArea: 0))
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: .zero, trailingSafeArea: 84))
+    }
+
     /// 半屏弹窗整体在状态图标下面，全部放宽；全屏时只放宽列表；横屏和普通 iPhone 不变。
     func testConversationSheetReclaimsColumnBelowStatusIcons() {
         let half = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
@@ -228,8 +244,14 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
 
     /// 首屏够高时示例提问加高到 40 点，加上上下各 2 点的点击范围正好 44 点。外屏横屏保持原来的高度。
     func testSamplePromptHeightGrowsOnlyWhenTheViewportFits() {
-        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 482), 40)
-        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 300), 40)
+        // iOS 上示例本身 42 点，加上上下各 2 点正好 44 点。Mac 保持 40 点。
+        #if os(iOS)
+        let tall: CGFloat = 42
+        #else
+        let tall: CGFloat = 40
+        #endif
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 482), tall)
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 300), tall)
         XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 216), 0)
         XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 0), 0)
     }

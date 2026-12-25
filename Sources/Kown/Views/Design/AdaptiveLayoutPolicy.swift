@@ -251,6 +251,16 @@ enum AdaptiveLayoutPolicy {
         return trailingSafeArea.isFinite && trailingSafeArea >= trailingModeRailMinimumWidth
     }
 
+    /// 弹窗里某一块正文能不能用满右侧。
+    /// 这块内容的顶部还停在时间和 Wi-Fi 旁边时，整块继续让开状态列，避免输入框钻到图标下面。
+    /// 顶部已经落到状态图标下面，才放宽到右边缘。
+    static func reclaimsStatusColumnContent(frame: CGRect, trailingSafeArea: CGFloat) -> Bool {
+        guard reclaimsTrailingStatusColumn(contentSize: frame.size, trailingSafeArea: trailingSafeArea) else {
+            return false
+        }
+        return frame.minY >= trailingStatusIconsBottom
+    }
+
     /// 竖屏的时间和 Wi-Fi 停在窗口上半段，下面的圆点大约到 150 点。
     static let trailingStatusIconsBottom: CGFloat = 156
 
@@ -490,8 +500,15 @@ enum EmptyStateLayout {
         availableHeight > 0 && availableHeight < heroHiddenMaximumHeight
     }
 
-    /// 示例提问胶囊的最小高度。上下各多 2 点也算点击范围，合起来正好 44 点。
-    static let samplePromptMinimumHeight: CGFloat = 40
+    /// iOS 上示例提问本身加高到 42 点，加上上下各 2 点的点击范围正好 44 点。
+    /// 40 点加上点击范围只有 42 点，手指容易点偏。Mac 用鼠标，保持 40 点。
+    static let samplePromptMinimumHeight: CGFloat = {
+        #if os(iOS)
+        return 42
+        #else
+        return 40
+        #endif
+    }()
     /// 滚动区低于这个高度时，五条提问加高后放不进首屏，保持原来的高度。
     static let samplePromptTallMinimumViewport: CGFloat = 300
 
@@ -501,10 +518,10 @@ enum EmptyStateLayout {
 
     /// 滚动区再矮一截时，标题行会把最后一条示例提问推进输入坞。
     /// Duo 外屏横屏议会大约 216，直接模式大约 175，标题留下时最后一条胶囊会被切开。
-    /// 内屏横屏直接模式大约 342，标题还能留着。
-    static let sampleHeaderHiddenMaximumHeight: CGFloat = 230
+    /// 内屏横屏议会的滚动区大约 400。场景芯片加高到 44 点后，标题留下时第一排芯片会压到输入坞上沿。
+    static let sampleHeaderHiddenMaximumHeight: CGFloat = 430
 
-    /// 高度已测到且小于 230 时，收起「试试这些提问」，最后一条示例才能整颗停在输入坞上方。
+    /// 高度已测到且小于 430 时，收起「试试这些提问」，场景芯片才能整颗停在输入坞上方。
     /// 高度为 0 时先保留标题，等滚动区测到高度再决定。
     static func hidesSamplePromptHeader(availableHeight: CGFloat) -> Bool {
         availableHeight > 0 && availableHeight < sampleHeaderHiddenMaximumHeight

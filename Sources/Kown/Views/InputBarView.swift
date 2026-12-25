@@ -1314,7 +1314,13 @@ struct InputBarView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14))
                         .foregroundStyle(.tertiary)
+                        // iOS 上移除按钮的点击范围补到 44 点宽、和旁边的标签一样高。
+                        #if os(iOS)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        #else
                         .frame(width: 24, height: 30)
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .help("移除 workspace")
@@ -1434,6 +1440,11 @@ struct InputBarView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.tertiary)
+                    #if os(iOS)
+                    // 附件的移除按钮点击范围补到 44 点。
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    #endif
             }
             .buttonStyle(.plain)
         }
@@ -2059,8 +2070,8 @@ struct InputBarView: View {
 
     private var toolButtonSize: CGFloat {
         #if os(iOS)
-        // 输入坞工具按钮加大，键盘弹出时仍保持可点，但不回到更小的旧尺寸。
-        return iOSKeyboardCompact ? 36 : 40
+        // 输入坞工具按钮加到 44 点。键盘弹出时收成一行，保持 40 点，仍比旧尺寸大。
+        return iOSKeyboardCompact ? 40 : 44
         #else
         return 30
         #endif

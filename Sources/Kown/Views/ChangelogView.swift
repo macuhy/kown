@@ -188,6 +188,10 @@ struct ChangelogView: View {
         #if os(iOS)
         .scrollIndicators(.hidden)
         #endif
+        #if os(iOS)
+        // 版本列表从状态图标下面开始时，才用满右侧；还和 Wi-Fi 并排就继续让开。
+        .reclaimsStatusColumn()
+        #endif
     }
 
     private var historyHeader: some View {
