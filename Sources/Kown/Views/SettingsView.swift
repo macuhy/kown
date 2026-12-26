@@ -7,6 +7,115 @@ struct SettingsView: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
 
+    /// 设置中心的逻辑分类组:把 42 个配置页收敛成 5 个清晰分区,在 Duo 外屏与内屏都能快速定位。
+    enum TabGroup: String, CaseIterable, Identifiable, Hashable {
+        case modelsAndConnections
+        case promptsAndCapabilities
+        case workspaceAndAutomation
+        case knowledgeAndSync
+        case advancedAndSecurity
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .modelsAndConnections:   return "模型与连接"
+            case .promptsAndCapabilities: return "提示词与能力"
+            case .workspaceAndAutomation: return "AI 工作台与自动化"
+            case .knowledgeAndSync:       return "知识与同步"
+            case .advancedAndSecurity:    return "高级与安全"
+            }
+        }
+
+        /// 外屏紧凑分组条使用的短标题。
+        var shortTitle: String {
+            switch self {
+            case .modelsAndConnections:   return "模型连接"
+            case .promptsAndCapabilities: return "提示能力"
+            case .workspaceAndAutomation: return "工作台"
+            case .knowledgeAndSync:       return "知识同步"
+            case .advancedAndSecurity:    return "高级安全"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .modelsAndConnections:   return "cpu"
+            case .promptsAndCapabilities: return "sparkles"
+            case .workspaceAndAutomation: return "square.grid.2x2.fill"
+            case .knowledgeAndSync:       return "brain.head.profile"
+            case .advancedAndSecurity:    return "shield.lefthalf.filled"
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .modelsAndConnections:   return "模型厂商、体检路由与外部连接器"
+            case .promptsAndCapabilities: return "Prompt 模板、Persona、技能与语音朗读"
+            case .workspaceAndAutomation: return "项目启动、Agent 运行、工作流与定时任务"
+            case .knowledgeAndSync:       return "记忆审计、知识证据、同步备份与成本预算"
+            case .advancedAndSecurity:    return "性能布局、评测榜、密钥隐私与调试日志"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .modelsAndConnections:   return Color(red: 0.10, green: 0.66, blue: 0.56)
+            case .promptsAndCapabilities: return Color(red: 0.56, green: 0.40, blue: 0.86)
+            case .workspaceAndAutomation: return Color(red: 0.18, green: 0.52, blue: 0.84)
+            case .knowledgeAndSync:       return Color(red: 0.18, green: 0.58, blue: 0.92)
+            case .advancedAndSecurity:    return Color(red: 0.88, green: 0.35, blue: 0.22)
+            }
+        }
+
+        var accessibilityIdentifier: String {
+            "kown.settings.group.\(rawValue)"
+        }
+
+        /// 返回当前平台可用页签中属于该分组的条目,保持组内有序排布。
+        func tabs(from availableTabs: [Tab]) -> [Tab] {
+            let allowed = Set(availableTabs)
+            return orderedTabs.filter { allowed.contains($0) }
+        }
+
+        /// 组内推荐浏览顺序(高频在前)。
+        var orderedTabs: [Tab] {
+            switch self {
+            case .modelsAndConnections:
+                return [.providers, .modelDoctor, .routing, .connectorHub, .mcp, .github, .webSearch, .deviceTools]
+            case .promptsAndCapabilities:
+                return [.prompts, .promptQuality, .personas, .skills, .skillPackages, .tts, .favorites]
+            case .workspaceAndAutomation:
+                return [.projectLaunchpad, .taskInbox, .agentRuns, .meetingWorkflow, .deliverables, .chains, .workflowTemplates, .automationTemplates, .scheduler]
+            case .knowledgeAndSync:
+                return [.memory, .memoryAudit, .knowledgeIntake, .evidenceCoverage, .sync, .backup, .usage, .dashboard, .costBudget]
+            case .advancedAndSecurity:
+                return [.performance, .leaderboard, .eval, .secretStore, .privacy, .releaseReadiness, .updates, .changelog, .debugLog]
+            }
+        }
+    }
+
+    struct TabSection: Identifiable, Hashable {
+        let group: TabGroup
+        let tabs: [Tab]
+        var id: TabGroup { group }
+    }
+
+    /// Duo 内屏或宽弹窗至少达到该宽度时,设置页采用左右分栏导航。
+    static let splitSettingsMinimumWidth: CGFloat = 620
+
+    /// 设置页是否使用双栏弹窗布局:仅在 regular×regular 分栏窗口且实测宽度足够时开启。
+    static func usesSplitSettingsLayout(
+        horizontal: UserInterfaceSizeClass?,
+        vertical: UserInterfaceSizeClass?,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard AdaptiveLayoutPolicy.usesSplitNavigation(horizontal: horizontal, vertical: vertical) else {
+            return false
+        }
+        return availableWidth <= 0 || availableWidth >= splitSettingsMinimumWidth
+    }
+
     enum Tab: String, CaseIterable, Identifiable, Hashable {
         case providers
         case modelDoctor
@@ -204,13 +313,168 @@ struct SettingsView: View {
             // MARK: - [PII] end
             }
         }
+        var group: TabGroup {
+            switch self {
+            case .providers, .modelDoctor, .routing, .connectorHub, .mcp, .github, .webSearch, .deviceTools:
+                return .modelsAndConnections
+            case .prompts, .promptQuality, .personas, .skills, .skillPackages, .tts, .favorites:
+                return .promptsAndCapabilities
+            case .projectLaunchpad, .taskInbox, .agentRuns, .meetingWorkflow, .deliverables, .chains, .workflowTemplates, .automationTemplates, .scheduler:
+                return .workspaceAndAutomation
+            case .memory, .memoryAudit, .knowledgeIntake, .evidenceCoverage, .sync, .backup, .usage, .dashboard, .costBudget:
+                return .knowledgeAndSync
+            case .performance, .leaderboard, .eval, .secretStore, .privacy, .releaseReadiness, .updates, .changelog, .debugLog:
+                return .advancedAndSecurity
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .providers:   return "管理连接、密钥和每个模型的默认生成参数。"
+            case .modelDoctor: return "批量检测模型是否真能用,并给出 Key、模型名、Base URL、限流和 CLI 的修复建议。"
+            case .prompts:     return "保存可复用的 Prompt 模板,用 {{变量}} 占位,填充后一键复制。"
+            case .skills:      return "技能 = 系统提示 + 可用工具。可按输入自动触发,也可绑定到当前会话。"
+            case .connectorHub: return "统一查看 GitHub、Web、MCP、知识库、iCloud、日历提醒和设备工具的连接状态与权限。"
+            case .projectLaunchpad: return "把当前会话的模型、项目空间、知识库、Workspace 和 Agent 连接器准备度放到一张启动台。"
+            case .taskInbox:   return "把 Agent 审批、失败任务、定时任务异常和记忆健康提醒汇成一个可处理的收件箱。"
+            case .agentRuns:   return "集中查看长任务、深度研究、定时任务、工具调用和会议任务的运行记录、步骤、审批和成本。"
+            case .meetingWorkflow: return MeetingWorkflowExampleCopy.settingsSubtitle
+            case .deliverables: return "把回答、研究或会议内容整理成 Markdown、HTML、网页、PDF/PPT 大纲。"
+            case .skillPackages: return "导入、导出和预览 .kownskill 技能包,包含提示词、变量、示例和所需工具权限。"
+            case .personas:    return "Persona = 系统提示词 + 默认模型 + 工具/技能/知识库 打包成档案,输入栏按会话一键切换。"
+            case .workflowTemplates: return "把常见多步流程一键安装成 Prompt Chain,例如调研交付、会议闭环和红队审稿。"
+            case .automationTemplates: return "一键安装晨报、周报、竞品监控、会议追踪和技术雷达等定时任务模板。"
+            case .promptQuality: return "扫描 Prompt 库的变量、重复标题、输出格式和证据要求,找出可优化模板。"
+            case .deviceTools: return "让模型在你的系统「提醒事项 / 备忘录」里创建条目。需授权;iOS 备忘录走剪贴板+跳转。"
+            case .mcp:         return "挂载外部 MCP server,把任意第三方工具暴露给模型。支持远程 HTTP/SSE,macOS 还支持本地 stdio 命令。"
+            case .github:      return "连接 GitHub 后,对话里可选仓库,把定稿内容直接提交;聊天显示改动行数与 commit 链接。"
+            case .chains:      return "把多个「模型 + 指示」步骤串成流水线,用 {{prev}} / {{input}} 接力,逐步执行。"
+            case .webSearch:   return "配置 Firecrawl 让模型在需要时调用 web_search。"
+            case .tts:         return "选择朗读引擎与音色:硅基流动 CosyVoice、讯飞语音(均国内直连)或系统语音。"
+            case .secretStore: return "显式迁移 API Key / token 的本机存储后端;默认 JSON,可选择系统 Keychain。"
+            case .sync:        return "iCloud 同步会话、Provider 配置与 Web Search 配置;API Key 留在本机 secret store。"
+            case .backup:      return "把当前配置(不含会话)导出成 JSON 文件,或从备份恢复。可作为多设备同步的离线备选。"
+            case .usage:       return "按天 + 模型查看 token 用量。input / output 分别计,辅助估算成本。"
+            case .dashboard:   return "用图表对比各模型的用量与成本:成本排行、每日 token 走势与输入/输出内訳。"
+            case .costBudget:  return "查看月度成本、预算阈值、未知价格模型和自动路由 / 省钱级联建议。"
+            case .memory:      return "管理跨会话长期记忆:开关注入、查看与删除已抽取的记忆条目。默认关闭(隐私优先)。"
+            case .memoryAudit: return "审计长期记忆的归属、重复、过期和来源缺口,决定哪些该置顶、修订或清理。"
+            case .knowledgeIntake: return "审计知识库摄取质量:空文档、重复名、大文档未切块、来源线索和过旧资料。"
+            case .evidenceCoverage: return "扫描近期回答是否有 Web 来源、知识来源、事实核查或可信度报告,并标记证据缺口会话。"
+            case .favorites:   return "收藏过的回答片段,点星可在回答卡上收藏 / 取消。"
+            case .leaderboard: return "Compare 模式裁判判定累计出的模型胜率榜:按胜率排名,看哪家模型更常赢。"
+            case .routing:     return "个人口味盲测 + Direct 模式的模型路由开关:盲选攒出你的偏好画像,让「用我的偏好」按类别替你选模型。"
+            case .eval:        return "保存「问题 + 期望关键词」评测集,在多个模型上重跑比对,检测版本更新后的回归漂移。"
+            case .scheduler:   return "让指定提问在每天固定时刻自动发送、结果存成新会话并发通知。仅在 app 运行期间触发。"
+            case .performance: return "流式响应刷新节奏、每行面板数布局与多模型智能开关。"
+            case .releaseReadiness: return "发版前核对版本号、更新日志、连接器、Provider、密钥存储和手动验证项。"
+            case .updates:     return "通过 Sparkle 检查、下载并自动安装最新版本。"
+            case .changelog:   return "查看每个版本的新功能、修复和改进。"
+            case .debugLog:    return "记录每个网络请求的完整请求体与原始返回,排查空响应等问题。"
+            // MARK: - [PII]
+            case .privacy:     return "发往云端模型前,在本机把手机号 / 邮箱 / 身份证 / 银行卡(可选人名)替换成占位符,返回时还原。本地模型自动跳过。默认关闭。"
+            // MARK: - [PII] end
+            }
+        }
+
+        /// 实时搜索补充别名,覆盖常见中英文高频词。
+        var searchKeywords: [String] {
+            switch self {
+            case .providers:   return ["provider", "api", "key", "openai", "anthropic", "claude", "gemini", "deepseek", "模型", "厂商", "接口", "主席", "watch", "键盘"]
+            case .modelDoctor: return ["doctor", "健康", "检测", "诊断", "报错", "限流", "连通"]
+            case .prompts:     return ["prompt", "模板", "提示词", "变量"]
+            case .skills:      return ["skill", "工具", "能力"]
+            case .connectorHub: return ["connector", "连接", "权限", "集成"]
+            case .projectLaunchpad: return ["project", "launchpad", "启动台", "工作区", "workspace"]
+            case .taskInbox:   return ["inbox", "todo", "审批", "待办", "任务"]
+            case .agentRuns:   return ["agent", "run", "运行", "步骤", "深度研究"]
+            case .meetingWorkflow: return ["meeting", "会议", "纪要", "转写"]
+            case .deliverables: return ["deliverable", "交付", "报告", "markdown", "html", "pdf", "ppt"]
+            case .skillPackages: return ["kownskill", "市场", "技能包", "插件"]
+            case .personas:    return ["persona", "角色", "人设", "档案"]
+            case .workflowTemplates: return ["workflow", "模板", "流程", "红队"]
+            case .automationTemplates: return ["automation", "自动化", "晨报", "周报", "监控"]
+            case .promptQuality: return ["quality", "质检", "优化", "检查"]
+            case .deviceTools: return ["reminders", "notes", "提醒事项", "备忘录", "系统工具"]
+            case .mcp:         return ["mcp", "stdio", "sse", "server", "协议"]
+            case .github:      return ["github", "git", "repo", "仓库", "代码", "commit"]
+            case .chains:      return ["chain", "pipeline", "流水线", "接力", "工作流"]
+            case .webSearch:   return ["search", "firecrawl", "联网", "网页", "搜索"]
+            case .tts:         return ["tts", "voice", "语音", "朗读", "cosyvoice", "讯飞"]
+            case .secretStore: return ["keychain", "secret", "密钥", "钥匙串", "token", "安全"]
+            case .sync:        return ["icloud", "sync", "云同步", "多设备"]
+            case .backup:      return ["backup", "export", "import", "json", "备份", "恢复", "导入", "导出"]
+            case .usage:       return ["usage", "token", "用量", "费用", "月度预算", "上限", "花费"]
+            case .dashboard:   return ["dashboard", "chart", "图表", "趋势", "统计"]
+            case .costBudget:  return ["budget", "cost", "预算", "成本", "省钱", "级联"]
+            case .memory:      return ["memory", "长期记忆", "上下文"]
+            case .memoryAudit: return ["audit", "记忆审计", "清理", "去重"]
+            case .knowledgeIntake: return ["rag", "knowledge", "知识库", "切块", "文档"]
+            case .evidenceCoverage: return ["evidence", "citation", "引用", "来源", "核查"]
+            case .favorites:   return ["favorite", "star", "收藏", "星标"]
+            case .leaderboard: return ["leaderboard", "rank", "胜率", "排行", "裁判"]
+            case .routing:     return ["routing", "blind", "盲测", "路由", "偏好"]
+            case .eval:        return ["eval", "benchmark", "评测", "回归"]
+            case .scheduler:   return ["cron", "schedule", "定时", "日程", "通知"]
+            case .performance: return ["performance", "fps", "cpu", "刷新", "面板", "布局", "每行面板数", "列数", "容错", "思考", "thinking"]
+            case .releaseReadiness: return ["release", "发版", "检查清单"]
+            case .updates:     return ["sparkle", "update", "版本", "升级", "更新"]
+            case .changelog:   return ["changelog", "whats new", "更新日志", "版本记录"]
+            case .debugLog:    return ["debug", "log", "网络", "日志", "抓包", "排错"]
+            case .privacy:     return ["pii", "privacy", "隐私", "脱敏", "手机号", "邮箱"]
+            }
+        }
+
+        /// 判断当前页签是否命中搜索词(支持空格分隔的多关键词 AND 过滤)。
+        func matches(query: String) -> Bool {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return true }
+            let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            let haystack = ([label, rawValue, symbol, subtitle, group.title, group.shortTitle] + searchKeywords)
+                .joined(separator: " ")
+            return tokens.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+        }
+
+        /// 按关键词过滤可用页签。
+        static func filter(_ tabs: [Tab], query: String) -> [Tab] {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return tabs }
+            return tabs.filter { $0.matches(query: trimmed) }
+        }
+
+        /// 按逻辑分组输出设置目录。搜索态下忽略单组筛选,跨全部 5 组实时汇总命中项。
+        static func groupedSections(
+            from tabs: [Tab],
+            query: String = "",
+            selectedGroup: TabGroup? = nil
+        ) -> [TabSection] {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matched = Set(filter(tabs, query: trimmed))
+            let targetGroups: [TabGroup]
+            if trimmed.isEmpty, let selectedGroup {
+                targetGroups = [selectedGroup]
+            } else {
+                targetGroups = TabGroup.allCases
+            }
+            return targetGroups.compactMap { group in
+                let groupTabs = group.tabs(from: tabs).filter { matched.contains($0) }
+                guard !groupTabs.isEmpty else { return nil }
+                return TabSection(group: group, tabs: groupTabs)
+            }
+        }
     }
 
     @State private var tab: Tab = .providers
+    @State private var selectedGroup: TabGroup = .modelsAndConnections
+    @State private var collapsedGroups: Set<TabGroup> = []
     @State private var promptLibrary = PromptLibraryStore()
     @State private var settingsSearchQuery = ""
     #if os(iOS)
     @Namespace private var mobileTabNamespace
+    @Namespace private var mobileGroupNamespace
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var showDirectorySheet = false
     /// 设置内容区的尺寸和右侧安全区。竖屏弹窗右侧留着状态列时，用它把正文放宽到右边缘。
     @State private var mobileContentSize: CGSize = .zero
     @State private var mobileTrailingSafeArea: CGFloat = 0
@@ -222,10 +486,20 @@ struct SettingsView: View {
             trailingSafeArea: mobileTrailingSafeArea
         )
     }
+
+    /// Duo 内屏展开双栏设置布局;外屏保持紧凑分组胶囊导航。
+    private var usesMobileSplitLayout: Bool {
+        Self.usesSplitSettingsLayout(
+            horizontal: horizontalSizeClass,
+            vertical: verticalSizeClass,
+            availableWidth: mobileContentSize.width
+        )
+    }
     #endif
     private static let desktopWidth: CGFloat = 960
     private static let desktopHeight: CGFloat = 660
     private static let desktopSheetTopPadding: CGFloat = 14
+    private static let quickSearchSuggestions: [String] = ["模型", "预算", "同步", "性能", "隐私"]
 
     /// 实际展示的 tab — 「软件更新」(Sparkle) 仅 macOS 有,iOS 过滤掉。
     private var availableTabs: [Tab] {
@@ -256,30 +530,45 @@ struct SettingsView: View {
         .onChange(of: settingsSearchQuery) { _, _ in
             selectFirstVisibleTabIfNeeded()
         }
+        .onChange(of: tab) { _, newTab in
+            if selectedGroup != newTab.group {
+                selectedGroup = newTab.group
+            }
+            collapsedGroups.remove(newTab.group)
+        }
     }
 
     private var normalizedSettingsSearchQuery: String {
         settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var isSearchingSettings: Bool {
+        !normalizedSettingsSearchQuery.isEmpty
+    }
+
     private var filteredTabs: [Tab] {
-        let query = normalizedSettingsSearchQuery
-        guard !query.isEmpty else { return availableTabs }
-        return availableTabs.filter { tabMatches($0, query: query) }
+        Tab.filter(availableTabs, query: normalizedSettingsSearchQuery)
     }
 
-    private var filteredDesktopTabSections: [(title: String, tabs: [Tab])] {
-        let visibleTabs = Set(filteredTabs)
-        return desktopTabSections
-            .map { section in
-                (title: section.title, tabs: section.tabs.filter { visibleTabs.contains($0) })
+    private var filteredTabSections: [TabSection] {
+        Tab.groupedSections(from: availableTabs, query: normalizedSettingsSearchQuery)
+    }
+
+    private var visibleGroupTabs: [Tab] {
+        if isSearchingSettings {
+            return filteredTabs
+        }
+        return selectedGroup.tabs(from: availableTabs)
+    }
+
+    private func selectGroup(_ group: TabGroup) {
+        let groupTabs = group.tabs(from: availableTabs)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            selectedGroup = group
+            if let first = groupTabs.first, !groupTabs.contains(tab) {
+                tab = first
             }
-            .filter { !$0.tabs.isEmpty }
-    }
-
-    private func tabMatches(_ candidate: Tab, query: String) -> Bool {
-        let haystack = "\(candidate.label) \(candidate.rawValue) \(candidate.symbol) \(headerSubtitle(for: candidate))"
-        return haystack.localizedCaseInsensitiveContains(query)
+        }
     }
 
     private func selectFirstVisibleTabIfNeeded() {
@@ -312,108 +601,17 @@ struct SettingsView: View {
     #if os(iOS)
     private var mobileBody: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                mobileTabBar
-
-                Group {
-                    switch tab {
-                    case .providers:
-                        mobileProvidersList
-                    case .modelDoctor:
-                        ModelDoctorView(viewModel: viewModel)
-                    case .prompts:
-                        PromptLibraryView(viewModel: promptLibrary)
-                    case .skills:
-                        SkillsLibraryView(store: viewModel.skillsStore, viewModel: viewModel)
-                    case .connectorHub:
-                        ConnectorHubView()
-                    case .projectLaunchpad:
-                        ProjectLaunchpadView(viewModel: viewModel)
-                    case .taskInbox:
-                        TaskInboxView()
-                    case .agentRuns:
-                        AgentRunCenterView(embeddedInSettings: true)
-                    case .meetingWorkflow:
-                        // 设置页仍保留会议闭环样例,但标明这是示例而不是用户自己的会议。
-                        MeetingWorkflowView(
-                            title: MeetingWorkflowExampleCopy.title,
-                            attendees: MeetingWorkflowExampleCopy.attendees,
-                            transcript: MeetingWorkflowExampleCopy.transcript,
-                            embeddedInSettings: true, // pragma: allowlist secret
-                            isExample: true // pragma: allowlist secret
-                        )
-                    case .deliverables:
-                        DeliverableStudioView(request: DeliverableRequest(title: "路线图交付物", sourceKind: .research, sourceText: "# 结论\nKown 下一步应把连接器、Agent 运行、会议闭环、交付物和技能包串成闭环。"))
-                    case .skillPackages:
-                        SkillPackageMarketView(onInstallPackage: installSkillPackage)
-                    case .personas:
-                        PersonaSettingsView(viewModel: viewModel)
-                    case .workflowTemplates:
-                        WorkflowTemplateMarketView()
-                    case .automationTemplates:
-                        AutomationTemplateHubView(viewModel: viewModel)
-                    case .promptQuality:
-                        PromptQualityView(store: promptLibrary)
-                    case .deviceTools:
-                        DeviceToolsSettingsView(viewModel: viewModel)
-                    case .mcp:
-                        MCPSettingsView(viewModel: viewModel)
-                    case .github:
-                        gitHubTab
-                    case .chains:
-                        ChainView()
-                    case .webSearch:
-                        WebSearchSettingsView(viewModel: viewModel)
-                    case .tts:
-                        TTSSettingsView()
-                    case .secretStore:
-                        SecretStoreSettingsView(viewModel: viewModel)
-                    case .sync:
-                        ICloudSyncSettingsView(viewModel: viewModel)
-                    case .backup:
-                        BackupSettingsView(viewModel: viewModel)
-                    case .usage:
-                        UsageSettingsView()
-                    case .dashboard:
-                        UsageDashboardView()
-                    case .costBudget:
-                        CostBudgetCenterView(viewModel: viewModel)
-                    case .memory:
-                        MemorySettingsView(viewModel: viewModel)
-                    case .memoryAudit:
-                        MemoryAuditView(viewModel: viewModel)
-                    case .knowledgeIntake:
-                        KnowledgeIntakeAuditView(viewModel: viewModel)
-                    case .evidenceCoverage:
-                        EvidenceCoverageView(viewModel: viewModel)
-                    case .favorites:
-                        FavoritesSettingsView()
-                    case .leaderboard:
-                        LeaderboardView(viewModel: viewModel)
-                    case .routing:
-                        ModelRoutingSettingsView(viewModel: viewModel)
-                    case .eval:
-                        EvalView(viewModel: viewModel)
-                    case .scheduler:
-                        SchedulerView(viewModel: viewModel)
-                    case .performance:
-                        PerformanceSettingsView()
-                    case .releaseReadiness:
-                        ReleaseReadinessView(viewModel: viewModel)
-                    case .updates:
-                        EmptyView()   // iOS 不展示;.updates 已从 availableTabs 过滤
-                    case .changelog:
-                        ChangelogView(embeddedInSettings: true)
-                    case .debugLog:
-                        DebugLogSettingsView()
-                    // MARK: - [PII]
-                    case .privacy:
-                        PrivacySettingsView()
-                    // MARK: - [PII] end
+            Group {
+                if usesMobileSplitLayout {
+                    mobileSplitBody
+                } else {
+                    VStack(spacing: 0) {
+                        mobileTabBar
+                        mobileTabContent
+                            // 状态图标停在标签栏上方。正文从标签栏下面开始，右侧空着的那一条也用上。
+                            .ignoresSafeArea(.container, edges: usesTrailingStatusColumn ? .trailing : [])
                     }
                 }
-                // 状态图标停在标签栏上方。正文从标签栏下面开始，右侧空着的那一条也用上。
-                .ignoresSafeArea(.container, edges: usesTrailingStatusColumn ? .trailing : [])
             }
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
@@ -433,22 +631,341 @@ struct SettingsView: View {
                     Button("完成") { dismiss() }
                 }
                 // 右侧是状态列时，系统会把这个按钮放到 Wi-Fi 下面，正好压住标签栏。这时改画在标题行里。
-                if tab == .providers && !usesTrailingStatusColumn {
+                if tab == .providers && !usesTrailingStatusColumn && !usesMobileSplitLayout {
                     ToolbarItem(placement: .primaryAction) {
                         addProviderMenu
                     }
                 }
             }
             .toolbarBackground(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showDirectorySheet) {
+                mobileDirectorySheet
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+            }
         }
+    }
+
+    @ViewBuilder
+    private var mobileTabContent: some View {
+        Group {
+            switch tab {
+            case .providers:
+                mobileProvidersList
+            case .modelDoctor:
+                ModelDoctorView(viewModel: viewModel)
+            case .prompts:
+                PromptLibraryView(viewModel: promptLibrary)
+            case .skills:
+                SkillsLibraryView(store: viewModel.skillsStore, viewModel: viewModel)
+            case .connectorHub:
+                ConnectorHubView()
+            case .projectLaunchpad:
+                ProjectLaunchpadView(viewModel: viewModel)
+            case .taskInbox:
+                TaskInboxView()
+            case .agentRuns:
+                AgentRunCenterView(embeddedInSettings: true)
+            case .meetingWorkflow:
+                // 设置页仍保留会议闭环样例,但标明这是示例而不是用户自己的会议。
+                MeetingWorkflowView(
+                    title: MeetingWorkflowExampleCopy.title,
+                    attendees: MeetingWorkflowExampleCopy.attendees,
+                    transcript: MeetingWorkflowExampleCopy.transcript,
+                    embeddedInSettings: true, // pragma: allowlist secret
+                    isExample: true // pragma: allowlist secret
+                )
+            case .deliverables:
+                DeliverableStudioView(request: DeliverableRequest(title: "路线图交付物", sourceKind: .research, sourceText: "# 结论\nKown 下一步应把连接器、Agent 运行、会议闭环、交付物和技能包串成闭环。"))
+            case .skillPackages:
+                SkillPackageMarketView(onInstallPackage: installSkillPackage)
+            case .personas:
+                PersonaSettingsView(viewModel: viewModel)
+            case .workflowTemplates:
+                WorkflowTemplateMarketView()
+            case .automationTemplates:
+                AutomationTemplateHubView(viewModel: viewModel)
+            case .promptQuality:
+                PromptQualityView(store: promptLibrary)
+            case .deviceTools:
+                DeviceToolsSettingsView(viewModel: viewModel)
+            case .mcp:
+                MCPSettingsView(viewModel: viewModel)
+            case .github:
+                gitHubTab
+            case .chains:
+                ChainView()
+            case .webSearch:
+                WebSearchSettingsView(viewModel: viewModel)
+            case .tts:
+                TTSSettingsView()
+            case .secretStore:
+                SecretStoreSettingsView(viewModel: viewModel)
+            case .sync:
+                ICloudSyncSettingsView(viewModel: viewModel)
+            case .backup:
+                BackupSettingsView(viewModel: viewModel)
+            case .usage:
+                UsageSettingsView()
+            case .dashboard:
+                UsageDashboardView()
+            case .costBudget:
+                CostBudgetCenterView(viewModel: viewModel)
+            case .memory:
+                MemorySettingsView(viewModel: viewModel)
+            case .memoryAudit:
+                MemoryAuditView(viewModel: viewModel)
+            case .knowledgeIntake:
+                KnowledgeIntakeAuditView(viewModel: viewModel)
+            case .evidenceCoverage:
+                EvidenceCoverageView(viewModel: viewModel)
+            case .favorites:
+                FavoritesSettingsView()
+            case .leaderboard:
+                LeaderboardView(viewModel: viewModel)
+            case .routing:
+                ModelRoutingSettingsView(viewModel: viewModel)
+            case .eval:
+                EvalView(viewModel: viewModel)
+            case .scheduler:
+                SchedulerView(viewModel: viewModel)
+            case .performance:
+                PerformanceSettingsView()
+            case .releaseReadiness:
+                ReleaseReadinessView(viewModel: viewModel)
+            case .updates:
+                EmptyView()   // iOS 不展示;.updates 已从 availableTabs 过滤
+            case .changelog:
+                ChangelogView(embeddedInSettings: true)
+            case .debugLog:
+                DebugLogSettingsView()
+            // MARK: - [PII]
+            case .privacy:
+                PrivacySettingsView()
+            // MARK: - [PII] end
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// Duo 内屏展开双栏设置视图:左侧为分组目录与实时搜索,右侧为当前配置详情。
+    private var mobileSplitBody: some View {
+        let sidebarWidth: CGFloat = mobileContentSize.width >= 820 ? 248 : 224
+        return HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                settingsSearchField
+
+                if isSearchingSettings {
+                    HStack(spacing: 6) {
+                        Text("匹配 \(filteredTabs.count) 项")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(tab.tint)
+                        Spacer(minLength: 0)
+                        Button("重置") {
+                            settingsSearchQuery = ""
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if filteredTabSections.isEmpty {
+                            settingsSearchEmptyState
+                        } else {
+                            ForEach(filteredTabSections) { section in
+                                mobileSplitGroupSection(section)
+                            }
+                        }
+
+                        sidebarStatusCard
+                            .padding(.top, 4)
+                    }
+                    .padding(.bottom, 16)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .frame(width: sidebarWidth)
+            .background(.ultraThinMaterial)
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 1)
+
+            VStack(spacing: 0) {
+                mobileSplitDetailHeader
+                Rectangle()
+                    .fill(tab.tint.opacity(0.14))
+                    .frame(height: 1)
+                mobileTabContent
+            }
+        }
+    }
+
+    private func mobileSplitGroupSection(_ section: TabSection) -> some View {
+        let collapsed = !isSearchingSettings && collapsedGroups.contains(section.group)
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if collapsed {
+                        collapsedGroups.remove(section.group)
+                    } else {
+                        collapsedGroups.insert(section.group)
+                    }
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    Image(systemName: section.group.symbol)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(section.group.tint)
+                    Text(section.group.title)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(section.tabs.count)")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(section.group.tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(section.group.tint.opacity(0.12), in: Capsule())
+                }
+                .padding(.horizontal, 8)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(section.group.accessibilityIdentifier)
+
+            if !collapsed {
+                ForEach(section.tabs) { t in
+                    mobileSplitTabRow(t)
+                }
+            }
+        }
+    }
+
+    private func mobileSplitTabRow(_ t: Tab) -> some View {
+        let selected = tab == t
+        return Button {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                tab = t
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: t.symbol)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(selected ? .white : t.tint)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(selected ? t.tint : t.tint.opacity(0.12))
+                    )
+                Text(t.label)
+                    .font(.callout.weight(selected ? .bold : .medium))
+                    .foregroundStyle(selected ? .primary : .secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if selected {
+                    Circle()
+                        .fill(t.tint)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? t.tint.opacity(0.13) : Color.clear)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(selected ? t.tint.opacity(0.28) : Color.clear, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(t.label)
+        .accessibilityIdentifier(t.settingsTabAccessibilityIdentifier)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var mobileSplitDetailHeader: some View {
+        HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [tab.tint.opacity(0.24), tab.tint.opacity(0.09)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(tab.tint)
+            }
+            .frame(width: 38, height: 38)
+            .overlay {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(tab.tint.opacity(0.22), lineWidth: 1)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(tab.label)
+                        .font(.headline.weight(.bold))
+                        .lineLimit(1)
+                    Text(tab.group.shortTitle)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tab.group.tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(tab.group.tint.opacity(0.12), in: Capsule())
+                }
+                Text(headerSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if tab == .providers {
+                addProviderMenu
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .background(tab.tint, in: Capsule())
+                    .accessibilityIdentifier("kown.settings.addProvider")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.thinMaterial)
     }
 
     private var mobileTabBar: some View {
         ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 7) {
+                HStack(spacing: 8) {
                     SettingsAppIcon()
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .shadow(color: tab.tint.opacity(0.16), radius: 10, x: 0, y: 5)
                         .overlay {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -456,8 +973,18 @@ struct SettingsView: View {
                         }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(tab.label)
-                            .font(.subheadline.weight(.bold))
+                        HStack(spacing: 6) {
+                            Text(tab.label)
+                                .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                            Text(tab.group.shortTitle)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(tab.group.tint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(tab.group.tint.opacity(0.12), in: Capsule())
+                                .lineLimit(1)
+                        }
                         Text(headerSubtitle)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -466,6 +993,24 @@ struct SettingsView: View {
                     }
 
                     Spacer(minLength: 0)
+
+                    Button {
+                        showDirectorySheet = true
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(selectedGroup.tint)
+                            .frame(width: 44, height: 44)
+                            .background(selectedGroup.tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(selectedGroup.tint.opacity(0.18), lineWidth: 1)
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("展开全部设置分组目录")
+                    .accessibilityIdentifier("kown.settings.directory")
 
                     if tab == .providers && usesTrailingStatusColumn {
                         addProviderMenu
@@ -481,14 +1026,51 @@ struct SettingsView: View {
 
                 settingsSearchField
 
-                if filteredTabs.isEmpty {
-                    settingsSearchEmptyState
-                        .padding(.vertical, 4)
+                if isSearchingSettings {
+                    if filteredTabs.isEmpty {
+                        settingsSearchEmptyState
+                            .padding(.vertical, 2)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 7) {
+                                ForEach(filteredTabs) { t in
+                                    mobileTabPill(t, showGroupTag: true)
+                                        .id(t.id)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 2)
+                        }
+                        .padding(.horizontal, -14)
+                    }
                 } else {
+                    // 第一层:5 个逻辑分组芯片,先选大类再看 7-9 个子项,避免 41 个平铺胶囊无限横滑。
+                    ScrollViewReader { groupProxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(TabGroup.allCases) { group in
+                                    let count = group.tabs(from: availableTabs).count
+                                    if count > 0 {
+                                        mobileGroupChip(group, count: count)
+                                            .id(group.id)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                        }
+                        .padding(.horizontal, -14)
+                        .onChange(of: selectedGroup) { _, newGroup in
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                groupProxy.scrollTo(newGroup.id, anchor: .center)
+                            }
+                        }
+                    }
+
+                    // 第二层:当前分组内的设置页签胶囊。
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 7) {
-                            ForEach(filteredTabs) { t in
-                                mobileTabPill(t)
+                            ForEach(visibleGroupTabs) { t in
+                                mobileTabPill(t, showGroupTag: false)
                                     .id(t.id)
                             }
                         }
@@ -500,7 +1082,7 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 4)
-            .padding(.bottom, 5)
+            .padding(.bottom, 6)
             .background(.ultraThinMaterial)
             .overlay(alignment: .bottom) {
                 Rectangle()
@@ -515,7 +1097,61 @@ struct SettingsView: View {
         }
     }
 
-    private func mobileTabPill(_ t: Tab) -> some View {
+    private func mobileGroupChip(_ group: TabGroup, count: Int) -> some View {
+        let active = selectedGroup == group
+        return Button {
+            selectGroup(group)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: group.symbol)
+                    .font(.system(size: 11, weight: .bold))
+                Text(group.shortTitle)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(.caption2.weight(.bold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        (active ? Color.white.opacity(0.22) : group.tint.opacity(0.14)),
+                        in: Capsule()
+                    )
+            }
+            .foregroundStyle(active ? Color.white : group.tint)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background {
+                if active {
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [group.tint, group.tint.opacity(0.76)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .matchedGeometryEffect(id: "mobile-selected-group", in: mobileGroupNamespace)
+                } else {
+                    Capsule(style: .continuous)
+                        .fill(group.tint.opacity(0.10))
+                }
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(active ? Color.white.opacity(0.25) : group.tint.opacity(0.20), lineWidth: 1)
+            }
+            // 视觉高度保持紧凑 36pt,上下扩展到 44pt 触控热区。
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(group.title)，共 \(count) 项")
+        .accessibilityIdentifier(group.accessibilityIdentifier)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func mobileTabPill(_ t: Tab, showGroupTag: Bool = false) -> some View {
         let selected = tab == t
         return Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -529,6 +1165,17 @@ struct SettingsView: View {
                 Text(t.pillTitle)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
+                if showGroupTag {
+                    Text(t.group.shortTitle)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(selected ? Color.white.opacity(0.86) : t.group.tint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (selected ? Color.white.opacity(0.18) : t.group.tint.opacity(0.12)),
+                            in: Capsule()
+                        )
+                }
             }
             .foregroundStyle(selected ? Color.white : Color.primary)
             .padding(.horizontal, 12)
@@ -559,6 +1206,117 @@ struct SettingsView: View {
         .accessibilityLabel(t.label)
         .accessibilityIdentifier(t.settingsTabAccessibilityIdentifier)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// 紧凑外屏下的全部分组索引弹窗:一屏纵向扫览 5 个分组与全部配置页说明。
+    private var mobileDirectorySheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    settingsSearchField
+
+                    if filteredTabSections.isEmpty {
+                        settingsSearchEmptyState
+                    } else {
+                        ForEach(filteredTabSections) { section in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: section.group.symbol)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(section.group.tint)
+                                        .frame(width: 24, height: 24)
+                                        .background(section.group.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(section.group.title)
+                                            .font(.subheadline.weight(.bold))
+                                        Text(section.group.summary)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Text("\(section.tabs.count) 项")
+                                        .font(.caption2.weight(.bold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(section.group.tint)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(section.group.tint.opacity(0.12), in: Capsule())
+                                }
+
+                                VStack(spacing: 6) {
+                                    ForEach(section.tabs) { t in
+                                        let isCurrent = tab == t
+                                        Button {
+                                            tab = t
+                                            selectedGroup = t.group
+                                            showDirectorySheet = false
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: t.symbol)
+                                                    .font(.system(size: 14, weight: .bold))
+                                                    .foregroundStyle(isCurrent ? .white : t.tint)
+                                                    .frame(width: 32, height: 32)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                            .fill(isCurrent ? t.tint : t.tint.opacity(0.12))
+                                                    )
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(t.label)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                    Text(t.subtitle)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer(minLength: 8)
+                                                if isCurrent {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .foregroundStyle(t.tint)
+                                                } else {
+                                                    Image(systemName: "chevron.right")
+                                                        .font(.caption2.weight(.bold))
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 8)
+                                            .frame(minHeight: 48)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                    .fill(isCurrent ? t.tint.opacity(0.11) : Color.platformControlBackground.opacity(0.55))
+                                            )
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                    .strokeBorder(isCurrent ? t.tint.opacity(0.28) : Color.primary.opacity(0.06), lineWidth: 1)
+                                            }
+                                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(section.group.tint.opacity(0.14), lineWidth: 1)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+            .background(SettingsBackdrop())
+            .navigationTitle("设置目录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { showDirectorySheet = false }
+                }
+            }
+        }
     }
 
     private var mobileProvidersList: some View {
@@ -812,20 +1570,34 @@ struct SettingsView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(isSearchingSettings ? tab.tint : .secondary)
                 .accessibilityHidden(true)
-            TextField("搜索设置或输入关键字", text: $settingsSearchQuery)
+            TextField("搜索设置(如 预算、同步、面板数…)", text: $settingsSearchQuery)
                 .textFieldStyle(.plain)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 #endif
-            if !settingsSearchQuery.isEmpty {
+            if isSearchingSettings {
+                Text("\(filteredTabs.count)")
+                    .font(.caption2.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(filteredTabs.isEmpty ? Color.orange : tab.tint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (filteredTabs.isEmpty ? Color.orange : tab.tint).opacity(0.12),
+                        in: Capsule()
+                    )
                 Button {
                     settingsSearchQuery = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                        #if os(iOS)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空设置搜索")
@@ -833,42 +1605,59 @@ struct SettingsView: View {
         }
         .font(.callout)
         .padding(.horizontal, 10)
+        #if os(iOS)
+        .frame(minHeight: 40)
+        #else
         .padding(.vertical, 8)
+        #endif
         .background(Color.platformControlBackground.opacity(0.62), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                .strokeBorder(isSearchingSettings ? tab.tint.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
         }
         .accessibilityLabel("搜索设置")
+        .accessibilityIdentifier("kown.settings.search")
     }
 
     private var settingsSearchEmptyState: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            Text("没有匹配的设置项")
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                Text("没有匹配的设置项")
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("清空") {
+                    settingsSearchQuery = ""
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tab.tint)
+                .buttonStyle(.plain)
+            }
+            .font(.caption.weight(.semibold))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Self.quickSearchSuggestions, id: \.self) { keyword in
+                        Button {
+                            settingsSearchQuery = keyword
+                        } label: {
+                            Text(keyword)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.platformControlBackground.opacity(0.76), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
-        .font(.caption.weight(.semibold))
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private var desktopTabSections: [(title: String, tabs: [Tab])] {
-        [
-            ("基础", [.providers, .modelDoctor, .prompts, .promptQuality, .skills, .skillPackages, .deviceTools, .github]),
-            ("工作台", [.connectorHub, .projectLaunchpad, .taskInbox, .agentRuns, .meetingWorkflow, .deliverables]),
-            ("工作流", [.personas, .workflowTemplates, .automationTemplates, .chains, .mcp, .webSearch, .tts, .scheduler, .performance]),
-            ("数据", [.secretStore, .sync, .backup, .memory, .memoryAudit, .knowledgeIntake, .evidenceCoverage, .favorites, .privacy]),
-            ("洞察", [.usage, .dashboard, .costBudget, .leaderboard, .eval]),
-            ("版本", [.releaseReadiness, .updates, .changelog, .debugLog])
-        ]
-        .map { section in
-            (title: section.0, tabs: section.1.filter { availableTabs.contains($0) })
-        }
-        .filter { !$0.tabs.isEmpty }
     }
 
     private var desktopSidebar: some View {
@@ -881,21 +1670,22 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Kown")
                         .font(.system(.headline, design: .rounded).weight(.bold))
-                    Text("偏好设置")
+                    Text("偏好设置 · \(availableTabs.count) 项")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
 
             settingsSearchField
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 13) {
-                    if filteredDesktopTabSections.isEmpty {
+                VStack(alignment: .leading, spacing: 11) {
+                    if filteredTabSections.isEmpty {
                         settingsSearchEmptyState
                     } else {
-                        ForEach(Array(filteredDesktopTabSections.enumerated()), id: \.offset) { _, section in
-                            desktopTabSection(title: section.title, tabs: section.tabs)
+                        ForEach(filteredTabSections) { section in
+                            desktopTabSection(section)
                         }
                     }
 
@@ -910,18 +1700,52 @@ struct SettingsView: View {
         .padding(.leading, 18)
         .padding(.trailing, 16)
         .padding(.bottom, 16)
-        .frame(width: 230)
+        .frame(width: 242)
         .background(.ultraThinMaterial)
     }
 
-    private func desktopTabSection(title: String, tabs: [Tab]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.tertiary)
-                .padding(.horizontal, 10)
-            ForEach(tabs) { t in
-                desktopTabButton(t)
+    private func desktopTabSection(_ section: TabSection) -> some View {
+        let collapsed = !isSearchingSettings && collapsedGroups.contains(section.group)
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if collapsed {
+                        collapsedGroups.remove(section.group)
+                    } else {
+                        collapsedGroups.insert(section.group)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    Image(systemName: section.group.symbol)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(section.group.tint)
+                    Text(section.group.title)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text("\(section.tabs.count)")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(section.group.tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(section.group.tint.opacity(0.12), in: Capsule())
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !collapsed {
+                ForEach(section.tabs) { t in
+                    desktopTabButton(t)
+                }
             }
         }
     }
@@ -1019,8 +1843,16 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(tab.label)
-                    .font(.system(.title3, design: .rounded).weight(.bold))
+                HStack(spacing: 8) {
+                    Text(tab.label)
+                        .font(.system(.title3, design: .rounded).weight(.bold))
+                    Label(tab.group.title, systemImage: tab.group.symbol)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tab.group.tint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(tab.group.tint.opacity(0.12), in: Capsule())
+                }
                 Text(headerSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1505,56 +2337,7 @@ struct SettingsView: View {
         .scrollIndicators(.automatic)
     }
 
-    private var headerSubtitle: String { headerSubtitle(for: tab) }
-
-    private func headerSubtitle(for tab: Tab) -> String {
-        switch tab {
-        case .providers:   return "管理连接、密钥和每个模型的默认生成参数。"
-        case .modelDoctor: return "批量检测模型是否真能用,并给出 Key、模型名、Base URL、限流和 CLI 的修复建议。"
-        case .prompts:     return "保存可复用的 Prompt 模板,用 {{变量}} 占位,填充后一键复制。"
-        case .skills:      return "技能 = 系统提示 + 可用工具。可按输入自动触发,也可绑定到当前会话。"
-        case .connectorHub: return "统一查看 GitHub、Web、MCP、知识库、iCloud、日历提醒和设备工具的连接状态与权限。"
-        case .projectLaunchpad: return "把当前会话的模型、项目空间、知识库、Workspace 和 Agent 连接器准备度放到一张启动台。"
-        case .taskInbox:   return "把 Agent 审批、失败任务、定时任务异常和记忆健康提醒汇成一个可处理的收件箱。"
-        case .agentRuns:   return "集中查看长任务、深度研究、定时任务、工具调用和会议任务的运行记录、步骤、审批和成本。"
-        case .meetingWorkflow: return MeetingWorkflowExampleCopy.settingsSubtitle
-        case .deliverables: return "把回答、研究或会议内容整理成 Markdown、HTML、网页、PDF/PPT 大纲。"
-        case .skillPackages: return "导入、导出和预览 .kownskill 技能包,包含提示词、变量、示例和所需工具权限。"
-        case .personas:    return "Persona = 系统提示词 + 默认模型 + 工具/技能/知识库 打包成档案,输入栏按会话一键切换。"
-        case .workflowTemplates: return "把常见多步流程一键安装成 Prompt Chain,例如调研交付、会议闭环和红队审稿。"
-        case .automationTemplates: return "一键安装晨报、周报、竞品监控、会议追踪和技术雷达等定时任务模板。"
-        case .promptQuality: return "扫描 Prompt 库的变量、重复标题、输出格式和证据要求,找出可优化模板。"
-        case .deviceTools: return "让模型在你的系统「提醒事项 / 备忘录」里创建条目。需授权;iOS 备忘录走剪贴板+跳转。"
-        case .mcp:         return "挂载外部 MCP server,把任意第三方工具暴露给模型。支持远程 HTTP/SSE,macOS 还支持本地 stdio 命令。"
-        case .github:      return "连接 GitHub 后,对话里可选仓库,把定稿内容直接提交;聊天显示改动行数与 commit 链接。"
-        case .chains:      return "把多个「模型 + 指示」步骤串成流水线,用 {{prev}} / {{input}} 接力,逐步执行。"
-        case .webSearch:   return "配置 Firecrawl 让模型在需要时调用 web_search。"
-        case .tts:         return "选择朗读引擎与音色:硅基流动 CosyVoice、讯飞语音(均国内直连)或系统语音。"
-        case .secretStore: return "显式迁移 API Key / token 的本机存储后端;默认 JSON,可选择系统 Keychain。"
-        case .sync:        return "iCloud 同步会话、Provider 配置与 Web Search 配置;API Key 留在本机 secret store。"
-        case .backup:      return "把当前配置(不含会话)导出成 JSON 文件,或从备份恢复。可作为多设备同步的离线备选。"
-        case .usage:       return "按天 + 模型查看 token 用量。input / output 分别计,辅助估算成本。"
-        case .dashboard:   return "用图表对比各模型的用量与成本:成本排行、每日 token 走势与输入/输出内訳。"
-        case .costBudget:  return "查看月度成本、预算阈值、未知价格模型和自动路由 / 省钱级联建议。"
-        case .memory:      return "管理跨会话长期记忆:开关注入、查看与删除已抽取的记忆条目。默认关闭(隐私优先)。"
-        case .memoryAudit: return "审计长期记忆的归属、重复、过期和来源缺口,决定哪些该置顶、修订或清理。"
-        case .knowledgeIntake: return "审计知识库摄取质量:空文档、重复名、大文档未切块、来源线索和过旧资料。"
-        case .evidenceCoverage: return "扫描近期回答是否有 Web 来源、知识来源、事实核查或可信度报告,并标记证据缺口会话。"
-        case .favorites:   return "收藏过的回答片段,点星可在回答卡上收藏 / 取消。"
-        case .leaderboard: return "Compare 模式裁判判定累计出的模型胜率榜:按胜率排名,看哪家模型更常赢。"
-        case .routing:     return "个人口味盲测 + Direct 模式的模型路由开关:盲选攒出你的偏好画像,让「用我的偏好」按类别替你选模型。"
-        case .eval:        return "保存「问题 + 期望关键词」评测集,在多个模型上重跑比对,检测版本更新后的回归漂移。"
-        case .scheduler:   return "让指定提问在每天固定时刻自动发送、结果存成新会话并发通知。仅在 app 运行期间触发。"
-        case .performance: return "流式响应的渲染节奏。机器卡可以拉长刷新间隔降 CPU。"
-        case .releaseReadiness: return "发版前核对版本号、更新日志、连接器、Provider、密钥存储和手动验证项。"
-        case .updates:     return "通过 Sparkle 检查、下载并自动安装最新版本。"
-        case .changelog:   return "查看每个版本的新功能、修复和改进。"
-        case .debugLog:    return "记录每个网络请求的完整请求体与原始返回,排查空响应等问题。"
-        // MARK: - [PII]
-        case .privacy:     return "发往云端模型前,在本机把手机号 / 邮箱 / 身份证 / 银行卡(可选人名)替换成占位符,返回时还原。本地模型自动跳过。默认关闭。"
-        // MARK: - [PII] end
-        }
-    }
+    private var headerSubtitle: String { tab.subtitle }
 
     private var activeBadge: some View {
         let active = viewModel.providers.filter(\.enabled).count
