@@ -1377,4 +1377,76 @@ final class AdaptiveLayoutUITests: XCTestCase {
             done.tap()
         }
     }
+
+    /// 对话页的折叠箭头、「本轮问题操作」和回答下方的操作按钮都不小于 44 点。
+    /// 「更多操作」列表落到状态图标下面时用满右侧；「编辑并重发」的输入框还和 Wi-Fi 并排，右边缘让开状态列。
+    func testConversationButtonsAndSheetsUseTheFullWidth() throws {
+        let app = XCUIApplication()
+        app.launchArguments.append("-kownUITestSeedChat")
+        app.launch()
+        dismissLaunchChrome(app)
+        openSeededConversation(app)
+
+        // 普通 iPhone 的弹窗会被系统整体缩小一点，44 点量出来约 42 点。
+        let minimumTarget: CGFloat = 42
+
+        let collapse = app.buttons["折叠本轮"]
+        XCTAssertTrue(collapse.waitForExistence(timeout: 6), "提问旁边应有折叠按钮") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(collapse.frame.height, minimumTarget, "折叠按钮高度应够 44 点，当前 \(collapse.frame)")
+        let turnMenu = app.buttons["本轮问题操作"]
+        XCTAssertTrue(turnMenu.waitForExistence(timeout: 3), "提问旁边应有本轮问题操作") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(turnMenu.frame.width, minimumTarget, "本轮问题操作宽度应够 44 点，当前 \(turnMenu.frame)")
+        XCTAssertGreaterThanOrEqual(turnMenu.frame.height, minimumTarget, "本轮问题操作高度应够 44 点，当前 \(turnMenu.frame)")
+        let copy = app.buttons["复制"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 3), "回答下方应有复制按钮") // pragma: allowlist secret
+        XCTAssertGreaterThanOrEqual(copy.frame.height, minimumTarget, "复制按钮高度应够 44 点，当前 \(copy.frame)")
+        let followUp = app.buttons["继续生成"]
+        if followUp.exists {
+            XCTAssertGreaterThanOrEqual(followUp.frame.height, minimumTarget, "继续生成高度应够 44 点，当前 \(followUp.frame)")
+        }
+
+        let window = app.windows.firstMatch.frame
+        let outerPortrait = app.descendants(matching: .any)["kown.layout.compact"].exists && window.height > window.width
+        // 外屏竖屏右侧留着约 84 点的状态列。落到图标下面的列表用满后，右边缘离窗口右边不到 40 点。
+        func assertUsesTrailingColumn(_ element: XCUIElement, _ name: String) {
+            guard outerPortrait else { return }
+            XCTAssertGreaterThan(element.frame.maxX, window.maxX - 40, "\(name) 应延伸到窗口右侧，当前 \(element.frame)，窗口 \(window)")
+        }
+        // 还和 Wi-Fi 并排的输入框不能伸进状态列，右边缘至少让开 56 点。
+        func assertClearsStatusColumn(_ element: XCUIElement, _ name: String) {
+            guard outerPortrait else { return }
+            XCTAssertLessThanOrEqual(element.frame.maxX, window.maxX - 56, "\(name) 应让开状态列，当前 \(element.frame)，窗口 \(window)")
+        }
+
+        // 先打开更多操作。矮窗口是可滚动列表，外屏竖屏是菜单。
+        let more = app.buttons["更多操作"].firstMatch
+        if app.descendants(matching: .any)["kown.layout.compact"].exists {
+            XCTAssertTrue(more.waitForExistence(timeout: 3), "紧凑布局应有更多操作") // pragma: allowlist secret
+            more.tap()
+            let list = app.descendants(matching: .any)["kown.sessionActionsList"]
+            if list.waitForExistence(timeout: 3) {
+                // 列表顶部已经过了状态图标，才要求用满右侧。
+                if list.frame.minY >= 156 {
+                    assertUsesTrailingColumn(list, "更多操作列表")
+                } else {
+                    assertClearsStatusColumn(list, "更多操作列表")
+                }
+                app.buttons["完成"].tap()
+            } else if app.buttons["厂商配置"].waitForExistence(timeout: 2) {
+                // 菜单盖在对话上，先点空白处关掉，再打开本轮问题操作。
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.35)).tap()
+            }
+        }
+
+        // 再打开编辑并重发，量输入框。
+        turnMenu.tap()
+        let edit = app.buttons["编辑并重发"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 3), "本轮问题操作里应有编辑并重发") // pragma: allowlist secret
+        edit.tap()
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 4), "编辑弹窗应有输入框") // pragma: allowlist secret
+        assertClearsStatusColumn(editor, "编辑输入框")
+        app.buttons["取消"].tap()
+        removeSeededConversation(app)
+    }
 }

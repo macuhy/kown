@@ -589,8 +589,8 @@ struct SidebarView: View {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(currentModeTint)
-                // 更多侧栏操作和旁边的设置按钮用同一点击尺寸。
-                .frame(width: 40, height: 40)
+                // 更多侧栏操作和旁边的设置按钮用同一点击尺寸，44 点。
+                .frame(width: 44, height: 44)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -608,7 +608,7 @@ struct SidebarView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(currentModeTint)
                 // 侧栏顶栏按钮加大点击区域，Duo 内屏上更容易点中设置和新建。
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)

@@ -338,6 +338,10 @@ struct EmptyStateCard: View {
                 .lineLimit(1)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                #if os(iOS)
+                // 「启用模型」按钮至少 44 点高。
+                .minimumTapHeight()
+                #endif
                 .background(
                     LinearGradient(
                         colors: [modeTint.opacity(0.98), modeTint.opacity(0.72)],
@@ -731,14 +735,21 @@ struct EmptyStateCard: View {
 
     /// 场景模板区块。矮窗口只收紧间距，模板本身不删。
     private func scenarioSection(compact: Bool, hidesSubtitle: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
-            sectionHeader(
-                title: "场景模板",
-                // 矮窗口去掉说明行，场景芯片整颗留在输入坞上方，避免只露出半截。
-                subtitle: hidesSubtitle ? "" : "一键用预设系统提示开聊",
-                icon: "square.grid.2x2.fill",
-                tint: modeTint
-            )
+        VStack(alignment: .leading, spacing: compact ? 4 : 12) {
+            if compact {
+                // 矮窗口场景标题收成一行，44 点高的芯片才能整排停在输入坞上方。
+                Text("场景模板")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.primary)
+            } else {
+                sectionHeader(
+                    title: "场景模板",
+                    // 矮窗口去掉说明行，场景芯片整颗留在输入坞上方，避免只露出半截。
+                    subtitle: hidesSubtitle ? "" : "一键用预设系统提示开聊",
+                    icon: "square.grid.2x2.fill",
+                    tint: modeTint
+                )
+            }
             // 分栏横屏对话列放得下六个场景。收紧芯片左右内边距，直接模式的「翻译」不用再折到输入坞下面。
             FlowLayout(spacing: compact ? 4 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(ScenarioTemplate.builtIn) { s in
@@ -754,6 +765,10 @@ struct EmptyStateCard: View {
                         }
                         .padding(.horizontal, compact ? 7 : 12)
                         .padding(.vertical, compact ? 6 : 8)
+                        #if os(iOS)
+                        // 场景模板标签至少 44 点高，矮窗口里也不缩小点击范围。
+                        .minimumTapHeight()
+                        #endif
                         .background(modeTint.opacity(0.10), in: Capsule())
                         .overlay { Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1) }
                     }
@@ -764,8 +779,8 @@ struct EmptyStateCard: View {
                 }
             }
         }
-        // 矮窗口场景卡上下少留 2 点，直接模式抬高输入坞后，第二排芯片仍能整颗露出来。
-        .padding(compact ? 8 : 14)
+        // 矮窗口场景卡上下少留一点，44 点高的芯片整排停在输入坞上方。
+        .padding(compact ? 6 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground(tint: modeTint.opacity(0.9), cornerRadius: compact ? 18 : 22))
         .overlay {
@@ -898,6 +913,10 @@ struct EmptyStateCard: View {
                         .foregroundStyle(modeTint)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
+                        #if os(iOS)
+                        // 「调整」按钮至少 44 点高。
+                        .minimumTapHeight()
+                        #endif
                         .background(modeTint.opacity(0.12), in: Capsule())
                         .overlay {
                             Capsule().strokeBorder(modeTint.opacity(0.22), lineWidth: 1)

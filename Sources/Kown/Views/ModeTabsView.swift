@@ -211,7 +211,8 @@ struct ModeTabsView: View {
             // 标签保持完整宽度，放不下时由外层改成图标，避免文字被压成半截。
             .fixedSize(horizontal: showLabel, vertical: false)
             // 模式切换是 Duo 上的高频操作，点击高度提到接近 44 点。
-            .frame(minWidth: 40, minHeight: 40)
+            // 模式按钮点击范围 44 点，右侧模式轨里每个按钮同样大小。
+            .frame(minWidth: 44, minHeight: 44)
             #endif
             .background {
                 if isActive {

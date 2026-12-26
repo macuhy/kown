@@ -123,22 +123,35 @@ final class EmptyStateLayoutTests: XCTestCase {
         )
     }
 
-    /// 内屏横屏直接模式大约 342，标题继续显示。
-    func testInnerLandscapeViewportKeepsSamplePromptHeader() {
-        XCTAssertFalse(
+    /// 内屏横屏议会的滚动区大约 400，标题收起后，44 点高的场景芯片才能整排停在输入坞上方。
+    func testInnerLandscapeViewportHidesSamplePromptHeader() {
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 309)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
             EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 342)
+        )
+        XCTAssertTrue( // pragma: allowlist secret
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 400)
         )
     }
 
-    /// 边界在 230：小于 230 收起标题，230 本身仍显示标题。
-    func testSampleHeaderBoundaryAt230() {
+    /// 外屏竖屏滚动区大约 482，标题继续显示。
+    func testOuterPortraitViewportKeepsSamplePromptHeader() {
+        XCTAssertFalse(
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 482)
+        )
+    }
+
+    /// 边界在 430：小于 430 收起标题，430 本身仍显示标题。
+    func testSampleHeaderBoundaryAt430() {
         XCTAssertTrue( // pragma: allowlist secret
-            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 229)
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 429)
         )
         XCTAssertFalse(
-            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 230)
+            EmptyStateLayout.hidesSamplePromptHeader(availableHeight: 430)
         )
-        XCTAssertEqual(EmptyStateLayout.sampleHeaderHiddenMaximumHeight, 230)
+        XCTAssertEqual(EmptyStateLayout.sampleHeaderHiddenMaximumHeight, 430)
     }
 
     /// 高度还是 0 时先保留区块说明，等滚动区测到高度再决定。

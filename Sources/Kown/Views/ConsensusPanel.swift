@@ -273,6 +273,8 @@ struct ConsensusSection: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
+                // iOS 上「分析分歧」至少 44 点高。
+                .frame(minHeight: TapTarget.chipHeight)
                 .background(tint.opacity(0.12), in: Capsule())
                 .foregroundStyle(tint)
             }

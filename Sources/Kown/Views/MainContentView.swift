@@ -728,6 +728,10 @@ struct MainContentView: View {
             // 端到端直接滑这张列表。矮窗口里对整个窗口上滑带不动它。
             .accessibilityIdentifier("kown.sessionActionsList")
             .listSectionSpacing(10)
+            #if os(iOS)
+            // 列表已经落到状态图标下面时，用满右侧；还和 Wi-Fi 并排就继续让开。
+            .reclaimsStatusColumn()
+            #endif
         }
         // 外屏横屏这类矮窗口直接拉到最高，导出项少滚一段就能看到。
         .presentationDetents([.large])
@@ -933,6 +937,8 @@ struct MainContentView: View {
                 .foregroundStyle(disabled ? Color.secondary : Color.primary.opacity(0.84))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
+                // iOS 上「可信度」「继续生成」这些后续操作至少 44 点高。
+                .frame(minHeight: TapTarget.chipHeight)
                 .background((disabled ? Color.secondary : modeTint).opacity(0.10), in: Capsule())
                 .overlay {
                     Capsule().strokeBorder((disabled ? Color.secondary : modeTint).opacity(0.18), lineWidth: 1)
@@ -1474,7 +1480,8 @@ struct MainContentView: View {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(modeTint)
-                        .frame(width: 40, height: 40)
+                        // 侧栏开关和旁边按钮一样，点击范围 44 点。
+                        .frame(width: 44, height: 44)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)

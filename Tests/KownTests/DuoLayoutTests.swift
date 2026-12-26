@@ -77,4 +77,17 @@ final class DuoLayoutTests: XCTestCase {
     private func columns(items: Int, width: CGFloat) -> Int {
         BalancedMetricGrid.columnCount(itemCount: items, availableWidth: width, minimumItemWidth: 150, spacing: 12)
     }
+
+    /// 对话页里只有图标的按钮、带文字的小按钮，iOS 上都按 44 点点击。Mac 保持原来的紧凑尺寸。
+    func testConversationTapTargetsReachFortyFourPointsOniOS() {
+        #if os(iOS)
+        XCTAssertEqual(TapTarget.iconSide, 44)
+        XCTAssertEqual(TapTarget.chipHeight, 44)
+        // 示例提问 42 点加上点击范围 4 点，也到 44 点。
+        XCTAssertEqual(EmptyStateLayout.samplePromptMinimumHeight(availableHeight: 482) + 4, 44)
+        #else
+        XCTAssertEqual(TapTarget.iconSide, 22)
+        XCTAssertNil(TapTarget.chipHeight)
+        #endif
+    }
 }

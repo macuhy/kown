@@ -158,6 +158,8 @@ struct DirectTurnsView: View {
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(directTint)
+                            // iOS 上折叠箭头的点击范围补到 44 点，图标大小不变。
+                            .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -262,7 +264,8 @@ struct DirectTurnsView: View {
                             Image(systemName: "ellipsis.circle")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 30, height: 30)
+                                // iOS 上点击范围补到 44 点，圆点图标保持原来大小。
+                                .frame(width: TapTarget.iconSide == 22 ? 30 : 44, height: TapTarget.iconSide == 22 ? 30 : 44)
                                 .contentShape(Circle())
                         }
                         .menuStyle(.borderlessButton)

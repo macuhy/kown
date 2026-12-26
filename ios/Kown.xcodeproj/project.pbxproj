@@ -247,6 +247,7 @@
 		BDC61E3F0F38D685626A7375 /* SSELineStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA814C2E69E49C2CE4217231 /* SSELineStream.swift */; };
 		BDE78491D55EEF36B6E20EE0 /* ConversationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05A8F081BDEB4322EE872674 /* ConversationStore.swift */; };
 		C0166D275D0C24361F06DDBD /* GeminiClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34C72CDAE2197001F9B3E4B0 /* GeminiClient.swift */; };
+		C1670988C152F9849EB09E6D /* StatusColumnReclaim.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB710DC343B9745E5810166A /* StatusColumnReclaim.swift */; };
 		C27A0C63E17791FEB1E2161C /* WatchWidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 462FAFE6D8DE51C074C15814 /* WatchWidgetShared.swift */; };
 		C47134742149CE2159C34F65 /* FavoritesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A56200BADCCD0766AE0D429F /* FavoritesStore.swift */; };
 		C484988B4A3D7EE975C5B6B8 /* VoiceJournalService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30E621C6875E3EAFC7017C5 /* VoiceJournalService.swift */; };
@@ -590,6 +591,7 @@
 		A9291B3B56DB780E4D639C95 /* KownTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KownTheme.swift; sourceTree = "<group>"; };
 		A982064C52DD9EEC1F8DA9BE /* SchedulerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SchedulerView.swift; sourceTree = "<group>"; };
 		AA6FD3F87CC14D2137033982 /* ToolRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolRouter.swift; sourceTree = "<group>"; };
+		AB710DC343B9745E5810166A /* StatusColumnReclaim.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusColumnReclaim.swift; sourceTree = "<group>"; };
 		ACB44B2A82B366020FD17150 /* BalancedMetricLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BalancedMetricLayout.swift; sourceTree = "<group>"; };
 		ADA92F9F4265F9028E79506A /* WatchWebSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWebSearch.swift; sourceTree = "<group>"; };
 		ADF164D41A452DE898CC5160 /* MCPStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPStore.swift; sourceTree = "<group>"; };
@@ -949,6 +951,7 @@
 				D9C304CA4EF5C22F5D6F76E8 /* AdaptiveLayoutPolicy.swift */,
 				ACB44B2A82B366020FD17150 /* BalancedMetricLayout.swift */,
 				A9291B3B56DB780E4D639C95 /* KownTheme.swift */,
+				AB710DC343B9745E5810166A /* StatusColumnReclaim.swift */,
 			);
 			path = Design;
 			sourceTree = "<group>";
@@ -1643,6 +1646,7 @@
 				AE45CA69BB323D198B59A254 /* SpeechRecognizer.swift in Sources */,
 				68C639244FD9C1FB4B2CE551 /* SpeechService.swift in Sources */,
 				F1443230011B9DD13E90B5C0 /* StartVoiceChatIntent.swift in Sources */,
+				C1670988C152F9849EB09E6D /* StatusColumnReclaim.swift in Sources */,
 				0F0BF2E3B8D03046AC63C15E /* StreamingTrackRecognizer.swift in Sources */,
 				276AE625D85B18E99A7A513E /* StructuredOutput.swift in Sources */,
 				228D3AB3D4965E1CBC2C59C6 /* StructuredTurnsView.swift in Sources */,
