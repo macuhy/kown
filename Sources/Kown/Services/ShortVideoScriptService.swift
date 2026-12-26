@@ -1,0 +1,1185 @@
+import Foundation
+
+// MARK: - 源素材抽象与大模型精编选项
+
+/// 参与短视频分镜编排的单个模型观点摘要。
+struct ShortVideoModelViewpoint: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var modelName: String
+    var verdict: String
+    var summary: String
+    var rawText: String
+    var isDissenting: Bool
+
+    init(
+        id: UUID = UUID(),
+        modelName: String,
+        verdict: String = "",
+        summary: String,
+        rawText: String = "",
+        isDissenting: Bool = false
+    ) {
+        self.id = id
+        self.modelName = modelName
+        self.verdict = verdict
+        self.summary = summary
+        self.rawText = rawText.isEmpty ? summary : rawText
+        self.isDissenting = isDissenting
+    }
+}
+
+/// 短视频脚本生成输入载荷：既支持单条 AI 回答，也支持多模型议会/对比/辩论的分歧结果。
+struct ShortVideoSourceInput: Hashable, Sendable {
+    var topic: String
+    var singleAnswer: String?
+    var viewpoints: [ShortVideoModelViewpoint]
+    var consensusSummary: String?
+    var divergenceFocus: String?
+    var finalConclusion: String?
+    var sourceLabel: String
+
+    init(
+        topic: String,
+        singleAnswer: String? = nil,
+        viewpoints: [ShortVideoModelViewpoint] = [],
+        consensusSummary: String? = nil,
+        divergenceFocus: String? = nil,
+        finalConclusion: String? = nil,
+        sourceLabel: String = "AI 对话回答"
+    ) {
+        self.topic = topic
+        self.singleAnswer = singleAnswer
+        self.viewpoints = viewpoints
+        self.consensusSummary = consensusSummary
+        self.divergenceFocus = divergenceFocus
+        self.finalConclusion = finalConclusion
+        self.sourceLabel = sourceLabel
+    }
+
+    /// 是否包含多方 AI 观点交锋素材。
+    var hasMultiModelClash: Bool {
+        viewpoints.count >= 2
+    }
+
+    /// 从任意单条 AI 回答快速构建素材。
+    static func from(
+        answer: String,
+        topic: String,
+        modelName: String = "AI 助手"
+    ) -> ShortVideoSourceInput {
+        let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ShortVideoSourceInput(
+            topic: cleanTopic.isEmpty ? "AI 高能解答" : cleanTopic,
+            singleAnswer: cleanAnswer,
+            viewpoints: cleanAnswer.isEmpty ? [] : [
+                ShortVideoModelViewpoint(
+                    modelName: modelName,
+                    verdict: "",
+                    summary: ShortVideoScriptService.firstOralSentence(from: cleanAnswer, maxChars: 42),
+                    rawText: cleanAnswer,
+                    isDissenting: false
+                )
+            ],
+            finalConclusion: nil,
+            sourceLabel: "单模型回答 · \(modelName)"
+        )
+    }
+
+    /// 从 Kown 单轮 `Turn`（支持 Direct / Council / Compare / Debate / Tournament）自动提取观点与分歧。
+    static func from(
+        turn: Turn,
+        mode: ConversationMode = .council,
+        anonymizeModels: Bool = false
+    ) -> ShortVideoSourceInput {
+        let promptText = turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topic = promptText.isEmpty ? "AI 观点实测" : promptText
+
+        // 收集各家最新有效发言（Debate 优先取最后一轮辩论，其余取 turn.responses）
+        var orderedIDs: [String] = []
+        var rawMap: [String: String] = [:]
+
+        if let debateRounds = turn.debateRounds, !debateRounds.isEmpty {
+            for round in debateRounds {
+                for pid in round.panelOrder {
+                    if let text = round.responses[pid]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !text.isEmpty {
+                        if !orderedIDs.contains(pid) { orderedIDs.append(pid) }
+                        if let existing = rawMap[pid], !existing.isEmpty {
+                            rawMap[pid] = existing + "\n" + text
+                        } else {
+                            rawMap[pid] = text
+                        }
+                    }
+                }
+            }
+        }
+
+        if orderedIDs.isEmpty {
+            let candidateIDs = turn.panelOrder.isEmpty ? Array(turn.responses.keys).sorted() : turn.panelOrder
+            for pid in candidateIDs {
+                if let text = turn.responses[pid]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    orderedIDs.append(pid)
+                    rawMap[pid] = text
+                }
+            }
+        }
+
+        let finalConclusion = [
+            turn.synthesizedConclusion?.text,
+            turn.chairSummary,
+            turn.summaryText
+        ]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+
+        if orderedIDs.count >= 2 {
+            let glanceEntries: [GlanceResponseEntry] = orderedIDs.enumerated().map { idx, pid in
+                let cfg = turn.providerSnapshot[pid]
+                let providerName = cfg?.displayName ?? "AI \(idx + 1)"
+                let modelName = cfg?.model ?? providerName
+                return GlanceResponseEntry(
+                    providerName: providerName,
+                    modelName: modelName,
+                    responseText: rawMap[pid] ?? ""
+                )
+            }
+            let summary = GlanceVerdictExtractor.extractInstant(
+                turnID: turn.id,
+                prompt: topic,
+                entries: glanceEntries,
+                anonymizeLabels: anonymizeModels
+            )
+            let viewpoints: [ShortVideoModelViewpoint] = zip(summary.cards, orderedIDs).map { card, pid in
+                ShortVideoModelViewpoint(
+                    modelName: card.displayLabel,
+                    verdict: card.heroVerdict,
+                    summary: card.oneLineReason,
+                    rawText: rawMap[pid] ?? card.oneLineReason,
+                    isDissenting: card.isMinorityDissent
+                )
+            }
+            let consensusLine = turn.consensusAnalysis?.agreements.first ?? summary.consensusHeadline
+            let divergenceLine = turn.consensusAnalysis?.disagreementPoints?.first?.point
+                ?? turn.consensusAnalysis?.disagreements.first
+                ?? summary.divergenceSubtitle
+
+            return ShortVideoSourceInput(
+                topic: topic,
+                singleAnswer: finalConclusion ?? rawMap[orderedIDs[0]],
+                viewpoints: viewpoints,
+                consensusSummary: consensusLine,
+                divergenceFocus: divergenceLine,
+                finalConclusion: finalConclusion,
+                sourceLabel: "\(mode.localizedDisplayName) · \(viewpoints.count) 模型交锋"
+            )
+        }
+
+        if let firstID = orderedIDs.first, let answer = rawMap[firstID] {
+            let modelName = turn.providerSnapshot[firstID]?.displayName ?? "AI 助手"
+            return ShortVideoSourceInput(
+                topic: topic,
+                singleAnswer: answer,
+                viewpoints: [
+                    ShortVideoModelViewpoint(
+                        modelName: modelName,
+                        verdict: "",
+                        summary: ShortVideoScriptService.firstOralSentence(from: answer, maxChars: 42),
+                        rawText: answer,
+                        isDissenting: false
+                    )
+                ],
+                finalConclusion: finalConclusion,
+                sourceLabel: "\(mode.localizedDisplayName) · \(modelName)"
+            )
+        }
+
+        return ShortVideoSourceInput(
+            topic: topic,
+            singleAnswer: finalConclusion,
+            viewpoints: [],
+            finalConclusion: finalConclusion,
+            sourceLabel: mode.localizedDisplayName
+        )
+    }
+
+    /// 从整段会话挑选最新有效轮次构建短视频素材。
+    static func from(conversation: Conversation, anonymizeModels: Bool = false) -> ShortVideoSourceInput {
+        if let latest = conversation.turns.last(where: {
+            !$0.responses.isEmpty || ($0.chairSummary?.isEmpty == false) || ($0.debateRounds?.isEmpty == false)
+        }) {
+            return from(turn: latest, mode: conversation.mode, anonymizeModels: anonymizeModels)
+        }
+        return ShortVideoSourceInput(
+            topic: conversation.title.isEmpty ? "AI 观点拆解" : conversation.title,
+            sourceLabel: conversation.mode.localizedDisplayName
+        )
+    }
+}
+
+/// 流式大模型口播精编风格。
+enum ShortVideoRewriteStyle: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case punchySpoken
+    case sharpenConflict
+    case compressToTarget
+    case bilibiliDepth
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .punchySpoken:     return "口语强节奏"
+        case .sharpenConflict:  return "放大观点交锋"
+        case .compressToTarget: return "精准控时压缩"
+        case .bilibiliDepth:    return "知识区深度拆解"
+        }
+    }
+
+    var instruction: String {
+        switch self {
+        case .punchySpoken:
+            return "彻底改写为镜头前脱口而出的口语节奏，消灭书面连接词，每句 8~18 字，强气口停顿，前 3 秒必须用反常识问题抓停。"
+        case .sharpenConflict:
+            return "放大多家 AI 的核心分歧与立场对撞，营造「多数派 vs 少数反杀派」的戏剧张力，最后给出一锤定音的一句话实操结论。"
+        case .compressToTarget:
+            return "严格向模板目标秒数收敛，删掉一切铺垫废话，只保留最炸裂的钩子、最核心的论点碰撞与一句让人愿意收藏的结语。"
+        case .bilibiliDepth:
+            return "兼顾信息密度与故事感，拆出清晰的底层逻辑、案例证据与适用边界，让 B 站知识区观众看完愿意一键三连。"
+        }
+    }
+}
+
+/// 短视频脚本工坊错误类型。
+enum ShortVideoScriptError: LocalizedError, Equatable, Sendable {
+    case emptySource
+    case noEnabledProvider
+    case invalidRefinedJSON(String)
+    case emptyShots
+    case exportFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptySource:
+            return "素材为空，请先输入主题或选择一轮 AI 回答。"
+        case .noEnabledProvider:
+            return "未找到已启用的文本模型，请在设置中启用至少一个非 CLI 模型并配置 API Key。"
+        case .invalidRefinedJSON(let detail):
+            return "模型精编结果解析失败：\(detail)"
+        case .emptyShots:
+            return "脚本不包含有效分镜，无法继续处理。"
+        case .exportFailed(let detail):
+            return "导出失败：\(detail)"
+        }
+    }
+}
+
+// MARK: - 短视频分镜脚本核心服务（启发式秒转 + 流式大模型精编）
+
+enum ShortVideoScriptService {
+
+    // MARK: - 1. 启发式秒转爆款分镜引擎（零延迟本地生成）
+
+    /// 将任意 AI 回答或多模型分歧结果即时编排为：
+    /// 「反常识提问开场 → 多方 AI 观点交锋高潮 → 一句话结论收尾」的高完播率短视频分镜工程。
+    static func generateInstant(
+        from source: ShortVideoSourceInput,
+        template: ShortVideoTemplate = .tips45s,
+        platform: ShortVideoPlatform? = nil,
+        pace: SpeechPaceProfile? = nil
+    ) -> ShortVideoScriptProject {
+        let resolvedPlatform = platform ?? template.defaultPlatform
+        let resolvedPace = pace ?? template.defaultSpeechPace
+        let cleanTopic = normalizeTopic(source.topic)
+
+        let coverHeadlines = buildCoverHeadlines(topic: cleanTopic, source: source, template: template)
+        let hookShot = buildOpeningHookShot(topic: cleanTopic, source: source, template: template)
+        let openingHook = ShortVideoOpeningHook(
+            visualCue: hookShot.visualPrompt,
+            audioCue: hookShot.soundEffect,
+            spokenLine: hookShot.spokenLine,
+            onScreenTitle: hookShot.onScreenText,
+            targetSeconds: 3.0
+        )
+
+        var shots: [ShortVideoShot] = [hookShot]
+        shots.append(contentsOf: buildBodyShots(topic: cleanTopic, source: source, template: template))
+        shots.append(buildTakeawayShot(topic: cleanTopic, source: source, template: template))
+        if template != .burst15s {
+            shots.append(buildCTAShot(topic: cleanTopic, platform: resolvedPlatform, template: template))
+        }
+
+        let title = coverHeadlines.first?.mainTitle ?? cleanTopic
+        return ShortVideoScriptProject(
+            title: title,
+            topic: cleanTopic,
+            platform: resolvedPlatform,
+            template: template,
+            pace: resolvedPace,
+            coverHeadlines: coverHeadlines,
+            openingHook: openingHook,
+            shots: shots,
+            publishPack: nil,
+            sourceSummary: source.sourceLabel
+        )
+    }
+
+    // MARK: - 2. 流式大模型精编（Prompt 构建 + 容错 JSON 解析 + 异步流式调用）
+
+    /// 构造流式大模型口播精编 Prompt，明确要求输出可回填分镜表的严格 JSON。
+    static func buildRefinementPrompt(
+        project: ShortVideoScriptProject,
+        source: ShortVideoSourceInput? = nil,
+        style: ShortVideoRewriteStyle = .punchySpoken
+    ) -> (system: String, user: String) {
+        let targetSec = Int(project.template.targetDurationSeconds)
+        let system = """
+        你是一名千万粉丝级短视频编导与口播导演，精通抖音、视频号、Instagram Reels 与 B 站知识区高完播率脚本结构。
+        请遵循「反常识提问开场（黄金前3秒）→ 多方 AI 观点交锋高潮 → 一句话结论收尾」的叙事弧线，对脚本做口语化精编。
+        精编风格要求：\(style.instruction)
+        平台特性（\(project.platform.displayName) · \(project.platform.aspectRatioLabel)）：\(project.platform.pacingTip)
+
+        严格输出要求：
+        1. 仅输出**严格 JSON**（不要任何开场白或额外解释）。
+        2. 总口播时长控制在 \(targetSec) 秒左右（当前语速中文 \(Int(project.pace.chineseCharsPerMinute)) 字/分，英文 \(Int(project.pace.englishWordsPerMinute)) 词/分），分镜数约 \(project.template.recommendedShotCount) 条。
+        3. 口播台词禁止出现 Markdown 符号（不要 **、#、列表符号），直接写镜头前说的话。
+        4. JSON 结构如下：
+        {
+          "title": "成片标题",
+          "coverHeadlines": [
+            { "styleLabel": "反常识悬念", "mainTitle": "10~14字主标题", "subtitle": "副标题", "badgeText": "角标" },
+            { "styleLabel": "多AI交锋", "mainTitle": "10~14字主标题", "subtitle": "副标题", "badgeText": "角标" },
+            { "styleLabel": "结论直给", "mainTitle": "10~14字主标题", "subtitle": "副标题", "badgeText": "角标" }
+          ],
+          "openingHook": {
+            "visualCue": "首帧画面动作",
+            "audioCue": "首帧音效",
+            "spokenLine": "3秒内说完的反常识开场词",
+            "onScreenTitle": "屏幕正中大字"
+          },
+          "shots": [
+            {
+              "role": "hook | setup | clash | evidence | takeaway | cta",
+              "framing": "extremeCloseUp | closeUp | mediumCloseUp | mediumShot | splitComparison | bRollInsert | overShoulder",
+              "visualPrompt": "景别与画面动作提示",
+              "spokenLine": "自然顺口的口播台词",
+              "onScreenText": "简短屏幕花字（<=10字）",
+              "soundEffect": "音效或BGM变化",
+              "pauseAfterSeconds": 0.25,
+              "speakerTag": "可选模型来源名或null"
+            }
+          ]
+        }
+        """
+
+        var userSections: [String] = [
+            "【主题】\(project.topic)",
+            "【模板】\(project.template.displayName)（目标 \(targetSec)s，结构：\(project.template.structureSummary)）",
+            "【当前草稿分镜】"
+        ]
+        for shot in project.shots {
+            let tag = shot.speakerTag.map { "[\($0)] " } ?? ""
+            userSections.append(
+                "镜 \(shot.index) (\(shot.role.displayName) · \(shot.timeRangeLabel)): \(tag)\(shot.spokenLine) | 花字：\(shot.onScreenText)"
+            )
+        }
+        if let source {
+            if !source.viewpoints.isEmpty {
+                userSections.append("\n【原始模型观点素材】")
+                for vp in source.viewpoints.prefix(6) {
+                    let badge = vp.isDissenting ? "（异议派）" : ""
+                    let snippet = truncateText(stripMarkdown(vp.rawText), maxChars: 280)
+                    userSections.append("- \(vp.modelName)\(badge)：\(snippet)")
+                }
+            } else if let answer = source.singleAnswer, !answer.isEmpty {
+                userSections.append("\n【原始 AI 回答素材】\n\(truncateText(stripMarkdown(answer), maxChars: 1200))")
+            }
+            if let div = source.divergenceFocus, !div.isEmpty {
+                userSections.append("【核心分歧点】\(div)")
+            }
+            if let final = source.finalConclusion, !final.isEmpty {
+                userSections.append("【参考结论】\(truncateText(stripMarkdown(final), maxChars: 360))")
+            }
+        }
+        return (system, userSections.joined(separator: "\n"))
+    }
+
+    /// 纯函数：将大模型返回的 JSON（兼容 ```json 代码块包裹与前后杂音）解析并回填为重算时间轴后的分镜工程。
+    static func parseRefinedProjectJSON(
+        _ raw: String,
+        fallback: ShortVideoScriptProject
+    ) throws -> ShortVideoScriptProject {
+        let jsonStr = extractJSONObjectString(from: raw)
+        guard let data = jsonStr.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ShortVideoScriptError.invalidRefinedJSON("未找到合法 JSON 对象")
+        }
+
+        guard let rawShots = root["shots"] as? [[String: Any]] else {
+            throw ShortVideoScriptError.invalidRefinedJSON("缺少 shots 数组")
+        }
+
+        var parsedShots: [ShortVideoShot] = []
+        for (idx, item) in rawShots.enumerated() {
+            let spoken = stripMarkdown((item["spokenLine"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !spoken.isEmpty else { continue }
+
+            let role = parseShotRole(item["role"] as? String, index: idx, total: rawShots.count)
+            let framing = parseFraming(item["framing"] as? String, role: role)
+            let visual = ((item["visualPrompt"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let onScreen = ((item["onScreenText"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let sfx = ((item["soundEffect"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let speakerTagRaw = ((item["speakerTag"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let speakerTag = speakerTagRaw.isEmpty || speakerTagRaw.lowercased() == "null" ? nil : speakerTagRaw
+            let pause: TimeInterval
+            if let d = item["pauseAfterSeconds"] as? Double {
+                pause = d
+            } else if let n = item["pauseAfterSeconds"] as? Int {
+                pause = Double(n)
+            } else {
+                pause = 0.25
+            }
+
+            parsedShots.append(
+                ShortVideoShot(
+                    index: parsedShots.count + 1,
+                    role: role,
+                    framing: framing,
+                    visualPrompt: visual.isEmpty ? framing.shootingTip : visual,
+                    spokenLine: spoken,
+                    onScreenText: onScreen.isEmpty ? deriveOnScreenText(from: spoken) : onScreen,
+                    soundEffect: sfx.isEmpty ? defaultSoundEffect(for: role) : sfx,
+                    pauseAfterSeconds: pause,
+                    speakerTag: speakerTag
+                )
+            )
+        }
+
+        guard !parsedShots.isEmpty else {
+            throw ShortVideoScriptError.emptyShots
+        }
+
+        // 解析 3 个封面大字方案（不足 3 个则用 fallback 补齐）
+        var covers: [ShortVideoCoverHeadline] = []
+        if let rawCovers = root["coverHeadlines"] as? [[String: Any]] {
+            for (idx, item) in rawCovers.prefix(3).enumerated() {
+                let main = ((item["mainTitle"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !main.isEmpty else { continue }
+                let style = ((item["styleLabel"] as? String) ?? "封面方案 \(idx + 1)")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let sub = ((item["subtitle"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let badge = ((item["badgeText"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                covers.append(
+                    ShortVideoCoverHeadline(
+                        styleLabel: style.isEmpty ? "封面方案 \(idx + 1)" : style,
+                        mainTitle: main,
+                        subtitle: sub,
+                        badgeText: badge,
+                        isSelected: covers.isEmpty
+                    )
+                )
+            }
+        }
+        if covers.count < 3 {
+            for candidate in fallback.coverHeadlines where covers.count < 3 {
+                var item = candidate
+                item.isSelected = covers.isEmpty
+                covers.append(item)
+            }
+        }
+
+        // 解析黄金前 3 秒钩子
+        let hookObj = root["openingHook"] as? [String: Any]
+        let firstShot = parsedShots[0]
+        let openingHook = ShortVideoOpeningHook(
+            visualCue: nonEmpty(hookObj?["visualCue"] as? String, fallback: firstShot.visualPrompt),
+            audioCue: nonEmpty(hookObj?["audioCue"] as? String, fallback: firstShot.soundEffect),
+            spokenLine: nonEmpty(hookObj?["spokenLine"] as? String, fallback: firstShot.spokenLine),
+            onScreenTitle: nonEmpty(hookObj?["onScreenTitle"] as? String, fallback: firstShot.onScreenText),
+            targetSeconds: fallback.openingHook.targetSeconds
+        )
+
+        let refinedTitle = nonEmpty(root["title"] as? String, fallback: covers.first?.mainTitle ?? fallback.title)
+
+        return ShortVideoScriptProject(
+            id: fallback.id,
+            title: refinedTitle,
+            topic: fallback.topic,
+            platform: fallback.platform,
+            template: fallback.template,
+            pace: fallback.pace,
+            coverHeadlines: covers,
+            openingHook: openingHook,
+            shots: parsedShots,
+            publishPack: fallback.publishPack,
+            sourceSummary: fallback.sourceSummary,
+            createdAt: fallback.createdAt,
+            updatedAt: Date()
+        )
+    }
+
+    /// 解析当前已启用的非 CLI 文本模型与 API Key（优先主席模型，其次首个可用模型）。
+    @MainActor
+    static func resolveEnabledProvider(
+        preferred: ProviderConfig? = nil,
+        explicitAPIKey: String? = nil
+    ) -> (config: ProviderConfig, apiKey: String)? {
+        let providers = ProviderConfigStore.load()
+        let chosen: ProviderConfig?
+        if let preferred, !preferred.kind.isCLI {
+            chosen = preferred
+        } else {
+            chosen = providers.first { $0.isChair && $0.enabled && !$0.kind.isCLI }
+                ?? providers.first { $0.enabled && !$0.kind.isCLI }
+        }
+        guard let cfg = chosen else { return nil }
+        let key = explicitAPIKey ?? ((try? KeychainStore.load(id: cfg.id)) ?? "")
+        let isLocal = cfg.vendor == "ollama"
+            || cfg.baseURL.lowercased().contains("localhost")
+            || cfg.baseURL.lowercased().contains("127.0.0.1")
+            || cfg.kind == .appleFM
+        if key.isEmpty && !isLocal { return nil }
+        return (cfg, key)
+    }
+
+    /// 调用已启用模型流式精编脚本：持续通过 `onPartialText` 回吐流式文本，完成后解析为重算时间轴的新工程。
+    static func streamRefine(
+        project: ShortVideoScriptProject,
+        source: ShortVideoSourceInput? = nil,
+        style: ShortVideoRewriteStyle = .punchySpoken,
+        provider: ProviderConfig,
+        apiKey: String,
+        client: LLMClient? = nil,
+        onPartialText: (@Sendable (String) -> Void)? = nil
+    ) async throws -> ShortVideoScriptProject {
+        guard !project.shots.isEmpty else {
+            throw ShortVideoScriptError.emptyShots
+        }
+
+        let promptPair = buildRefinementPrompt(project: project, source: source, style: style)
+        let options = ChatOptions(
+            systemPrompt: promptPair.system,
+            temperature: 0.72,
+            maxTokens: 2400
+        )
+        let resolvedClient = client ?? ProviderRegistry.client(for: provider.kind)
+        var accumulated = ""
+
+        for try await chunk in resolvedClient.stream(
+            prompt: promptPair.user,
+            options: options,
+            config: provider,
+            apiKey: apiKey
+        ) {
+            if case .text(let delta) = chunk {
+                accumulated += delta
+                onPartialText?(accumulated)
+            }
+        }
+
+        return try parseRefinedProjectJSON(accumulated, fallback: project)
+    }
+
+    // MARK: - 启发式分镜构造辅助方法
+
+    private static func buildCoverHeadlines(
+        topic: String,
+        source: ShortVideoSourceInput,
+        template: ShortVideoTemplate
+    ) -> [ShortVideoCoverHeadline] {
+        let shortTopic = conciseTopicPhrase(topic, maxChars: 11)
+        let modelCount = max(2, source.viewpoints.count)
+        let dissent = source.viewpoints.first(where: \.isDissenting)
+
+        let cover1 = ShortVideoCoverHeadline(
+            styleLabel: "反常识悬念",
+            mainTitle: "别再猜了！\(shortTopic)真相太反直觉",
+            subtitle: "90% 的人第一步就踩坑",
+            badgeText: "黄金 3 秒破题",
+            isSelected: true
+        )
+
+        let cover2Main: String
+        let cover2Sub: String
+        if source.hasMultiModelClash {
+            if let dissent, !dissent.verdict.isEmpty {
+                cover2Main = "\(modelCount)个AI吵翻了！\(dissent.modelName)竟说「\(dissent.verdict)」"
+            } else {
+                cover2Main = "实测\(modelCount)大AI！关于\(shortTopic)竟吵出两派"
+            }
+            cover2Sub = source.divergenceFocus ?? "同一问题，多模型观点高能对撞"
+        } else {
+            cover2Main = "\(shortTopic)到底怎么选？3点讲透"
+            cover2Sub = "实操避坑清单，看完直接抄作业"
+        }
+
+        let cover2 = ShortVideoCoverHeadline(
+            styleLabel: source.hasMultiModelClash ? "多 AI 交锋" : "干货痛点",
+            mainTitle: cover2Main,
+            subtitle: truncateText(cover2Sub, maxChars: 22),
+            badgeText: source.hasMultiModelClash ? "\(modelCount) 家 AI 实测" : template.displayName,
+            isSelected: false
+        )
+
+        let cover3 = ShortVideoCoverHeadline(
+            styleLabel: "结论直给",
+            mainTitle: "\(template.shortBadge)讲清\(shortTopic)：记住这一句就够",
+            subtitle: "直接给可执行结论，不绕弯子",
+            badgeText: "建议收藏",
+            isSelected: false
+        )
+
+        return [cover1, cover2, cover3]
+    }
+
+    private static func buildOpeningHookShot(
+        topic: String,
+        source: ShortVideoSourceInput,
+        template: ShortVideoTemplate
+    ) -> ShortVideoShot {
+        let shortTopic = conciseTopicPhrase(topic, maxChars: 14)
+        let spoken: String
+        let onScreen: String
+        if source.hasMultiModelClash {
+            let count = source.viewpoints.count
+            if template == .burst15s {
+                spoken = "千万别信直觉！我把「\(shortTopic)」丢给\(count)个AI，结果它们当场吵翻了。"
+            } else {
+                spoken = "你以为「\(shortTopic)」只有一个标准答案？我刚同时问了\(count)个顶级AI，结果它们的回答直接打起来了！"
+            }
+            onScreen = "\(count)个AI当场吵翻？"
+        } else {
+            if template == .burst15s {
+                spoken = "停一下！关于「\(shortTopic)」，绝大多数人从一开始就做反了。"
+            } else {
+                spoken = "刷到这条先别划走！关于「\(shortTopic)」，很多人一直用错方法，真相其实正好相反。"
+            }
+            onScreen = "真相正好相反！"
+        }
+
+        return ShortVideoShot(
+            index: 1,
+            role: .hook,
+            framing: .extremeCloseUp,
+            visualPrompt: "人物直视前置镜头微前倾，抬手打响指切入，屏幕顶部同步弹出问题气泡卡片",
+            spokenLine: spoken,
+            onScreenText: onScreen,
+            soundEffect: "咔嚓转场 + 低音重击 Drop",
+            pauseAfterSeconds: 0.22
+        )
+    }
+
+    private static func buildBodyShots(
+        topic: String,
+        source: ShortVideoSourceInput,
+        template: ShortVideoTemplate
+    ) -> [ShortVideoShot] {
+        if source.hasMultiModelClash {
+            return buildMultiModelClashBodyShots(topic: topic, source: source, template: template)
+        }
+        return buildSingleAnswerBodyShots(topic: topic, source: source, template: template)
+    }
+
+    private static func buildMultiModelClashBodyShots(
+        topic: String,
+        source: ShortVideoSourceInput,
+        template: ShortVideoTemplate
+    ) -> [ShortVideoShot] {
+        var result: [ShortVideoShot] = []
+        let majority = source.viewpoints.filter { !$0.isDissenting }
+        let dissenters = source.viewpoints.filter(\.isDissenting)
+        let primaryMajority = majority.first ?? source.viewpoints[0]
+        let primaryRival = dissenters.first ?? (source.viewpoints.count > 1 ? source.viewpoints[1] : primaryMajority)
+
+        // 1. 痛点铺垫镜（45s 及以上模板）
+        if template != .burst15s {
+            let focus = nonEmpty(source.divergenceFocus, fallback: "到底该怎么判断才不踩坑")
+            let setupLine: String
+            switch template {
+            case .tips45s:
+                setupLine = "大家最纠结的其实是：\(focus)。我让多家模型背靠背盲答，分歧一下就暴露了。"
+            case .deepReview90s:
+                setupLine = "为了避免单一模型产生幻觉或偏见，我专门围绕「\(conciseTopicPhrase(topic, maxChars: 14))」，把同一道题同时丢给\(source.viewpoints.count)个模型盲测，核心争议全卡在「\(focus)」上。"
+            case .bilibiliKnowledge3Min:
+                setupLine = "平时我们单问一个 AI，很容易被它自信的语气带偏。今天这期我们直接把「\(conciseTopicPhrase(topic, maxChars: 16))」放到多模型议会里交叉验证。你会发现，真正拉开差距的分水岭，恰恰在「\(focus)」这个细节上。"
+            case .burst15s:
+                setupLine = ""
+            }
+            result.append(
+                ShortVideoShot(
+                    role: .setup,
+                    framing: .mediumCloseUp,
+                    visualPrompt: "中近景自然手势铺垫，画面一侧浮现 Kown 多模型并排提问录屏",
+                    spokenLine: setupLine,
+                    onScreenText: truncateText("争议焦点：\(focus)", maxChars: 12),
+                    soundEffect: "轻快科技感脉冲节拍起",
+                    pauseAfterSeconds: 0.25
+                )
+            )
+        }
+
+        // 2. 多数派 / 正方观点
+        let majSummary = cleanSpokenClause(primaryMajority.summary, maxChars: template == .burst15s ? 24 : 52)
+        let majVerdict = primaryMajority.verdict.isEmpty ? "主流派" : "「\(primaryMajority.verdict)」"
+        let majorityLine: String
+        if majority.count >= 2 {
+            let names = majority.prefix(2).map(\.modelName).joined(separator: "和")
+            majorityLine = "先看多数派：\(names)立场很一致，核心判断偏向\(majVerdict)，理由很直接——\(majSummary)。"
+        } else {
+            majorityLine = "先看\(primaryMajority.modelName)的观点，它给出了\(majVerdict)，认为\(majSummary)。"
+        }
+        result.append(
+            ShortVideoShot(
+                role: .clash,
+                framing: .splitComparison,
+                visualPrompt: "左屏滑入\(primaryMajority.modelName)观点高亮卡，同步标注关键词下划线",
+                spokenLine: majorityLine,
+                onScreenText: "\(primaryMajority.modelName)：\(nonEmpty(primaryMajority.verdict, fallback: "正方立场"))",
+                soundEffect: "弹出提示音 Pop + 纸张翻页",
+                pauseAfterSeconds: 0.25,
+                speakerTag: primaryMajority.modelName
+            )
+        )
+
+        // 3. 少数异议派 / 对立观点反杀
+        let rivalSummary = cleanSpokenClause(primaryRival.summary, maxChars: template == .burst15s ? 24 : 56)
+        let rivalVerdict = primaryRival.verdict.isEmpty ? "另一套解法" : "「\(primaryRival.verdict)」"
+        let rivalLine: String
+        if primaryRival.isDissenting {
+            rivalLine = "但反转来了！\(primaryRival.modelName)直接唱反调，力挺\(rivalVerdict)，它点破了一个关键盲区：\(rivalSummary)。"
+        } else {
+            rivalLine = "紧接着\(primaryRival.modelName)给出了截然不同的切入点，偏向\(rivalVerdict)，强调\(rivalSummary)。"
+        }
+        result.append(
+            ShortVideoShot(
+                role: .clash,
+                framing: .closeUp,
+                visualPrompt: "镜头快速推近至特写，右屏弹出暖琥珀色异议高亮卡，制造观点碰撞感",
+                spokenLine: rivalLine,
+                onScreenText: "\(primaryRival.modelName)反杀：\(nonEmpty(primaryRival.verdict, fallback: "异议视角"))",
+                soundEffect: "反转警报音 Whoosh + 鼓点停顿",
+                pauseAfterSeconds: 0.28,
+                speakerTag: primaryRival.modelName
+            )
+        )
+
+        // 4. 其余模型的补充交锋或深度实证（45s / 90s / 3min 展开）
+        let extraViewpoints = source.viewpoints.filter { $0.id != primaryMajority.id && $0.id != primaryRival.id }
+        if template == .tips45s {
+            if let third = extraViewpoints.first {
+                let s = cleanSpokenClause(third.summary, maxChars: 44)
+                result.append(
+                    ShortVideoShot(
+                        role: .evidence,
+                        framing: .bRollInsert,
+                        visualPrompt: "切入多模型对比表格 B-Roll，标红三方共同认可的硬条件",
+                        spokenLine: "再补一刀，\(third.modelName)也提醒了一句非常实在的话：\(s)。把这几家放到一起看，底层共识其实已经浮出水面。",
+                        onScreenText: "交叉验证看共识",
+                        soundEffect: "键盘敲击 + 高亮叮声",
+                        pauseAfterSeconds: 0.25,
+                        speakerTag: third.modelName
+                    )
+                )
+            } else {
+                let consensus = nonEmpty(source.consensusSummary, fallback: "别只听单一立场，必须看清楚前提边界")
+                result.append(
+                    ShortVideoShot(
+                        role: .evidence,
+                        framing: .bRollInsert,
+                        visualPrompt: "画面弹出双栏对比清单，逐条勾出双方共同认同的底线",
+                        spokenLine: "两边吵得凶，但我把它们的底牌一对齐，发现最大共识其实是：\(cleanSpokenClause(consensus, maxChars: 42))。",
+                        onScreenText: "双栏对齐最大共识",
+                        soundEffect: "清脆打卡音效",
+                        pauseAfterSeconds: 0.25
+                    )
+                )
+            }
+        } else if template == .deepReview90s || template == .bilibiliKnowledge3Min {
+            let maxExtras = template == .bilibiliKnowledge3Min ? 3 : 2
+            for extra in extraViewpoints.prefix(maxExtras) {
+                let detail = extractDetailParagraph(from: extra.rawText, fallback: extra.summary, maxChars: template == .bilibiliKnowledge3Min ? 95 : 68)
+                result.append(
+                    ShortVideoShot(
+                        role: .clash,
+                        framing: .splitComparison,
+                        visualPrompt: "切换至\(extra.modelName)卡片特写，右侧罗列核心论据 1-2-3",
+                        spokenLine: "再来看\(extra.modelName)怎么拆解。它并没有简单站队，而是补充了这一层逻辑：\(detail)。",
+                        onScreenText: "\(extra.modelName)补充维度",
+                        soundEffect: "章节切换音效 Swish",
+                        pauseAfterSeconds: 0.26,
+                        speakerTag: extra.modelName
+                    )
+                )
+            }
+
+            // 深度拆解：共识边界 + 避坑实证
+            let consensusText = nonEmpty(source.consensusSummary, fallback: "各方在底层逻辑上其实高度一致，真正不同的是执行优先级")
+            result.append(
+                ShortVideoShot(
+                    role: .evidence,
+                    framing: .bRollInsert,
+                    visualPrompt: "切入桌面俯拍或数据对比图表，圈出「共识区」与「风险边界」",
+                    spokenLine: "把所有回答横向摊开对比，你会发现一个特别有价值的规律：\(cleanSpokenClause(consensusText, maxChars: 68))。也就是说，决定成败的不是谁嘴上更绝对，而是你当前所处的场景条件。",
+                    onScreenText: "横向对齐：看清前提边界",
+                    soundEffect: "柔和铺底音乐渐强",
+                    pauseAfterSeconds: 0.28
+                )
+            )
+
+            if template == .bilibiliKnowledge3Min {
+                let deepPoints = extractKeySentences(
+                    from: source.finalConclusion ?? source.viewpoints.map(\.rawText).joined(separator: "\n"),
+                    limit: 3,
+                    maxCharsPerSentence: 88
+                )
+                for (i, point) in deepPoints.enumerated() {
+                    result.append(
+                        ShortVideoShot(
+                            role: .evidence,
+                            framing: i.isMultiple(of: 2) ? .mediumCloseUp : .overShoulder,
+                            visualPrompt: "第 \(i + 1) 章节进度条点亮，配合分点卡片逐步展开实操步骤",
+                            spokenLine: "第\(chineseOrdinal(i + 1))个关键实操点：\(point)。这一点很多人容易忽略，但放进真实场景里最能拉开差距。",
+                            onScreenText: "实操拆解 0\(i + 1)",
+                            soundEffect: "章节提示叮声",
+                            pauseAfterSeconds: 0.30
+                        )
+                    )
+                }
+            }
+        }
+
+        return result
+    }
+
+    private static func buildSingleAnswerBodyShots(
+        topic: String,
+        source: ShortVideoSourceInput,
+        template: ShortVideoTemplate
+    ) -> [ShortVideoShot] {
+        let raw = nonEmpty(source.singleAnswer, fallback: source.finalConclusion ?? topic)
+        let targetPoints: Int
+        let maxCharsPerPoint: Int
+        switch template {
+        case .burst15s:
+            targetPoints = 2
+            maxCharsPerPoint = 26
+        case .tips45s:
+            targetPoints = 3
+            maxCharsPerPoint = 48
+        case .deepReview90s:
+            targetPoints = 5
+            maxCharsPerPoint = 66
+        case .bilibiliKnowledge3Min:
+            targetPoints = 7
+            maxCharsPerPoint = 92
+        }
+
+        var sentences = extractKeySentences(from: raw, limit: targetPoints, maxCharsPerSentence: maxCharsPerPoint)
+        if sentences.isEmpty {
+            sentences = ["先把核心问题拆成可验证的步骤，避免凭直觉盲目决策。"]
+        }
+
+        var shots: [ShortVideoShot] = []
+        for (idx, sentence) in sentences.enumerated() {
+            let role: ShortVideoShotRole
+            let framing: ShortVideoCameraFraming
+            let prefix: String
+            if idx == 0 {
+                role = .setup
+                framing = .mediumCloseUp
+                prefix = template == .burst15s ? "真相很扎心：" : "先说第一个核心认知："
+            } else if idx == 1 {
+                role = .clash
+                framing = .closeUp
+                prefix = template == .burst15s ? "关键反转在这里：" : "但很多人踩坑就在第二步："
+            } else {
+                role = .evidence
+                framing = idx.isMultiple(of: 2) ? .bRollInsert : .mediumShot
+                prefix = "第\(chineseOrdinal(idx + 1))点更关键："
+            }
+
+            shots.append(
+                ShortVideoShot(
+                    role: role,
+                    framing: framing,
+                    visualPrompt: framing.shootingTip,
+                    spokenLine: "\(prefix)\(sentence)",
+                    onScreenText: deriveOnScreenText(from: sentence),
+                    soundEffect: defaultSoundEffect(for: role),
+                    pauseAfterSeconds: 0.25
+                )
+            )
+        }
+        return shots
+    }
+
+    private static func buildTakeawayShot(
+        topic: String,
+        source: ShortVideoSourceInput,
+        template: ShortVideoTemplate
+    ) -> ShortVideoShot {
+        let conclusionSeed = nonEmpty(
+            source.finalConclusion,
+            fallback: source.consensusSummary ?? source.singleAnswer ?? topic
+        )
+        let coreLine = firstOralSentence(from: conclusionSeed, maxChars: template == .burst15s ? 28 : 48)
+        let spoken: String
+        if template == .burst15s {
+            spoken = "一句话记住：\(coreLine)！学会的点个赞，下次不踩坑。"
+        } else {
+            spoken = "最后给你一句话结论，直接抄走：\(coreLine)。"
+        }
+
+        return ShortVideoShot(
+            role: .takeaway,
+            framing: .closeUp,
+            visualPrompt: "镜头稳稳推回近景，人物放慢语速重音吐字，画面中央打出金句高亮卡",
+            spokenLine: spoken,
+            onScreenText: "一句话结论",
+            soundEffect: "音乐收束重音 + 印章定格音效",
+            pauseAfterSeconds: 0.28
+        )
+    }
+
+    private static func buildCTAShot(
+        topic: String,
+        platform: ShortVideoPlatform,
+        template: ShortVideoTemplate
+    ) -> ShortVideoShot {
+        let shortTopic = conciseTopicPhrase(topic, maxChars: 12)
+        let spoken: String
+        let onScreen: String
+        switch platform {
+        case .bilibili:
+            spoken = "如果这期关于「\(shortTopic)」的多视角拆解对你有启发，别忘了点赞投币一键三连！你在评论区告诉我，你更支持哪一派观点？"
+            onScreen = "一键三连 · 评论区站队"
+        case .wechatChannels:
+            spoken = "觉得这条干货讲透了，点个小红心收藏起来，转发给身边也在纠结「\(shortTopic)」的朋友。"
+            onScreen = "点赞收藏 · 转发给朋友"
+        case .reels:
+            spoken = "先点保存留着随时回看！评论区打下你的选择，下期我们继续用多模型实测拆解。"
+            onScreen = "Save & 评论区见"
+        case .douyin:
+            spoken = "你更站在哪一边？评论区打出你的答案，点个关注，下期继续带你用 AI 拆穿更多反常识真相！"
+            onScreen = "评论区站队 · 点赞关注"
+        }
+
+        return ShortVideoShot(
+            role: .cta,
+            framing: .mediumShot,
+            visualPrompt: "人物微笑指向屏幕下方评论区方向，右侧滑出关注与收藏动效提示",
+            spokenLine: spoken,
+            onScreenText: onScreen,
+            soundEffect: "轻快尾奏淡出",
+            pauseAfterSeconds: 0.0
+        )
+    }
+
+    // MARK: - 文本清洗与解析工具
+
+    /// 剥离 Markdown 语法符号，还原适合口播朗读的干净纯文本。
+    static func stripMarkdown(_ raw: String) -> String {
+        var text = raw
+        // 移除代码块围栏
+        text = text.replacingOccurrences(of: "```[a-zA-Z0-9_-]*", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "```", with: " ")
+        // Markdown 链接 [文字](url) -> 文字
+        text = text.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        // 行首标题/引用/无序列表符
+        text = text.replacingOccurrences(of: #"(?m)^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+•]\s+|\d+\.\s+)"#, with: "", options: .regularExpression)
+        // 粗体/斜体/行内代码
+        text = text.replacingOccurrences(of: #"[*_`~]+"#, with: "", options: .regularExpression)
+        // 多余空白收敛
+        text = text.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\n{2,}"#, with: "\n", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 提取第一句适合口播的短句。
+    static func firstOralSentence(from raw: String, maxChars: Int = 44) -> String {
+        let cleaned = stripMarkdown(raw)
+        let parts = splitRawSentences(cleaned)
+        let candidate = parts.first(where: { $0.count >= 6 }) ?? cleaned
+        return cleanSpokenClause(candidate, maxChars: maxChars)
+    }
+
+    /// 从正文按自然句切分并抽取最具信息密度的核心观点句。
+    private static func extractKeySentences(
+        from raw: String,
+        limit: Int,
+        maxCharsPerSentence: Int
+    ) -> [String] {
+        let cleaned = stripMarkdown(raw)
+        let rawSentences = splitRawSentences(cleaned)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 6 }
+
+        var unique: [String] = []
+        for s in rawSentences {
+            let trimmed = cleanSpokenClause(s, maxChars: maxCharsPerSentence)
+            if !trimmed.isEmpty && !unique.contains(trimmed) {
+                unique.append(trimmed)
+            }
+            if unique.count >= limit { break }
+        }
+        return unique
+    }
+
+    private static func extractDetailParagraph(from raw: String, fallback: String, maxChars: Int) -> String {
+        let sentences = extractKeySentences(from: raw, limit: 2, maxCharsPerSentence: maxChars)
+        if !sentences.isEmpty {
+            return cleanSpokenClause(sentences.joined(separator: "，"), maxChars: maxChars)
+        }
+        return cleanSpokenClause(fallback, maxChars: maxChars)
+    }
+
+    private static func splitRawSentences(_ text: String) -> [String] {
+        var result: [String] = []
+        var buffer = ""
+        let breakers: Set<Character> = ["。", "！", "!", "？", "?", "；", ";", "\n"]
+        for ch in text {
+            if breakers.contains(ch) {
+                let s = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { result.append(s) }
+                buffer = ""
+            } else {
+                buffer.append(ch)
+            }
+        }
+        let tail = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { result.append(tail) }
+        return result
+    }
+
+    private static func cleanSpokenClause(_ text: String, maxChars: Int) -> String {
+        let stripped = stripMarkdown(text)
+            .replacingOccurrences(of: "\n", with: "，")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " 。，,、；;：:！？!?\"'“”"))
+        guard stripped.count > maxChars, maxChars > 4 else { return stripped }
+        let prefix = String(stripped.prefix(maxChars))
+        if let cutIdx = prefix.lastIndex(where: { $0 == "，" || $0 == "," || $0 == "、" || $0 == " " }),
+           prefix.distance(from: prefix.startIndex, to: cutIdx) >= maxChars / 2 {
+            return String(prefix[..<cutIdx])
+        }
+        return prefix
+    }
+
+    private static func normalizeTopic(_ raw: String) -> String {
+        let s = stripMarkdown(raw)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "AI 实测话题" : s
+    }
+
+    private static func conciseTopicPhrase(_ topic: String, maxChars: Int) -> String {
+        let cleaned = topic.trimmingCharacters(in: CharacterSet(charactersIn: " ？?！!。，,：:"))
+        guard cleaned.count > maxChars else { return cleaned }
+        return String(cleaned.prefix(maxChars))
+    }
+
+    private static func deriveOnScreenText(from spoken: String) -> String {
+        let cleaned = spoken.trimmingCharacters(in: CharacterSet(charactersIn: " 。，,！!？?"))
+        if cleaned.count <= 10 { return cleaned }
+        return String(cleaned.prefix(10))
+    }
+
+    private static func defaultSoundEffect(for role: ShortVideoShotRole) -> String {
+        switch role {
+        case .hook:     return "咔嚓转场 + 重音 Drop"
+        case .setup:    return "轻快节奏铺底"
+        case .clash:    return "反转切屏 Whoosh"
+        case .evidence: return "关键词弹出 Pop"
+        case .takeaway: return "定格印章重音"
+        case .cta:      return "轻快尾奏淡出"
+        }
+    }
+
+    private static func parseShotRole(_ raw: String?, index: Int, total: Int) -> ShortVideoShotRole {
+        let norm = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch norm {
+        case "hook", "开场", "钩子": return .hook
+        case "setup", "铺垫", "痛点": return .setup
+        case "clash", "conflict", "交锋", "对撞": return .clash
+        case "evidence", "detail", "论据", "干货": return .evidence
+        case "takeaway", "conclusion", "结论": return .takeaway
+        case "cta", "ending", "互动", "收尾": return .cta
+        default:
+            if index == 0 { return .hook }
+            if index == total - 1 { return .cta }
+            if index == total - 2 { return .takeaway }
+            return .clash
+        }
+    }
+
+    private static func parseFraming(_ raw: String?, role: ShortVideoShotRole) -> ShortVideoCameraFraming {
+        let norm = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch norm {
+        case "extremecloseup", "大特写": return .extremeCloseUp
+        case "closeup", "近景特写", "特写": return .closeUp
+        case "mediumcloseup", "中近景": return .mediumCloseUp
+        case "mediumshot", "中景": return .mediumShot
+        case "splitcomparison", "双屏对比": return .splitComparison
+        case "brollinsert", "b-roll", "录屏": return .bRollInsert
+        case "overshoulder", "桌面俯拍": return .overShoulder
+        default:
+            switch role {
+            case .hook:     return .extremeCloseUp
+            case .clash:    return .splitComparison
+            case .evidence: return .bRollInsert
+            case .takeaway: return .closeUp
+            default:        return .mediumCloseUp
+            }
+        }
+    }
+
+    private static func extractJSONObjectString(from raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let fenceStart = s.range(of: "```json", options: .caseInsensitive) {
+            s = String(s[fenceStart.upperBound...])
+            if let fenceEnd = s.range(of: "```") {
+                s = String(s[..<fenceEnd.lowerBound])
+            }
+        } else if let fenceStart = s.range(of: "```") {
+            s = String(s[fenceStart.upperBound...])
+            if let fenceEnd = s.range(of: "```") {
+                s = String(s[..<fenceEnd.lowerBound])
+            }
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = s.firstIndex(of: "{"), let last = s.lastIndex(of: "}"), first <= last {
+            return String(s[first...last])
+        }
+        return s
+    }
+
+    private static func truncateText(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars, maxChars > 0 else { return text }
+        return String(text.prefix(maxChars)) + "…"
+    }
+
+    private static func nonEmpty(_ candidate: String?, fallback: String) -> String {
+        let trimmed = (candidate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    private static func chineseOrdinal(_ n: Int) -> String {
+        switch n {
+        case 1: return "一"
+        case 2: return "二"
+        case 3: return "三"
+        case 4: return "四"
+        case 5: return "五"
+        case 6: return "六"
+        case 7: return "七"
+        case 8: return "八"
+        case 9: return "九"
+        case 10: return "十"
+        default: return "\(n)"
+        }
+    }
+}
