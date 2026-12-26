@@ -237,4 +237,38 @@ final class GlancePosterShareTests: XCTestCase {
         let diskData = try Data(contentsOf: fileURL)
         XCTAssertEqual(diskData.prefix(8), pngSignature)
     }
+
+    func testShareRequestPreservesInlineGlanceLabelModeAndConsistency() throws {
+        let turn = makeFourModelRiceTurn()
+        let inlineData = try XCTUnwrap(InlineGlanceBuilder.build(turn: turn))
+
+        // 默认匿名视角请求
+        let defaultReq = PosterGlanceShareRequest(
+            conversationTitle: "隔夜饭",
+            mode: .council,
+            turns: [turn],
+            initialTurnID: turn.id
+        )
+        XCTAssertEqual(defaultReq.initialLabelMode, .anonymous)
+        XCTAssertEqual(defaultReq.initialTurn?.id, turn.id)
+
+        // 从速览卡实名视角一键唤起海报预览弹窗时，透传 .realModel
+        let realModelReq = PosterGlanceShareRequest(
+            conversationTitle: "隔夜饭",
+            mode: .council,
+            turns: [turn],
+            initialTurnID: turn.id,
+            initialLabelMode: .realModel
+        )
+        XCTAssertEqual(realModelReq.initialLabelMode, .realModel)
+
+        let posterPayload = PosterGlanceBuilder.build(
+            from: turn,
+            mode: realModelReq.mode,
+            labelMode: realModelReq.initialLabelMode
+        )
+        XCTAssertEqual(inlineData.cells.count, posterPayload.cards.count)
+        XCTAssertEqual(inlineData.cells.map(\.verdictWord), posterPayload.cards.map(\.verdict))
+        XCTAssertEqual(inlineData.cells.map(\.isMinority), posterPayload.cards.map(\.isDissenting))
+    }
 }

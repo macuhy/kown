@@ -849,7 +849,6 @@ struct InlineGlanceCardView: View {
     var onEditTurn: (() -> Void)? = nil
     var onFoldTurn: (() -> Void)? = nil
 
-    @State private var shareCopied = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.chatColumnWidth) private var chatColumnWidth
 
@@ -923,9 +922,9 @@ struct InlineGlanceCardView: View {
                 }
             }
             Button {
-                triggerSharePoster()
+                onSharePoster()
             } label: {
-                Label("分享海报", systemImage: "square.and.arrow.up")
+                Label("生成 1:1 分享海报", systemImage: "square.and.arrow.up")
             }
             if let onFoldTurn {
                 Divider()
@@ -1102,12 +1101,11 @@ struct InlineGlanceCardView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    triggerSharePoster()
+                    onSharePoster()
                 } label: {
-                    Image(systemName: shareCopied ? "checkmark" : "square.and.arrow.up")
+                    Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 13, weight: .bold))
-                        .contentTransition(.symbolEffect(.replace))
-                        .foregroundStyle(shareCopied ? InlineGlancePalette.bannerAmber : Color.white.opacity(0.92))
+                        .foregroundStyle(Color.white.opacity(0.92))
                         .frame(width: isCompact ? 34 : 36, height: isCompact ? 34 : 36)
                         .background(Color.white.opacity(0.14), in: Circle())
                         .overlay {
@@ -1116,8 +1114,8 @@ struct InlineGlanceCardView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(FooterChipButtonStyle())
-                .help("分享速览海报")
-                .accessibilityLabel(shareCopied ? "已复制海报图片" : "分享海报")
+                .help("生成 1:1 分享海报预览")
+                .accessibilityLabel("生成 1:1 分享海报")
                 .accessibilityIdentifier("kown.glance.sharePoster")
 
                 Button {
@@ -1147,19 +1145,6 @@ struct InlineGlanceCardView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(InlineGlancePalette.dockNavy)
         )
-    }
-
-    private func triggerSharePoster() {
-        onSharePoster()
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) {
-            shareCopied = true
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.5))
-            withAnimation(.easeInOut(duration: 0.2)) {
-                shareCopied = false
-            }
-        }
     }
 }
 

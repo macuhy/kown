@@ -20,6 +20,8 @@ struct CouncilTurnsView: View {
     var onFollowUpTurn: ((UUID) -> Void)? = nil
     var onExportTurn: ((UUID) -> Void)? = nil
     var onShareTurn: ((UUID) -> Void)? = nil
+    /// 从「一眼看结论」速览卡一键直达 1:1 深海蓝分享海报预览弹窗（同步匿名/实名视角）。
+    var onSharePoster: ((UUID, PosterGlanceLabelMode) -> Void)? = nil
 
     /// 已折叠的历史轮(整轮收起)。
     @State private var collapsedTurns: Set<UUID> = []
@@ -284,7 +286,9 @@ struct CouncilTurnsView: View {
     }
 
     private func shareTurnPoster(_ turn: Turn) {
-        if let onShareTurn {
+        if let onSharePoster {
+            onSharePoster(turn.id, glanceAnonymousNames ? .anonymous : .realModel)
+        } else if let onShareTurn {
             onShareTurn(turn.id)
         } else {
             AnswerImageExporter.copyTurnToClipboard(turn: turn, mode: .council)

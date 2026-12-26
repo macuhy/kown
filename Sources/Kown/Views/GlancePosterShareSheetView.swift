@@ -13,6 +13,7 @@ struct PosterGlanceShareRequest: Identifiable, Sendable {
     let mode: ConversationMode
     let turns: [Turn]
     let initialTurnID: UUID
+    var initialLabelMode: PosterGlanceLabelMode = .anonymous
 
     var initialTurn: Turn? {
         turns.first(where: { $0.id == initialTurnID }) ?? turns.last
@@ -39,7 +40,7 @@ struct GlancePosterShareSheetView: View {
     init(request: PosterGlanceShareRequest) {
         self.request = request
         let initialTurn = request.initialTurn ?? Turn(prompt: "", systemPrompt: "")
-        let initialOptions = PosterGlanceRenderOptions()
+        let initialOptions = PosterGlanceRenderOptions(labelMode: request.initialLabelMode)
         _selectedTurnID = State(initialValue: initialTurn.id)
         _options = State(initialValue: initialOptions)
         _payload = State(

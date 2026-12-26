@@ -17,6 +17,8 @@ struct CompareTurnsView: View {
     var onFollowUpTurn: ((UUID) -> Void)? = nil
     var onExportTurn: ((UUID) -> Void)? = nil
     var onShareTurn: ((UUID) -> Void)? = nil
+    /// 从「一眼看结论」速览卡一键直达 1:1 深海蓝分享海报预览弹窗（同步匿名/实名视角）。
+    var onSharePoster: ((UUID, PosterGlanceLabelMode) -> Void)? = nil
 
     @State private var collapsedTurns: Set<UUID> = []
     /// 每轮的「标准卡片 / 差异洞察 / 摘录拼装」视图切换态。
@@ -256,7 +258,9 @@ struct CompareTurnsView: View {
     }
 
     private func shareTurnPoster(_ turn: Turn) {
-        if let onShareTurn {
+        if let onSharePoster {
+            onSharePoster(turn.id, glanceAnonymousNames ? .anonymous : .realModel)
+        } else if let onShareTurn {
             onShareTurn(turn.id)
         } else {
             AnswerImageExporter.copyTurnToClipboard(turn: turn, mode: .compare)

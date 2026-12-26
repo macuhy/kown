@@ -740,7 +740,11 @@ struct MainContentView: View {
     }
 
     /// 打开多模型「一眼看结论」分享海报实时预览弹窗。
-    private func presentGlancePoster(for conversation: Conversation?, turnID: UUID? = nil) {
+    private func presentGlancePoster(
+        for conversation: Conversation?,
+        turnID: UUID? = nil,
+        initialLabelMode: PosterGlanceLabelMode = .anonymous
+    ) {
         guard let conversation,
               PosterGlanceBuilder.supportsGlancePoster(mode: conversation.mode),
               let targetTurn = turnID.flatMap({ id in conversation.turns.first(where: { $0.id == id }) })
@@ -751,7 +755,8 @@ struct MainContentView: View {
             conversationTitle: conversation.title,
             mode: conversation.mode,
             turns: conversation.turns,
-            initialTurnID: targetTurn.id
+            initialTurnID: targetTurn.id,
+            initialLabelMode: initialLabelMode
         )
     }
 
@@ -1364,7 +1369,10 @@ struct MainContentView: View {
                                 onEditTurn: { requestEdit($0) },
                                 onFollowUpTurn: { requestFollowUp($0) },
                                 onExportTurn: { exportTurnReport($0) },
-                                onShareTurn: { shareTurnImage($0) }
+                                onShareTurn: { shareTurnImage($0) },
+                                onSharePoster: { turnID, labelMode in
+                                    presentGlancePoster(for: conv, turnID: turnID, initialLabelMode: labelMode)
+                                }
                             )
                         case .direct:
                             DirectTurnsView(
@@ -1399,7 +1407,10 @@ struct MainContentView: View {
                                 onEditTurn: { requestEdit($0) },
                                 onFollowUpTurn: { requestFollowUp($0) },
                                 onExportTurn: { exportTurnReport($0) },
-                                onShareTurn: { shareTurnImage($0) }
+                                onShareTurn: { shareTurnImage($0) },
+                                onSharePoster: { turnID, labelMode in
+                                    presentGlancePoster(for: conv, turnID: turnID, initialLabelMode: labelMode)
+                                }
                             )
                         case .debate:
                             DebateTurnsView(
