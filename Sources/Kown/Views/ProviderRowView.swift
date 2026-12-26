@@ -15,9 +15,9 @@ struct ProviderRowView: View {
     @State private var showAdvanced: Bool = false
     @State private var testing: Bool = false
     @State private var confirmingDelete: Bool = false
-    /// Ollama 拉取到的本地模型名(供 model 选择)。
-    @State private var ollamaModels: [String] = []
-    @State private var fetchingOllama: Bool = false
+    /// 远端拉取到的模型名(覆盖 OpenAI / Anthropic / Gemini / Ollama)。
+    @State private var remoteModels: [String] = []
+    @State private var fetchingRemoteModels: Bool = false
     @State private var isHovered: Bool = false
     private let cardCorner: CGFloat = 22
 
@@ -58,6 +58,9 @@ struct ProviderRowView: View {
         .onChange(of: config.baseURL) { _, _ in onSave() }
         .onChange(of: config.model)   { _, _ in onSave() }
         .onChange(of: config.displayName) { _, _ in onSave() }
+        .onAppear {
+            remoteModels = ModelCatalogSyncService.cachedModels(for: config.id)
+        }
         .confirmationDialog("删除 \(config.displayName)?", isPresented: $confirmingDelete) {
             Button("删除", role: .destructive) { onDelete() }
             Button("取消", role: .cancel) { }
@@ -253,13 +256,13 @@ struct ProviderRowView: View {
                 HStack(spacing: 6) {
                     modelField
                     modelPickerMenu
-                    if config.vendor == "ollama" { ollamaModelButton }
+                    syncRemoteModelsButton
                 }
                 VStack(alignment: .leading, spacing: 7) {
                     modelField
                     HStack(spacing: 6) {
                         modelPickerMenu
-                        if config.vendor == "ollama" { ollamaModelButton }
+                        syncRemoteModelsButton
                     }
                 }
             }
@@ -465,50 +468,76 @@ struct ProviderRowView: View {
         .disabled(testing)
     }
 
-    /// Ollama:拉取本地已安装模型,拉到后用 Menu 选。未运行 / 拉空时给提示。
+    /// 全厂商一键「拉取远端模型」按钮：自动适配 OpenAI `/models`、Anthropic `/v1/models`、Gemini `/v1beta/models` 与 Ollama `/api/tags`。
     @ViewBuilder
-    private var ollamaModelButton: some View {
-        if ollamaModels.isEmpty {
-            Button {
-                fetchingOllama = true
-                Task {
-                    let models = await AppViewModel.fetchOllamaModels(baseURL: config.baseURL)
-                    await MainActor.run {
-                        ollamaModels = models
-                        fetchingOllama = false
-                        if models.isEmpty { lastError = "未拉到本地模型(Ollama 是否在运行?)" }
-                    }
-                }
-            } label: {
-                if fetchingOllama {
+    private var syncRemoteModelsButton: some View {
+        Button {
+            syncRemoteModels()
+        } label: {
+            if fetchingRemoteModels {
+                HStack(spacing: 5) {
                     ProgressView().controlSize(.small)
-                } else {
-                    Label("本地模型", systemImage: "arrow.down.circle")
+                    Text("拉取中")
                 }
+            } else {
+                Label(
+                    remoteModels.isEmpty ? "拉取远端模型" : "刷新模型 (\(remoteModels.count))",
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
             }
-            .controlSize(.small)
-            .disabled(fetchingOllama)
+        }
+        .controlSize(.small)
+        .disabled(fetchingRemoteModels || config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .help("从远端接口自动发现可用模型并本地缓存")
+    }
+
+    private func syncRemoteModels() {
+        lastError = nil
+        lastSuccess = nil
+        fetchingRemoteModels = true
+
+        let isOllama = ModelCatalogSyncService.isOllamaEndpoint(vendor: config.vendor, baseURL: config.baseURL)
+        let resolvedKey: String
+        if !config.kind.needsAPIKey || isOllama {
+            resolvedKey = apiKey
+        } else if !apiKey.isEmpty {
+            resolvedKey = apiKey
         } else {
-            Menu {
-                ForEach(ollamaModels, id: \.self) { m in
-                    Button(m) { config.model = m; onSave() }
+            resolvedKey = (try? KeychainStore.load(id: config.id)) ?? ""
+        }
+
+        let snapshot = config
+        Task { @MainActor in
+            do {
+                let fetched = try await ModelCatalogSyncService.shared.syncModels(for: snapshot, apiKey: resolvedKey)
+                remoteModels = fetched
+                if fetched.isEmpty {
+                    flash(error: "接口返回为空，未发现可用模型")
+                } else {
+                    flash(success: "已拉取并缓存 \(fetched.count) 个远端模型，可在模型下拉菜单中一键切换")
                 }
-                Divider()
-                Button("重新拉取") { ollamaModels = [] }
-            } label: {
-                Label("本地模型", systemImage: "cube.box")
+            } catch {
+                flash(error: error.localizedDescription)
             }
-            .controlSize(.small)
+            fetchingRemoteModels = false
         }
     }
 
-    /// 已知 model 列表下拉 — 选了就替换 config.model;允许 TextField 里继续手填自定义值
+    /// 已知 + 远端已拉取的 model 列表下拉 — 选了就替换 config.model;允许 TextField 里继续手填自定义值
     @ViewBuilder
     private var modelPickerMenu: some View {
-        let models = ProviderModelCatalog.knownModels(for: config)
-        if !models.isEmpty {
+        let builtIn = ProviderModelCatalog.knownModels(for: config)
+        let allModels: [String] = {
+            var seen = Set<String>()
+            var out: [String] = []
+            for m in builtIn + remoteModels where !m.isEmpty {
+                if seen.insert(m).inserted { out.append(m) }
+            }
+            return out
+        }()
+        if !allModels.isEmpty {
             Menu {
-                ForEach(models, id: \.self) { m in
+                ForEach(allModels, id: \.self) { m in
                     Button {
                         config.model = m
                         onSave()
@@ -530,7 +559,7 @@ struct ProviderRowView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("从已知模型清单选 — 也可直接在文本框里填自定义")
+            .help("从内置或远端已拉取模型清单选 — 也可直接在文本框里填自定义")
         }
     }
 
@@ -567,9 +596,124 @@ struct ProviderRowView: View {
                         ), format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 120)
-                        Text(config.kind == .anthropic ? "(Anthropic 必填,默认 32768)" : "")
+                        Text(config.kind == .anthropic ? "(Anthropic 默认 8192)" : "")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
+                    }
+                }
+                if !config.kind.isCLI && !config.kind.isAppleFM {
+                    GridRow {
+                        label("思考深度")
+                        HStack(spacing: 8) {
+                            Picker("", selection: Binding(
+                                get: { config.thinkingLevel },
+                                set: { config.thinkingLevel = $0; onSave() }
+                            )) {
+                                ForEach(ThinkingLevel.allCases) { level in
+                                    Text(level.displayName).tag(level)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    GridRow {
+                        label("自定义单价")
+                        HStack(spacing: 8) {
+                            TextField("输入 $/1M", value: Binding(
+                                get: { config.customInputPricePerM },
+                                set: { config.customInputPricePerM = $0; onSave() }
+                            ), format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 96)
+                            TextField("输出 $/1M", value: Binding(
+                                get: { config.customOutputPricePerM },
+                                set: { config.customOutputPricePerM = $0; onSave() }
+                            ), format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 96)
+                            if config.customInputPricePerM != nil || config.customOutputPricePerM != nil {
+                                Button("清空") {
+                                    config.customInputPricePerM = nil
+                                    config.customOutputPricePerM = nil
+                                    onSave()
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    GridRow {
+                        label("备用线路")
+                        VStack(alignment: .leading, spacing: 6) {
+                            let fallbacks = config.fallbackEndpoints ?? []
+                            ForEach(Array(fallbacks.enumerated()), id: \.element.id) { idx, _ in
+                                HStack(spacing: 6) {
+                                    Toggle("", isOn: Binding(
+                                        get: { (config.fallbackEndpoints?[idx].enabled) ?? true },
+                                        set: {
+                                            var list = config.fallbackEndpoints ?? []
+                                            guard idx < list.count else { return }
+                                            list[idx].enabled = $0
+                                            config.fallbackEndpoints = list
+                                            onSave()
+                                        }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.mini)
+                                    TextField("备注", text: Binding(
+                                        get: { (config.fallbackEndpoints?[idx].label) ?? "" },
+                                        set: {
+                                            var list = config.fallbackEndpoints ?? []
+                                            guard idx < list.count else { return }
+                                            list[idx].label = $0
+                                            config.fallbackEndpoints = list
+                                            onSave()
+                                        }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 92)
+                                    TextField("备用 Base URL", text: Binding(
+                                        get: { (config.fallbackEndpoints?[idx].baseURL) ?? "" },
+                                        set: {
+                                            var list = config.fallbackEndpoints ?? []
+                                            guard idx < list.count else { return }
+                                            list[idx].baseURL = $0
+                                            config.fallbackEndpoints = list
+                                            onSave()
+                                        }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    Button(role: .destructive) {
+                                        var list = config.fallbackEndpoints ?? []
+                                        guard idx < list.count else { return }
+                                        list.remove(at: idx)
+                                        config.fallbackEndpoints = list.isEmpty ? nil : list
+                                        onSave()
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .foregroundStyle(.red.opacity(0.8))
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            Button {
+                                var list = config.fallbackEndpoints ?? []
+                                list.append(ProviderFallbackEndpoint(
+                                    label: "备用 \(list.count + 1)",
+                                    baseURL: config.baseURL
+                                ))
+                                config.fallbackEndpoints = list
+                                onSave()
+                            } label: {
+                                Label("添加备用中转线路", systemImage: "plus.circle")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
                 }
             }
@@ -682,9 +826,21 @@ struct ProviderRowView: View {
     }
 
     private var advancedSummary: String {
-        let temperature = String(format: "T %.1f", config.temperature ?? 0.7)
-        let maxTokens = config.maxTokens.map { "\($0) tokens" } ?? "默认 tokens"
-        return "\(temperature) · \(maxTokens)"
+        var parts = [
+            String(format: "T %.1f", config.temperature ?? 0.7),
+            config.maxTokens.map { "\($0) tokens" } ?? "默认 tokens"
+        ]
+        if config.thinkingLevel != .auto {
+            parts.append("思考:\(config.thinkingLevel.displayName)")
+        }
+        let enabledFallbacks = (config.fallbackEndpoints ?? []).filter(\.enabled).count
+        if enabledFallbacks > 0 {
+            parts.append("\(enabledFallbacks) 条备用线路")
+        }
+        if config.customInputPricePerM != nil || config.customOutputPricePerM != nil {
+            parts.append("自定义单价")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var kindColor: Color {

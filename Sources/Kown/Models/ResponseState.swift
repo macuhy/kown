@@ -25,7 +25,14 @@ final class ResponseState: Identifiable {
     static let maxReasoningChars = 40_000
     var phase: ResponsePhase = .idle
     var startedAt: Date?
+    /// 首个非空正文或思考 token 抵达时刻（在 chunk 到达瞬间打点，不受 100ms UI 节流影响）。
+    var firstTokenAt: Date?
     var finishedAt: Date?
+    /// 可选：显式绑定遥测元信息时，`finish()` / `fail()` 会自动上报至 `TelemetryStore`。
+    @ObservationIgnored var telemetryProviderKind: ProviderKind?
+    @ObservationIgnored var telemetryModel: String?
+    @ObservationIgnored var telemetryStore: TelemetryStore?
+    @ObservationIgnored private var telemetryRecorded: Bool = false
     /// 工具调用/搜索进度等附加事件,在 UI 顶部以 chip 形式渲染。
     var events: [String] = []
     /// 结构化工具步骤(Agent 步骤可视化),按 round 分组渲染成步骤树。非空时优先于 `events` chips。
@@ -84,16 +91,36 @@ final class ResponseState: Identifiable {
         sources = []
         phase = .streaming
         startedAt = Date()
+        firstTokenAt = nil
         finishedAt = nil
+        telemetryRecorded = false
+    }
+
+    /// 绑定遥测目标（可选）：绑定后在 `finish()` / `fail()` 时自动写入 `TelemetryStore`。
+    func configureTelemetry(
+        providerKind: ProviderKind,
+        model: String,
+        store: TelemetryStore = .shared
+    ) {
+        telemetryProviderKind = providerKind
+        telemetryModel = model
+        telemetryStore = store
+        telemetryRecorded = false
     }
 
     func append(_ chunk: String) {
+        if firstTokenAt == nil, !chunk.isEmpty {
+            firstTokenAt = Date()
+        }
         pendingChunks += chunk
         scheduleFlushIfNeeded()
     }
 
     /// 追加一段思考过程增量(与正文共用节流 flush)。
     func appendReasoning(_ chunk: String) {
+        if firstTokenAt == nil, !chunk.isEmpty {
+            firstTokenAt = Date()
+        }
         pendingReasoning += chunk
         scheduleFlushIfNeeded()
     }
@@ -154,6 +181,7 @@ final class ResponseState: Identifiable {
         flushPending()
         phase = .finished
         finishedAt = Date()
+        recordTelemetryIfConfigured(succeeded: true, errorMessage: nil)
     }
 
     func fail(_ message: String) {
@@ -162,12 +190,61 @@ final class ResponseState: Identifiable {
         flushPending()
         phase = .failed(message)
         finishedAt = Date()
+        let isCancelled = message == "已取消" || message.lowercased().contains("cancel")
+        if !isCancelled {
+            recordTelemetryIfConfigured(succeeded: false, errorMessage: message)
+        }
+    }
+
+    private func recordTelemetryIfConfigured(succeeded: Bool, errorMessage: String?) {
+        guard !telemetryRecorded,
+              let providerKind = telemetryProviderKind,
+              let model = telemetryModel, !model.isEmpty else { return }
+        telemetryRecorded = true
+        let hit429 = errorMessage?.contains("HTTP 429") ?? false
+        (telemetryStore ?? .shared).record(TelemetrySample(
+            providerKind: providerKind,
+            model: model,
+            ttftMs: ttftMs,
+            tokensPerSecond: tokensPerSecond,
+            succeeded: succeeded,
+            hitRateLimit429: hit429,
+            timestamp: finishedAt ?? Date()
+        ))
     }
 
     var elapsedSeconds: Double? {
         guard let startedAt else { return nil }
         let end = finishedAt ?? Date()
         return end.timeIntervalSince(startedAt)
+    }
+
+    /// 首字延迟（毫秒）：从请求发起到首个非空正文或思考 token 抵达的时间差。
+    var ttftMs: Double? {
+        guard let startedAt, let firstTokenAt else { return nil }
+        return max(0, firstTokenAt.timeIntervalSince(startedAt) * 1000.0)
+    }
+
+    /// 估算输出 token 数（若末尾已收到精确 `outputTokens` 则优先使用精确值，否则按字符数实时估算）。
+    var estimatedOutputTokens: Int {
+        if outputTokens > 0 { return outputTokens }
+        let totalChars = charCount + pendingChunks.count + reasoningCharCount + pendingReasoning.count
+        guard totalChars > 0 else { return 0 }
+        return max(1, Int((Double(totalChars) / 2.8).rounded()))
+    }
+
+    /// 吐字速度（tokens / sec）：从 `firstTokenAt` 到 `finishedAt`（或当前时刻）的平均生成速率。
+    var tokensPerSecond: Double? {
+        guard let firstTokenAt else { return nil }
+        let tokens = estimatedOutputTokens
+        guard tokens > 0 else { return nil }
+        let end = finishedAt ?? Date()
+        let genSeconds = end.timeIntervalSince(firstTokenAt)
+        if genSeconds < 0.05 {
+            guard finishedAt != nil else { return nil }
+            return Double(tokens) / 0.05
+        }
+        return Double(tokens) / genSeconds
     }
 
     /// 历史回看：给定文本和可选错误，构造一个已结束的 ResponseState 用于复用渲染组件

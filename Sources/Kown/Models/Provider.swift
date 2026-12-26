@@ -67,6 +67,89 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// 统一思考深度档位（跨 OpenAI / Anthropic / Gemini 映射）。
+enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case off
+    case auto
+    case low
+    case medium
+    case high
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off:    return "关闭"
+        case .auto:   return "自动"
+        case .low:    return "轻度"
+        case .medium: return "均衡"
+        case .high:   return "深度"
+        }
+    }
+
+    /// 映射到 OpenAI `reasoning_effort`（off / auto 不额外下发，保持兼容）。
+    var openAIReasoningEffort: String? {
+        switch self {
+        case .off, .auto: return nil
+        case .low:        return "low"
+        case .medium:     return "medium"
+        case .high:       return "high"
+        }
+    }
+
+    /// 映射到 Anthropic `thinking.budget_tokens`。
+    var anthropicBudgetTokens: Int? {
+        switch self {
+        case .off, .auto: return nil
+        case .low:        return 1_024
+        case .medium:     return 4_096
+        case .high:       return 10_240
+        }
+    }
+
+    /// 映射到 Gemini `generationConfig.thinkingConfig.thinkingBudget`（0 表示显式关闭，nil 表示自动）。
+    var geminiThinkingBudget: Int? {
+        switch self {
+        case .off:    return 0
+        case .auto:   return nil
+        case .low:    return 1_024
+        case .medium: return 4_096
+        case .high:   return 10_240
+        }
+    }
+}
+
+/// 同厂商备用线路 / 备用中转端点配置（主线路故障或 60s 熔断冷却期间自动无缝切换）。
+struct ProviderFallbackEndpoint: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID
+    var label: String
+    var baseURL: String
+    /// 可选：备用线路的模型覆盖名；留空或 nil 时沿用主配置的 `model`。
+    var model: String?
+    var enabled: Bool
+
+    init(id: UUID = UUID(),
+         label: String = "备用线路",
+         baseURL: String,
+         model: String? = nil,
+         enabled: Bool = true) {
+        self.id = id
+        self.label = label
+        self.baseURL = baseURL
+        self.model = model
+        self.enabled = enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? "备用线路"
+        self.baseURL = try c.decode(String.self, forKey: .baseURL)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+}
+
 struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     var displayName: String
@@ -96,6 +179,18 @@ struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
     /// 仅 openAICompatible / anthropic 且填了 key 时键盘才用得上;为空时键盘回退自动挑选。
     var isKeyboardModel: Bool
 
+    /// 同厂商备用线路 / 备用中转列表（向后兼容，旧 config.json 缺此键时为 nil）。
+    var fallbackEndpoints: [ProviderFallbackEndpoint]? = nil
+
+    /// 统一思考深度档位（默认 `.auto`）。
+    var thinkingLevel: ThinkingLevel = .auto
+
+    /// 用户自定义输入单价（$ / 1M token）；设置后优先于内置价格表。
+    var customInputPricePerM: Double? = nil
+
+    /// 用户自定义输出单价（$ / 1M token）；设置后优先于内置价格表。
+    var customOutputPricePerM: Double? = nil
+
     init(id: UUID = UUID(),
          displayName: String,
          kind: ProviderKind,
@@ -109,7 +204,11 @@ struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
          isChair: Bool = false,
          isSummary: Bool = false,
          vendor: String? = nil,
-         isKeyboardModel: Bool = false) {
+         isKeyboardModel: Bool = false,
+         fallbackEndpoints: [ProviderFallbackEndpoint]? = nil,
+         thinkingLevel: ThinkingLevel = .auto,
+         customInputPricePerM: Double? = nil,
+         customOutputPricePerM: Double? = nil) {
         self.id          = id
         self.displayName = displayName
         self.kind        = kind
@@ -124,9 +223,13 @@ struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
         self.isSummary   = isSummary
         self.vendor      = vendor
         self.isKeyboardModel = isKeyboardModel
+        self.fallbackEndpoints = fallbackEndpoints
+        self.thinkingLevel = thinkingLevel
+        self.customInputPricePerM = customInputPricePerM
+        self.customOutputPricePerM = customOutputPricePerM
     }
 
-    // 兼容旧 ~/.kown/config.json (缺 isChair / vendor 字段)。
+    // 兼容旧 ~/.kown/config.json (缺 isChair / vendor / fallbackEndpoints / thinkingLevel / customPrice 字段)。
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id          = try c.decode(UUID.self, forKey: .id)
@@ -143,6 +246,10 @@ struct ProviderConfig: Identifiable, Codable, Hashable, Sendable {
         self.isSummary   = try c.decodeIfPresent(Bool.self, forKey: .isSummary) ?? false
         self.vendor      = try c.decodeIfPresent(String.self, forKey: .vendor)
         self.isKeyboardModel = try c.decodeIfPresent(Bool.self, forKey: .isKeyboardModel) ?? false
+        self.fallbackEndpoints = try c.decodeIfPresent([ProviderFallbackEndpoint].self, forKey: .fallbackEndpoints)
+        self.thinkingLevel = try c.decodeIfPresent(ThinkingLevel.self, forKey: .thinkingLevel) ?? .auto
+        self.customInputPricePerM = try c.decodeIfPresent(Double.self, forKey: .customInputPricePerM)
+        self.customOutputPricePerM = try c.decodeIfPresent(Double.self, forKey: .customOutputPricePerM)
     }
 
     static var defaultSeed: [ProviderConfig] {
@@ -270,11 +377,14 @@ enum ProviderConfigStore {
         } else {
             raw = ProviderConfig.defaultSeed
         }
-        return filterUnsupportedOnPlatform(raw)
+        let filtered = filterUnsupportedOnPlatform(raw)
+        ProviderModelCatalog.registerCustomPrices(from: filtered)
+        return filtered
     }
 
     static func save(_ providers: [ProviderConfig]) {
         let cleaned = filterUnsupportedOnPlatform(providers)
+        ProviderModelCatalog.registerCustomPrices(from: cleaned)
         guard let data = try? JSONEncoder().encode(cleaned) else { return }
         try? data.write(to: configURL, options: .atomic)
     }
