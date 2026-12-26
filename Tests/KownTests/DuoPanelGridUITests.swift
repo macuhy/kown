@@ -149,4 +149,26 @@ final class DuoPanelGridUITests: XCTestCase {
             14
         )
     }
+
+    // MARK: - Round 06/20: Compare / Council 折叠摘要胶囊与综合裁决卡辅助
+
+    /// 折叠态摘要胶囊应准确拼装模型数、附图数与综合/裁决标签。
+    func testTurnFoldSummaryMetaFormatting() {
+        XCTAssertEqual(
+            TurnFold.summaryMeta(panelCount: 2, imageCount: 0, badge: "已裁决"),
+            "2 模型 · 已裁决"
+        )
+        XCTAssertEqual(
+            TurnFold.summaryMeta(panelCount: 3, imageCount: 2, badge: "主席综合"),
+            "3 模型 · 2 附图 · 主席综合"
+        )
+        XCTAssertEqual(
+            TurnFold.summaryMeta(panelCount: 4, imageCount: 0, badge: nil),
+            "4 模型"
+        )
+        XCTAssertEqual(
+            TurnFold.summaryMeta(panelCount: 0, imageCount: 1, badge: nil),
+            "1 附图"
+        )
+    }
 }

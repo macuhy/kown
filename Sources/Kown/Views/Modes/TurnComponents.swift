@@ -183,8 +183,68 @@ enum TurnFold {
         guard !p.isEmpty else { return "(已折叠)" }
         return "“" + String(p.prefix(40)) + (p.count > 40 ? "…" : "") + "”"
     }
+
+    /// 折叠态摘要胶囊文案：浓缩本轮参与模型数、附图数与综合/裁决状态，方便 Duo 双屏快速扫读。
+    static func summaryMeta(
+        panelCount: Int,
+        imageCount: Int = 0,
+        badge: String? = nil
+    ) -> String {
+        var parts: [String] = []
+        if panelCount > 0 { parts.append("\(panelCount) 模型") }
+        if imageCount > 0 { parts.append("\(imageCount) 附图") }
+        if let badge, !badge.isEmpty { parts.append(badge) }
+        return parts.joined(separator: " · ")
+    }
+
     static func toggle(_ id: UUID, in set: inout Set<UUID>) {
         if set.contains(id) { set.remove(id) } else { set.insert(id) }
+    }
+}
+
+/// Compare / Council 等模式中「多列模型面板」与「跨栏全宽综合/裁判卡」之间的视觉收束分隔线。
+struct FullWidthConvergenceDivider: View {
+    let label: String
+    let icon: String
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 10) {
+            hairline(leading: true)
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .bold))
+                Text(label)
+                    .font(.caption2.weight(.bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.11), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1)
+            }
+            .fixedSize()
+            hairline(leading: false)
+        }
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func hairline(leading: Bool) -> some View {
+        Rectangle()
+            .fill(
+                LinearGradient(
+                    colors: leading
+                        ? [tint.opacity(0.04), tint.opacity(0.32)]
+                        : [tint.opacity(0.32), tint.opacity(0.04)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .frame(height: 1)
+            .frame(maxWidth: .infinity)
     }
 }
 
@@ -223,13 +283,15 @@ struct PromptBubble: View {
         onFork != nil || onEdit != nil || onFollowUp != nil || onExportReport != nil || onShareImage != nil
     }
 
+    private var bubbleCorner: CGFloat { isCompact ? 17 : 20 }
+
     var body: some View {
-        HStack(alignment: .top, spacing: isCompact ? 10 : 12) {
+        HStack(alignment: .top, spacing: isCompact ? 10 : 13) {
             ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                RoundedRectangle(cornerRadius: isCompact ? 12 : 13, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color.accentColor.opacity(0.92), Color.accentColor.opacity(0.54)],
+                            colors: [Color.accentColor.opacity(0.95), Color.accentColor.opacity(0.56)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -238,87 +300,186 @@ struct PromptBubble: View {
                     .font(.system(size: isCompact ? 13 : 14, weight: .bold))
                     .foregroundStyle(.white)
             }
-            .frame(width: isCompact ? 30 : 34, height: isCompact ? 30 : 34)
+            .frame(width: isCompact ? 30 : 35, height: isCompact ? 30 : 35)
+            .overlay {
+                RoundedRectangle(cornerRadius: isCompact ? 12 : 13, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+            }
             .shadow(color: Color.accentColor.opacity(0.18), radius: 10, x: 0, y: 5)
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text(ConversationChromeCopy.userLabel)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.11), in: Capsule())
-                        .accessibilityIdentifier("kown.turn.user")
-                    if let timestamp {
-                        Text("·")
-                            .foregroundStyle(.tertiary)
-                        // 时间固定成 24 小时，和状态栏、会话列表用同一套写法。
-                        Text(ConversationChromeCopy.messageTime(timestamp))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .accessibilityIdentifier("kown.turn.time")
-                    }
-                    if hasMenu {
-                        Spacer(minLength: 8)
-                        Menu {
-                            if let onEdit {
-                                Button { onEdit() } label: { Label("编辑并重发", systemImage: "pencil") }
-                            }
-                            if let onFollowUp {
-                                Button { onFollowUp() } label: { Label("追问", systemImage: "arrowshape.turn.up.left") }
-                            }
-                            if let onFork {
-                                Button { onFork() } label: { Label("从这里分支", systemImage: "arrow.triangle.branch") }
-                            }
-                            if let onShareImage {
-                                Button { onShareImage() } label: { Label("复制本轮为图片", systemImage: "photo.on.rectangle") }
-                            }
-                            if let onExportReport {
-                                Button { onExportReport() } label: { Label("导出本轮报告", systemImage: "square.and.arrow.up") }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                // iOS 上点击范围补到 44 点，圆点图标保持原来大小。
-                                .frame(width: TapTarget.iconSide == 22 ? 30 : 44, height: TapTarget.iconSide == 22 ? 30 : 44)
-                                .contentShape(Circle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .accessibilityLabel("本轮问题操作")
-                    }
-                }
+            VStack(alignment: .leading, spacing: isCompact ? 7 : 9) {
+                promptHeaderRow
                 if !prompt.isEmpty {
                     Text(prompt)
-                        .font(.body)
+                        .font(isCompact ? .body : .body.weight(.regular))
+                        .lineSpacing(isCompact ? 2 : 3)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                ConversationImagesRow(images: images)
+                if !images.isEmpty {
+                    attachmentStrip
+                }
             }
             Spacer(minLength: 0)
         }
-        .padding(isCompact ? 12 : 16)
+        .padding(.horizontal, isCompact ? 12 : 16)
+        .padding(.vertical, isCompact ? 11 : 14)
         .background(
             ZStack {
-                RoundedRectangle(cornerRadius: isCompact ? 17 : 20, style: .continuous)
+                RoundedRectangle(cornerRadius: bubbleCorner, style: .continuous)
                     .fill(.regularMaterial)
-                RoundedRectangle(cornerRadius: isCompact ? 17 : 20, style: .continuous)
+                RoundedRectangle(cornerRadius: bubbleCorner, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color.accentColor.opacity(0.09), Color.clear],
+                            colors: [Color.accentColor.opacity(0.10), Color.accentColor.opacity(0.03), Color.clear],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                     )
             }
         )
+        .overlay(alignment: .leading) {
+            // 双列宽屏下用轻盈左缘导视条锚定整轮提问起点，提升层次区分。
+            if !isCompact {
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.82), Color.accentColor.opacity(0.28)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 3)
+                    .padding(.vertical, 12)
+                    .padding(.leading, 4)
+            }
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: isCompact ? 17 : 20, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.16), lineWidth: 1)
+            RoundedRectangle(cornerRadius: bubbleCorner, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 1)
+        }
+    }
+
+    private var promptHeaderRow: some View {
+        HStack(spacing: 6) {
+            Text(ConversationChromeCopy.userLabel)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 1)
+                }
+                .accessibilityIdentifier("kown.turn.user")
+            if let timestamp {
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                // 时间固定成 24 小时，和状态栏、会话列表用同一套写法。
+                Text(ConversationChromeCopy.messageTime(timestamp))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .accessibilityIdentifier("kown.turn.time")
+            }
+            if !images.isEmpty {
+                HStack(spacing: 3) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 9, weight: .bold))
+                    Text("\(images.count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                }
+                .foregroundStyle(Color.accentColor.opacity(0.88))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.09), in: Capsule())
+                .fixedSize()
+            }
+            if hasMenu {
+                Spacer(minLength: 8)
+                promptQuickActionMenu
+            }
+        }
+    }
+
+    private var promptQuickActionMenu: some View {
+        Menu {
+            if let onEdit {
+                Button { onEdit() } label: { Label("编辑并重发", systemImage: "pencil") }
+            }
+            if let onFollowUp {
+                Button { onFollowUp() } label: { Label("追问", systemImage: "arrowshape.turn.up.left") }
+            }
+            if let onFork {
+                Button { onFork() } label: { Label("从这里分支", systemImage: "arrow.triangle.branch") }
+            }
+            if (onEdit != nil || onFollowUp != nil || onFork != nil) && (onShareImage != nil || onExportReport != nil) {
+                Divider()
+            }
+            if let onShareImage {
+                Button { onShareImage() } label: { Label("复制本轮为图片", systemImage: "photo.on.rectangle") }
+            }
+            if let onExportReport {
+                Button { onExportReport() } label: { Label("导出本轮报告", systemImage: "square.and.arrow.up") }
+            }
+        } label: {
+            Group {
+                if isCompact {
+                    ZStack {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.11))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    // iOS 上点击范围补到 44 点，图标外观保持克制紧凑。
+                    .frame(width: TapTarget.iconSide == 22 ? 30 : 44, height: TapTarget.iconSide == 22 ? 30 : 44)
+                    .contentShape(Circle())
+                } else {
+                    HStack(spacing: 4) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("操作")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
+                    }
+                    .frame(minHeight: TapTarget.chipHeight ?? 28)
+                    .contentShape(Capsule())
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("本轮问题操作")
+    }
+
+    private var attachmentStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "paperclip")
+                    .font(.system(size: 10, weight: .bold))
+                Text("附图（\(images.count)）")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(.secondary)
+            ConversationImagesRow(images: images)
+        }
+        .padding(isCompact ? 8 : 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.platformControlBackground.opacity(0.45),
+            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.12), lineWidth: 1)
         }
     }
 }
@@ -1399,83 +1560,51 @@ struct ChairSummaryCard: View {
         }
     }
 
+    private var crownRibbonGradient: LinearGradient {
+        LinearGradient(
+            colors: [role.tint.opacity(0.95), role.tint.opacity(0.55), role.tint.opacity(0.18)],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: isCompact ? 10 : 12) {
-            HStack(spacing: isCompact ? 10 : 11) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [role.tint.opacity(0.92), role.tint.opacity(0.48)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    Image(systemName: role.icon)
-                        .foregroundStyle(.white)
-                        .font(.system(size: isCompact ? 14 : 15, weight: .bold))
-                }
-                .frame(width: isCompact ? 34 : 38, height: isCompact ? 34 : 38)
-                .shadow(color: role.tint.opacity(0.18), radius: 12, x: 0, y: 6)
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text("\(role.prefix) · \(config.displayName)")
-                            .font(.system(.subheadline, design: .rounded).weight(.bold))
-                            .lineLimit(1)
-                        Text(role.badge)
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(role.tint)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(role.tint.opacity(0.14), in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(role.tint.opacity(0.20), lineWidth: 1)
-                            }
-                    }
-                    Text(config.model)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                Spacer()
-                if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
-                    TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
-                }
-                if isStreaming {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(role.streamingHint)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(role.tint)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(role.tint.opacity(0.10), in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(role.tint.opacity(0.16), lineWidth: 1)
-                    }
-                }
-            }
-
+        VStack(alignment: .leading, spacing: 0) {
+            // 顶部精致渐变冠标条：强化全宽综合/裁判卡与普通参赛模型面板的视觉收束层级。
             Rectangle()
-                .fill(Color.primary.opacity(0.07))
-                .frame(height: 1)
+                .fill(crownRibbonGradient)
+                .frame(height: isCompact ? 4 : 5)
 
-            if let reasoning, !reasoning.isEmpty {
-                ReasoningDisclosure(reasoning: reasoning, streaming: isStreaming, tint: role.tint)
+            VStack(alignment: .leading, spacing: isCompact ? 11 : 14) {
+                chairHeader
+
+                Rectangle()
+                    .fill(
+                        LinearGradient(
+                            colors: [role.tint.opacity(0.28), Color.primary.opacity(0.06)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(height: 1)
+
+                if let reasoning, !reasoning.isEmpty {
+                    ReasoningDisclosure(reasoning: reasoning, streaming: isStreaming, tint: role.tint)
+                }
+
+                content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !isStreaming, error == nil, !shownText.isEmpty {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 1)
+                    chairFooter
+                }
             }
-
-            content
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if !isStreaming, error == nil, !shownText.isEmpty {
-                chairFooter
-            }
+            .padding(.horizontal, isCompact ? 13 : 18)
+            .padding(.vertical, isCompact ? 13 : 16)
         }
-        .padding(isCompact ? 12 : 16)
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
         .background(
             ZStack {
@@ -1484,18 +1613,129 @@ struct ChairSummaryCard: View {
                 RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [role.tint.opacity(0.12), Color.platformControlBackground.opacity(0.28), Color.clear],
+                            colors: [
+                                role.tint.opacity(0.15),
+                                role.tint.opacity(0.04),
+                                Color.platformControlBackground.opacity(0.26)
+                            ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                     )
             }
         )
+        .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
-                .strokeBorder(role.tint.opacity(0.30), lineWidth: 1)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [role.tint.opacity(0.46), role.tint.opacity(0.20)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.25
+                )
         }
-        .shadow(color: role.tint.opacity(0.08), radius: 20, x: 0, y: 10)
+        .shadow(color: role.tint.opacity(0.11), radius: 22, x: 0, y: 10)
+    }
+
+    private var chairHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: isCompact ? 10 : 12) {
+                chairIdentity
+                Spacer(minLength: 8)
+                chairHeaderTrailing
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                chairIdentity
+                if hasHeaderTrailing {
+                    HStack(spacing: 8) {
+                        chairHeaderTrailing
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+    }
+
+    private var hasHeaderTrailing: Bool {
+        isStreaming || (tokenUsage.map { $0.input > 0 || $0.output > 0 } ?? false)
+    }
+
+    private var chairIdentity: some View {
+        HStack(spacing: isCompact ? 10 : 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [role.tint, role.tint.opacity(0.58)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: role.icon)
+                    .foregroundStyle(.white)
+                    .font(.system(size: isCompact ? 14 : 16, weight: .bold))
+            }
+            .frame(width: isCompact ? 36 : 40, height: isCompact ? 36 : 40)
+            .overlay {
+                RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.36), lineWidth: 1)
+            }
+            .shadow(color: role.tint.opacity(0.24), radius: 12, x: 0, y: 6)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("\(role.prefix) · \(config.displayName)")
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        .lineLimit(1)
+                    Text(role.badge)
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            LinearGradient(
+                                colors: [role.tint.opacity(0.92), role.tint.opacity(0.68)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: Capsule()
+                        )
+                        .fixedSize()
+                }
+                Text(config.model)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var chairHeaderTrailing: some View {
+        HStack(spacing: 8) {
+            if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
+                TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
+            }
+            if isStreaming {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(role.streamingHint)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(role.tint)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(role.tint.opacity(0.11), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(role.tint.opacity(0.20), lineWidth: 1)
+                }
+            }
+        }
+        .fixedSize()
     }
 
     /// 综合 / 总结 卡的操作栏:朗读 / 图片(复制) / 复制 + Sources。
@@ -1636,8 +1876,10 @@ struct ModeTurnCard<Content: View>: View {
     let icon: String
     let tint: Color
     let isLive: Bool
-    /// 整轮折叠:nil = 不可折叠;非 nil 时头部显示折叠箭头,collapsed 时只留头部。
+    /// 整轮折叠:nil = 不可折叠;非 nil 时头部显示折叠箭头,collapsed 时只留头部与摘要胶囊。
     var collapsed: Bool = false
+    /// 折叠态或头部右侧的轻量元信息胶囊（例如「2 模型 · 已裁决」「3 成员 · 主席综合」）。
+    var summaryMeta: String? = nil
     var onToggleCollapse: (() -> Void)? = nil
     private let content: Content
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -1664,6 +1906,7 @@ struct ModeTurnCard<Content: View>: View {
         tint: Color,
         isLive: Bool = false,
         collapsed: Bool = false,
+        summaryMeta: String? = nil,
         onToggleCollapse: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) {
@@ -1673,78 +1916,22 @@ struct ModeTurnCard<Content: View>: View {
         self.tint = tint
         self.isLive = isLive
         self.collapsed = collapsed
+        self.summaryMeta = summaryMeta
         self.onToggleCollapse = onToggleCollapse
         self.content = content()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: isCompact ? 12 : 14) {
-            HStack(spacing: isCompact ? 9 : 11) {
-                if let onToggleCollapse {
-                    Button { onToggleCollapse() } label: {
-                        Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(tint)
-                            // iOS 上点击范围补到 44 点，图标大小不变。
-                            .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(collapsed ? "展开本轮" : "折叠本轮")
-                }
-                ZStack {
-                    RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [tint.opacity(0.86), tint.opacity(0.44)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    Image(systemName: icon)
-                        .font(.system(size: isCompact ? 14 : 15, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: isCompact ? 34 : 38, height: isCompact ? 34 : 38)
-                .shadow(color: tint.opacity(0.16), radius: 12, x: 0, y: 6)
+        VStack(alignment: .leading, spacing: isCompact ? 12 : 15) {
+            turnHeader
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(.headline, design: .rounded).weight(.bold))
-                        .lineLimit(1)
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(isCompact ? 2 : 1)
-                            .truncationMode(.tail)
-                    }
-                }
-                .layoutPriority(1)
-                Spacer(minLength: isCompact ? 6 : 10)
-                if isLive {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(ConversationChromeCopy.liveBadge)
-                    }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(tint.opacity(0.11), in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(tint.opacity(0.20), lineWidth: 1)
-                    }
-                    .fixedSize()
-                }
-            }
-
-            if !collapsed {
+            if collapsed {
+                collapsedSummaryPill
+            } else {
                 content
             }
         }
-        .padding(isCompact ? 12 : 16)
+        .padding(isCompact ? 12 : 17)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(
             ZStack {
@@ -1762,9 +1949,133 @@ struct ModeTurnCard<Content: View>: View {
         )
         .overlay {
             RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
-                .strokeBorder(tint.opacity(isLive ? 0.30 : 0.15), lineWidth: 1)
+                .strokeBorder(tint.opacity(isLive ? 0.30 : (collapsed ? 0.22 : 0.15)), lineWidth: 1)
         }
         .shadow(color: tint.opacity(isLive ? 0.11 : 0.06), radius: 24, x: 0, y: 12)
+    }
+
+    private var turnHeader: some View {
+        HStack(spacing: isCompact ? 9 : 11) {
+            if let onToggleCollapse {
+                Button { onToggleCollapse() } label: {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(tint)
+                        // iOS 上点击范围补到 44 点，图标大小不变。
+                        .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(collapsed ? "展开本轮" : "折叠本轮")
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [tint.opacity(0.88), tint.opacity(0.46)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: icon)
+                    .font(.system(size: isCompact ? 14 : 15, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: isCompact ? 34 : 38, height: isCompact ? 34 : 38)
+            .overlay {
+                RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+            }
+            .shadow(color: tint.opacity(0.16), radius: 12, x: 0, y: 6)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(.headline, design: .rounded).weight(.bold))
+                    .lineLimit(1)
+                if !collapsed, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(isCompact ? 2 : 1)
+                        .truncationMode(.tail)
+                }
+            }
+            .layoutPriority(1)
+            Spacer(minLength: isCompact ? 6 : 10)
+            if isLive {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(ConversationChromeCopy.liveBadge)
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(tint.opacity(0.11), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(tint.opacity(0.20), lineWidth: 1)
+                }
+                .fixedSize()
+            } else if let summaryMeta, !summaryMeta.isEmpty, !isCompact || collapsed {
+                Text(summaryMeta)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(tint.opacity(0.10), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 1)
+                    }
+                    .fixedSize()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var collapsedSummaryPill: some View {
+        let previewText = subtitle.isEmpty ? "(已折叠)" : subtitle
+        let bodyRow = HStack(spacing: 8) {
+            Label("已折叠", systemImage: "rectangle.compress.vertical")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(tint.opacity(0.12), in: Capsule())
+                .fixedSize()
+            Text(previewText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(isCompact ? 2 : 1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if onToggleCollapse != nil {
+                Text("展开")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(Color.platformControlBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
+        }
+
+        if let onToggleCollapse {
+            Button(action: onToggleCollapse) {
+                bodyRow
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("展开本轮摘要：\(previewText)")
+        } else {
+            bodyRow
+        }
     }
 }
 

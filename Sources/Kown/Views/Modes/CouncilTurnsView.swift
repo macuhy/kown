@@ -64,12 +64,20 @@ struct CouncilTurnsView: View {
 
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
+        let summaryTag: String? = turn.chairConfig != nil
+            ? "主席综合"
+            : (turn.summaryConfig != nil ? "总结汇总" : nil)
         return ModeTurnCard(
             title: ConversationMode.council.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "\(turn.orderedPanelConfigs.count) 位模型成员协作回答",
             icon: "person.3.sequence.fill",
             tint: councilTint,
             collapsed: isCollapsed,
+            summaryMeta: TurnFold.summaryMeta(
+                panelCount: turn.orderedPanelConfigs.count,
+                imageCount: turn.images?.count ?? 0,
+                badge: summaryTag
+            ),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
             PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
@@ -98,6 +106,13 @@ struct CouncilTurnsView: View {
                     )
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
+            }
+            if turn.chairConfig != nil || turn.summaryConfig != nil {
+                FullWidthConvergenceDivider(
+                    label: turn.chairConfig != nil ? "主席跨栏综合" : "全员汇总结论",
+                    icon: turn.chairConfig != nil ? "crown.fill" : "list.bullet.rectangle.fill",
+                    tint: turn.chairConfig != nil ? ChairSummaryCard.Role.chair.tint : ChairSummaryCard.Role.summary.tint
+                )
             }
             if let chair = turn.chairConfig {
                 ChairSummaryCard(
@@ -185,6 +200,13 @@ struct CouncilTurnsView: View {
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
                 }
+            }
+            if (liveChair != nil && liveChairState != nil) || (liveSummary != nil && liveSummaryState != nil) {
+                FullWidthConvergenceDivider(
+                    label: (liveChair != nil && liveChairState != nil) ? "主席实时综合" : "正在汇总结论",
+                    icon: (liveChair != nil && liveChairState != nil) ? "crown.fill" : "list.bullet.rectangle.fill",
+                    tint: (liveChair != nil && liveChairState != nil) ? ChairSummaryCard.Role.chair.tint : ChairSummaryCard.Role.summary.tint
+                )
             }
             if let chair = liveChair, let chairState = liveChairState {
                 ChairSummaryCard(
