@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.38.1 — 2026-12-26
+### 修复(严重)
+- **修复 iOS TestFlight 构建拦截并补齐系统权限用途声明** — 补齐 `NSCameraUsageDescription`（扫码加密配对与实时音视频副驾）及 `NSPhotoLibraryAddUsageDescription`（1:1 速览海报与长图保存至相册），同步补齐提醒事项兼容声明 `NSRemindersUsageDescription` 与局域网本地模型访问声明 `NSLocalNetworkUsageDescription`，彻底解决自 0.36.20 起上传后被 App Store Connect 静态扫描拦截（ITMS-90683）而未下发 TestFlight 的问题。
+
 ## 0.38.0 — 2026-12-26
 ### 新增
 - **「四个 AI，一眼看结论」2×2 速览卡片引擎** — 毫秒级自动提炼多家模型的 1~4 字超大核心结论词与一句话核心理由，顶部琥珀金横幅直观统计多数派与少数派及核心分歧点，唱反调的少数派卡片自动暖黄高亮。
