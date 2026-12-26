@@ -92,6 +92,7 @@ struct ActiveProviderBar: View {
     /// 模型条左右边距和输入坞一致，避免模型胶囊比下面的输入框更靠里。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.duoLayoutContext) private var duoContext
     #endif
     /// 切换模型后短暂高亮新选中的胶囊，提供清晰视觉反馈。
     @State private var lastSwitchedProviderID: UUID?
@@ -106,23 +107,9 @@ struct ActiveProviderBar: View {
                 .frame(maxWidth: ActiveProviderBarLayout.contentMaxWidth(for: dockMode) ?? .infinity)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, outerHorizontalPadding)
-                // 矮窗口少留上下边距，模型条不要把第二条示例提问挤进输入坞。
-                .padding(.vertical, compactChrome ? 2 : outerVerticalPadding)
-                .background {
-                    // 模型条底色和下面的输入坞走同一条左右边线，避免这一条比卡片更宽。
-                    ZStack(alignment: .bottom) {
-                        Rectangle().fill(.ultraThinMaterial)
-                        LinearGradient(
-                            colors: [mode.kownTint.opacity(0.06), mode.kownSecondaryTint.opacity(0.025), Color.clear],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.07))
-                            .frame(height: 1)
-                    }
-                    .padding(.horizontal, outerHorizontalPadding)
-                }
+                // 与下方 InputBarView 共享 MainContentView 统一底托，去掉重复矩形底纹与双横线，保持紧凑 6–8pt 呼吸间距。
+                .padding(.top, compactChrome ? 3 : outerVerticalPadding)
+                .padding(.bottom, 0)
         }
     }
 
@@ -616,10 +603,12 @@ struct ActiveProviderBar: View {
 
     private var currentDockMode: DuoDockSurfaceMode {
         #if os(iOS)
-        let usesCompactPhone = AdaptiveLayoutPolicy.usesCompactPhoneChrome(
-            horizontal: horizontalSizeClass,
-            vertical: verticalSizeClass
-        )
+        let usesCompactPhone = duoContext.isSimulatedPreview
+            ? duoContext.isOuterCompact
+            : AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
         return DuoComposerDockMetrics.surfaceMode(
             isIOS: true,
             usesCompactPhoneChrome: usesCompactPhone,

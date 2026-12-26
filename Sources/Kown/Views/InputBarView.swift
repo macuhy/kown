@@ -464,6 +464,7 @@ struct InputBarView: View {
     /// 左右边距跟模式栏、示例提问走同一套，旋转后输入框也不会比上面的卡片更宽或更窄。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.duoLayoutContext) private var duoContext
     #endif
 
     /// 发送历史回溯(↑/↓ 调取最近输入)。视图本地持有即可,跨会话靠自身持久化。
@@ -612,10 +613,10 @@ struct InputBarView: View {
         .shadow(
             color: inputFocused
                 ? modeTint.opacity(dockMode == .innerExpanded ? 0.16 : 0.12)
-                : Color.black.opacity(dockMode == .innerExpanded ? 0.09 : 0.06),
-            radius: dockMode == .innerExpanded ? (inputFocused ? 18 : 14) : (inputFocused ? 12 : 8),
+                : Color.black.opacity(dockMode == .innerExpanded ? 0.08 : 0.05),
+            radius: dockMode == .innerExpanded ? (inputFocused ? 16 : 10) : (inputFocused ? 11 : 7),
             x: 0,
-            y: dockMode == .innerExpanded ? 7 : 4
+            y: dockMode == .innerExpanded ? 5 : 3
         )
         .animation(.easeOut(duration: 0.2), value: inputFocused)
         .frame(maxWidth: DuoComposerDockMetrics.contentMaxWidth(for: dockMode) ?? .infinity)
@@ -630,27 +631,6 @@ struct InputBarView: View {
             measuredShellWidth = width
         }
         #endif
-        .background {
-            // 底部安全区过渡衬底：左右仍收进和卡片相同的边距，避免铺出卡片外侧或底部横条露白。
-            ZStack(alignment: .top) {
-                Rectangle().fill(.ultraThinMaterial)
-                LinearGradient(
-                    colors: [modeTint.opacity(0.05), modeSecondaryTint.opacity(0.02), Color.clear],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-            .padding(.horizontal, shellHorizontalPadding)
-            #if os(iOS)
-            .ignoresSafeArea(.container, edges: .bottom)
-            #endif
-        }
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.07))
-                .frame(height: 1)
-                .padding(.horizontal, shellHorizontalPadding)
-        }
         .onChange(of: viewModel.focusInputRequest) { _, _ in
             inputFocused = true // pragma: allowlist secret
             #if os(iOS)
@@ -930,10 +910,11 @@ struct InputBarView: View {
                 }
             }
             if !iOSKeyboardCompact {
-                // 窄对话列放不下整排工具时，收成一个精简拇指组，发送按钮始终保持右侧独立拇指热区。
-                HStack(spacing: 8) {
+                // 窄对话列放不下整排工具时，收成精简拇指组并直接平铺在悬浮坞内（去掉冗余多层白胶囊框），
+                // 保证左侧工具按钮与右侧发送按钮严格中线对齐。
+                HStack(alignment: .center, spacing: 8) {
                     if usesCompactToolRow {
-                        toolButtonCluster {
+                        HStack(spacing: 4) {
                             iOSCompactToolsMenu
                             if viewModel.canEnableWebSearch {
                                 webSearchToggle
@@ -944,7 +925,7 @@ struct InputBarView: View {
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             toolButtons
-                                .padding(.vertical, 1)
+                                .padding(.vertical, 2)
                         }
                         // 横滑区跟着当前工具行走，旋转后窗口变窄时一起收窄，避免把整页撑出屏幕。
                         .frame(minWidth: 0, maxWidth: toolScrollWidth ?? .infinity, alignment: .leading)
@@ -1639,20 +1620,27 @@ struct InputBarView: View {
     #endif
 
     private func toolButtonCluster<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: currentDockMode == .desktop ? 4 : 2) {
+        HStack(spacing: currentDockMode == .desktop ? 4 : 3) {
             content()
         }
-        .padding(.horizontal, currentDockMode == .desktop ? 4 : 3)
-        .padding(.vertical, currentDockMode == .desktop ? 4 : 1)
+        .padding(.horizontal, currentDockMode == .desktop ? 4 : 2)
+        .padding(.vertical, currentDockMode == .desktop ? 4 : 0)
         .background {
-            Capsule()
-                .fill(.thinMaterial)
-                .overlay {
-                    Capsule().fill(Color.platformTextBackground.opacity(0.28))
-                }
+            if currentDockMode == .desktop {
+                Capsule()
+                    .fill(.thinMaterial)
+                    .overlay {
+                        Capsule().fill(Color.platformTextBackground.opacity(0.28))
+                    }
+            } else {
+                Capsule()
+                    .fill(Color.primary.opacity(0.035))
+            }
         }
         .overlay {
-            Capsule().strokeBorder(viewModel.currentMode.kownTint.opacity(0.14), lineWidth: 1)
+            if currentDockMode == .desktop {
+                Capsule().strokeBorder(viewModel.currentMode.kownTint.opacity(0.14), lineWidth: 1)
+            }
         }
     }
 
@@ -2885,10 +2873,12 @@ struct InputBarView: View {
 
     private var currentDockMode: DuoDockSurfaceMode {
         #if os(iOS)
-        let usesCompactPhone = AdaptiveLayoutPolicy.usesCompactPhoneChrome(
-            horizontal: horizontalSizeClass,
-            vertical: verticalSizeClass
-        )
+        let usesCompactPhone = duoContext.isSimulatedPreview
+            ? duoContext.isOuterCompact
+            : AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
         return DuoComposerDockMetrics.surfaceMode(
             isIOS: true,
             usesCompactPhoneChrome: usesCompactPhone,

@@ -235,13 +235,31 @@ struct MainContentView: View {
                 PendingFileWritesView()
                     .padding(.horizontal, 14)
                     .padding(.bottom, 6)
-                ActiveProviderBar(viewModel: viewModel, onOpenSettings: { showSettings = true }) // pragma: allowlist secret
-                InputBarView(
-                    viewModel: viewModel,
-                    showSystemPromptDrawer: $showSystemPromptDrawer,
-                    inputFocused: $inputFocused,
-                    onOpenSettings: { showSettings = true } // pragma: allowlist secret
-                )
+                VStack(spacing: 0) {
+                    ActiveProviderBar(viewModel: viewModel, onOpenSettings: { showSettings = true }) // pragma: allowlist secret
+                    InputBarView(
+                        viewModel: viewModel,
+                        showSystemPromptDrawer: $showSystemPromptDrawer,
+                        inputFocused: $inputFocused,
+                        onOpenSettings: { showSettings = true } // pragma: allowlist secret
+                    )
+                }
+                .background {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            LinearGradient(
+                                colors: [modeTint.opacity(0.05), Color.clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        }
+                }
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.07))
+                        .frame(height: 1)
+                }
             }
             #endif
         }
@@ -1331,7 +1349,7 @@ struct MainContentView: View {
                             postAnswerTools
                         }
                     }
-                    Color.clear.frame(height: 4).id("bottom")
+                    Color.clear.frame(height: 12).id("bottom")
                 }
                 // 滚动用明确的短动画:默认 withAnimation(0.35s easeInOut)会把整个可见子树
                 // 拉进隐式动画事务,流式输出时切回会话会明显卡顿。
@@ -1353,7 +1371,7 @@ struct MainContentView: View {
                 }
                 #if os(iOS)
                 .scrollDismissesKeyboard(.interactively)
-                .contentMargins(.bottom, 14, for: .scrollContent)
+                .contentMargins(.bottom, 18, for: .scrollContent)
                 #endif
                 .overlay(alignment: .bottomTrailing) {
                     if shouldOfferJumpToBottom(conversation: conv, hasLive: hasLive) {
@@ -2158,26 +2176,16 @@ struct MainContentView: View {
                 compactChrome: EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight)
             )
         }
-        .background {
-            // 输入坞整块铺不透明底。材质本身会透出底下的示例提问，矮窗口里下一颗提问会看起来被输入框切断。
-            // 左右收进和卡片相同的边距，坞的底和顶部分割线才不会比上面的卡片更宽。
-            Rectangle()
-                .fill(Color.platformWindowBackground)
-                .overlay {
-                    LinearGradient(
-                        colors: [modeTint.opacity(0.10), Color.clear],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                }
-                .padding(.horizontal, phoneContentInset)
-                .ignoresSafeArea(edges: .bottom)
-        }
+        // content 已在上方 VStack 中被 .clipped()，底部输入坞直接悬浮在统一 MainWorkspaceBackdrop 上，
+        // 彻底消除分栏右侧模式轨交界处的矩形色块断层与双层横线，让悬浮圆角卡片阴影自然呈现。
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.07))
-                .frame(height: 1)
-                .padding(.horizontal, phoneContentInset)
+            LinearGradient(
+                colors: [Color.clear, Color.primary.opacity(0.06), Color.clear],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 0.5)
+            .padding(.horizontal, phoneContentInset)
         }
         // 端到端用这个标识确认示例提问没有被输入坞盖住。
         .accessibilityElement(children: .contain)

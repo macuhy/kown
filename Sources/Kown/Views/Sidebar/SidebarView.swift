@@ -259,8 +259,8 @@ struct SidebarView: View {
             #else
             .padding(.vertical, 10)
             #endif
-            .background(.thinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1) }
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
         } else if trashCount > 0 {
             Button {
                 isViewingTrash = true // pragma: allowlist secret
@@ -296,8 +296,8 @@ struct SidebarView: View {
             #else
             .padding(.vertical, 10)
             #endif
-            .background(.thinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1) }
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
         }
     }
 
