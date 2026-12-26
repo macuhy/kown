@@ -218,7 +218,15 @@ struct KownApp: App {
 }
 
 private struct LaunchSplashView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @State private var appeared = false
+    @State private var breathing = false
+
+    private static let showcaseModes: [(mode: ConversationMode, title: String)] = [
+        (.council, "模型议会"),
+        (.compare, "并排对比"),
+        (.debate, "多轮辩论")
+    ]
 
     var body: some View {
         GeometryReader { proxy in
@@ -226,139 +234,153 @@ private struct LaunchSplashView: View {
             let markSize = LaunchSplashLayout.logoWidth(in: proxy.size)
 
             ZStack {
-                SplashBackdrop(appeared: appeared)
+                SplashBackdrop(appeared: appeared, isDark: colorScheme == .dark)
 
-                // 矮窗口（Duo 内屏横屏）内容高于屏幕时允许滚动，避免底部按钮被裁掉。
+                // 矮窗口（Duo 内屏横屏）内容高于屏幕时允许滚动，避免元素被裁掉。
                 ScrollView {
-                VStack(spacing: compact ? 10 : 18) {
-                    Spacer(minLength: proxy.size.height * (compact ? 0.04 : 0.08))
+                    VStack(spacing: compact ? 14 : 22) {
+                        Spacer(minLength: proxy.size.height * (compact ? 0.06 : 0.14))
 
-                    Image("LaunchLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: markSize, height: markSize * (compact ? 0.62 : 0.78))
-                        .scaleEffect(appeared ? 1 : 0.88)
-                        .opacity(appeared ? 1 : 0)
-                        .shadow(color: Color(red: 0.10, green: 0.40, blue: 0.95).opacity(0.16),
-                                radius: 22, x: 0, y: 12)
-
-                    VStack(spacing: 8) {
-                        Text("Kown")
-                            .font(.system(size: 34, weight: .black, design: .rounded))
-                            .tracking(-1.2)
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.04, green: 0.20, blue: 0.40),
-                                        Color(red: 0.02, green: 0.48, blue: 0.82)
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .opacity(appeared ? 1 : 0)
-                            .offset(y: appeared ? 0 : 10)
-
-                        Text("Model Debate")
-                            .font(.caption.weight(.bold))
-                            .tracking(1.2)
-                            .foregroundStyle(Color(red: 0.02, green: 0.42, blue: 0.98))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(red: 0.02, green: 0.42, blue: 0.98).opacity(0.10), in: Capsule())
-                            .opacity(appeared ? 1 : 0)
-                            .offset(y: appeared ? 0 : 10)
-
-                        Text("Let enabled models argue,\nrebut each other, then\nproduce a moderated conclusion.")
-                            .font(.subheadline.weight(.medium))
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(4)
-                            .foregroundStyle(.secondary)
-                            .opacity(appeared ? 1 : 0)
-                            .offset(y: appeared ? 0 : 10)
-                    }
-
-                    HStack(spacing: 8) {
-                        ForEach(0..<3, id: \.self) { index in
+                        ZStack {
+                            // 双屏同心光环:象征多模型并发思考与双屏对称延展。
                             Circle()
-                                .fill(index == 0 ? Color.accentColor : Color.secondary.opacity(0.22))
-                                .frame(width: 8, height: 8)
-                                .scaleEffect(appeared ? 1 : 0.4)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            ConversationMode.council.kownTint.opacity(0.32),
+                                            ConversationMode.direct.kownTint.opacity(0.26),
+                                            ConversationMode.compare.kownTint.opacity(0.22)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.5
+                                )
+                                .frame(width: markSize * (compact ? 0.86 : 0.96), height: markSize * (compact ? 0.86 : 0.96))
+                                .scaleEffect(breathing ? 1.04 : 0.96)
+                                .opacity(appeared ? 0.85 : 0)
+
+                            Image("LaunchLogo")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: markSize, height: markSize * (compact ? 0.56 : 0.72))
+                                .scaleEffect(appeared ? 1 : 0.88)
                                 .opacity(appeared ? 1 : 0)
-                                .animation(.spring(response: 0.55, dampingFraction: 0.78).delay(0.18 + Double(index) * 0.08),
-                                           value: appeared)
+                                .shadow(color: ConversationMode.direct.kownTint.opacity(0.20),
+                                        radius: 24, x: 0, y: 12)
                         }
-                    }
-                    .padding(.top, 8)
 
-                    VStack(spacing: 12) {
-                        Text("Start a Debate")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 54)
-                            .background(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.02, green: 0.42, blue: 0.98),
-                                        Color(red: 0.06, green: 0.53, blue: 1.0)
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                ),
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            )
-                            .shadow(color: Color(red: 0.04, green: 0.42, blue: 1).opacity(0.22),
-                                    radius: 14, x: 0, y: 8)
+                        VStack(spacing: compact ? 8 : 10) {
+                            Text("Kown")
+                                .font(.system(size: compact ? 32 : 38, weight: .black, design: .rounded))
+                                .tracking(-1.0)
+                                .foregroundStyle(
+                                    LinearGradient(
+                                        colors: colorScheme == .dark
+                                            ? [Color.white, Color(red: 0.52, green: 0.88, blue: 0.96)]
+                                            : [Color(red: 0.04, green: 0.22, blue: 0.42), Color(red: 0.06, green: 0.54, blue: 0.78)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .opacity(appeared ? 1 : 0)
+                                .offset(y: appeared ? 0 : 10)
 
-                        HStack(spacing: 8) {
-                            Image(systemName: "person.3.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Choose Debaters")
-                                .font(.headline.weight(.semibold))
+                            HStack(spacing: 6) {
+                                Image(systemName: "sparkles")
+                                    .font(.caption2.weight(.bold))
+                                Text("多模型协同工作台")
+                                    .font(.caption.weight(.bold))
+                                    .tracking(0.6)
+                            }
+                            .foregroundStyle(ConversationMode.council.kownTint)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(ConversationMode.council.kownTint.opacity(0.12), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(ConversationMode.council.kownTint.opacity(0.24), lineWidth: 1)
+                            }
+                            .opacity(appeared ? 1 : 0)
+                            .offset(y: appeared ? 0 : 10)
+
+                            Text("多模型并发思考 · 双屏自适应洞察")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .opacity(appeared ? 1 : 0)
+                                .offset(y: appeared ? 0 : 10)
                         }
-                        .foregroundStyle(Color(red: 0.02, green: 0.42, blue: 0.98))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Color(red: 0.02, green: 0.42, blue: 0.98).opacity(0.16), lineWidth: 1)
-                        )
-                    }
-                    .padding(.top, 18)
-                    .padding(14)
-                    .background(.white.opacity(0.36), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(.white.opacity(0.62), lineWidth: 1)
-                    }
-                    .shadow(color: Color(red: 0.10, green: 0.32, blue: 0.82).opacity(0.10),
-                            radius: 22, x: 0, y: 12)
-                    .opacity(appeared ? 1 : 0)
-                    .offset(y: appeared ? 0 : 14)
 
-                    HStack(spacing: 6) {
-                        Text("Swipe to explore")
-                            .font(.footnote.weight(.medium))
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(.secondary.opacity(0.76))
-                    .padding(.top, 4)
-                    .opacity(appeared ? 1 : 0)
+                        // 多模型核心模式动态胶囊条(替代旧版假英文按钮)。
+                        HStack(spacing: compact ? 8 : 10) {
+                            ForEach(Array(Self.showcaseModes.enumerated()), id: \.offset) { index, item in
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.mode.symbol)
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(item.mode.kownTint)
+                                    Text(item.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, compact ? 10 : 12)
+                                .padding(.vertical, compact ? 7 : 8)
+                                .background(.regularMaterial, in: Capsule())
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(item.mode.kownTint.opacity(0.24), lineWidth: 1)
+                                }
+                                .shadow(color: item.mode.kownTint.opacity(0.10), radius: 10, x: 0, y: 5)
+                                .scaleEffect(appeared ? 1 : 0.84)
+                                .opacity(appeared ? 1 : 0)
+                                .animation(
+                                    .spring(response: 0.56, dampingFraction: 0.78).delay(0.12 + Double(index) * 0.08),
+                                    value: appeared
+                                )
+                            }
+                        }
+                        .padding(.top, compact ? 2 : 6)
 
-                    Spacer(minLength: proxy.size.height * 0.06)
-                }
-                .padding(.horizontal, 28)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                        // 动态三节点呼吸进度指示
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                ForEach(0..<3, id: \.self) { index in
+                                    let nodeTint = Self.showcaseModes[index].mode.kownTint
+                                    Circle()
+                                        .fill(nodeTint)
+                                        .frame(width: 7, height: 7)
+                                        .scaleEffect(breathing ? (index == 1 ? 1.25 : 0.85) : (index == 1 ? 0.85 : 1.15))
+                                        .opacity(appeared ? 0.88 : 0)
+                                        .animation(
+                                            .easeInOut(duration: 0.85)
+                                                .repeatForever(autoreverses: true)
+                                                .delay(Double(index) * 0.16),
+                                            value: breathing
+                                        )
+                                }
+                            }
+                            Text("正在唤醒工作台…")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.tertiary)
+                                .opacity(appeared ? 1 : 0)
+                        }
+                        .padding(.top, compact ? 4 : 10)
+
+                        Spacer(minLength: proxy.size.height * (compact ? 0.06 : 0.12))
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                 }
                 .scrollIndicators(.hidden)
             }
             .ignoresSafeArea()
             .onAppear {
-                withAnimation(.spring(response: 0.8, dampingFraction: 0.84)) {
+                withAnimation(.spring(response: 0.72, dampingFraction: 0.84)) {
                     appeared = true
+                }
+                withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+                    breathing = true
                 }
             }
         }
@@ -367,42 +389,49 @@ private struct LaunchSplashView: View {
 
 private struct SplashBackdrop: View {
     let appeared: Bool
+    let isDark: Bool
 
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [
-                    Color(red: 0.97, green: 0.985, blue: 1.0),
-                    .white,
-                    Color(red: 1.0, green: 0.94, blue: 0.965)
-                ],
+                colors: isDark
+                    ? [
+                        Color(red: 0.06, green: 0.09, blue: 0.14),
+                        Color(red: 0.08, green: 0.10, blue: 0.15),
+                        Color(red: 0.10, green: 0.08, blue: 0.14)
+                    ]
+                    : [
+                        Color(red: 0.96, green: 0.99, blue: 0.995),
+                        Color.white,
+                        Color(red: 0.965, green: 0.975, blue: 1.0)
+                    ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
 
             Circle()
-                .fill(Color(red: 0.12, green: 0.48, blue: 0.96).opacity(0.13))
+                .fill(ConversationMode.council.kownTint.opacity(isDark ? 0.18 : 0.14))
                 .frame(width: 360, height: 360)
+                .blur(radius: 56)
+                .offset(x: -90, y: appeared ? -100 : -64)
+
+            Circle()
+                .fill(ConversationMode.direct.kownTint.opacity(isDark ? 0.18 : 0.12))
+                .frame(width: 320, height: 320)
                 .blur(radius: 52)
-                .offset(y: appeared ? -86 : -54)
+                .offset(x: 118, y: -140)
 
             Circle()
-                .fill(Color(red: 0.72, green: 0.45, blue: 1.0).opacity(0.10))
-                .frame(width: 310, height: 310)
-                .blur(radius: 48)
-                .offset(x: 118, y: -156)
-
-            Circle()
-                .fill(Color(red: 1.0, green: 0.72, blue: 0.18).opacity(0.11))
+                .fill(ConversationMode.compare.kownTint.opacity(isDark ? 0.14 : 0.10))
                 .frame(width: 280, height: 280)
-                .blur(radius: 50)
-                .offset(x: -130, y: 260)
+                .blur(radius: 52)
+                .offset(x: -110, y: 240)
 
             Circle()
-                .stroke(Color(red: 0.50, green: 0.68, blue: 1.0).opacity(0.14), lineWidth: 1)
-                .frame(width: appeared ? 390 : 330, height: appeared ? 390 : 330)
+                .stroke(ConversationMode.direct.kownTint.opacity(isDark ? 0.22 : 0.14), lineWidth: 1)
+                .frame(width: appeared ? 400 : 330, height: appeared ? 400 : 330)
                 .scaleEffect(x: 1.15, y: 0.78)
-                .offset(y: -42)
+                .offset(y: -36)
                 .opacity(appeared ? 1 : 0)
         }
     }
