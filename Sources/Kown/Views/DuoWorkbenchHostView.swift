@@ -9,6 +9,7 @@ struct DuoWorkbenchHostView: View {
     var onQuoteInserted: (() -> Void)? = nil
 
     @Environment(\.duoLayoutContext) private var duoContext
+    @State private var headerWidth: CGFloat = 0
 
     private var tint: Color { viewModel.currentMode.kownTint }
 
@@ -41,7 +42,47 @@ struct DuoWorkbenchHostView: View {
 
     private var workbenchHeader: some View {
         let buttonSide = iPhoneDuoChromeMetrics.headerButtonSide
-        return HStack(spacing: 8) {
+        let showBadgeByWidth = DuoPDFWorkbenchPolicy.showsStudioBadge(
+            isInnerUnfolded: duoContext.isInnerUnfolded,
+            availableWidth: headerWidth
+        )
+        return ViewThatFits(in: .horizontal) {
+            workbenchHeaderRow(
+                buttonSide: buttonSide,
+                showsStudioBadge: showBadgeByWidth,
+                isCompact: false
+            )
+            workbenchHeaderRow(
+                buttonSide: buttonSide,
+                showsStudioBadge: false,
+                isCompact: true
+            )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            headerWidth = newWidth
+        }
+        .background {
+            ZStack {
+                Rectangle().fill(.thinMaterial)
+                LinearGradient(
+                    colors: [tint.opacity(0.10), Color.clear],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+    }
+
+    private func workbenchHeaderRow(
+        buttonSide: CGFloat,
+        showsStudioBadge: Bool,
+        isCompact: Bool
+    ) -> some View {
+        HStack(spacing: isCompact ? 6 : 8) {
             HStack(spacing: 4) {
                 ForEach(DuoWorkbenchTab.allCases) { tab in
                     let isSelected = coordinator.activeTab == tab
@@ -54,16 +95,18 @@ struct DuoWorkbenchHostView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: isCompact ? 4 : 5) {
                             Image(systemName: tab.symbol)
                                 .font(.caption.weight(.bold))
-                            Text(tabLabel(tab))
+                            Text(tabLabel(tab, isCompact: isCompact))
                                 .font(.caption.weight(.bold))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .allowsTightening(true)
                         }
                         .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.80))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: max(32, buttonSide - 6))
+                        .padding(.horizontal, isCompact ? 9 : 10)
+                        .frame(minHeight: buttonSide)
                         .background(
                             isSelected ? tint : Color.platformControlBackground.opacity(0.55),
                             in: Capsule()
@@ -71,13 +114,14 @@ struct DuoWorkbenchHostView: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: !isCompact, vertical: false)
                     .accessibilityIdentifier("kown.duoWorkbenchTab.\(tab.rawValue)")
                 }
             }
 
             Spacer(minLength: 4)
 
-            if duoContext.isInnerUnfolded {
+            if showsStudioBadge {
                 Text("Duo Studio")
                     .font(.caption2.weight(.black))
                     .foregroundStyle(tint)
@@ -85,6 +129,7 @@ struct DuoWorkbenchHostView: View {
                     .padding(.vertical, 4)
                     .background(tint.opacity(0.11), in: Capsule())
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             Button {
@@ -102,21 +147,9 @@ struct DuoWorkbenchHostView: View {
             .accessibilityIdentifier("kown.duoWorkbenchClose")
             .help("关闭工作台")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background {
-            ZStack {
-                Rectangle().fill(.thinMaterial)
-                LinearGradient(
-                    colors: [tint.opacity(0.10), Color.clear],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-        }
     }
 
-    private func tabLabel(_ tab: DuoWorkbenchTab) -> String {
+    private func tabLabel(_ tab: DuoWorkbenchTab, isCompact: Bool = false) -> String {
         switch tab {
         case .canvas:
             return tab.title
@@ -124,7 +157,7 @@ struct DuoWorkbenchHostView: View {
             if coordinator.activePDF != nil {
                 return "PDF · P.\(coordinator.currentPDFPage)"
             }
-            return tab.title
+            return isCompact ? "PDF" : tab.title
         }
     }
 

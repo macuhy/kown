@@ -57,6 +57,22 @@ enum DuoModeTabPagination {
             pageCount: pageCount
         )
     }
+
+    /// 判定模式栏拖拽手势的翻页方向（`+1` 下一页、`-1` 上一页、`0` 忽略）。
+    /// - 避开左侧 20pt 系统边缘返回热区，防止与 iOS 边缘右滑返回冲突；
+    /// - 要求水平位移主导（`abs(dx) > max(24, abs(dy) * 1.6)`），防止纵向滚动页面时误翻页。
+    static func dragPageDelta(
+        startX: CGFloat,
+        translation: CGSize,
+        leadingEdgeExclusion: CGFloat = 20
+    ) -> Int {
+        guard startX.isFinite, translation.width.isFinite, translation.height.isFinite else { return 0 }
+        guard startX >= leadingEdgeExclusion else { return 0 }
+        let dx = translation.width
+        let dy = translation.height
+        guard abs(dx) > max(24, abs(dy) * 1.6) else { return 0 }
+        return dx < 0 ? 1 : -1
+    }
 }
 
 struct ModeTabsView: View {
@@ -74,6 +90,7 @@ struct ModeTabsView: View {
     @Namespace private var activeTabNamespace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     /// 用来决定文字、图标或横滑的宽度。
     private var layoutWidth: CGFloat {
@@ -81,7 +98,10 @@ struct ModeTabsView: View {
     }
 
     private var showsLabels: Bool {
-        axis == .horizontal && ModeTabBarLayout.showsLabels(availableWidth: layoutWidth)
+        axis == .horizontal && ModeTabBarLayout.showsLabels(
+            availableWidth: layoutWidth,
+            dynamicTypeSize: dynamicTypeSize
+        )
     }
 
     private var activeModeIndex: Int {
@@ -113,7 +133,9 @@ struct ModeTabsView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            availableWidth = width
+            if width.isFinite, abs(availableWidth - width) >= 0.5 {
+                availableWidth = width
+            }
         }
         .background {
             ZStack {
@@ -247,8 +269,8 @@ struct ModeTabsView: View {
                             }
                         }
                     }
-                    // 翻页箭头保持可点宽度与视觉引导，避免被旁边的模式按钮挤成一条缝。
-                    .frame(width: 30, height: 40)
+                    // 翻页按钮保持 44×44pt 触控热区，与模式图标步进公式（48pt 步进 + 44pt 翻页热区）严格一致。
+                    .frame(width: ModeTabBarLayout.pagingButtonWidth, height: 44)
                     .background(tint.opacity(0.09), in: Capsule())
                     .overlay {
                         Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 0.8)
@@ -264,11 +286,18 @@ struct ModeTabsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 16).onEnded { value in
+            DragGesture(
+                minimumDistance: 16,
+                coordinateSpace: .named(iPhoneDuoSpec.viewportCoordinateSpaceName)
+            ).onEnded { value in
                 guard canPage else { return }
-                if value.translation.width < -20 {
+                let delta = DuoModeTabPagination.dragPageDelta(
+                    startX: value.startLocation.x,
+                    translation: value.translation
+                )
+                if delta > 0 {
                     pageIcons(forward: true) // pragma: allowlist secret
-                } else if value.translation.width > 20 {
+                } else if delta < 0 {
                     pageIcons(forward: false)
                 }
             }

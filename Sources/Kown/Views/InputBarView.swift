@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
@@ -186,6 +187,44 @@ enum DuoComposerDockMetrics {
         case .desktop:
             return 220
         }
+    }
+
+    /// 根据隐藏镜像文本实测高度，将大文本 `TextEditor` 高度限制在 `[promptMinHeight, largePromptMaxHeight]` 区间内平滑增长。
+    /// 测量值无效（<= 0 或非有限数）时回退至 `promptMinHeight`，避免首次进入大文本分支直接撑爆 Duo 外屏可视区。
+    static func resolvedLargeEditorHeight(
+        measuredTextHeight: CGFloat,
+        mode: DuoDockSurfaceMode,
+        isKeyboardCompact: Bool,
+        verticalPaddingAllowance: CGFloat = 16
+    ) -> CGFloat {
+        let minH = promptMinHeight(for: mode, isKeyboardCompact: isKeyboardCompact)
+        let maxH = largePromptMaxHeight(for: mode, isKeyboardCompact: isKeyboardCompact)
+        guard measuredTextHeight.isFinite, measuredTextHeight > 0 else {
+            return minH
+        }
+        let allowance = verticalPaddingAllowance.isFinite ? max(0, verticalPaddingAllowance) : 0
+        return min(max(measuredTextHeight + allowance, minH), maxH)
+    }
+
+    /// 构造 `ZStack` 高度镜像测量文本：超长粘贴文本按字符/行数上限截断（足够撑满最大高度），避免主线程排版卡顿；
+    /// 末尾为换行时补空格以准确计入空行高度。
+    static func mirrorMeasurementText(
+        for prompt: String,
+        maxCharacters: Int = 1200,
+        maxLines: Int = 16
+    ) -> String {
+        guard !prompt.isEmpty else { return " " }
+        let charLimit = max(1, maxCharacters)
+        let lineLimit = max(1, maxLines)
+        var result = String(prompt.prefix(charLimit))
+        let lines = result.components(separatedBy: "\n")
+        if lines.count > lineLimit {
+            result = lines.prefix(lineLimit).joined(separator: "\n")
+        }
+        if result.hasSuffix("\n") {
+            result.append(" ")
+        }
+        return result
     }
 
     /// 输入框内层圆角半径（与外层悬浮坞同心协调）。
@@ -450,6 +489,13 @@ enum ComposerSupport {
         let deltaText = delta > 0 ? "+\(delta)" : "\(delta)"
         return "\(origCount) → \(impCount) 字 (\(deltaText))"
     }
+
+    /// iOS 软键盘顶部快捷栏左侧的紧凑状态文案（当前模式 + 可选已挂载附件数）。
+    static func keyboardToolbarStatusText(mode: ConversationMode, attachmentCount: Int) -> String {
+        let modeName = mode.localizedDisplayName
+        guard attachmentCount > 0 else { return modeName }
+        return "\(modeName) · \(attachmentCount) 附件"
+    }
 }
 
 struct InputBarView: View {
@@ -505,6 +551,8 @@ struct InputBarView: View {
     @State private var dictationBase = ""
     /// 流式生成中停止按钮呼吸环动效状态。
     @State private var stopRingPulsing = false
+    /// 大文本 TextEditor 隐藏镜像文本的实测高度，用于按实际行数平滑撑开至 `largePromptMaxHeight`。
+    @State private var measuredLargeEditorTextHeight: CGFloat = 0
 
     var body: some View {
         let dockMode = currentDockMode
@@ -963,14 +1011,44 @@ struct InputBarView: View {
         // TextEditor 有真正的文本系统,长文本远比多行 TextField 抗造。
         Group {
             if viewModel.promptIsLarge {
+                let resolvedLargeHeight = DuoComposerDockMetrics.resolvedLargeEditorHeight(
+                    measuredTextHeight: measuredLargeEditorTextHeight,
+                    mode: currentDockMode,
+                    isKeyboardCompact: isKeyboardCompactLayout
+                )
+                let mirrorText = DuoComposerDockMetrics.mirrorMeasurementText(for: viewModel.prompt)
                 decoratedPromptEditor(
-                    TextEditor(text: $viewModel.prompt)
-                        .font(.body)
-                        .lineSpacing(2)
-                        .scrollContentBackground(.hidden)
-                        .frame(maxHeight: largePromptMaxHeight)   // 超过就内部滚动,不再无限长高
-                        // 标识只挂在真正的输入控件上，避免占位文字也继承同一个标识。
-                        .accessibilityIdentifier("kown.prompt"),
+                    ZStack(alignment: .topLeading) {
+                        // 隐藏同字体高度镜像：按实际行数计算自然高度，限制在 [promptMinHeight, largePromptMaxHeight] 间平滑增长，
+                        // 避免一进入 TextEditor 分支就直接撑满 176–220pt 顶飞 Duo 5.4" 外屏可视区。
+                        Text(mirrorText)
+                            .font(.body)
+                            .lineSpacing(2)
+                            .padding(.horizontal, 5)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { height in
+                                if abs(height - measuredLargeEditorTextHeight) > 0.5 {
+                                    measuredLargeEditorTextHeight = height
+                                }
+                            }
+                            .opacity(0)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .frame(height: resolvedLargeHeight, alignment: .topLeading)
+                            .clipped()
+
+                        TextEditor(text: $viewModel.prompt)
+                            .font(.body)
+                            .lineSpacing(2)
+                            .scrollContentBackground(.hidden)
+                            .frame(height: resolvedLargeHeight)
+                            // 标识只挂在真正的输入控件上，避免占位文字也继承同一个标识。
+                            .accessibilityIdentifier("kown.prompt")
+                    }
+                    .frame(minHeight: promptMinHeight, maxHeight: largePromptMaxHeight, alignment: .topLeading),
                     isLargeEditor: true
                 )
             } else {
@@ -1011,12 +1089,43 @@ struct InputBarView: View {
             }
         }
         .focused($inputFocused)
+        #if os(iOS)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                HStack(spacing: 6) {
+                    Image(systemName: viewModel.currentMode.symbol)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(viewModel.currentMode.kownTint)
+                    Text(ComposerSupport.keyboardToolbarStatusText(
+                        mode: viewModel.currentMode,
+                        attachmentCount: viewModel.attachments.count
+                    ))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    inputFocused = false
+                    dismissPromptKeyboard()
+                } label: {
+                    Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                        .font(.caption.weight(.semibold))
+                }
+                .accessibilityLabel("收起键盘")
+                .accessibilityIdentifier("kown.keyboard.dismiss")
+            }
+        }
+        #endif
         // 拖拽文件/图片到输入框 → 分流成附件(图片走缩略图、其它走文本/PDF)。
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in handleDrop(providers) }
         // 用户改动文本就退出历史浏览态(下次 ↑ 从最新一条重新数起)。
         // 历史回填本身也会改 prompt,这里用 isBrowsing 把回填动作排除掉。
-        .onChange(of: viewModel.prompt) { _, _ in
+        .onChange(of: viewModel.prompt) { _, newValue in
             if !history.isBrowsing { history.resetBrowsing() }
+            if newValue.isEmpty {
+                measuredLargeEditorTextHeight = 0
+            }
         }
         // iOS 不要再加 .onTapGesture 抢焦点:TextField/TextEditor 原生点击即聚焦,
         // 额外的 tap 手势会吞掉用来定位光标/激活键盘的那一击 → 输入框点了没反应。
@@ -2703,6 +2812,11 @@ struct InputBarView: View {
         return nil
     }
 
+    /// 兜底释放 UIKit 第一响应者，确保软键盘快捷栏点击「收起键盘」在 Duo 外屏空态/短对话中必定收起。
+    private func dismissPromptKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
     private var iOSKeyboardCompact: Bool {
         inputFocused
     }
@@ -3357,8 +3471,52 @@ private struct DuoComposerPressStyle: ButtonStyle {
 
 // MARK: - 附件缩略图
 
+/// 后台 ImageIO 流式降采样解码器：将大图按目标像素边长直接生成缩略 CGImage，避免主线程全尺寸解码导致打字掉帧。
+enum AttachmentThumbnailDecoder {
+    /// 默认缩略图降采样最大像素边长（3x 屏下对应 48pt，足够覆盖 30–36pt 附件缩略图且极大降低内存与解码耗时）。
+    static let defaultMaxPixelSize: Int = 144
+
+    nonisolated static func downsampleCGImage(
+        from data: Data,
+        maxPixelSize: Int = defaultMaxPixelSize
+    ) -> CGImage? {
+        let clampedMax = max(16, maxPixelSize)
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: clampedMax
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+    }
+
+    nonisolated static func downsampleCGImage(
+        fromBase64 base64: String,
+        maxPixelSize: Int = defaultMaxPixelSize
+    ) -> CGImage? {
+        guard let data = Data(base64Encoded: base64) else { return nil }
+        return downsampleCGImage(from: data, maxPixelSize: maxPixelSize)
+    }
+
+    @MainActor
+    static func makeSwiftUIImage(from cgImage: CGImage) -> Image {
+        #if os(macOS)
+        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        return Image(nsImage: nsImage)
+        #else
+        return Image(uiImage: UIImage(cgImage: cgImage))
+        #endif
+    }
+}
+
 /// 输入区图片附件的缩略图。
-/// base64 只解码一次(放进 .task,按 id 缓存),避免每次输入框重绘都解一遍大图。
+/// base64 在后台 `Task.detached` 中使用 `CGImageSourceCreateThumbnailAtIndex` 降采样解码一次并缓存，避免主线程解码大图卡顿。
 private struct AttachmentImageThumb: View {
     let payload: Attachment.ImagePayload
     var side: CGFloat = 30
@@ -3388,9 +3546,17 @@ private struct AttachmentImageThumb: View {
         }
         .shadow(color: Color.purple.opacity(0.14), radius: 3, x: 0, y: 1)
         .task(id: payload.id) {
-            guard image == nil,
-                  let data = Data(base64Encoded: payload.base64) else { return }
-            image = ConversationImageView.makeImage(from: data)
+            guard image == nil else { return }
+            let base64 = payload.base64
+            let targetPixels = max(
+                AttachmentThumbnailDecoder.defaultMaxPixelSize,
+                Int((side * 3).rounded(.up))
+            )
+            let cgImage = await Task.detached(priority: .userInitiated) {
+                AttachmentThumbnailDecoder.downsampleCGImage(fromBase64: base64, maxPixelSize: targetPixels)
+            }.value
+            guard !Task.isCancelled, let cgImage else { return }
+            image = AttachmentThumbnailDecoder.makeSwiftUIImage(from: cgImage)
         }
     }
 }

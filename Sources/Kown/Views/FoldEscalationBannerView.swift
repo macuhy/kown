@@ -35,10 +35,13 @@ struct FoldEscalationBannerView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .allowsTightening(true)
                     Text(subtitleText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 4)
@@ -61,11 +64,11 @@ struct FoldEscalationBannerView: View {
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    actionButtons
+                    actionButtons(isStacked: false)
                     Spacer(minLength: 0)
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    actionButtons
+                    actionButtons(isStacked: true)
                 }
             }
 
@@ -73,7 +76,8 @@ struct FoldEscalationBannerView: View {
                 Text(errorMessage)
                     .font(.caption2)
                     .foregroundStyle(.red)
-                    .lineLimit(2)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 12)
@@ -107,7 +111,8 @@ struct FoldEscalationBannerView: View {
     }
 
     @ViewBuilder
-    private var actionButtons: some View {
+    private func actionButtons(isStacked: Bool) -> some View {
+        let minButtonHeight = max(34, iPhoneDuoChromeMetrics.findControlButtonSide)
         if let secondary = candidate.secondaryProvider {
             Button(action: onEscalateCompare) {
                 HStack(spacing: 6) {
@@ -120,20 +125,25 @@ struct FoldEscalationBannerView: View {
                     }
                     Text("升舱双模型对比 · +\(secondary.displayName)")
                         .font(.caption.weight(.bold))
-                        .lineLimit(1)
+                        .lineLimit(isStacked ? 2 : 1)
+                        .minimumScaleFactor(0.85)
+                        .allowsTightening(true)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: isStacked)
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
-                .frame(minHeight: max(34, iPhoneDuoChromeMetrics.findControlButtonSide))
+                .padding(.vertical, isStacked ? 6 : 0)
+                .frame(maxWidth: isStacked ? .infinity : nil, minHeight: minButtonHeight, alignment: .leading)
                 .background(
                     LinearGradient(
                         colors: [compareTint, compareTint.opacity(0.84)],
                         startPoint: .leading,
                         endPoint: .trailing
                     ),
-                    in: Capsule()
+                    in: RoundedRectangle(cornerRadius: isStacked ? 16 : 999, style: .continuous)
                 )
-                .contentShape(Capsule())
+                .contentShape(RoundedRectangle(cornerRadius: isStacked ? 16 : 999, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(isEscalatingCompare)
@@ -147,16 +157,25 @@ struct FoldEscalationBannerView: View {
                         .font(.caption.weight(.bold))
                     Text("转议会多模型裁决")
                         .font(.caption.weight(.bold))
-                        .lineLimit(1)
+                        .lineLimit(isStacked ? 2 : 1)
+                        .minimumScaleFactor(0.85)
+                        .allowsTightening(true)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: isStacked)
                 }
                 .foregroundStyle(councilTint)
                 .padding(.horizontal, 12)
-                .frame(minHeight: max(34, iPhoneDuoChromeMetrics.findControlButtonSide))
-                .background(councilTint.opacity(0.12), in: Capsule())
+                .padding(.vertical, isStacked ? 6 : 0)
+                .frame(maxWidth: isStacked ? .infinity : nil, minHeight: minButtonHeight, alignment: .leading)
+                .background(
+                    councilTint.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: isStacked ? 16 : 999, style: .continuous)
+                )
                 .overlay {
-                    Capsule().strokeBorder(councilTint.opacity(0.24), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: isStacked ? 16 : 999, style: .continuous)
+                        .strokeBorder(councilTint.opacity(0.24), lineWidth: 1)
                 }
-                .contentShape(Capsule())
+                .contentShape(RoundedRectangle(cornerRadius: isStacked ? 16 : 999, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(isEscalatingCompare)

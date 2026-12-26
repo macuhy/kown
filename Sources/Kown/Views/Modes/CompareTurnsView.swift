@@ -290,14 +290,9 @@ struct CompareTurnsView: View {
                     icon: "scale.3d",
                     tint: verdictTint
                 )
-                ChairSummaryCard(
+                LiveCompareJudgeCard(
                     config: judge,
-                    text: nil,
-                    error: judgeErrorMessage(judgeState),
-                    liveText: judgeState.text,
-                    isStreaming: isJudgeStreaming(judgeState),
-                    role: .judge,
-                    reasoning: judgeState.reasoning
+                    state: judgeState
                 )
             }
         }
@@ -595,14 +590,33 @@ struct CompareTurnsView: View {
     private var compareTint: Color {
         ConversationMode.compare.kownTint
     }
+}
 
-    private func isJudgeStreaming(_ state: ResponseState) -> Bool {
+/// 隔离直播态裁判卡片的流式观察孤岛：
+/// 内部读取 `state.text / reasoning / phase`，确保 Compare 直播吐字期间历史轮次零重算。
+private struct LiveCompareJudgeCard: View {
+    let config: ProviderConfig
+    let state: ResponseState
+
+    private var isStreaming: Bool {
         if case .streaming = state.phase { return true }
         return false
     }
 
-    private func judgeErrorMessage(_ state: ResponseState) -> String? {
+    private var errorMessage: String? {
         if case .failed(let msg) = state.phase { return msg }
         return nil
+    }
+
+    var body: some View {
+        ChairSummaryCard(
+            config: config,
+            text: nil,
+            error: errorMessage,
+            liveText: state.text,
+            isStreaming: isStreaming,
+            role: .judge,
+            reasoning: state.reasoning
+        )
     }
 }

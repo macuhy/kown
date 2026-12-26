@@ -419,7 +419,17 @@ struct WorkspaceHubView: View {
             #endif
         }
         .sheet(isPresented: $showOnboarding) {
-            OnboardingWizardView(viewModel: viewModel, onOpenSettings: onOpenSettings)
+            OnboardingWizardView(
+                viewModel: viewModel,
+                onOpenSettings: onOpenSettings.map { openSettings in
+                    {
+                        SheetTransitionCoordinator.dismissThenRun(
+                            dismiss: { dismiss() },
+                            followUp: openSettings
+                        )
+                    }
+                }
+            )
         }
         .sheet(item: $activeFlagshipSheet) { launcher in
             flagshipSheetView(for: launcher)
@@ -531,8 +541,10 @@ struct WorkspaceHubView: View {
 
                     if let onOpenSettings {
                         Button {
-                            dismiss()
-                            onOpenSettings()
+                            SheetTransitionCoordinator.dismissThenRun(
+                                dismiss: { dismiss() },
+                                followUp: onOpenSettings
+                            )
                         } label: {
                             Label("设置", systemImage: "gearshape")
                                 .font(.caption.weight(.semibold))

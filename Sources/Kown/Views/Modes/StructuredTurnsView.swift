@@ -304,11 +304,9 @@ struct StructuredTurnsView: View {
             panelGrid(count: livePanel.count) {
                 ForEach(livePanel) { cfg in
                     if let state = liveStates[cfg.id] {
-                        StructuredResultCard(
+                        LiveStructuredResultCard(
                             config: cfg,
-                            rawText: state.text,
-                            error: errorMessage(state.phase),
-                            streaming: isStreaming(state.phase),
+                            state: state,
                             schema: schema,
                             tint: accentColor(cfg),
                             symbol: providerSymbol(cfg)
@@ -371,16 +369,6 @@ struct StructuredTurnsView: View {
 
     // MARK: - 小工具
 
-    private func isStreaming(_ phase: ResponsePhase) -> Bool {
-        if case .streaming = phase { return true } // pragma: allowlist secret
-        return false
-    }
-
-    private func errorMessage(_ phase: ResponsePhase) -> String? {
-        if case .failed(let m) = phase { return m }
-        return nil
-    }
-
     private func accentColor(_ cfg: ProviderConfig) -> Color {
         switch cfg.kind {
         case .openAICompatible: return Color(red: 0.06, green: 0.64, blue: 0.50)
@@ -399,6 +387,38 @@ struct StructuredTurnsView: View {
         case .cliCommand:       return "terminal"
         case .appleFM:          return "apple.logo"
         }
+    }
+}
+
+/// 隔离直播态结构化卡片的流式观察孤岛：
+/// 4 路模型并发吐字时各自仅刷新自身 `LiveStructuredResultCard`，彻底切断父级 `StructuredTurnsView.body` 与历史轮次的观察依赖。
+private struct LiveStructuredResultCard: View {
+    let config: ProviderConfig
+    let state: ResponseState
+    let schema: String
+    let tint: Color
+    let symbol: String
+
+    private var isStreaming: Bool {
+        if case .streaming = state.phase { return true } // pragma: allowlist secret
+        return false
+    }
+
+    private var errorMessage: String? {
+        if case .failed(let m) = state.phase { return m }
+        return nil
+    }
+
+    var body: some View {
+        StructuredResultCard(
+            config: config,
+            rawText: state.text,
+            error: errorMessage,
+            streaming: isStreaming,
+            schema: schema,
+            tint: tint,
+            symbol: symbol
+        )
     }
 }
 
@@ -436,13 +456,13 @@ private struct StructuredResultCard: View {
         isCompact || (panelColumnWidth > 0 && panelColumnWidth < 360)
     }
 
-    private var validation: StructuredOutput.ValidationResult? {
+    private func computeValidation() -> StructuredOutput.ValidationResult? {
         // 流式过程中不校验(JSON 还没拼完),只在完成且有内容时算。
         guard !streaming, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return StructuredOutput.validate(responseText: rawText, schema: schema)
     }
 
-    private var statusAccentColor: Color {
+    private func statusAccentColor(for validation: StructuredOutput.ValidationResult?) -> Color {
         if streaming { return tint }
         if error != nil { return .red }
         if let v = validation { return v.isValid ? .green : .orange }
@@ -450,13 +470,16 @@ private struct StructuredResultCard: View {
     }
 
     var body: some View {
+        // 单次 body 求值仅执行一次 JSON Schema 校验并向下透传，消除单帧重复 4 次 JSON 解析。
+        let resolvedValidation = computeValidation()
+        let accent = statusAccentColor(for: resolvedValidation)
         let corner: CGFloat = isNarrowCard ? 16 : 18
         VStack(alignment: .leading, spacing: 0) {
             // 顶部校验状态色条：一眼区分通过（绿）/ 缺键（橙）/ 失败（红）。
             Rectangle()
                 .fill(
                     LinearGradient(
-                        colors: [statusAccentColor.opacity(0.90), statusAccentColor.opacity(0.28)],
+                        colors: [accent.opacity(0.90), accent.opacity(0.28)],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
@@ -464,7 +487,7 @@ private struct StructuredResultCard: View {
                 .frame(height: 3.5)
 
             VStack(alignment: .leading, spacing: isNarrowCard ? 9 : 11) {
-                header
+                header(validation: resolvedValidation)
                 Rectangle()
                     .fill(Color.primary.opacity(0.06))
                     .frame(height: 1)
@@ -497,7 +520,7 @@ private struct StructuredResultCard: View {
                         .foregroundStyle(rawText.isEmpty ? .tertiary : .secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
-                } else if let v = validation {
+                } else if let v = resolvedValidation {
                     resultBody(v)
                 } else {
                     Text("(空响应)")
@@ -515,24 +538,24 @@ private struct StructuredResultCard: View {
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .strokeBorder(statusAccentColor.opacity(0.24), lineWidth: 1)
+                .strokeBorder(accent.opacity(0.24), lineWidth: 1)
         }
     }
 
-    private var header: some View {
+    private func header(validation: StructuredOutput.ValidationResult?) -> some View {
         Group {
             if isNarrowCard {
-                stackedHeader
+                stackedHeader(validation: validation)
             } else {
                 ViewThatFits(in: .horizontal) {
-                    wideHeader
-                    stackedHeader
+                    wideHeader(validation: validation)
+                    stackedHeader(validation: validation)
                 }
             }
         }
     }
 
-    private var wideHeader: some View {
+    private func wideHeader(validation: StructuredOutput.ValidationResult?) -> some View {
         HStack(spacing: 8) {
             providerGlyph
             VStack(alignment: .leading, spacing: 2) {
@@ -547,11 +570,11 @@ private struct StructuredResultCard: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 6)
-            statusBadge
+            statusBadge(validation: validation)
         }
     }
 
-    private var stackedHeader: some View {
+    private func stackedHeader(validation: StructuredOutput.ValidationResult?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 providerGlyph
@@ -560,7 +583,7 @@ private struct StructuredResultCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                statusBadge
+                statusBadge(validation: validation)
             }
             Text(config.model)
                 .font(.system(.caption2, design: .monospaced))
@@ -583,7 +606,7 @@ private struct StructuredResultCard: View {
     }
 
     @ViewBuilder
-    private var statusBadge: some View {
+    private func statusBadge(validation: StructuredOutput.ValidationResult?) -> some View {
         if streaming {
             HStack(spacing: 5) {
                 ProgressView().controlSize(.small)

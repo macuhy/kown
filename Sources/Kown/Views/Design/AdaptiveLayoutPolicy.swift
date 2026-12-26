@@ -238,8 +238,19 @@ enum AdaptiveLayoutPolicy {
         return splitLandscapeModeRailTopInset
     }
 
-    /// 模式轨从第一个模式到新建按钮，至少要占这么高。
-    static let modeRailMinimumContentHeight: CGFloat = 436
+    /// 模式轨从第一个模式到新建按钮，至少要占这么高（7×44 + 6×4 + 内边距与底部操作区 ≈ 480pt）。
+    static let modeRailMinimumContentHeight: CGFloat = 480
+
+    /// 模式轨底部安全留白。
+    /// 5.4" 外屏竖屏底部已有 Home Indicator 安全区时保留紧凑 8pt 呼吸距，避免叠加后把模式轨顶回顶部状态图标区；
+    /// 无底部安全区或分栏大屏时保持 16pt 标准底距。
+    static func modeRailBottomPadding(compactChrome: Bool, bottomSafeArea: CGFloat) -> CGFloat {
+        let safeBottom = bottomSafeArea.isFinite ? max(0, bottomSafeArea) : 0
+        if compactChrome && safeBottom >= 16 {
+            return 8
+        }
+        return 16
+    }
 
     /// 键盘弹起后，剩下的高度放不下整条轨时，轨留在原位，下半截让键盘盖住。
     /// 继续跟着键盘收高度，轨会比对话页还高，整页会被顶出屏幕上沿，按钮也会压到时间和 Wi-Fi。
@@ -329,15 +340,17 @@ enum AdaptiveLayoutPolicy {
         return (reservedWidth - trailingModeRailWidth) / 2
     }
 
-    /// 分栏对话列给右侧模式轨补的宽度。已经让开的边距够放轨时返回 0，避免再往左挤出一条空边。
+    /// 分栏对话列给右侧模式轨补的宽度。已经让开的边距够放轨或已激活 Duo 双栏工作台时返回 0，避免再往左挤出空边。
     static func splitModeRailTrailingPadding(
         windowSize: CGSize,
-        currentTrailingReserved: CGFloat
+        currentTrailingReserved: CGFloat,
+        isWorkbenchSplitActive: Bool = false
     ) -> CGFloat {
         guard usesTrailingModeRail(
             compactChrome: false,
             windowSize: windowSize,
-            trailingReservedWidth: currentTrailingReserved
+            trailingReservedWidth: currentTrailingReserved,
+            isWorkbenchSplitActive: isWorkbenchSplitActive
         ) else { return 0 }
         guard currentTrailingReserved.isFinite else { return trailingModeRailWidth }
         // 对话列已经停在窗口右缘内侧时，只补到轨宽。内屏横屏右侧本来就留着状态图标的空位，够放这条轨。
@@ -346,13 +359,17 @@ enum AdaptiveLayoutPolicy {
 
     /// 竖屏紧凑窗口右侧状态轨够宽时，模式选择改放到这条轨上。
     /// 分栏大屏同样放到右侧，切换会话时模式轨也留在右边，主屏不再挤一排模式图标。
+    /// 7.6" 内屏激活 Duo 双栏工作台（`isWorkbenchSplitActive == true`）时立即收起右侧模式轨并回退到左栏顶部紧凑模式条，
+    /// 防止悬浮模式轨压在左对话列与中央折痕之间。
     /// 紧凑横屏不走这条轨，外屏横屏的状态图标不占右侧整列。普通 iPhone 右侧让开不够，继续用顶部模式栏。
-    /// 只看窗口尺寸、是否紧凑壳和右侧让开的宽度，不看设备型号。
+    /// 只看窗口尺寸、是否紧凑壳、右侧让开的宽度和双栏工作台激活态，不看设备型号。
     static func usesTrailingModeRail(
         compactChrome: Bool,
         windowSize: CGSize,
-        trailingReservedWidth: CGFloat
+        trailingReservedWidth: CGFloat,
+        isWorkbenchSplitActive: Bool = false
     ) -> Bool {
+        guard !isWorkbenchSplitActive else { return false }
         guard windowSize.width > 0, windowSize.height > 0 else { return false }
         if !compactChrome {
             // 分栏要够宽够高。对话列让出轨宽后，正文仍留在侧栏右侧。
@@ -435,8 +452,19 @@ extension EnvironmentValues {
 
 /// 模式栏在窄窗口里的排布。只看可用宽度，不看设备型号。
 enum ModeTabBarLayout {
-    /// 七个模式只显示图标时，大约需要的宽度：按钮、间距和左右内边距。
-    static let minimumIconRowWidth: CGFloat = 7 * 40 + 6 * 4 + 24
+    /// 单颗模式图标按钮触控宽度（满足 Apple HIG 44pt 热区）。
+    static let iconButtonWidth: CGFloat = 44
+    /// 相邻模式图标按钮之间的水平间距。
+    static let iconSpacing: CGFloat = 4
+    /// 模式图标排布步进：44pt 按钮 + 4pt 间距 = 48pt。
+    static let iconStride: CGFloat = iconButtonWidth + iconSpacing
+    /// 横排胶囊容器左右总内边距（各 4pt）。
+    static let containerHorizontalPadding: CGFloat = 8
+    /// 分页翻页按钮触控热区宽度（与模式按钮同为 44pt）。
+    static let pagingButtonWidth: CGFloat = 44
+
+    /// 七个模式只显示图标时，精确需要的宽度：7 × 44 + 6 × 4 + 8 = 340pt。
+    static let minimumIconRowWidth: CGFloat = 7 * iconButtonWidth + 6 * iconSpacing + containerHorizontalPadding
 
     /// 七个模式都带中文标签时大约需要的宽度。低于这个宽度就改成图标，避免文字被挤成半截。
     /// Duo 内屏横屏打开侧栏后，对话列往往落在这条线附近。
@@ -447,13 +475,17 @@ enum ModeTabBarLayout {
         availableWidth > 0 && availableWidth < minimumIconRowWidth
     }
 
-    /// 窄模式条一次能放下的图标个数。放不下全部时，再给翻页箭头留 26 点。
-    /// 宽度还没测到时返回 4，首帧先少画几个，避免图标落到更多和新建下面。
+    /// 窄模式条一次能放下的图标个数。按 44pt 按钮 + 4pt 间距（48pt 步进）精确计算，
+    /// 放不下全部时为右侧 44pt 翻页热区预留空间（含 4pt 间距）。
+    /// 宽度还没测到或无效时返回 4，首帧先少画几个，避免图标落到更多和新建下面。
     static func visibleIconCount(availableWidth: CGFloat, modeCount: Int = 7) -> Int {
-        guard availableWidth > 40 else { return min(4, modeCount) }
-        let full = max(1, Int((max(0, availableWidth - 8) + 4) / 44))
+        guard modeCount > 0 else { return 0 }
+        guard availableWidth.isFinite, availableWidth > iconButtonWidth else { return min(4, modeCount) }
+        let innerWidth = max(0, availableWidth - containerHorizontalPadding)
+        let full = max(1, Int((innerWidth + iconSpacing) / iconStride))
         if full >= modeCount { return modeCount }
-        let paged = max(1, Int((max(0, availableWidth - 8 - 26) + 4) / 44))
+        let pagedWidth = max(0, innerWidth - pagingButtonWidth)
+        let paged = max(1, Int(pagedWidth / iconStride))
         return min(paged, modeCount)
     }
 
@@ -461,6 +493,13 @@ enum ModeTabBarLayout {
     /// 宽度为 0 表示首帧还没测到，先用图标，避免先画出被挤扁的文字。
     static func showsLabels(availableWidth: CGFloat) -> Bool {
         availableWidth >= minimumLabeledRowWidth
+    }
+
+    /// 宽度足够且未处于特大辅助字号（>= .xxxLarge）时才显示文字标签；
+    /// 特大辅助字号自动降级为图标分页，防止中文标签在胶囊内切碎。
+    static func showsLabels(availableWidth: CGFloat, dynamicTypeSize: DynamicTypeSize) -> Bool {
+        guard dynamicTypeSize < .xxxLarge else { return false }
+        return showsLabels(availableWidth: availableWidth)
     }
 
     /// 模式按钮这一段能用的宽度。扣掉更多、新建和它们之间的间距，避免图标画到这两个按钮下面。

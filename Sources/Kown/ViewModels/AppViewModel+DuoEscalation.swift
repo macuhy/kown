@@ -55,6 +55,62 @@ struct DuoFoldEscalationCandidate: Equatable, Identifiable, Sendable {
 
 // MARK: - 纯函数规划器（供 ViewModel 与单元测试共用）
 
+/// iPhone Duo Studio 工作台（Canvas / PDF）响应式布局与缩放策略（纯函数，可直接单测）。
+enum DuoPDFWorkbenchPolicy {
+    /// 窄半屏阈值（pt）：7.6" 竖屏内屏半宽为 323pt（< 360pt），横屏内屏半宽为 464pt（>= 360pt）。
+    static let compactToolbarThresholdWidth: CGFloat = 360
+    /// 允许的 PDF 缩放倍率下限。
+    static let minZoomScale: CGFloat = 0.25
+    /// 允许的 PDF 缩放倍率上限。
+    static let maxZoomScale: CGFloat = 4.0
+    /// 按钮单步缩放增量。
+    static let zoomStep: CGFloat = 0.2
+    /// 缩放变化视为有意义的最小误差阈值（用于过滤自动适配重排引起的微小浮点抖动）。
+    static let scaleSyncEpsilon: CGFloat = 0.02
+
+    /// 判断当前工作台列宽是否应进入窄半屏紧凑排版（< 360pt）。
+    static func usesCompactToolbar(availableWidth: CGFloat) -> Bool {
+        guard availableWidth.isFinite, availableWidth > 0 else { return false }
+        return availableWidth < compactToolbarThresholdWidth
+    }
+
+    /// 窄半屏（< 360pt）隐藏次级 "Duo Studio" 徽章，保证 Canvas/PDF 切换标签与关闭按钮零挤压。
+    static func showsStudioBadge(isInnerUnfolded: Bool, availableWidth: CGFloat) -> Bool {
+        isInnerUnfolded && !usesCompactToolbar(availableWidth: availableWidth)
+    }
+
+    /// 窄半屏（< 360pt）将 `- / 适配 / +` 缩放按钮组收敛为单颗缩放百分比菜单。
+    static func usesCompactZoomMenu(availableWidth: CGFloat) -> Bool {
+        usesCompactToolbar(availableWidth: availableWidth)
+    }
+
+    /// 将缩放倍率钳制在 `[0.25, 4.0]` 安全区间内。
+    static func clampedZoomScale(_ scale: CGFloat) -> CGFloat {
+        guard scale.isFinite, scale > 0 else { return 1.0 }
+        return min(max(scale, minZoomScale), maxZoomScale)
+    }
+
+    /// 判断 `PDFViewScaleChanged` 是否来自用户手势缩放（而非 `autoScales` 下视口重排导致的自动适配回写）。
+    static func shouldTreatScaleNotificationAsUserGesture(
+        reportedScale: CGFloat,
+        scaleFactorForSizeToFit: CGFloat,
+        isCurrentlyAutoScaling: Bool
+    ) -> Bool {
+        guard reportedScale.isFinite, reportedScale > 0 else { return false }
+        if isCurrentlyAutoScaling, scaleFactorForSizeToFit.isFinite, scaleFactorForSizeToFit > 0 {
+            if abs(reportedScale - scaleFactorForSizeToFit) <= scaleSyncEpsilon {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 判断 `PDFView` 视口是否已完成有效布局，可用于安全执行首次 `go(to: targetPage)` 并锁定页码。
+    static func canCommitInitialPageNavigation(boundsWidth: CGFloat) -> Bool {
+        boundsWidth.isFinite && boundsWidth > 0
+    }
+}
+
 /// 外屏展开一键升舱（Fold-to-Escalate）的纯逻辑规划器：
 /// 负责评估候选轮次、挑选第 2 个启用对比模型、构造复用首模型回答的对比轮次以及 PDF 页码/引用格式化。
 enum DuoFoldEscalationPlanner {
@@ -377,11 +433,33 @@ final class DuoWorkbenchCoordinator {
     var escalationCandidate: DuoFoldEscalationCandidate? = nil
     /// 外屏刚提问、流式尚未结束就物理展开时，记录等待该会话完成后触发升舱横幅。
     var pendingEscalationConversationID: UUID? = nil
-    var isEscalatingCompare: Bool = false
-    var escalationError: String? = nil
+    var isEscalatingCompare: Bool = false {
+        didSet {
+            if isEscalatingCompare {
+                cancelAutoDismiss()
+            }
+        }
+    }
+    var escalationError: String? = nil {
+        didSet {
+            if let err = escalationError, !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cancelAutoDismiss()
+            }
+        }
+    }
     var dismissedEscalationTurnIDs: Set<UUID> = []
 
     @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
+
+    /// 仅在空闲未点击升舱且无报错提示时允许 8 秒自动轻收。
+    var shouldAllowEscalationAutoDismiss: Bool {
+        !isEscalatingCompare && (escalationError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// 当前是否挂有待触发的自动轻收计时任务（供单测验证竞态取消）。
+    var hasScheduledAutoDismissTask: Bool {
+        autoDismissTask != nil && !(autoDismissTask?.isCancelled ?? true)
+    }
 
     init() {}
 
@@ -450,6 +528,36 @@ final class DuoWorkbenchCoordinator {
         setPDFPage(currentPDFPage + delta, totalPages: count)
     }
 
+    /// 响应用户捏合/手势缩放：关闭自动适配并回写最新缩放倍率，避免左侧流式刷新触发重绘时弹回。
+    func syncPDFZoomFromUserGesture(scale: CGFloat) {
+        guard scale.isFinite, scale > 0 else { return }
+        let clamped = DuoPDFWorkbenchPolicy.clampedZoomScale(scale)
+        if pdfAutoScales {
+            pdfAutoScales = false
+        }
+        if abs(pdfZoomScale - clamped) > 0.005 {
+            pdfZoomScale = clamped
+        }
+    }
+
+    /// 按步长手动调节 PDF 缩放倍率（自动关闭 `pdfAutoScales`）。
+    func adjustPDFZoom(by delta: CGFloat) {
+        pdfAutoScales = false
+        pdfZoomScale = DuoPDFWorkbenchPolicy.clampedZoomScale(pdfZoomScale + delta)
+    }
+
+    /// 指定精确缩放倍率（用于窄宽缩放百分比菜单选择）。
+    func setPDFZoomScale(_ scale: CGFloat) {
+        pdfAutoScales = false
+        pdfZoomScale = DuoPDFWorkbenchPolicy.clampedZoomScale(scale)
+    }
+
+    /// 重置为视口自适应缩放。
+    func resetPDFAutoScale() {
+        pdfAutoScales = true
+        pdfZoomScale = 1.0
+    }
+
     /// 折叠回 5.4" 外屏：收纳工作台为顶栏胶囊并记住当前 Tab 与 PDF 页码。
     func collapseToOuterPill(on viewModel: AppViewModel) {
         guard viewModel.showArtifactPanel || isCollapsedToPill else { return }
@@ -506,30 +614,39 @@ final class DuoWorkbenchCoordinator {
 
     // MARK: - 一键升舱横幅控制
 
+    func cancelAutoDismiss() {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+    }
+
     func presentFoldEscalation(
         _ candidate: DuoFoldEscalationCandidate,
         autoDismissAfter seconds: TimeInterval = DuoWorkbenchCoordinator.defaultEscalationAutoDismissSeconds
     ) {
-        autoDismissTask?.cancel()
+        cancelAutoDismiss()
         escalationError = nil
         escalationCandidate = candidate
         pendingEscalationConversationID = nil
 
-        guard seconds > 0 else { return }
+        guard seconds > 0, shouldAllowEscalationAutoDismiss else { return }
         let targetID = candidate.id
         autoDismissTask = Task { @MainActor [weak self] in
             let nanos = UInt64(seconds * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanos)
             guard !Task.isCancelled, let self else { return }
+            guard self.shouldAllowEscalationAutoDismiss else {
+                self.autoDismissTask = nil
+                return
+            }
             if self.escalationCandidate?.id == targetID {
                 self.escalationCandidate = nil
             }
+            self.autoDismissTask = nil
         }
     }
 
     func dismissEscalation(turnID: UUID? = nil) {
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
+        cancelAutoDismiss()
         if let id = turnID ?? escalationCandidate?.turnID {
             dismissedEscalationTurnIDs.insert(id)
         }
@@ -539,8 +656,7 @@ final class DuoWorkbenchCoordinator {
     }
 
     func clearEscalationBanner() {
-        autoDismissTask?.cancel()
-        autoDismissTask = nil
+        cancelAutoDismiss()
         escalationCandidate = nil
         escalationError = nil
     }
@@ -670,13 +786,18 @@ extension AppViewModel {
             )
         }
         guard let secondary else {
+            coordinator.cancelAutoDismiss()
             coordinator.escalationError = "需要至少启用 2 个模型才能开启双模型并排对比。"
             return nil
         }
 
-        coordinator.dismissEscalation(turnID: sourceTurn.id)
+        // 开始升舱执行：立即取消 8 秒自动收起计时，避免推理模型耗时超过 8 秒时误清状态。
+        coordinator.cancelAutoDismiss()
         coordinator.isEscalatingCompare = true
         coordinator.escalationError = nil
+        coordinator.dismissedEscalationTurnIDs.insert(sourceTurn.id)
+        coordinator.pendingEscalationConversationID = nil
+        coordinator.escalationCandidate = nil
 
         // 构造目标 Compare 会话（继承前置上下文、系统提示与项目归属，锁定双模型面板）。
         let compareConv = DuoFoldEscalationPlanner.makeCompareEscalationConversation(

@@ -73,6 +73,15 @@ struct InlineGlanceData: Equatable, Hashable, Sendable {
     let majorityCount: Int
     let minorityCells: [InlineGlanceVerdictCell]
     let divergenceTopic: String
+    /// 本轮参与模型中超时/报错或空返回的槽位数（如 4 家中 1 家超时 → `1`）。
+    var failedPanelCount: Int = 0
+    /// 本轮已包含的高阶综合/裁判徽标文案（如 `"含主席综合"` / `"含裁判结论"` / `"含总结汇总"`）。
+    var synthesisBadgeLabel: String? = nil
+
+    /// 异常槽位提示文案（如 `"1 家未返回"`），全部成功返回时为 `nil`。
+    var failedPanelNotice: String? {
+        failedPanelCount > 0 ? "\(failedPanelCount) 家未返回" : nil
+    }
 
     /// 顶部琥珀金横幅主标题，支持模型实名与匿名 `A/B/C/D` 视角无缝切换。
     /// 示例：
@@ -183,6 +192,8 @@ enum InlineGlanceBuilder {
             return (cfg, raw)
         }
         guard validPairs.count >= 2 else { return nil }
+        let failedPanelCount = max(0, orderedConfigs.count - validPairs.count)
+        let synthesisBadgeLabel = resolveSynthesisBadge(turn: turn, maxPanels: maxPanels)
 
         let promptFrame = detectPromptPolarityPair(prompt: turn.prompt)
         let shortNames = buildShortNames(for: validPairs.map(\.config))
@@ -192,13 +203,27 @@ enum InlineGlanceBuilder {
 
         for (idx, pair) in validPairs.enumerated() {
             let cleaned = stripMarkdown(pair.response)
-            let polarity = detectPolarity(in: cleaned)
-            let verdictWord = resolveVerdictWord(
-                polarity: polarity,
-                cleanedText: cleaned,
-                promptFrame: promptFrame
-            )
-            let rationale = extractRationale(from: cleaned, verdictWord: verdictWord)
+            let pureCode = detectPureCodeResponse(raw: pair.response, cleaned: cleaned)
+            let polarity: InlineGlancePolarity
+            let verdictWord: String
+            let rationale: String
+            if pureCode.isPureCode {
+                polarity = .neutral
+                verdictWord = "代码方案"
+                if let lang = pureCode.language {
+                    rationale = "已提供 \(lang) 代码实现，点击查看完整源码。"
+                } else {
+                    rationale = "已提供代码实现，点击查看完整源码。"
+                }
+            } else {
+                polarity = detectPolarity(in: cleaned)
+                verdictWord = resolveVerdictWord(
+                    polarity: polarity,
+                    cleanedText: cleaned,
+                    promptFrame: promptFrame
+                )
+                rationale = extractRationale(from: cleaned, verdictWord: verdictWord)
+            }
             let stanceKey: String
             switch polarity {
             case .affirmative, .negative, .cautious:
@@ -294,8 +319,30 @@ enum InlineGlanceBuilder {
             majorityVerdictWord: majorityVerdictWord,
             majorityCount: majorityIndices.count,
             minorityCells: minorityCells,
-            divergenceTopic: divergenceTopic
+            divergenceTopic: divergenceTopic,
+            failedPanelCount: failedPanelCount,
+            synthesisBadgeLabel: synthesisBadgeLabel
         )
+    }
+
+    private nonisolated static func resolveSynthesisBadge(turn: Turn, maxPanels: Int?) -> String? {
+        if turn.compareVerdict != nil {
+            return "含裁判结论"
+        }
+        if turn.chairConfig != nil,
+           let chairSummary = turn.chairSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !chairSummary.isEmpty {
+            return maxPanels == 2 ? "含裁判结论" : "含主席综合"
+        }
+        if turn.summaryConfig != nil,
+           let summaryText = turn.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summaryText.isEmpty {
+            return "含总结汇总"
+        }
+        if turn.synthesizedConclusion != nil {
+            return "含综合终稿"
+        }
+        return nil
     }
 
     // MARK: - 提问句式对齐
@@ -337,14 +384,69 @@ enum InlineGlanceBuilder {
         return nil
     }
 
-    // MARK: - 极性判定
+    // MARK: - 极性判定（含转折子句加权与伪否定屏蔽）
+
+    private struct WeightedClause: Sendable {
+        let text: String
+        let weight: Double
+        let isPostPivot: Bool
+        let isConcessive: Bool
+    }
+
+    private nonisolated static let concessiveMarkers: [String] = [
+        "虽然", "尽管", "虽说", "固然", "诚然", "有人觉得", "有人认为", "不少人觉得", "很多人认为",
+        "表面上看", "乍一看", "过去", "以前", "以往"
+    ]
+    private nonisolated static let englishConcessiveMarkers: [String] = [
+        "even though", "although", "though", "while", "some people think", "some say", "used to"
+    ]
+    private nonisolated static let chinesePivotMarkers: [String] = [
+        "但是", "不过", "然而", "实际上", "事实上", "其实", "只是", "可是", "相反", "反而", "但"
+    ]
+    private nonisolated static let englishPivotMarkers: [String] = [
+        "nevertheless", "however", "actually", "in fact", "instead", "but", "yet"
+    ]
+    private nonisolated static let chinesePseudoNegations: [String] = [
+        "不要担心", "不要怕", "不要紧", "不要犹豫", "不要错过",
+        "不用担心", "不用怕", "不必担心", "不必焦虑", "无需担心", "无须担心",
+        "不难发现", "不难看出", "不难理解", "不难想象",
+        "不得不说", "不得不承认", "不可否认", "不容置疑", "毫无疑问", "毋庸置疑",
+        "不仅仅", "不仅", "不但", "不只是", "不只", "不妨", "不管", "不论"
+    ]
+    private nonisolated static let englishPseudoNegations: [String] = [
+        "don't worry", "do not worry", "no worries", "no problem", "no doubt",
+        "not only", "nothing wrong", "not bad", "cannot go wrong", "can't go wrong"
+    ]
 
     private nonisolated static func detectPolarity(in cleanedText: String) -> InlineGlancePolarity {
         let lead = leadingAnalysisWindow(from: cleanedText)
-        let lower = lead.lowercased()
+        let sanitizedLead = neutralizePseudoNegations(lead)
+        let leadSentences = splitSentences(sanitizedLead)
+        let firstSentence = leadSentences.first ?? sanitizedLead
+        let secondSentence = leadSentences.count >= 2 ? leadSentences[1] : ""
 
-        // 1. 先检查开头极短的显式强否定/强肯定前缀（例如「不能，……」「可以，……」「Yes, ...」「No, ...」）。
-        let openingClause = firstClause(of: lead)
+        let hasPivotOrConcession = containsPivotOrConcession(firstSentence)
+            || startsWithPivotMarker(secondSentence)
+
+        // 1. 若首句不含转折/让步且第二句不以转折开头，优先检查显式强开头前缀（如「不能，……」「Yes, ...」）。
+        if !hasPivotOrConcession {
+            let openingClause = firstClause(of: firstSentence)
+            if let openerPolarity = detectOpeningClausePolarity(openingClause) {
+                return openerPolarity
+            }
+            if let firstSentencePolarity = evaluateWeightedPolarity(in: firstSentence) {
+                return firstSentencePolarity
+            }
+        }
+
+        // 2. 含转折/让步结构或首句中性铺垫时，对前导区按转折后高权重、让步前缀低权重计分。
+        if let weightedPolarity = evaluateWeightedPolarity(in: sanitizedLead) {
+            return weightedPolarity
+        }
+        return .neutral
+    }
+
+    private nonisolated static func detectOpeningClausePolarity(_ openingClause: String) -> InlineGlancePolarity? {
         let openingLower = openingClause.lowercased()
 
         let hardNegativePrefixes = [
@@ -382,50 +484,234 @@ enum InlineGlanceBuilder {
         if matchesEnglishWordPrefix(openingLower, words: ["yes", "yeah", "sure", "definitely", "recommended", "safe", "worth it", "go ahead"]) {
             return .affirmative
         }
+        return nil
+    }
 
-        // 2. 全首句扫描：先判否定（避开「不安全」被「安全」误伤、「闻着没坏，也不安全」被误判）。
+    private nonisolated static func evaluateWeightedPolarity(in sanitizedText: String) -> InlineGlancePolarity? {
+        let clauses = splitWeightedClauses(in: sanitizedText)
+        guard !clauses.isEmpty else { return nil }
+
+        var negativeScore = 0.0
+        var affirmativeScore = 0.0
+        var cautiousScore = 0.0
+
+        for clause in clauses {
+            guard let pol = detectSingleClausePolarity(clause.text) else { continue }
+            switch pol {
+            case .negative:    negativeScore += clause.weight
+            case .affirmative: affirmativeScore += clause.weight
+            case .cautious:    cautiousScore += clause.weight
+            case .neutral:     break
+            }
+        }
+
+        if negativeScore == 0, affirmativeScore == 0, cautiousScore == 0 {
+            return nil
+        }
+        if cautiousScore > max(negativeScore, affirmativeScore) {
+            return .cautious
+        }
+        if negativeScore > affirmativeScore {
+            return .negative
+        }
+        if affirmativeScore > negativeScore {
+            return .affirmative
+        }
+        return .cautious
+    }
+
+    private nonisolated static func detectSingleClausePolarity(_ clause: String) -> InlineGlancePolarity? {
+        let lower = clause.lowercased()
+
         let negativeSignals = [
-            "不能", "不可以", "不建议", "不推荐", "别吃", "别买", "不要", "不宜", "不值得", "不值",
+            "不能", "不可以", "不建议", "不推荐", "别吃", "别买", "别用", "不要", "不宜", "不值得", "不值",
             "不安全", "不行", "不适合", "不划算", "没必要", "无需", "去不掉毒素", "无法消除毒素",
             "食物中毒", "直接扔掉", "建议丢弃", "千万不要", "尽量不要", "最好不要", "不太建议", "不太推荐",
-            "风险很高", "危险", "不靠谱", "不是", "不会", "不对"
+            "风险很高", "危险", "不靠谱", "不是", "不会", "不对", "不可用", "无法使用", "反对"
         ]
         let negativeEnglishSignals = [
             "not safe", "unsafe", "not recommended", "do not", "don't", "cannot", "can't",
-            "should not", "shouldn't", "avoid", "throw it away", "discard", "not worth"
+            "should not", "shouldn't", "avoid", "throw it away", "discard", "not worth", "never", "nope", "no"
         ]
+        if negativeSignals.contains(where: { clause.contains($0) })
+            || negativeEnglishSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) }) {
+            return .negative
+        }
 
         let cautiousSignals = [
             "视情况", "看情况", "取决于", "不一定", "因人而异", "有条件", "谨慎考虑", "需要权衡"
         ]
-        let cautiousEnglishSignals = ["it depends", "depends on", "mixed", "partially"]
-
-        let affirmativeSignals = [
-            "可以吃", "可以买", "可以用", "可以", "能吃", "能用", "彻底加热就行", "加热就行", "没问题",
-            "放心吃", "值得买", "值得", "推荐", "建议采用", "建议入手", "建议选择", "可行", "划算", "安全", "就行"
-        ]
-        let affirmativeEnglishSignals = [
-            "yes", "safe to", "worth it", "recommend", "go ahead", "fine to", "can eat", "can use"
-        ]
-
-        let hasNeg = negativeSignals.contains(where: { lead.contains($0) })
-            || negativeEnglishSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) })
-        let hasCautious = cautiousSignals.contains(where: { lead.contains($0) })
-            || cautiousEnglishSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) })
-        let hasPos = affirmativeSignals.contains(where: { lead.contains($0) })
-            || affirmativeEnglishSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) })
-
-        if hasNeg && !hasPos { return .negative }
-        if hasNeg && hasPos {
-            // 否定词出现更靠前或含明确安全红线词时判否定。
-            if lead.contains("不安全") || lead.contains("别吃") || lead.contains("不能") || lead.contains("不建议") || lead.contains("毒素") {
-                return .negative
-            }
+        let cautiousEnglishSignals = ["it depends", "depends on", "depends", "mixed", "partially", "maybe"]
+        if cautiousSignals.contains(where: { clause.contains($0) })
+            || cautiousEnglishSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) }) {
             return .cautious
         }
-        if hasCautious { return .cautious }
-        if hasPos { return .affirmative }
-        return .neutral
+
+        let affirmativeSignals = [
+            "可以吃", "可以买", "可以用", "可以", "完全能用", "完全能", "能吃", "能用", "能行",
+            "彻底加热就行", "加热就行", "没问题", "放心吃", "放心用", "值得买", "值得", "推荐",
+            "建议采用", "建议入手", "建议选择", "可行", "划算", "安全", "就行", "支持"
+        ]
+        let affirmativeEnglishSignals = [
+            "yes", "safe to", "completely safe", "worth it", "recommended", "recommend",
+            "go ahead", "fine to", "can eat", "can use", "works well", "safe"
+        ]
+        for token in affirmativeSignals {
+            if let range = clause.range(of: token), !hasPrecedingNegation(in: clause, before: range.lowerBound) {
+                return .affirmative
+            }
+        }
+        if affirmativeEnglishSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) }) {
+            return .affirmative
+        }
+        return nil
+    }
+
+    private nonisolated static func hasPrecedingNegation(in text: String, before index: String.Index) -> Bool {
+        let distance = text.distance(from: text.startIndex, to: index)
+        let lookback = min(distance, 3)
+        guard lookback > 0 else { return false }
+        let start = text.index(index, offsetBy: -lookback)
+        let prefix = String(text[start..<index])
+        return prefix.contains("不") || prefix.contains("没") || prefix.contains("别")
+            || prefix.contains("非") || prefix.contains("未") || prefix.contains("无")
+    }
+
+    private nonisolated static func neutralizePseudoNegations(_ text: String) -> String {
+        var s = text
+        for phrase in chinesePseudoNegations {
+            s = s.replacingOccurrences(of: phrase, with: " ")
+        }
+        for phrase in englishPseudoNegations {
+            let escaped = NSRegularExpression.escapedPattern(for: phrase)
+            s = s.replacingOccurrences(
+                of: "(?i)\\b\(escaped)\\b",
+                with: " ",
+                options: .regularExpression
+            )
+        }
+        return s
+    }
+
+    private nonisolated static func containsPivotOrConcession(_ text: String) -> Bool {
+        if chinesePivotMarkers.contains(where: { text.contains($0) }) { return true }
+        if concessiveMarkers.contains(where: { text.contains($0) }) { return true }
+        let lower = text.lowercased()
+        if englishPivotMarkers.contains(where: { containsEnglishPhrase(lower, phrase: $0) }) { return true }
+        if englishConcessiveMarkers.contains(where: { containsEnglishPhrase(lower, phrase: $0) }) { return true }
+        return false
+    }
+
+    private nonisolated static func startsWithPivotMarker(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !trimmed.isEmpty else { return false }
+        for marker in chinesePivotMarkers where trimmed.hasPrefix(marker) {
+            return true
+        }
+        return matchesEnglishWordPrefix(trimmed.lowercased(), words: englishPivotMarkers)
+    }
+
+    private nonisolated static func splitWeightedClauses(in sanitizedText: String) -> [WeightedClause] {
+        let normalized = sanitizedText
+            .replacingOccurrences(of: ". ", with: "。\n")
+            .replacingOccurrences(of: "! ", with: "！\n")
+            .replacingOccurrences(of: "? ", with: "？\n")
+        let roughParts = normalized
+            .components(separatedBy: CharacterSet(charactersIn: "，,。；;！!？?\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var rawClauses: [(text: String, startsWithPivot: Bool)] = []
+        for part in roughParts {
+            splitOnPivotMarkers(part, into: &rawClauses)
+        }
+        guard !rawClauses.isEmpty else { return [] }
+
+        let lastPivotIndex = rawClauses.lastIndex(where: \.startsWithPivot)
+        let anyPivot = lastPivotIndex != nil
+        var seenPivot = false
+
+        var result: [WeightedClause] = []
+        result.reserveCapacity(rawClauses.count)
+
+        for (idx, item) in rawClauses.enumerated() {
+            if item.startsWithPivot { seenPivot = true }
+            let lower = item.text.lowercased()
+            let isConcessive = concessiveMarkers.contains(where: { item.text.contains($0) })
+                || englishConcessiveMarkers.contains(where: { containsEnglishPhrase(lower, phrase: $0) })
+
+            let weight: Double
+            if anyPivot {
+                if seenPivot {
+                    weight = (idx >= (lastPivotIndex ?? idx)) ? 2.8 : 2.3
+                } else if isConcessive {
+                    weight = 0.25
+                } else {
+                    weight = 0.65
+                }
+            } else {
+                weight = isConcessive ? 0.4 : max(0.7, 1.0 - Double(idx) * 0.08)
+            }
+            result.append(WeightedClause(text: item.text, weight: weight, isPostPivot: seenPivot, isConcessive: isConcessive))
+        }
+        return result
+    }
+
+    private nonisolated static func splitOnPivotMarkers(
+        _ segment: String,
+        into output: inout [(text: String, startsWithPivot: Bool)]
+    ) {
+        var remaining = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        var currentStartsWithPivot = false
+
+        while !remaining.isEmpty {
+            guard let pivot = earliestPivotMatch(in: remaining) else {
+                output.append((remaining, currentStartsWithPivot))
+                return
+            }
+            let before = String(remaining[..<pivot.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !before.isEmpty {
+                output.append((before, currentStartsWithPivot))
+            }
+            remaining = String(remaining[pivot.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            currentStartsWithPivot = true
+        }
+    }
+
+    private nonisolated static func earliestPivotMatch(in text: String) -> Range<String.Index>? {
+        var best: Range<String.Index>?
+        for marker in chinesePivotMarkers {
+            if let range = text.range(of: marker) {
+                if let current = best {
+                    if range.lowerBound < current.lowerBound
+                        || (range.lowerBound == current.lowerBound && marker.count > text[current].count) {
+                        best = range
+                    }
+                } else {
+                    best = range
+                }
+            }
+        }
+        let lower = text.lowercased()
+        for marker in englishPivotMarkers {
+            var searchStart = lower.startIndex
+            while searchStart < lower.endIndex,
+                  let range = lower.range(of: marker, range: searchStart..<lower.endIndex) {
+                let beforeOK = range.lowerBound == lower.startIndex || !lower[lower.index(before: range.lowerBound)].isLetter
+                let afterOK = range.upperBound == lower.endIndex || !lower[range.upperBound].isLetter
+                if beforeOK && afterOK {
+                    let startOffset = lower.distance(from: lower.startIndex, to: range.lowerBound)
+                    let endOffset = lower.distance(from: lower.startIndex, to: range.upperBound)
+                    let mapped = text.index(text.startIndex, offsetBy: startOffset)..<text.index(text.startIndex, offsetBy: endOffset)
+                    if best == nil || mapped.lowerBound < best!.lowerBound {
+                        best = mapped
+                    }
+                    break
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return best
     }
 
     private nonisolated static func resolveVerdictWord(
@@ -505,11 +791,20 @@ enum InlineGlanceBuilder {
         body = body.trimmingCharacters(in: CharacterSet(charactersIn: "：:，,。！!？?「」“”\"' "))
         guard !body.isEmpty else { return "见详情" }
 
-        // 英文短词保留首个有意义的词（最多 10 字符）。
+        // 英文短词跳过虚词并保留首个完整核心词（最多 12 字符），避免 4 字符腰斩成乱码。
         if isMostlyASCII(body) {
-            let words = body.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ":" })
-            if let firstWord = words.first {
-                return String(firstWord.prefix(10))
+            let fillerWords: Set<String> = [
+                "the", "a", "an", "this", "that", "it", "we", "i",
+                "use", "choose", "pick", "prefer", "try", "consider",
+                "recommend", "recommendation", "verdict", "answer", "conclusion"
+            ]
+            let words = body
+                .split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ":" || $0 == ";" })
+                .map { String($0).trimmingCharacters(in: .punctuationCharacters) }
+                .filter { !$0.isEmpty }
+            if let chosen = words.first(where: { !fillerWords.contains($0.lowercased()) }) ?? words.first {
+                if chosen.count <= 12 { return chosen }
+                return String(chosen.prefix(11)) + "…"
             }
         }
         // 中文控制在 2–4 字内，保证巨字宫格视觉冲击力。
@@ -730,14 +1025,53 @@ enum InlineGlanceBuilder {
 
     // MARK: - 文本清洗与分句工具
 
+    private nonisolated static func detectPureCodeResponse(raw: String, cleaned: String) -> (isPureCode: Bool, language: String?) {
+        guard raw.contains("```") else { return (false, nil) }
+        let meaningful = cleaned.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard meaningful.count < 2 else { return (false, nil) }
+        return (true, extractFirstCodeFenceLanguage(from: raw))
+    }
+
+    private nonisolated static func extractFirstCodeFenceLanguage(from raw: String) -> String? {
+        guard let fenceRange = raw.range(of: "```") else { return nil }
+        let after = raw[fenceRange.upperBound...]
+        let firstLine = after.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !firstLine.isEmpty, firstLine.count <= 16, !firstLine.contains(" ") else { return nil }
+        switch firstLine.lowercased() {
+        case "swift": return "Swift"
+        case "python", "py": return "Python"
+        case "javascript", "js": return "JS"
+        case "typescript", "ts": return "TS"
+        case "sql": return "SQL"
+        case "json": return "JSON"
+        case "bash", "sh", "zsh", "shell": return "Shell"
+        case "go", "golang": return "Go"
+        case "rust", "rs": return "Rust"
+        case "java": return "Java"
+        case "kotlin", "kt": return "Kotlin"
+        case "c", "cpp", "c++": return firstLine.uppercased()
+        case "html": return "HTML"
+        case "css": return "CSS"
+        case "yaml", "yml": return "YAML"
+        default:
+            return firstLine.prefix(1).uppercased() + firstLine.dropFirst()
+        }
+    }
+
     private nonisolated static func stripMarkdown(_ text: String) -> String {
-        var s = text
+        var s = text.replacingOccurrences(of: "\r\n", with: "\n")
+        // 移除思考标签 <think>...</think> / <thinking>...</thinking>
+        s = s.replacingOccurrences(of: #"(?s)<think(?:ing)?>.*?</think(?:ing)?>"#, with: " ", options: .regularExpression)
+        // 完整移除围栏代码块 ```...```（含未闭合尾部围栏），避免源码关键字误判为结论极性
+        s = s.replacingOccurrences(of: #"(?s)```[^\n]*\n?[\s\S]*?```"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?s)```[\s\S]*$"#, with: " ", options: .regularExpression)
         // 去掉 Markdown 链接，仅保留文本：[label](url) -> label
         s = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^\)]+\)"#, with: "$1", options: .regularExpression)
         // 去掉句级引用角标 [1] [2]
         s = s.replacingOccurrences(of: #"\[\d+\]"#, with: "", options: .regularExpression)
-        // 去掉围栏代码块标签与强调符号
-        s = s.replacingOccurrences(of: "```", with: " ")
+        // 去掉强调符号与行内代码反引号
         s = s.replacingOccurrences(of: "**", with: "")
         s = s.replacingOccurrences(of: "__", with: "")
         s = s.replacingOccurrences(of: "`", with: "")
@@ -957,6 +1291,33 @@ struct InlineGlanceCardView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .accessibilityIdentifier("kown.glance.divergence")
+
+                if data.synthesisBadgeLabel != nil || data.failedPanelNotice != nil {
+                    HStack(spacing: 6) {
+                        if let synthesisLabel = data.synthesisBadgeLabel {
+                            Label(
+                                synthesisLabel,
+                                systemImage: synthesisLabel.contains("裁判") ? "scale.3d" : "crown.fill"
+                            )
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(InlineGlancePalette.inkPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(InlineGlancePalette.inkPrimary.opacity(0.11), in: Capsule())
+                            .accessibilityIdentifier("kown.glance.synthesisBadge")
+                        }
+                        if let failedNotice = data.failedPanelNotice {
+                            Label(failedNotice, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(InlineGlancePalette.inkPrimary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(InlineGlancePalette.inkPrimary.opacity(0.14), in: Capsule())
+                                .accessibilityIdentifier("kown.glance.failedNotice")
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 

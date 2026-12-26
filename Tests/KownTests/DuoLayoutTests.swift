@@ -63,15 +63,20 @@ final class DuoLayoutTests: XCTestCase {
         XCTAssertTrue(DeliverableStudioLayout.usesSideBySide(availableWidth: 1180)) // pragma: allowlist secret
     }
 
-    /// 改完单条会话或项目后回到会话列表；对话树和知识图谱关掉后留在对话页。
+    /// 改完单条会话或项目后回到会话列表；对话树、知识图谱、工作台中心和小程序表单关掉后留在对话页。
     func testSidebarSheetReturnTarget() {
         let id = UUID()
         XCTAssertTrue(SidebarSheet.conversationPrompt(id).returnsToConversationList) // pragma: allowlist secret
         XCTAssertTrue(SidebarSheet.projectSettings(id).returnsToConversationList) // pragma: allowlist secret
         XCTAssertFalse(SidebarSheet.conversationTree.returnsToConversationList)
         XCTAssertFalse(SidebarSheet.knowledgeGraph.returnsToConversationList)
-        // 同一个标识下的会话设置和项目设置要能分开，弹窗才会换内容。
+        XCTAssertFalse(SidebarSheet.workspaceHub.returnsToConversationList)
+        XCTAssertFalse(SidebarSheet.miniAppForm(id).returnsToConversationList)
+        // 同一个标识下的会话设置、项目设置与小程序表单要能分开，弹窗才会换内容。
         XCTAssertNotEqual(SidebarSheet.conversationPrompt(id).id, SidebarSheet.projectSettings(id).id)
+        XCTAssertNotEqual(SidebarSheet.miniAppForm(id).id, SidebarSheet.conversationPrompt(id).id)
+        XCTAssertNotEqual(SidebarSheet.miniAppForm(id).id, SidebarSheet.projectSettings(id).id)
+        XCTAssertEqual(SidebarSheet.workspaceHub.id, "workspace-hub")
     }
 
     private func columns(items: Int, width: CGFloat) -> Int {

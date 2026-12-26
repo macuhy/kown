@@ -278,14 +278,9 @@ struct DebateTurnsView: View {
                     icon: "person.2.wave.2.fill",
                     tint: ChairSummaryCard.Role.moderator.tint
                 )
-                ChairSummaryCard(
+                LiveDebateModeratorCard(
                     config: moderator,
-                    text: nil,
-                    error: chairErrorMessage(chairState),
-                    liveText: chairState.text,
-                    isStreaming: isChairStreaming(chairState),
-                    role: .moderator,
-                    reasoning: chairState.reasoning
+                    state: chairState
                 )
             }
         }
@@ -958,14 +953,33 @@ struct DebateTurnsView: View {
     private var liveSnapshot: [String: ProviderConfig] {
         Dictionary(uniqueKeysWithValues: livePanel.map { ($0.id.uuidString, $0) })
     }
+}
 
-    private func isChairStreaming(_ state: ResponseState) -> Bool {
+/// 隔离直播态主持总结卡片的流式观察孤岛：
+/// 内部读取 `state.text / reasoning / phase`，防止主持流式吐字触发整个 `DebateTurnsView.body` 重算。
+private struct LiveDebateModeratorCard: View {
+    let config: ProviderConfig
+    let state: ResponseState
+
+    private var isStreaming: Bool {
         if case .streaming = state.phase { return true }
         return false
     }
 
-    private func chairErrorMessage(_ state: ResponseState) -> String? {
+    private var errorMessage: String? {
         if case .failed(let msg) = state.phase { return msg }
         return nil
+    }
+
+    var body: some View {
+        ChairSummaryCard(
+            config: config,
+            text: nil,
+            error: errorMessage,
+            liveText: state.text,
+            isStreaming: isStreaming,
+            role: .moderator,
+            reasoning: state.reasoning
+        )
     }
 }

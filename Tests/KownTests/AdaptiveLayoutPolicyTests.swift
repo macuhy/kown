@@ -894,10 +894,11 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
         )
     }
 
-    /// 窄模式条一次只露出放得下的图标。宽度未知时先少露几个，宽到能放下七个时全部露出。
+    /// 窄模式条一次只露出放得下的图标（48pt 步进 + 44pt 翻页热区）。宽度未知时先少露几个，宽到 340pt 能放下七个时全部露出。
     func testVisibleModeIconsFitTheSlot() {
         XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 0), 4)
-        XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 250), 5)
+        XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 250), 4)
+        XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 340), 7)
         XCTAssertEqual(ModeTabBarLayout.visibleIconCount(availableWidth: 430), 7)
         XCTAssertLessThan(ModeTabBarLayout.visibleIconCount(availableWidth: 250), 7)
     }
