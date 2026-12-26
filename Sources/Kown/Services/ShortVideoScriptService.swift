@@ -1709,3 +1709,331 @@ extension ShortVideoScriptService {
         return output
     }
 }
+
+// MARK: - 脚本 Markdown / SRT 双导出与视频发布简介标签包
+
+/// 一键双导出产出包（Markdown 分镜脚本 + 标准 SRT/WebVTT 时间轴字幕 + 发布文案标签包）。
+struct ShortVideoExportBundle: Equatable, Sendable {
+    let markdownURL: URL
+    let subtitleURL: URL
+    let subtitleFormat: ShortVideoSubtitleFormat
+    let markdownContent: String
+    let subtitleContent: String
+    let publishPack: ShortVideoPublishPack
+}
+
+extension ShortVideoScriptService {
+
+    // MARK: - 5. 视频发布配套简介文案与热门标签包
+
+    /// 根据工程主题、平台调性、分镜亮点与多模型来源一键生成视频发布简介、3 个标题、热门标签与置顶评论话术。
+    static func generatePublishPack(for project: ShortVideoScriptProject) -> ShortVideoPublishPack {
+        let platform = project.platform
+        let cleanTopic = normalizeTopic(project.topic)
+        let shortTopic = conciseTopicPhrase(cleanTopic, maxChars: 16)
+
+        // 3 个可直接粘贴的视频标题（优先复用已打磨的封面大字）
+        var titles = project.coverHeadlines
+            .map { $0.mainTitle.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if titles.isEmpty {
+            titles = [
+                "别再凭感觉了！关于「\(shortTopic)」的真相",
+                "多家 AI 同题实测：\(shortTopic) 到底听谁的？",
+                "\(project.template.shortBadge) 讲透 \(shortTopic)：记住这一句就够"
+            ]
+        }
+
+        // 提炼开场钩子 + 一句话核心结论
+        let hookSummary = firstOralSentence(from: project.openingHook.spokenLine, maxChars: 42)
+        let takeawayShot = project.shots.first(where: { $0.role == .takeaway }) ?? project.shots.last
+        let takeawaySummary = takeawayShot.map { firstOralSentence(from: $0.spokenLine, maxChars: 48) } ?? ""
+        let speakers = uniqueSpeakerTags(in: project.shots)
+
+        var captionParts: [String] = []
+        if !hookSummary.isEmpty {
+            captionParts.append(hookSummary)
+        }
+        if !speakers.isEmpty {
+            captionParts.append("本期同题交叉实测：\(speakers.joined(separator: " vs "))，把分歧点一次摊开讲透。")
+        }
+        if !takeawaySummary.isEmpty {
+            captionParts.append("核心结论：\(takeawaySummary)")
+        }
+
+        switch platform {
+        case .douyin:
+            captionParts.append("你更认可哪一方观点？评论区打出你的选择，下期继续实测！")
+        case .wechatChannels:
+            captionParts.append("完整分镜与核心要点已整理在视频里，建议先点赞收藏，转发给有需要的朋友。")
+        case .reels:
+            captionParts.append("Save this for later & drop your pick in the comments! 评论区说说你会怎么选？")
+        case .bilibili:
+            captionParts.append("时间轴分镜与字幕已同步对齐，觉得有启发欢迎点赞投币一键三连，弹幕和评论区一起讨论！")
+        }
+
+        let rawCaption = captionParts.joined(separator: "\n")
+        let caption = rawCaption.count > platform.maxCaptionLength
+            ? String(rawCaption.prefix(max(40, platform.maxCaptionLength - 1))) + "…"
+            : rawCaption
+
+        let hashtags = buildPlatformHashtags(for: project, speakers: speakers)
+        let pinnedComment = buildPinnedComment(for: project, shortTopic: shortTopic, speakers: speakers)
+        let tips = buildPlatformTips(for: project)
+
+        return ShortVideoPublishPack(
+            platform: platform,
+            titleOptions: Array(titles.prefix(3)),
+            caption: caption,
+            hashtags: hashtags,
+            pinnedComment: pinnedComment,
+            platformTips: tips
+        )
+    }
+
+    // MARK: - 6. 脚本 Markdown 导出与 Markdown + SRT/VTT 一键双导出
+
+    /// 导出可直接交付拍摄与剪辑团队的完整 Markdown 分镜脚本（含封面方案、3s 钩子、结构化分镜表、纯口播稿与发布标签包）。
+    static func exportMarkdown(
+        project: ShortVideoScriptProject,
+        includePublishPack: Bool = true
+    ) -> String {
+        let synced = project.recalculated()
+        let metrics = synced.aggregateSpeechMetrics
+        var lines: [String] = []
+
+        lines.append("# \(synced.title)")
+        lines.append("")
+        lines.append("- **发布平台**：\(synced.platform.displayName)（\(synced.platform.aspectRatioLabel)）")
+        lines.append("- **脚本模板**：\(synced.template.displayName)（目标 \(Int(synced.template.targetDurationSeconds))s · 预计成片 \(synced.formattedTotalSecondsShort)）")
+        lines.append("- **口播语速**：中文 \(Int(synced.pace.chineseCharsPerMinute)) 字/分 · 英文 \(Int(synced.pace.englishWordsPerMinute)) WPM（共 \(metrics.chineseCharCount) 汉字 / \(metrics.englishWordCount) 英文词）")
+        if !synced.sourceSummary.isEmpty {
+            lines.append("- **素材来源**：\(synced.sourceSummary)")
+        }
+        lines.append("")
+
+        lines.append("## 封面大字备选（3 选 1）")
+        lines.append("")
+        for (idx, cover) in synced.coverHeadlines.enumerated() {
+            let mark = cover.isSelected ? "✅ " : ""
+            let sub = cover.subtitle.isEmpty ? "" : " —— \(cover.subtitle)"
+            let badge = cover.badgeText.isEmpty ? "" : " `\(cover.badgeText)`"
+            lines.append("\(idx + 1). \(mark)**[\(cover.styleLabel)]** \(cover.mainTitle)\(sub)\(badge)")
+        }
+        lines.append("")
+
+        lines.append("## 黄金前 3 秒视听钩子")
+        lines.append("")
+        lines.append("- **开场台词**：\(synced.openingHook.spokenLine)")
+        lines.append("- **画面首帧**：\(synced.openingHook.visualCue)")
+        lines.append("- **屏幕花字**：\(synced.openingHook.onScreenTitle)")
+        lines.append("- **音效节拍**：\(synced.openingHook.audioCue)")
+        lines.append("")
+
+        lines.append("## 结构化分镜脚本表")
+        lines.append("")
+        lines.append("| 镜号 | 起止秒数 | 角色 | 景别与画面提示 | 口播台词 | 屏幕花字 / 音效 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for shot in synced.shots {
+            let roleCell = shot.speakerTag.map { "\(shot.role.displayName) (\($0))" } ?? shot.role.displayName
+            let visualCell = escapeMarkdownTableCell(shot.framingAndVisualSummary)
+            let spokenCell = escapeMarkdownTableCell(shot.spokenLine)
+            let overlayCell = escapeMarkdownTableCell(shot.overlayAndAudioSummary)
+            lines.append("| 镜 \(shot.index) | `\(shot.preciseTimeRangeLabel)` | \(escapeMarkdownTableCell(roleCell)) | \(visualCell) | \(spokenCell) | \(overlayCell) |")
+        }
+        lines.append("")
+
+        lines.append("## 完整纯口播提词稿")
+        lines.append("")
+        lines.append(synced.fullSpokenScript)
+        lines.append("")
+
+        if includePublishPack {
+            let pack = synced.publishPack ?? generatePublishPack(for: synced)
+            lines.append("## 视频发布简介与热门标签包（\(pack.platform.displayName)）")
+            lines.append("")
+            lines.append("### 推荐标题")
+            for (idx, t) in pack.titleOptions.enumerated() {
+                lines.append("\(idx + 1). \(t)")
+            }
+            lines.append("")
+            lines.append("### 视频简介")
+            lines.append(pack.caption)
+            lines.append("")
+            lines.append("### 热门话题标签")
+            lines.append(pack.hashtags.joined(separator: " "))
+            lines.append("")
+            lines.append("### 置顶评论引导")
+            lines.append("> \(pack.pinnedComment)")
+            lines.append("")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    /// 保存完整 Markdown 脚本到本地目录。
+    @discardableResult
+    static func saveMarkdownFile(
+        project: ShortVideoScriptProject,
+        includePublishPack: Bool = true,
+        directory: URL? = nil
+    ) throws -> URL {
+        guard !project.shots.isEmpty else {
+            throw ShortVideoScriptError.emptyShots
+        }
+        let targetDir = try resolveExportDirectory(explicit: directory)
+        let stem = sanitizedExportFileStem(for: project.title)
+        let fileURL = targetDir.appendingPathComponent("\(stem)_分镜脚本.md")
+        let content = exportMarkdown(project: project, includePublishPack: includePublishPack)
+        do {
+            try Data(content.utf8).write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            throw ShortVideoScriptError.exportFailed(error.localizedDescription)
+        }
+    }
+
+    /// 一键同时导出「Markdown 分镜脚本 + 标准 SRT/WebVTT 字幕文件 + 发布标签包」。
+    @discardableResult
+    static func exportDualBundle(
+        project: ShortVideoScriptProject,
+        subtitleFormat: ShortVideoSubtitleFormat = .srt,
+        subtitleOptions: ShortVideoSubtitleOptions = .default,
+        directory: URL? = nil
+    ) throws -> ShortVideoExportBundle {
+        guard !project.shots.isEmpty else {
+            throw ShortVideoScriptError.emptyShots
+        }
+        let pack = project.publishPack ?? generatePublishPack(for: project)
+        var enriched = project
+        enriched.publishPack = pack
+
+        let mdContent = exportMarkdown(project: enriched, includePublishPack: true)
+        let subContent = exportSubtitle(project: enriched, format: subtitleFormat, options: subtitleOptions)
+        let mdURL = try saveMarkdownFile(project: enriched, includePublishPack: true, directory: directory)
+        let subURL = try saveSubtitleFile(
+            project: enriched,
+            format: subtitleFormat,
+            options: subtitleOptions,
+            directory: directory
+        )
+
+        return ShortVideoExportBundle(
+            markdownURL: mdURL,
+            subtitleURL: subURL,
+            subtitleFormat: subtitleFormat,
+            markdownContent: mdContent,
+            subtitleContent: subContent,
+            publishPack: pack
+        )
+    }
+
+    // MARK: - 发布标签包与 Markdown 转义私有辅助
+
+    private static func uniqueSpeakerTags(in shots: [ShortVideoShot]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for shot in shots {
+            guard let tag = shot.speakerTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !tag.isEmpty,
+                  seen.insert(tag).inserted else { continue }
+            result.append(tag)
+        }
+        return result
+    }
+
+    private static func buildPlatformHashtags(
+        for project: ShortVideoScriptProject,
+        speakers: [String]
+    ) -> [String] {
+        var candidates: [String] = []
+
+        // 1. 平台核心流量标签
+        switch project.platform {
+        case .douyin:
+            candidates.append(contentsOf: ["#AI工具", "#涨知识", "#干货分享", "#科技前沿"])
+        case .wechatChannels:
+            candidates.append(contentsOf: ["#AI实战", "#认知提升", "#实用干货", "#科技观察"])
+        case .reels:
+            candidates.append(contentsOf: ["#AITools", "#TechTips", "#Productivity", "#AI对比实测"])
+        case .bilibili:
+            candidates.append(contentsOf: ["#知识分享官", "#AI大模型", "#深度测评", "#科技猎手"])
+        }
+
+        // 2. 模板与多模型对决特色标签
+        if speakers.count >= 2 {
+            candidates.append("#多模型对比")
+        }
+        if project.template == .deepReview90s {
+            candidates.append("#深度评测")
+        } else if project.template == .bilibiliKnowledge3Min {
+            candidates.append("#硬核科普")
+        }
+
+        // 3. 从主题与模型名抽取动态关键词标签
+        for speaker in speakers.prefix(2) {
+            let cleaned = speaker.replacingOccurrences(of: " ", with: "")
+            if cleaned.count >= 2 && cleaned.count <= 14 {
+                candidates.append("#\(cleaned)")
+            }
+        }
+        for keyword in extractTopicKeywords(from: project.topic) {
+            candidates.append("#\(keyword)")
+        }
+
+        // 去重并限制 6~8 个高相关标签
+        var seen: Set<String> = []
+        var tags: [String] = []
+        for raw in candidates {
+            let normalized = raw.hasPrefix("#") ? raw : "#\(raw)"
+            if seen.insert(normalized.lowercased()).inserted {
+                tags.append(normalized)
+            }
+            if tags.count >= 8 { break }
+        }
+        return tags
+    }
+
+    private static func extractTopicKeywords(from topic: String) -> [String] {
+        let knownTerms = [
+            "AI", "GPT", "Claude", "Gemini", "DeepSeek", "iPhone", "Swift",
+            "编程", "效率", "职场", "创业", "健康", "饮食", "理财", "学习",
+            "数据库", "架构", "大模型", "提词器", "短视频", "剪辑"
+        ]
+        let lower = topic.lowercased()
+        var found: [String] = []
+        for term in knownTerms {
+            if lower.contains(term.lowercased()) {
+                found.append(term)
+            }
+            if found.count >= 3 { break }
+        }
+        return found
+    }
+
+    private static func buildPinnedComment(
+        for project: ShortVideoScriptProject,
+        shortTopic: String,
+        speakers: [String]
+    ) -> String {
+        if speakers.count >= 2 {
+            return "投票时间！关于「\(shortTopic)」，你站 \(speakers[0]) 还是 \(speakers[1])？评论区扣 1 或 2，点赞最高的问题下期专门拆！"
+        }
+        return "关于「\(shortTopic)」你平时最常踩哪个坑？评论区告诉我，我把完整对照笔记发你～"
+    }
+
+    private static func buildPlatformTips(for project: ShortVideoScriptProject) -> [String] {
+        [
+            "画幅与节奏：\(project.platform.aspectRatioLabel) · \(project.platform.pacingTip)",
+            "字幕对齐：导出的 .srt 已按单行 ≤14 汉字切分呼吸短句，直接拖入剪映 / Premiere 字幕轨即可自动对齐。",
+            "封面与黄金 3 秒：封面大字与首镜花字保持强反差配色，前置镜头直视提词带录制减少眼神飘移。"
+        ]
+    }
+
+    private static func escapeMarkdownTableCell(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "|", with: "\\|")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

@@ -288,6 +288,7 @@ struct ShortVideoTeleprompterView: View {
     @State private var statusBanner: String?
     @State private var errorBanner: String?
     @State private var showSubtitlePreview = false
+    @State private var showPublishPack = false
 
     // 提词器滚动帧时间锚点与倒计时任务
     @State private var lastTickDate: Date?
@@ -462,6 +463,8 @@ struct ShortVideoTeleprompterView: View {
                 platformMenuButton
                 aiRefineMenuButton
                 subtitleExportMenuButton
+                dualExportMenuButton
+                publishPackToggleButton
                 subtitlePreviewToggleButton
             }
             .padding(.vertical, 2)
@@ -541,6 +544,44 @@ struct ShortVideoTeleprompterView: View {
         .kownEraseToAnyView()
     }
 
+    private var dualExportMenuButton: AnyView {
+        Menu {
+            Button("一键双导出（Markdown + SRT 字幕）") {
+                runDualExport(format: .srt)
+            }
+            Button("一键双导出（Markdown + WebVTT 字幕）") {
+                runDualExport(format: .vtt)
+            }
+            Divider()
+            Button("复制 Markdown 分镜脚本") {
+                copyMarkdownScript()
+            }
+            Button("仅保存 Markdown 脚本文件") {
+                saveMarkdownOnly()
+            }
+        } label: {
+            toolbarChipLabel(title: "双导出 MD+SRT", symbol: "square.and.arrow.up.on.square", tint: .orange)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var publishPackToggleButton: AnyView {
+        Button {
+            if project.publishPack == nil {
+                project.publishPack = ShortVideoScriptService.generatePublishPack(for: project)
+            }
+            showPublishPack.toggle()
+        } label: {
+            toolbarChipLabel(
+                title: showPublishPack ? "隐藏发布包" : "发布文案与标签",
+                symbol: "number.circle.fill",
+                tint: showPublishPack ? .pink : .secondary
+            )
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
     private var subtitlePreviewToggleButton: AnyView {
         Button {
             showSubtitlePreview.toggle()
@@ -600,6 +641,9 @@ struct ShortVideoTeleprompterView: View {
                 coverHeadlinesSection
                 openingHookCard
                 storyboardShotsSection
+                if showPublishPack {
+                    publishPackSection
+                }
                 if showSubtitlePreview {
                     subtitleTrackPreviewSection
                 }
@@ -921,6 +965,61 @@ struct ShortVideoTeleprompterView: View {
                 .padding(.vertical, 4)
                 .background(Color.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
+        .kownEraseToAnyView()
+    }
+
+    private var publishPackSection: AnyView {
+        let pack = project.publishPack ?? ShortVideoScriptService.generatePublishPack(for: project)
+        let headerRow = HStack {
+            Label("视频发布简介与热门标签包（\(pack.platform.displayName)）", systemImage: "number.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.pink)
+            Spacer()
+            Button("按当前平台刷新") {
+                project.publishPack = ShortVideoScriptService.generatePublishPack(for: project)
+                statusBanner = "已按「\(project.platform.displayName)」刷新发布简介与标签包"
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(.blue)
+        }
+        .kownEraseToAnyView()
+
+        let actionsRow = HStack(spacing: 8) {
+            Button("复制简介 + 标签") {
+                Platform.copyText(pack.fullPublishText)
+                statusBanner = "已复制视频发布简介与 \(pack.hashtags.count) 个热门标签"
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(.pink)
+
+            Button("复制置顶评论") {
+                Platform.copyText(pack.pinnedComment)
+                statusBanner = "已复制置顶评论互动话术"
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(.orange)
+        }
+        .kownEraseToAnyView()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            headerRow
+            Text(pack.caption)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Text(pack.hashtags.joined(separator: " "))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.blue)
+            Text("置顶评论：\(pack.pinnedComment)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            actionsRow
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.pink.opacity(0.06), in: RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous))
         .kownEraseToAnyView()
     }
 
@@ -1631,6 +1730,33 @@ struct ShortVideoTeleprompterView: View {
             let url = try ShortVideoScriptService.saveSubtitleFile(project: project, format: format)
             statusBanner = "已保存字幕文件：\(url.lastPathComponent)"
             Platform.revealInExplorer(url)
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func copyMarkdownScript() {
+        let md = ShortVideoScriptService.exportMarkdown(project: project, includePublishPack: true)
+        Platform.copyText(md)
+        statusBanner = "已复制完整 Markdown 分镜脚本与发布文案"
+    }
+
+    private func saveMarkdownOnly() {
+        do {
+            let url = try ShortVideoScriptService.saveMarkdownFile(project: project, includePublishPack: true)
+            statusBanner = "已保存脚本文件：\(url.lastPathComponent)"
+            Platform.revealInExplorer(url)
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func runDualExport(format: ShortVideoSubtitleFormat) {
+        do {
+            let bundle = try ShortVideoScriptService.exportDualBundle(project: project, subtitleFormat: format)
+            project.publishPack = bundle.publishPack
+            statusBanner = "已双导出：\(bundle.markdownURL.lastPathComponent) + \(bundle.subtitleURL.lastPathComponent)"
+            Platform.revealInExplorer(bundle.subtitleURL)
         } catch {
             errorBanner = error.localizedDescription
         }
