@@ -270,11 +270,41 @@ enum AdaptiveLayoutPolicy {
     /// 弹窗里某一块正文能不能用满右侧。
     /// 这块内容的顶部还停在时间和 Wi-Fi 旁边时，整块继续让开状态列，避免输入框钻到图标下面。
     /// 顶部已经落到状态图标下面，才放宽到右边缘。
-    static func reclaimsStatusColumnContent(frame: CGRect, trailingSafeArea: CGFloat) -> Bool {
+    /// 已经放宽时，顶部要再往上收回一段才关掉，避免弹窗动画停在临界点附近来回切换。
+    static func reclaimsStatusColumnContent(
+        frame: CGRect,
+        trailingSafeArea: CGFloat,
+        previouslyReclaiming: Bool = false
+    ) -> Bool {
         guard reclaimsTrailingStatusColumn(contentSize: frame.size, trailingSafeArea: trailingSafeArea) else {
             return false
         }
-        return frame.minY >= trailingStatusIconsBottom
+        // 放宽后的收回线比打开线低 12 点。动画里顶部在 156 点附近抖一下，不会反复改安全区。
+        let threshold = previouslyReclaiming
+            ? trailingStatusIconsBottom - statusColumnReclaimHysteresis
+            : trailingStatusIconsBottom
+        return frame.minY >= threshold
+    }
+
+    /// 状态列放宽的收回余量。打开仍看 156 点，已经打开后要升回 144 点以上才重新让开。
+    static let statusColumnReclaimHysteresis: CGFloat = 12
+
+    /// 放宽右侧之后，内容自己量到的 trailing safe area 可能掉成 0。
+    /// 这个 0 是放宽造成的，竖屏里要继续沿用放宽前的宽度，否则开关会来回跳，启动弹窗卡在过渡动画里。
+    /// 横屏或内容尺寸还没量到时，窗口自己的安全区会变，这时接受新的读数。
+    static func stableStatusColumnTrailingInset(
+        previous: CGFloat,
+        measured: CGFloat,
+        contentSize: CGSize
+    ) -> CGFloat {
+        guard measured.isFinite else { return previous.isFinite ? previous : 0 }
+        let portrait = contentSize.width > 0 && contentSize.height > contentSize.width
+        let keptWideInset = previous.isFinite && previous >= trailingModeRailMinimumWidth
+        let measuredCollapsed = measured < trailingModeRailMinimumWidth
+        if portrait && keptWideInset && measuredCollapsed {
+            return previous
+        }
+        return max(0, measured)
     }
 
     /// 竖屏的时间和 Wi-Fi 停在窗口上半段，下面的圆点大约到 150 点。

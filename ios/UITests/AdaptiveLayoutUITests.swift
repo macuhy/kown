@@ -6,6 +6,25 @@ final class AdaptiveLayoutUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    /// 启动后如果弹出更新日志，弹窗必须能关掉，主界面按钮也必须还能点。
+    /// Duo 外屏上，状态列放宽如果跟着安全区读数来回跳，弹窗会卡在过渡动画里，主线程一直不返回。
+    func testLaunchWhatsNewSheetDoesNotFreezeTheApp() throws {
+        let app = XCUIApplication()
+        app.launchArguments.append("-kownUITestShowChangelog")
+        app.launch()
+
+        let acknowledge = app.buttons["知道了"]
+        XCTAssertTrue(acknowledge.waitForExistence(timeout: 12), "启动后应弹出更新日志") // pragma: allowlist secret
+        XCTAssertTrue(acknowledge.isHittable, "更新日志的知道了按钮应能点击，不能卡在弹出动画里") // pragma: allowlist secret
+        acknowledge.tap()
+        XCTAssertFalse(acknowledge.waitForExistence(timeout: 4), "点过知道了之后，更新日志应关掉")
+
+        let council = app.buttons["议会"].firstMatch
+        XCTAssertTrue(council.waitForExistence(timeout: 6), "关掉更新日志后应回到对话页") // pragma: allowlist secret
+        XCTAssertTrue(council.isHittable, "启动完成后对话页按钮应能点击") // pragma: allowlist secret
+        council.tap()
+    }
+
     /// 启动 App，等启动闪屏结束，按窗口尺寸确认紧凑壳或分栏壳。
     func testLaunchShowsAdaptiveLayoutShell() throws {
         let app = XCUIApplication()

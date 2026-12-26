@@ -40,6 +40,11 @@ final class ChangelogService {
         self.currentVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
         self.lastSeenVersion = UserDefaults.standard.string(forKey: Self.lastSeenKey)
         self.fullText = Self.loadChangelog()
+        // 端到端测试要稳定走到启动时的更新日志弹窗，所以强制当成还没看过当前版本。
+        if ProcessInfo.processInfo.arguments.contains("-kownUITestShowChangelog") {
+            self.lastSeenVersion = "0.0.0"
+            return
+        }
         // 首次启动静默 mark seen,不弹窗
         if isFreshInstall {
             markCurrentSeen()

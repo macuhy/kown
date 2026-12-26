@@ -222,6 +222,46 @@ final class AdaptiveLayoutPolicyTests: XCTestCase {
             frame: .zero, trailingSafeArea: 84))
     }
 
+    /// 已经放宽后，顶部在临界点附近小幅上移时继续放宽；升得更高才重新让开状态列。
+    func testStatusColumnReclaimUsesHysteresisAfterItOpens() {
+        let nearEdge = CGRect(x: 0, y: 150, width: 382, height: 480)
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: nearEdge, trailingSafeArea: 84, previouslyReclaiming: false))
+        XCTAssertTrue(AdaptiveLayoutPolicy.reclaimsStatusColumnContent( // pragma: allowlist secret
+            frame: nearEdge, trailingSafeArea: 84, previouslyReclaiming: true)) // pragma: allowlist secret
+        let aboveIcons = CGRect(x: 0, y: 130, width: 382, height: 480)
+        XCTAssertFalse(AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: aboveIcons, trailingSafeArea: 84, previouslyReclaiming: true)) // pragma: allowlist secret
+    }
+
+    /// 竖屏放宽后安全区读数掉成 0 时，继续沿用放宽前的宽度。横屏接受新的读数。
+    func testCollapsedTrailingInsetDoesNotCancelPortraitReclaim() {
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.stableStatusColumnTrailingInset(
+                previous: 84,
+                measured: 0,
+                contentSize: CGSize(width: 382, height: 480)
+            ),
+            84
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.stableStatusColumnTrailingInset(
+                previous: 84,
+                measured: 0,
+                contentSize: CGSize(width: 594, height: 280)
+            ),
+            0
+        )
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.stableStatusColumnTrailingInset(
+                previous: 0,
+                measured: 84,
+                contentSize: CGSize(width: 382, height: 480)
+            ),
+            84
+        )
+    }
+
     /// 半屏弹窗整体在状态图标下面，全部放宽；全屏时只放宽列表；横屏和普通 iPhone 不变。
     func testConversationSheetReclaimsColumnBelowStatusIcons() {
         let half = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(

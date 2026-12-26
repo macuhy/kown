@@ -9,30 +9,63 @@ private struct StatusColumnReclaimModifier: ViewModifier {
     /// 这块正文在窗口里的位置。顶部还没过状态图标时不放宽。
     @State private var contentFrame: CGRect = .zero
     /// 弹窗右侧的安全区宽度。Duo 外屏竖屏大约 84 点。
+    /// 放宽之后这个读数可能掉成 0，所以只保存稳定后的宽度。
     @State private var trailingSafeArea: CGFloat = 0
-
-    /// 正文已经落到状态图标下面，并且右侧留着状态列时，才放宽到右边缘。
-    private var reclaims: Bool {
-        AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
-            frame: contentFrame,
-            trailingSafeArea: trailingSafeArea
-        )
-    }
+    /// 当前是否已经放宽。只在布局停下来之后改，避免弹窗过渡动画里反复改宽度。
+    @State private var reclaims = false
+    /// 测量变化的代数。弹窗还在移动时代数一直变，放宽决定会等到停稳再做。
+    @State private var measurementID = 0
 
     func body(content: Content) -> some View {
         content
-            // 位置和安全区量在放宽之前，放宽不会把测量结果改掉。
+            // 位置只记录下来。放宽决定放到布局停稳之后，避免测量回调里当场改宽度。
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
+                guard !Self.nearlyEqual(contentFrame, frame) else { return }
                 contentFrame = frame
+                measurementID &+= 1
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.safeAreaInsets.trailing
             } action: { inset in
-                trailingSafeArea = inset
+                // 竖屏放宽后读到的 0 是放宽自己造成的，不能拿来关掉放宽。
+                let stable = AdaptiveLayoutPolicy.stableStatusColumnTrailingInset(
+                    previous: trailingSafeArea,
+                    measured: inset,
+                    contentSize: contentFrame.size
+                )
+                guard abs(trailingSafeArea - stable) > 0.5 else { return }
+                trailingSafeArea = stable
+                measurementID &+= 1
             }
+            // 布局停稳后再放宽。弹窗滑上来的过程中立刻改安全区，过渡动画会一直重排，主线程回不来。
             .ignoresSafeArea(.container, edges: reclaims ? .trailing : [])
+            .task(id: measurementID) {
+                try? await Task.sleep(for: .milliseconds(240))
+                guard !Task.isCancelled else { return }
+                refreshReclaim()
+            }
+    }
+
+    /// 布局停稳后，按位置和稳定后的安全区决定要不要用满右侧。
+    private func refreshReclaim() {
+        let next = AdaptiveLayoutPolicy.reclaimsStatusColumnContent(
+            frame: contentFrame,
+            trailingSafeArea: trailingSafeArea,
+            previouslyReclaiming: reclaims
+        )
+        if reclaims != next {
+            reclaims = next
+        }
+    }
+
+    /// 窗口坐标里小于 2 点的抖动不算位置变化。弹窗停稳后如果还在抖，放宽决定会一直被推迟。
+    private static func nearlyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        abs(lhs.minX - rhs.minX) < 2
+            && abs(lhs.minY - rhs.minY) < 2
+            && abs(lhs.width - rhs.width) < 2
+            && abs(lhs.height - rhs.height) < 2
     }
 }
 
