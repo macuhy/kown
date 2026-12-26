@@ -1180,6 +1180,7 @@ struct InlineGlanceCardView: View {
     var onExpandCompare: () -> Void
     var onAskAgain: () -> Void
     var onSharePoster: () -> Void
+    var onOpenSocialStudio: (() -> Void)? = nil
     var onEditTurn: (() -> Void)? = nil
     var onFoldTurn: (() -> Void)? = nil
 
@@ -1259,6 +1260,13 @@ struct InlineGlanceCardView: View {
                 onSharePoster()
             } label: {
                 Label("生成 1:1 分享海报", systemImage: "square.and.arrow.up")
+            }
+            if let onOpenSocialStudio {
+                Button {
+                    onOpenSocialStudio()
+                } label: {
+                    Label("转社媒创作（小红书/公众号/串推/提词）", systemImage: "sparkles.rectangle.stack")
+                }
             }
             if let onFoldTurn {
                 Divider()
@@ -1461,6 +1469,34 @@ struct InlineGlanceCardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
+                if let onOpenSocialStudio {
+                    Button {
+                        onOpenSocialStudio()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles.rectangle.stack")
+                                .font(.system(size: 12, weight: .bold))
+                            if !isCompact {
+                                Text("转社媒")
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            }
+                        }
+                        .foregroundStyle(InlineGlancePalette.bannerAmber)
+                        .padding(.horizontal, isCompact ? 9 : 11)
+                        .frame(minWidth: isCompact ? 34 : nil, minHeight: isCompact ? 34 : 36)
+                        .background(InlineGlancePalette.bannerAmber.opacity(0.16), in: Capsule(style: .continuous))
+                        .overlay {
+                            Capsule(style: .continuous)
+                                .strokeBorder(InlineGlancePalette.bannerAmber.opacity(0.38), lineWidth: 0.75)
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(FooterChipButtonStyle())
+                    .help("一键将本轮多模型回答转入社媒创作中心")
+                    .accessibilityLabel("转社媒")
+                    .accessibilityIdentifier("kown.glance.turnToSocial")
+                }
+
                 Button {
                     onSharePoster()
                 } label: {

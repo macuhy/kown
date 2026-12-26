@@ -45,7 +45,7 @@ struct TournamentTurnsView: View {
         LazyVStack(alignment: .leading, spacing: turnSpacing) {
             ForEach(conversation.turns) { turn in
                 // 显式稳定身份:切换会话时 conversation 整体替换,靠 turn.id 让 SwiftUI 做增量 diff,避免全量重建。
-                historicalTurn(turn)
+                eraseView(historicalTurn(turn))
                     .id(turn.id)
                 // 「全新上下文」截断点:分隔线提示以上轮次不再随请求发送,可点击撤销。
                 if conversation.contextCutoffTurnID == turn.id {
@@ -53,7 +53,7 @@ struct TournamentTurnsView: View {
                 }
             }
             if let livePrompt {
-                liveTurn(prompt: livePrompt)
+                eraseView(liveTurn(prompt: livePrompt))
             }
         }
         .padding(.horizontal, horizontalPadding)
@@ -94,11 +94,13 @@ struct TournamentTurnsView: View {
 
             // 冠军横幅(最终冠军 + 亚军 + 胜率榜同步 / 赛况摘要复制分享 / 匿名复盘切换)。
             if let podium {
-                championBanner(
-                    turn: turn,
-                    podium: podium,
-                    isAnonymous: isAnonymous,
-                    anonymousLabels: anonymousLabels
+                eraseView(
+                    championBanner(
+                        turn: turn,
+                        podium: podium,
+                        isAnonymous: isAnonymous,
+                        anonymousLabels: anonymousLabels
+                    )
                 )
             }
 
@@ -136,11 +138,13 @@ struct TournamentTurnsView: View {
                 if offset > 0 {
                     bracketConnector(label: "晋级下一轮 · \(round.title)")
                 }
-                roundBracket(
-                    round,
-                    isFinal: offset == rounds.count - 1 && rounds.count > 1,
-                    snapshot: turn.providerSnapshot,
-                    anonymousLabels: anonymousLabels
+                eraseView(
+                    roundBracket(
+                        round,
+                        isFinal: offset == rounds.count - 1 && rounds.count > 1,
+                        snapshot: turn.providerSnapshot,
+                        anonymousLabels: anonymousLabels
+                    )
                 )
             }
             if let writes = turn.appliedWrites, !writes.isEmpty {
@@ -424,11 +428,13 @@ struct TournamentTurnsView: View {
     }
 
     private var vsMedallion: some View {
-        Text("VS")
+        let base = Text("VS")
             .font(.system(.caption2, design: .monospaced).weight(.black))
             .foregroundStyle(tournamentTint)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
+
+        return eraseView(base)
             .background(tournamentTint.opacity(0.11), in: Capsule())
             .overlay {
                 Capsule().strokeBorder(tournamentTint.opacity(0.22), lineWidth: 1)
@@ -857,4 +863,9 @@ struct TournamentTurnsView: View {
     private var championGold: Color {
         Color(red: 0.90, green: 0.68, blue: 0.15)
     }
+}
+
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
 }

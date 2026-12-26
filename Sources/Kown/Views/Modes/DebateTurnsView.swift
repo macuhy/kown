@@ -44,10 +44,10 @@ struct DebateTurnsView: View {
     private var verticalPadding: CGFloat { stacksVertically ? 12 : 18 }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: turnSpacing) {
+        let listStage = LazyVStack(alignment: .leading, spacing: turnSpacing) {
             ForEach(conversation.turns) { turn in
                 // 显式稳定身份:切换会话时 conversation 整体替换,靠 turn.id 让 SwiftUI 做增量 diff,避免全量重建。
-                historicalTurn(turn)
+                eraseView(historicalTurn(turn))
                     .id(turn.id)
                 // 「全新上下文」截断点:分隔线提示以上轮次不再随请求发送,可点击撤销。
                 if conversation.contextCutoffTurnID == turn.id {
@@ -55,19 +55,21 @@ struct DebateTurnsView: View {
                 }
             }
             if let livePrompt {
-                liveTurn(prompt: livePrompt)
+                eraseView(liveTurn(prompt: livePrompt))
             }
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
-        .onChange(of: conversation.turns.count) { _, _ in
-            viewModel.consumePendingLiveDebateActionIfNeeded(for: conversation.id)
-        }
-        .onChange(of: isRunning) { _, runningNow in
-            if !runningNow {
+
+        eraseView(listStage)
+            .onChange(of: conversation.turns.count) { _, _ in
                 viewModel.consumePendingLiveDebateActionIfNeeded(for: conversation.id)
             }
-        }
+            .onChange(of: isRunning) { _, runningNow in
+                if !runningNow {
+                    viewModel.consumePendingLiveDebateActionIfNeeded(for: conversation.id)
+                }
+            }
     }
 
     private func historicalTurn(_ turn: Turn) -> some View {
@@ -131,10 +133,10 @@ struct DebateTurnsView: View {
             }
 
             if let report = latestConvergence, report.isHighlyConverged {
-                convergenceBanner(report: report, isLive: false)
+                eraseView(convergenceBanner(report: report, isLive: false))
             }
 
-            historicalSteeringPanel(for: turn)
+            eraseView(historicalSteeringPanel(for: turn))
 
             if let moderator = turn.chairConfig {
                 FullWidthConvergenceDivider(
@@ -563,11 +565,13 @@ struct DebateTurnsView: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("输入新焦点指令（例如：请聚焦成本与容灾边界再交锋一轮）", text: draftBinding, axis: .vertical)
+                    let steeringFieldBase = TextField("输入新焦点指令（例如：请聚焦成本与容灾边界再交锋一轮）", text: draftBinding, axis: .vertical)
                         .lineLimit(1...3)
                         .textFieldStyle(.plain)
                         .font(.callout)
                         .padding(.horizontal, 10)
+
+                    eraseView(steeringFieldBase)
                         .padding(.vertical, 8)
                         .background(Color.platformTextBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay {
@@ -696,11 +700,13 @@ struct DebateTurnsView: View {
 
                 if showLiveSteeringComposer {
                     VStack(alignment: .leading, spacing: 8) {
-                        TextField("输入中途引导焦点，将在本轮结束后自动切入定向交锋…", text: $liveSteeringDraft, axis: .vertical)
+                        let liveFieldBase = TextField("输入中途引导焦点，将在本轮结束后自动切入定向交锋…", text: $liveSteeringDraft, axis: .vertical)
                             .lineLimit(1...3)
                             .textFieldStyle(.plain)
                             .font(.callout)
                             .padding(.horizontal, 10)
+
+                        eraseView(liveFieldBase)
                             .padding(.vertical, 8)
                             .background(Color.platformTextBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay {
@@ -831,11 +837,13 @@ struct DebateTurnsView: View {
     }
 
     private func phaseStageBadge(index: Int, tint: Color) -> some View {
-        Text(Self.phaseTag(for: index))
+        let base = Text(Self.phaseTag(for: index))
             .font(.caption2.weight(.bold))
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
+
+        return eraseView(base)
             .background(tint.opacity(0.11), in: Capsule())
             .overlay {
                 Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 1)
@@ -957,6 +965,11 @@ struct DebateTurnsView: View {
 
 /// 隔离直播态主持总结卡片的流式观察孤岛：
 /// 内部读取 `state.text / reasoning / phase`，防止主持流式吐字触发整个 `DebateTurnsView.body` 重算。
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct LiveDebateModeratorCard: View {
     let config: ProviderConfig
     let state: ResponseState

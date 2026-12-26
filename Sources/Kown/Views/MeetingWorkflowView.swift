@@ -73,25 +73,25 @@ struct MeetingWorkflowView: View {
     }
 
     var body: some View {
-        ScrollView {
+        let scrollStage = ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if isExample {
-                    exampleNoticeCard
+                    eraseView(exampleNoticeCard)
                 }
                 if !workflowStore.workflows.isEmpty {
-                    savedWorkflowsStrip
+                    eraseView(savedWorkflowsStrip)
                 }
-                heroCard
+                eraseView(heroCard)
                 if let llmStatusBanner {
-                    feedbackBanner(llmStatusBanner, isError: !llmUsedRealModel && llmStatusBanner.contains("降级"))
+                    eraseView(feedbackBanner(llmStatusBanner, isError: !llmUsedRealModel && llmStatusBanner.contains("降级")))
                 }
                 if let eventKitFeedback {
-                    feedbackBanner(eventKitFeedback, isError: eventKitIsError)
+                    eraseView(feedbackBanner(eventKitFeedback, isError: eventKitIsError))
                 }
-                phaseStrip
-                preMeetingSection
-                inMeetingSection
-                postMeetingSection
+                eraseView(phaseStrip)
+                eraseView(preMeetingSection)
+                eraseView(inMeetingSection)
+                eraseView(postMeetingSection)
             }
             .padding(20)
         }
@@ -102,19 +102,21 @@ struct MeetingWorkflowView: View {
                 await runLLMUpgrade()
             }
         }
-        .sheet(isPresented: $showingDeliverable) {
-            DeliverableStudioView(request: DeliverableRequest(
-                title: "\(workflow.title) 会议交付物",
-                sourceKind: .meeting,
-                targetKind: .webpage,
-                sourceText: MeetingWorkflowService.deliverableSource(from: workflow),
-                audience: workflow.attendees.map(\.name).joined(separator: "、"),
-                goal: "把会前准备、会中捕获和会后追踪整理成可分享页面"
-            ), showsCloseButton: true)
-        }
-        #if os(macOS)
-        .frame(minWidth: 580, minHeight: embeddedInSettings ? 0 : 680)
-        #endif
+
+        eraseView(scrollStage)
+            .sheet(isPresented: $showingDeliverable) {
+                DeliverableStudioView(request: DeliverableRequest(
+                    title: "\(workflow.title) 会议交付物",
+                    sourceKind: .meeting,
+                    targetKind: .webpage,
+                    sourceText: MeetingWorkflowService.deliverableSource(from: workflow),
+                    audience: workflow.attendees.map(\.name).joined(separator: "、"),
+                    goal: "把会前准备、会中捕获和会后追踪整理成可分享页面"
+                ), showsCloseButton: true)
+            }
+            #if os(macOS)
+            .frame(minWidth: 580, minHeight: embeddedInSettings ? 0 : 680)
+            #endif
     }
 }
 
@@ -903,6 +905,11 @@ private extension MeetingWorkflowView {
     }
 }
 
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct FlowLikeTags: View {
     let values: [String]
     let tint: Color
@@ -913,11 +920,13 @@ private struct FlowLikeTags: View {
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 86), spacing: 6)], alignment: .leading, spacing: 6) {
                 ForEach(values, id: \.self) { value in
-                    Text(value)
+                    let chipBase = Text(value)
                         .font(.caption2.weight(.semibold))
                         .lineLimit(1)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+
+                    eraseView(chipBase)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .foregroundStyle(tint)
                         .background(tint.opacity(0.10), in: Capsule())
