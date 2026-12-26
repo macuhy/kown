@@ -63,12 +63,18 @@ struct TournamentTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let rounds = (turn.tournamentRounds ?? []).sorted { $0.index < $1.index }
+        let champ = champion(rounds: rounds, snapshot: turn.providerSnapshot)
         return ModeTurnCard(
             title: ConversationMode.tournament.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "\(turn.orderedPanelConfigs.count) 位选手 · \(max(rounds.count, 1)) 轮淘汰赛",
             icon: "trophy",
             tint: tournamentTint,
             collapsed: isCollapsed,
+            summaryMeta: TurnFold.summaryMeta(
+                panelCount: turn.orderedPanelConfigs.count,
+                imageCount: turn.images?.count ?? 0,
+                badge: champ != nil ? "已决冠军" : "\(max(rounds.count, 1)) 轮赛程"
+            ),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
             PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
@@ -79,12 +85,12 @@ struct TournamentTurnsView: View {
                          onShareImage: onShareTurn.map { f in { f(turn.id) } })
 
             // 冠军横幅(最终冠军 = 最后一轮唯一对决的胜者)。
-            if let champ = champion(rounds: rounds, snapshot: turn.providerSnapshot) {
+            if let champ {
                 championBanner(champ)
             }
 
             // 种子回答(各家对原问题的回答)。
-            seedHeader
+            seedHeader(count: turn.orderedPanelConfigs.count)
             panelStack(count: turn.orderedPanelConfigs.count) {
                 ForEach(turn.orderedPanelConfigs) { cfg in
                     let key = cfg.id.uuidString
@@ -106,8 +112,18 @@ struct TournamentTurnsView: View {
             }
 
             // 对决赛程。
-            ForEach(rounds) { round in
-                roundBracket(round, snapshot: turn.providerSnapshot)
+            if !rounds.isEmpty {
+                FullWidthConvergenceDivider(
+                    label: "淘汰赛晋级对阵",
+                    icon: "trophy.fill",
+                    tint: tournamentTint
+                )
+            }
+            ForEach(Array(rounds.enumerated()), id: \.element.id) { offset, round in
+                if offset > 0 {
+                    bracketConnector(label: "晋级下一轮 · \(round.title)")
+                }
+                roundBracket(round, isFinal: offset == rounds.count - 1 && rounds.count > 1, snapshot: turn.providerSnapshot)
             }
             if let writes = turn.appliedWrites, !writes.isEmpty {
                 AppliedWritesStrip(
@@ -123,16 +139,17 @@ struct TournamentTurnsView: View {
     // MARK: - 直播 turn
 
     private func liveTurn(prompt: String) -> some View {
-        ModeTurnCard(
+        let rounds = liveTournamentRounds.sorted { $0.index < $1.index }
+        return ModeTurnCard(
             title: ConversationMode.tournament.turnCardTitle,
-            subtitle: liveTournamentRounds.isEmpty ? "选手正在各自作答" : "裁判正在裁定对决",
+            subtitle: rounds.isEmpty ? "选手正在各自作答" : "裁判正在裁定对决",
             icon: "trophy",
             tint: tournamentTint,
             isLive: isRunning
         ) {
             PromptBubble(prompt: prompt, timestamp: Date(), images: liveImages)
 
-            seedHeader
+            seedHeader(count: livePanel.count)
             if !liveStates.isEmpty {
                 panelStack(count: livePanel.count) {
                     ForEach(livePanel) { cfg in
@@ -144,54 +161,163 @@ struct TournamentTurnsView: View {
                 }
             }
 
-            ForEach(liveTournamentRounds.sorted { $0.index < $1.index }) { round in
-                roundBracket(round, snapshot: liveSnapshot)
+            if !rounds.isEmpty {
+                FullWidthConvergenceDivider(
+                    label: "实时淘汰赛对阵",
+                    icon: "trophy.fill",
+                    tint: tournamentTint
+                )
+            }
+            ForEach(Array(rounds.enumerated()), id: \.element.id) { offset, round in
+                if offset > 0 {
+                    bracketConnector(label: "晋级下一轮 · \(round.title)")
+                }
+                roundBracket(round, isFinal: false, snapshot: liveSnapshot)
             }
         }
     }
 
     // MARK: - 赛程渲染
 
-    private func roundBracket(_ round: TournamentRound, snapshot: [String: ProviderConfig]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            roundHeader(index: round.index, title: round.title)
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(round.matches) { match in
-                    matchCard(match, snapshot: snapshot)
+    /// 判断对阵卡片在当前宽度下是否应采用 Duo 双列并排网格展示（每场对阵至少约 270pt，>= 2 场且宽度 >= 580pt）。
+    static func usesTwoColumnBracketGrid(matchCount: Int, availableWidth: CGFloat, stacksVertically: Bool) -> Bool {
+        guard !stacksVertically, matchCount >= 2 else { return false }
+        return availableWidth >= 580
+    }
+
+    private func roundBracket(
+        _ round: TournamentRound,
+        isFinal: Bool,
+        snapshot: [String: ProviderConfig]
+    ) -> some View {
+        let accent = isFinal ? championGold : tournamentTint
+        let useTwoColMatches = Self.usesTwoColumnBracketGrid(
+            matchCount: round.matches.count,
+            availableWidth: chatColumnWidth,
+            stacksVertically: stacksVertically
+        )
+        return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
+            roundHeader(index: round.index, title: round.title, matchCount: round.matches.count, isFinal: isFinal)
+            if useTwoColMatches {
+                AdaptivePanelGrid(
+                    minColumnWidth: 360,
+                    dualColumnThreshold: 560,
+                    spacing: 12,
+                    count: round.matches.count
+                ) {
+                    ForEach(Array(round.matches.enumerated()), id: \.element.id) { idx, match in
+                        matchCard(match, matchIndex: idx, isFinal: isFinal, preferStackedParticipants: true, snapshot: snapshot)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(round.matches.enumerated()), id: \.element.id) { idx, match in
+                        matchCard(match, matchIndex: idx, isFinal: isFinal, preferStackedParticipants: stacksVertically, snapshot: snapshot)
+                    }
                 }
             }
         }
-        .padding(12)
-        .background(roundBackground)
+        .padding(stacksVertically ? 10 : 14)
+        .background(roundBackground(accent: accent))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(tournamentTint.opacity(0.13), lineWidth: 1)
+            RoundedRectangle(cornerRadius: stacksVertically ? 16 : 18, style: .continuous)
+                .strokeBorder(accent.opacity(isFinal ? 0.30 : 0.18), lineWidth: isFinal ? 1.2 : 1)
         }
     }
 
-    private func matchCard(_ match: TournamentRound.Match, snapshot: [String: ProviderConfig]) -> some View {
+    private func matchCard(
+        _ match: TournamentRound.Match,
+        matchIndex: Int,
+        isFinal: Bool,
+        preferStackedParticipants: Bool,
+        snapshot: [String: ProviderConfig]
+    ) -> some View {
         let aWon = match.winnerProviderID == match.aProviderID
         let bWon = match.bProviderID != nil && match.winnerProviderID == match.bProviderID
-        return VStack(alignment: .leading, spacing: 8) {
-            matchParticipants(match, snapshot: snapshot, aWon: aWon, bWon: bWon)
+        let isBye = match.bProviderID == nil
+        let hasError = !(match.error ?? "").isEmpty
+        let accent = isFinal ? championGold : tournamentTint
+        return VStack(alignment: .leading, spacing: 9) {
+            // 对阵序号 + 状态徽章（fixedSize 防止窄列断行）。
+            HStack(spacing: 8) {
+                Text(isFinal ? "FINAL" : "MATCH \(matchIndex + 1)")
+                    .font(.system(.caption2, design: .monospaced).weight(.heavy))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(accent.opacity(0.12), in: Capsule())
+                    .fixedSize()
+                Spacer(minLength: 4)
+                matchStatusBadge(hasError: hasError, isBye: isBye, hasWinner: aWon || bWon, accent: accent)
+            }
+
+            matchParticipants(
+                match,
+                snapshot: snapshot,
+                aWon: aWon,
+                bWon: bWon,
+                preferStacked: preferStackedParticipants
+            )
+
             if let err = match.error, !err.isEmpty {
-                Text("裁判调用失败:\(err)")
+                Label("裁判调用失败：\(err)", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
-            } else if !match.rationale.isEmpty {
-                Text(match.rationale)
-                    .font(.callout)
-                    .foregroundStyle(.primary.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if !match.rationale.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Capsule()
+                        .fill(accent.opacity(0.45))
+                        .frame(width: 2.5)
+                    Text(match.rationale)
+                        .font(.callout)
+                        .lineSpacing(2)
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, 2)
             }
         }
-        .padding(12)
+        .padding(stacksVertically ? 11 : 13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.platformControlBackground.opacity(0.26),
+        .background(Color.platformControlBackground.opacity(0.38),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(tournamentTint.opacity(0.10), lineWidth: 1)
+                .strokeBorder(accent.opacity(isFinal ? 0.28 : 0.14), lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func matchStatusBadge(hasError: Bool, isBye: Bool, hasWinner: Bool, accent: Color) -> some View {
+        if hasError {
+            Label("裁定异常", systemImage: "xmark.octagon.fill")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.red)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.red.opacity(0.11), in: Capsule())
+                .fixedSize()
+        } else if isBye {
+            Label("轮空晋级", systemImage: "forward.fill")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.11), in: Capsule())
+                .fixedSize()
+        } else if hasWinner {
+            Label("已决胜负", systemImage: "checkmark.seal.fill")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(accent)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(accent.opacity(0.12), in: Capsule())
+                .fixedSize()
         }
     }
 
@@ -200,9 +326,10 @@ struct TournamentTurnsView: View {
         _ match: TournamentRound.Match,
         snapshot: [String: ProviderConfig],
         aWon: Bool,
-        bWon: Bool
+        bWon: Bool,
+        preferStacked: Bool
     ) -> some View {
-        if stacksVertically {
+        if preferStacked {
             stackedMatchParticipants(match, snapshot: snapshot, aWon: aWon, bWon: bWon)
         } else {
             ViewThatFits(in: .horizontal) {
@@ -219,10 +346,9 @@ struct TournamentTurnsView: View {
         bWon: Bool
     ) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon)
-            vsLabel
-            secondContender(match, snapshot: snapshot, bWon: bWon)
-            Spacer(minLength: 0)
+            contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon, fullWidth: true)
+            vsMedallion
+            secondContender(match, snapshot: snapshot, bWon: bWon, fullWidth: true)
         }
     }
 
@@ -233,121 +359,268 @@ struct TournamentTurnsView: View {
         bWon: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            vsLabel
-                .padding(.leading, 8)
-            secondContender(match, snapshot: snapshot, bWon: bWon)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon, fullWidth: true)
+            HStack(spacing: 8) {
+                Rectangle().fill(Color.secondary.opacity(0.18)).frame(height: 1)
+                vsMedallion
+                Rectangle().fill(Color.secondary.opacity(0.18)).frame(height: 1)
+            }
+            .padding(.horizontal, 4)
+            secondContender(match, snapshot: snapshot, bWon: bWon, fullWidth: true)
         }
     }
 
     @ViewBuilder
-    private func secondContender(_ match: TournamentRound.Match, snapshot: [String: ProviderConfig], bWon: Bool) -> some View {
+    private func secondContender(
+        _ match: TournamentRound.Match,
+        snapshot: [String: ProviderConfig],
+        bWon: Bool,
+        fullWidth: Bool
+    ) -> some View {
         if let bID = match.bProviderID {
-            contenderChip(providerID: bID, snapshot: snapshot, won: bWon)
+            contenderChip(providerID: bID, snapshot: snapshot, won: bWon, fullWidth: fullWidth)
         } else {
-            byeChip()
+            byeChip(fullWidth: fullWidth)
         }
     }
 
-    private var vsLabel: some View {
+    private var vsMedallion: some View {
         Text("VS")
-            .font(.system(.caption2, design: .monospaced).weight(.heavy))
-            .foregroundStyle(.secondary)
+            .font(.system(.caption2, design: .monospaced).weight(.black))
+            .foregroundStyle(tournamentTint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tournamentTint.opacity(0.11), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(tournamentTint.opacity(0.22), lineWidth: 1)
+            }
+            .fixedSize()
     }
 
-    private func contenderChip(providerID: String, snapshot: [String: ProviderConfig], won: Bool) -> some View {
+    private func contenderChip(
+        providerID: String,
+        snapshot: [String: ProviderConfig],
+        won: Bool,
+        fullWidth: Bool
+    ) -> some View {
         let name = snapshot[providerID].map { PromptBuilders.providerLabel($0) } ?? "选手"
         return HStack(spacing: 6) {
-            if won {
-                Image(systemName: "crown.fill")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(championGold)
-            }
+            Image(systemName: won ? "crown.fill" : "circle.fill")
+                .font(.system(size: won ? 11 : 6, weight: .bold))
+                .foregroundStyle(won ? championGold : Color.secondary.opacity(0.45))
+                .fixedSize()
             Text(name)
                 .font(.caption.weight(won ? .bold : .semibold))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .foregroundStyle(won ? Color.primary : Color.secondary)
+            Spacer(minLength: 4)
+            if won {
+                Text("晋级")
+                    .font(.caption2.weight(.heavy))
+                    .foregroundStyle(championGold)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(championGold.opacity(0.16), in: Capsule())
+                    .fixedSize()
+            }
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background((won ? championGold.opacity(0.15) : Color.platformControlBackground.opacity(0.4)), in: Capsule())
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .frame(maxWidth: fullWidth ? .infinity : 240, alignment: .leading)
+        .background(
+            (won ? championGold.opacity(0.15) : Color.platformControlBackground.opacity(0.45)),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
         .overlay {
-            Capsule().strokeBorder((won ? championGold : Color.primary).opacity(won ? 0.4 : 0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder((won ? championGold : Color.primary).opacity(won ? 0.42 : 0.08), lineWidth: won ? 1.2 : 1)
         }
-        .frame(maxWidth: stacksVertically ? .infinity : 220, alignment: .leading)
+        .opacity(won ? 1.0 : 0.84)
     }
 
-    private func byeChip() -> some View {
-        Text("轮空")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.platformControlBackground.opacity(0.4), in: Capsule())
+    private func byeChip(fullWidth: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "forward.end.fill")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text("轮空")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: fullWidth ? .infinity : nil, alignment: .leading)
+        .background(Color.platformControlBackground.opacity(0.36), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.secondary.opacity(0.14), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        }
     }
 
     private func championBanner(_ cfg: ProviderConfig) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "trophy.fill")
-                .font(.title3.weight(.bold))
-                .foregroundStyle(championGold)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("冠军")
-                    .font(.caption2.weight(.black))
-                    .tracking(0.5)
-                    .foregroundStyle(.secondary)
-                Text(PromptBuilders.providerLabel(cfg))
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        let corner: CGFloat = stacksVertically ? 16 : 18
+        return VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [championGold, championGold.opacity(0.55), championGold.opacity(0.16)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 4)
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [championGold, championGold.opacity(0.62)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Image(systemName: "trophy.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 38, height: 38)
+                .shadow(color: championGold.opacity(0.28), radius: 10, x: 0, y: 5)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("最终冠军")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(championGold, in: Capsule())
+                            .fixedSize()
+                        Text(cfg.kind.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(PromptBuilders.providerLabel(cfg))
+                        .font(.system(.headline, design: .rounded).weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .padding(stacksVertically ? 12 : 15)
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
                     .fill(.regularMaterial)
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(LinearGradient(colors: [championGold.opacity(0.18), Color.clear],
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(LinearGradient(colors: [championGold.opacity(0.20), championGold.opacity(0.05), Color.clear],
                                          startPoint: .leading, endPoint: .trailing))
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(championGold.opacity(0.35), lineWidth: 1)
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(championGold.opacity(0.42), lineWidth: 1.25)
         }
+        .shadow(color: championGold.opacity(0.12), radius: 16, x: 0, y: 8)
     }
 
-    private var seedHeader: some View {
+    private func seedHeader(count: Int) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "person.3.fill")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(tournamentTint)
             Text("种子回答")
                 .font(.system(.subheadline, design: .rounded).weight(.bold))
-            Spacer()
+            Text("\(count) 位选手")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(tournamentTint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(tournamentTint.opacity(0.11), in: Capsule())
+                .fixedSize()
+            Rectangle()
+                .fill(tournamentTint.opacity(0.16))
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
         }
     }
 
-    private func roundHeader(index: Int, title: String) -> some View {
-        HStack(spacing: 8) {
-            Text("ROUND \(index)")
-                .font(.system(.caption2, design: .monospaced).weight(.bold))
-                .foregroundStyle(tournamentTint)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(tournamentTint.opacity(0.12), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(tournamentTint.opacity(0.20), lineWidth: 1)
+    private func roundHeader(index: Int, title: String, matchCount: Int, isFinal: Bool) -> some View {
+        let accent = isFinal ? championGold : tournamentTint
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                roundBadge(index: index, isFinal: isFinal, accent: accent)
+                Text(title)
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text("\(matchCount) 场对决")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                    .fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    roundBadge(index: index, isFinal: isFinal, accent: accent)
+                    Text(title)
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
-            Text(title)
-                .font(.system(.headline, design: .rounded).weight(.bold))
-            Spacer()
+                Text("\(matchCount) 场对决")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func roundBadge(index: Int, isFinal: Bool, accent: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: isFinal ? "crown.fill" : "flag.2.crossed.fill")
+                .font(.system(size: 10, weight: .bold))
+            Text("ROUND \(index)")
+                .font(.system(.caption2, design: .monospaced).weight(.heavy))
+        }
+        .foregroundStyle(isFinal ? .white : accent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            isFinal ? AnyShapeStyle(LinearGradient(colors: [accent, accent.opacity(0.70)], startPoint: .leading, endPoint: .trailing))
+                    : AnyShapeStyle(accent.opacity(0.12)),
+            in: Capsule()
+        )
+        .overlay {
+            if !isFinal {
+                Capsule().strokeBorder(accent.opacity(0.22), lineWidth: 1)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func bracketConnector(label: String) -> some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(tournamentTint.opacity(0.20)).frame(height: 1)
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 10, weight: .bold))
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tournamentTint)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(tournamentTint.opacity(0.09), in: Capsule())
+            .fixedSize()
+            Rectangle().fill(tournamentTint.opacity(0.20)).frame(height: 1)
         }
     }
 
@@ -364,14 +637,15 @@ struct TournamentTurnsView: View {
         }
     }
 
-    private var roundBackground: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.platformControlBackground.opacity(0.26))
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+    private func roundBackground(accent: Color) -> some View {
+        let corner: CGFloat = stacksVertically ? 16 : 18
+        return ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(Color.platformControlBackground.opacity(0.28))
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [tournamentTint.opacity(0.06), Color.clear],
+                        colors: [accent.opacity(0.08), Color.clear],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )

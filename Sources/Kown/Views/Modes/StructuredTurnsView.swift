@@ -130,16 +130,26 @@ struct StructuredTurnsView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(StructuredOutput.presets) { preset in
+                            let isSelected = schemaDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                == preset.schema.trimmingCharacters(in: .whitespacesAndNewlines)
                             Button {
                                 schemaDraft = preset.schema
                                 viewModel.setStructuredSchema(preset.schema)
                             } label: {
                                 Text(preset.title)
                                     .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isSelected ? Color.white : structuredTint)
+                                    .lineLimit(1)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
-                                    .background(structuredTint.opacity(0.12), in: Capsule())
-                                    .overlay { Capsule().strokeBorder(structuredTint.opacity(0.22), lineWidth: 1) }
+                                    .background(
+                                        isSelected ? structuredTint : structuredTint.opacity(0.12),
+                                        in: Capsule()
+                                    )
+                                    .overlay {
+                                        Capsule().strokeBorder(structuredTint.opacity(isSelected ? 0.0 : 0.24), lineWidth: 1)
+                                    }
+                                    .fixedSize()
                             }
                             .buttonStyle(.plain)
                         }
@@ -175,17 +185,41 @@ struct StructuredTurnsView: View {
     @ViewBuilder
     private var schemaStatusBar: some View {
         if let err = viewModel.structuredSchemaError ?? StructuredOutput.schemaError(schemaDraft) {
-            Label(err, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Label("Schema 有误", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+                    .fixedSize()
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(usesCompactEditor ? 1 : 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         } else {
             let keys = StructuredOutput.requiredTopLevelKeys(from: schemaDraft)
-            Label("Schema 合法" + (keys.isEmpty ? "" : " · 顶层字段:\(keys.joined(separator: "、"))"),
-                  systemImage: "checkmark.seal.fill")
-                .font(.caption)
-                .foregroundStyle(.green)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Label("Schema 合法", systemImage: "checkmark.seal.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+                    .fixedSize()
+                if !keys.isEmpty {
+                    Text("字段：\(keys.joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(usesCompactEditor ? 1 : 2)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Spacer(minLength: 0)
+                }
+            }
         }
     }
 
@@ -194,12 +228,24 @@ struct StructuredTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let schema = conversation.structuredSchema ?? StructuredOutput.defaultSchema
+        let validCount = turn.orderedPanelConfigs.filter { cfg in
+            let raw = turn.responses[cfg.id.uuidString] ?? ""
+            guard turn.errors[cfg.id.uuidString] == nil,
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            return StructuredOutput.validate(responseText: raw, schema: schema).isValid
+        }.count
+        let total = turn.orderedPanelConfigs.count
         return ModeTurnCard(
             title: ConversationMode.structured.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "各模型按结构约定返回 JSON，已自动校验",
             icon: "curlybraces",
             tint: structuredTint,
             collapsed: isCollapsed,
+            summaryMeta: TurnFold.summaryMeta(
+                panelCount: total,
+                imageCount: turn.images?.count ?? 0,
+                badge: total > 0 ? "\(validCount)/\(total) 有效" : nil
+            ),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
             PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
@@ -312,9 +358,12 @@ private struct StructuredResultCard: View {
     let symbol: String
     var onRetry: (() -> Void)? = nil
     var isRetrying: Bool = false
+    @State private var copiedJSON = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度，窄聊天列里结构化结果卡也走紧凑间距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    /// 多模型网格中单卡估算宽度（Duo 内屏双列约 270–350pt）。
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -327,89 +376,142 @@ private struct StructuredResultCard: View {
         #endif
     }
 
+    /// 外屏单列或 Duo 内屏双列窄卡（< 360pt）启用窄卡头部与间距优化，消除文字挤压。
+    private var isNarrowCard: Bool {
+        isCompact || (panelColumnWidth > 0 && panelColumnWidth < 360)
+    }
+
     private var validation: StructuredOutput.ValidationResult? {
         // 流式过程中不校验(JSON 还没拼完),只在完成且有内容时算。
         guard !streaming, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return StructuredOutput.validate(responseText: rawText, schema: schema)
     }
 
+    private var statusAccentColor: Color {
+        if streaming { return tint }
+        if error != nil { return .red }
+        if let v = validation { return v.isValid ? .green : .orange }
+        return tint
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                if let onRetry {
-                    Button { onRetry() } label: {
-                        Label(isRetrying ? "重试中…" : "重试", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
+        let corner: CGFloat = isNarrowCard ? 16 : 18
+        VStack(alignment: .leading, spacing: 0) {
+            // 顶部校验状态色条：一眼区分通过（绿）/ 缺键（橙）/ 失败（红）。
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [statusAccentColor.opacity(0.90), statusAccentColor.opacity(0.28)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 3.5)
+
+            VStack(alignment: .leading, spacing: isNarrowCard ? 9 : 11) {
+                header
+                Rectangle()
+                    .fill(Color.primary.opacity(0.06))
+                    .frame(height: 1)
+
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    if let onRetry {
+                        Button { onRetry() } label: {
+                            Label(isRetrying ? "重试中…" : "重试", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: TapTarget.chipHeight)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isRetrying)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(isRetrying)
+                } else if streaming {
+                    Text(rawText.isEmpty ? "正在生成 JSON…" : rawText)
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(rawText.isEmpty ? .tertiary : .secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                } else if let v = validation {
+                    resultBody(v)
+                } else {
+                    Text("(空响应)")
+                        .font(.body)
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } else if streaming {
-                Text(rawText.isEmpty ? "正在生成 JSON…" : rawText)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(rawText.isEmpty ? .tertiary : .secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            } else if let v = validation {
-                resultBody(v)
-            } else {
-                Text("(空响应)")
-                    .font(.body)
-                    .foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(isNarrowCard ? 11 : 14)
         }
-        .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(Color.platformControlBackground.opacity(0.55))
         )
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(tint.opacity(0.20), lineWidth: 1)
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(statusAccentColor.opacity(0.24), lineWidth: 1)
         }
     }
 
     private var header: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                providerGlyph
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(config.displayName)
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                    Text(config.model)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+        Group {
+            if isNarrowCard {
+                stackedHeader
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    wideHeader
+                    stackedHeader
                 }
-                Spacer(minLength: 6)
-                statusBadge
             }
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    providerGlyph
-                    Text(config.displayName)
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    statusBadge
-                }
+        }
+    }
+
+    private var wideHeader: some View {
+        HStack(spacing: 8) {
+            providerGlyph
+            VStack(alignment: .leading, spacing: 2) {
+                Text(config.displayName)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
                 Text(config.model)
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 6)
+            statusBadge
+        }
+    }
+
+    private var stackedHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                providerGlyph
+                Text(config.displayName)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                statusBadge
+            }
+            Text(config.model)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 
@@ -470,21 +572,44 @@ private struct StructuredResultCard: View {
         let shown = v.prettyJSON ?? rawText
         ScrollView(.horizontal, showsIndicators: false) {
             Text(shown)
-                .font(.system(.callout, design: .monospaced))
+                .font(.system(isNarrowCard ? .caption : .callout, design: .monospaced))
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
         }
-        HStack {
-            Spacer()
+        .padding(isNarrowCard ? 9 : 11)
+        .background(
+            Color.platformTextBackground.opacity(0.45),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        }
+        HStack(spacing: 8) {
+            Text("\(shown.utf16.count) 字符")
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
             Button {
                 Platform.copyText(shown)
+                withAnimation(.easeInOut(duration: 0.16)) { copiedJSON = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.4))
+                    withAnimation(.easeInOut(duration: 0.16)) { copiedJSON = false }
+                }
             } label: {
-                Label("复制 JSON", systemImage: "doc.on.doc")
+                Label(copiedJSON ? "已复制" : "复制 JSON", systemImage: copiedJSON ? "checkmark" : "doc.on.doc")
                     .font(.caption2.weight(.semibold))
+                    .foregroundStyle(copiedJSON ? .green : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background((copiedJSON ? Color.green : Color.secondary).opacity(0.11), in: Capsule())
+                    .fixedSize()
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
         }
     }
 }

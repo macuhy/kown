@@ -171,4 +171,25 @@ final class DuoPanelGridUITests: XCTestCase {
             "1 附图"
         )
     }
+
+    // MARK: - Round 07/20: Debate / Tournament / Structured 多轮竞技视图策略
+
+    /// Debate 轮次阶段标签按轮次区分立论、反驳与终局修正。
+    func testDebateRoundPhaseTags() {
+        XCTAssertEqual(DebateTurnsView.phaseTag(for: 1), "正反立论")
+        XCTAssertEqual(DebateTurnsView.phaseTag(for: 2), "交锋反驳")
+        XCTAssertEqual(DebateTurnsView.phaseTag(for: 3), "终局修正")
+    }
+
+    /// Tournament 对阵卡片在 Duo 内屏宽幅且多场对决时启用 2 列网格，外屏单列或决赛单场保持全宽。
+    func testTournamentBracketTwoColumnGridPolicy() {
+        // Duo 内屏（626 / 890pt）且至少 2 场对决 → 双列赛程网格。
+        XCTAssertTrue(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 2, availableWidth: 626, stacksVertically: false))
+        XCTAssertTrue(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 4, availableWidth: 890, stacksVertically: false))
+        // 决赛只有 1 场对决 → 保持全宽居中感。
+        XCTAssertFalse(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 1, availableWidth: 890, stacksVertically: false))
+        // Duo 外屏单列堆叠或窄分栏 → 单列展示，避免挤压。
+        XCTAssertFalse(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 2, availableWidth: 466, stacksVertically: true))
+        XCTAssertFalse(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 2, availableWidth: 540, stacksVertically: false))
+    }
 }
