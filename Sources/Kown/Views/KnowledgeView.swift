@@ -1,6 +1,19 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 知识库双人播客生成辅助（纯函数，便于单测校验可生成条件与素材提取）。
+enum KnowledgePodcastHelper {
+    /// 资料夹非空且至少包含一篇有效正文文档时，允许一键生成双人播客。
+    static func canGeneratePodcast(for folder: KnowledgeFolder?) -> Bool {
+        guard let folder else { return false }
+        return folder.docs.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    static func extractSourceMaterial(for folder: KnowledgeFolder) -> String {
+        PodcastStudioService.extractSourceMaterial(from: folder)
+    }
+}
+
 /// 知识库管理 + 当前会话绑定。作为 sheet 从输入栏「资料夹」按钮弹出。
 struct KnowledgeView: View {
     @Bindable var viewModel: AppViewModel
@@ -11,6 +24,8 @@ struct KnowledgeView: View {
     // 检索引擎设置(语义引擎状态 + LLM 智能重排)。
     @State private var rerankConfig = RAGRerankConfig.default
     @State private var engineStatus: RAGEngineStatus?
+    @State private var showPodcastStudio = false
+    @ObservedObject private var podcastController = PodcastPlayerController.shared
     private let tint = Color(red: 0.10, green: 0.58, blue: 0.52)
 
     var body: some View {
@@ -41,6 +56,19 @@ struct KnowledgeView: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if podcastController.isGenerating || podcastController.currentEpisode != nil {
+                    PodcastPlayerBarView(controller: podcastController) {
+                        showPodcastStudio = true
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+                }
+            }
+        }
+        .sheet(isPresented: $showPodcastStudio) {
+            PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
         }
         .confirmationDialog(
             "删除资料夹「\(folderName(confirmDeleteFolderID))」?",
@@ -564,6 +592,8 @@ private struct KnowledgeFolderDetail: View {
     @State private var urlError: String?
     @State private var syncingLiveFolder = false
     @State private var liveSyncSummary: String?
+    @State private var showPodcastStudio = false
+    @ObservedObject private var podcastController = PodcastPlayerController.shared
 
     // 大文档 / 文件夹分块入库进度。
     @State private var ingesting = false
@@ -709,11 +739,54 @@ private struct KnowledgeFolderDetail: View {
                     Text(urlError).font(.caption2).foregroundStyle(.red)
                 }
             }
+            if let podcastError = podcastController.errorMessage {
+                Section("双人播客") {
+                    HStack(spacing: 8) {
+                        Label(podcastError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("关闭") { podcastController.errorMessage = nil }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
         }
         .navigationTitle(folder?.name ?? "资料夹")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    if let current = folder {
+                        podcastController.generate(from: current, using: viewModel)
+                    }
+                } label: {
+                    if podcastController.isGenerating {
+                        Label("播客生成中…", systemImage: "waveform")
+                    } else {
+                        Text("🎧 生成双人播客")
+                    }
+                }
+                .disabled(!KnowledgePodcastHelper.canGeneratePodcast(for: folder) || podcastController.isGenerating)
+                .help("调用 PodcastStudioService 将本资料夹一键生成双主播对谈 .m4a 播客")
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if podcastController.isGenerating || podcastController.currentEpisode != nil {
+                PodcastPlayerBarView(controller: podcastController) {
+                    showPodcastStudio = true
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial)
+            }
+        }
+        .sheet(isPresented: $showPodcastStudio) {
+            PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
+        }
         .onAppear { name = folder?.name ?? "" }
         .onChange(of: name) { _, _ in viewModel.renameKnowledgeFolder(folderID, name: name) }
         .sheet(isPresented: $showAddDoc) {
