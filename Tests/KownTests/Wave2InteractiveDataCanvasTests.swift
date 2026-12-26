@@ -435,7 +435,19 @@ final class Wave2InteractiveDataCanvasTests: XCTestCase {
         // 放行初始本地文档加载与同页锚点
         XCTAssertTrue(GenerativeToolNavigationGuard.evaluate(url: URL(string: "about:blank"), isInitialLoad: true).isAllowed)
         XCTAssertTrue(GenerativeToolNavigationGuard.evaluate(url: nil, isInitialLoad: true).isAllowed)
-        XCTAssertTrue(GenerativeToolNavigationGuard.evaluate(url: URL(string: "about:blank#section-2"), isInitialLoad: false).isAllowed)
+        // 用 URLComponents 构造页内锚点，避免个别系统 URL(string:) 解析不出 # 时把用例误判成失败。
+        var anchorParts = URLComponents()
+        anchorParts.scheme = "about"
+        anchorParts.path = "blank"
+        anchorParts.fragment = "section-2"
+        let anchorURL = anchorParts.url
+        XCTAssertNotNil(anchorURL, "应能构造 about:blank 页内锚点")
+        let anchorDecision = GenerativeToolNavigationGuard.evaluate(url: anchorURL, isInitialLoad: false)
+        XCTAssertTrue(anchorDecision.isAllowed, "同页锚点应放行，实际是 \(anchorDecision)") // pragma: allowlist secret
+        // 字符串形式的 about:blank# 也要放行，和 WebView 实际给出的地址一致。
+        if let spelled = URL(string: "about:blank#section-2") {
+            XCTAssertTrue(GenerativeToolNavigationGuard.evaluate(url: spelled, isInitialLoad: false).isAllowed) // pragma: allowlist secret
+        }
 
         // 拦截二次空导航与所有外链/本地文件/危险协议
         XCTAssertFalse(GenerativeToolNavigationGuard.evaluate(url: URL(string: "about:blank"), isInitialLoad: false).isAllowed)

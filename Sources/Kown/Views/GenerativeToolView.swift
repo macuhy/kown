@@ -51,6 +51,17 @@ enum GenerativeToolNavigationGuard {
                 ? .allow
                 : .block(reason: "拦截子框架锚点跳转", blockedURL: trimmed)
         }
+        // 有的系统会把锚点收成 about + blank + fragment，absoluteString 里不一定还留着 #。
+        // 这种同页跳转仍然放行；带 fragment 的外部网址继续往下拦。
+        if url?.scheme?.lowercased() == "about",
+           let fragment = url?.fragment, !fragment.isEmpty {
+            let path = (url?.path ?? "").lowercased()
+            if path == "blank" || path == "/blank" || lower.hasPrefix("about:blank") {
+                return isMainFrame
+                    ? .allow
+                    : .block(reason: "拦截子框架锚点跳转", blockedURL: trimmed)
+            }
+        }
 
         let scheme = url?.scheme?.lowercased() ?? ""
         switch scheme {
