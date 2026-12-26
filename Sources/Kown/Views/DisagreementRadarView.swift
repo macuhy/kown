@@ -6,10 +6,28 @@ import SwiftUI
 /// 复用 `ConsensusAnalyzer` 现成输出(`disagreementPoints`,每点带 `positions[{model, stance}]`),
 /// **不重算**;只在视图层把重心从「共识+分歧并列」反转成「分歧优先、共识次要」。
 /// 仅当分析含结构化分歧点(`disagreementPoints`)时才有意义;没有结构化分歧点时调用方不应展示本视图。
+/// 环境键:供 CompareTurnsView / CouncilTurnsView 穿透 `ConsensusSection` 向 `DisagreementRadarView`
+/// 注入「就此分歧定向追问」输入框填充回调(零侵入 `ConsensusPanel.swift`)。
+private struct DisagreementFollowUpHandlerKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var disagreementFollowUpHandler: (@MainActor (String) -> Void)? {
+        get { self[DisagreementFollowUpHandlerKey.self] }
+        set { self[DisagreementFollowUpHandlerKey.self] = newValue }
+    }
+}
+
 struct DisagreementRadarView: View {
     let analysis: ConsensusAnalysis
+    /// 可选显式追问回调;为空时自动回退读取 SwiftUI 环境中的 `disagreementFollowUpHandler`。
+    var onFollowUpPoint: (@MainActor (String) -> Void)? = nil
 
+    @Environment(\.disagreementFollowUpHandler) private var envFollowUpHandler
     @State private var showAgreements = false
+    @State private var copiedPointIndex: Int? = nil
+    @State private var prefilledPointIndex: Int? = nil
 
     private var tint: Color { Color(red: 0.86, green: 0.42, blue: 0.18) }
     private var agreeColor: Color { Color(red: 0.16, green: 0.62, blue: 0.40) }
@@ -115,6 +133,9 @@ struct DisagreementRadarView: View {
                     }
                 }
             }
+
+            // 可操作分歧雷达交互条:定向追问 + 复制分歧摘要。
+            pointActionBar(index: index, point: point)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -123,6 +144,90 @@ struct DisagreementRadarView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(tint.opacity(0.18), lineWidth: 1)
         }
+    }
+
+    private func pointActionBar(index: Int, point: ConsensusDisagreement) -> some View {
+        let followUpHandler = onFollowUpPoint ?? envFollowUpHandler
+        let isCopied = copiedPointIndex == index
+        let isPrefilled = prefilledPointIndex == index
+
+        return WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
+            if let followUpHandler {
+                Button {
+                    let prompt = Self.followUpPrompt(for: point)
+                    followUpHandler(prompt)
+                    withAnimation(.easeInOut(duration: 0.16)) { prefilledPointIndex = index }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if prefilledPointIndex == index {
+                            withAnimation(.easeInOut(duration: 0.16)) { prefilledPointIndex = nil }
+                        }
+                    }
+                } label: {
+                    Label(isPrefilled ? "已填入输入框" : "就此分歧定向追问",
+                          systemImage: isPrefilled ? "checkmark.circle.fill" : "arrowshape.turn.up.left.fill")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(isPrefilled ? Color.white : tint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background(isPrefilled ? tint : tint.opacity(0.14), in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                Platform.copyText(Self.summaryText(for: point))
+                withAnimation(.easeInOut(duration: 0.16)) { copiedPointIndex = index }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    if copiedPointIndex == index {
+                        withAnimation(.easeInOut(duration: 0.16)) { copiedPointIndex = nil }
+                    }
+                }
+            } label: {
+                Label(isCopied ? "已复制摘要" : "复制分歧摘要",
+                      systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isCopied ? agreeColor : .secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background((isCopied ? agreeColor : Color.secondary).opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.top, 2)
+    }
+
+    /// 构造「就此分歧定向追问」提示词(纯函数,便于测试与跨视图复用)。
+    nonisolated static func followUpPrompt(for point: ConsensusDisagreement) -> String {
+        var lines: [String] = []
+        lines.append("请聚焦以下核心分歧点展开深入辨析：\(point.point)")
+        if !point.positions.isEmpty {
+            lines.append("")
+            lines.append("各模型此前立场：")
+            for pos in point.positions {
+                let prefix = pos.model.isEmpty ? "观点" : pos.model
+                lines.append("- \(prefix)：\(pos.stance)")
+            }
+        }
+        lines.append("")
+        lines.append("请逐一评估上述立场的适用前提、关键证据与反例，并给出明确可落地的取舍建议。")
+        return lines.joined(separator: "\n")
+    }
+
+    /// 构造「复制分歧摘要」纯文本摘要。
+    nonisolated static func summaryText(for point: ConsensusDisagreement) -> String {
+        var lines: [String] = ["【分歧点】\(point.point)"]
+        for pos in point.positions {
+            let prefix = pos.model.isEmpty ? "立场" : pos.model
+            lines.append("- \(prefix)：\(pos.stance)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func positionRow(_ pos: ConsensusDisagreement.Position) -> some View {

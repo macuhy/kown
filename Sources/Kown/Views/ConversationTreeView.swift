@@ -17,9 +17,19 @@ struct ConversationTreeView: View {
     @State private var layout: TreeLayout = .empty
     /// 是否只看「有分支的树」(过滤掉没有任何父/子的孤立会话,默认开 —— 孤立会话太多会糊)。
     @State private var onlyBranched = true
+    /// 是否处于「分支对比与合并」模式(开启后点击节点勾选最多 2 条分支并排对比与合并)。
+    @State private var compareMergeMode = false
+    /// 已勾选的分支会话 ID(最多 2 个:索引 0 = 分支 A,索引 1 = 分支 B)。
+    @State private var selectedBranchIDs: [UUID] = []
+    /// 合并时是否调用 AI 智能综合(关则直接本地结构化汇总)。
+    @State private var mergeUsesAI = true
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+    #endif
 
     private var tint: Color { Color(red: 0.10, green: 0.66, blue: 0.56) }
     private var warmTint: Color { Color(red: 0.20, green: 0.56, blue: 0.78) }
+    private var branchBTint: Color { Color(red: 0.44, green: 0.38, blue: 0.88) }
 
     var body: some View {
         platformBody
@@ -35,7 +45,10 @@ struct ConversationTreeView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-                    ToolbarItem(placement: .cancellationAction) { branchFilterToggle }
+                    ToolbarItemGroup(placement: .cancellationAction) {
+                        branchFilterToggle
+                        compareModeToggle
+                    }
                 }
                 .toolbarBackground(.hidden, for: .navigationBar)
         }
@@ -60,12 +73,15 @@ struct ConversationTreeView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("对话树画布")
                     .font(.headline.weight(.black))
-                Text("\(layout.nodes.count) 个会话 · \(layout.treeCount) 棵分支树 — 点节点跳到会话")
+                Text(compareMergeMode
+                     ? "分支对比与合并模式 — 勾选任意 2 条分支并排对比增量问答并合并结论"
+                     : "\(layout.nodes.count) 个会话 · \(layout.treeCount) 棵分支树 — 点节点跳到会话")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
             Spacer(minLength: 12)
+            compareModeToggle
             branchFilterToggle
             zoomControls
             Button { dismiss() } label: {
@@ -81,6 +97,28 @@ struct ConversationTreeView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .background(.ultraThinMaterial)
+    }
+
+    private var compareModeToggle: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                compareMergeMode.toggle()
+                if !compareMergeMode {
+                    selectedBranchIDs.removeAll()
+                }
+            }
+        } label: {
+            Label(compareMergeMode ? "退出对比" : "分支对比合并",
+                  systemImage: "arrow.triangle.merge")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(compareMergeMode ? Color.white : branchBTint)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(compareMergeMode ? AnyShapeStyle(branchBTint) : AnyShapeStyle(branchBTint.opacity(0.12)),
+                            in: Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("勾选树上任意两条分支并排预览增量问答与终轮结论，并一键合并收敛")
     }
 
     private var branchFilterToggle: some View {
@@ -134,22 +172,29 @@ struct ConversationTreeView: View {
         if layout.nodes.isEmpty {
             emptyState
         } else {
-            GeometryReader { _ in
-                ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                    treeContent
-                        .padding(40)
-                        .scaleEffect(effectiveZoom, anchor: .topLeading)
-                        .frame(
-                            width: layout.canvasSize.width * effectiveZoom + 80,
-                            height: layout.canvasSize.height * effectiveZoom + 80,
-                            alignment: .topLeading
-                        )
+            VStack(spacing: 0) {
+                GeometryReader { _ in
+                    ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                        treeContent
+                            .padding(40)
+                            .scaleEffect(effectiveZoom, anchor: .topLeading)
+                            .frame(
+                                width: layout.canvasSize.width * effectiveZoom + 80,
+                                height: layout.canvasSize.height * effectiveZoom + 80,
+                                alignment: .topLeading
+                            )
+                    }
+                    #if os(iOS)
+                    .gesture(magnifyGesture)
+                    #endif
                 }
-                #if os(iOS)
-                .gesture(magnifyGesture)
-                #endif
+                .background(backdrop)
+
+                if compareMergeMode {
+                    Rectangle().fill(KownTheme.hairline).frame(height: 1)
+                    branchCompareDock
+                }
             }
-            .background(backdrop)
         }
     }
 
@@ -187,10 +232,17 @@ struct ConversationTreeView: View {
 
     private func nodeCard(_ node: TreeNode) -> some View {
         let selected = viewModel.selectedConversationID == node.id
+        let branchSlot = selectedBranchIDs.firstIndex(of: node.id)
+        let isComparePicked = compareMergeMode && branchSlot != nil
+        let slotColor: Color = branchSlot == 0 ? tint : branchBTint
         let mode = node.mode
         return Button {
-            viewModel.selectConversation(node.id)
-            dismiss()
+            if compareMergeMode {
+                toggleBranchSelection(node.id)
+            } else {
+                viewModel.selectConversation(node.id)
+                dismiss()
+            }
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
@@ -199,7 +251,14 @@ struct ConversationTreeView: View {
                         .font(.caption2.weight(.black))
                         .foregroundStyle(mode.kownTint)
                     Spacer(minLength: 0)
-                    if node.isRoot && node.hasChildren {
+                    if let slot = branchSlot, compareMergeMode {
+                        Text(slot == 0 ? "分支 A" : "分支 B")
+                            .font(.caption2.weight(.black))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(slotColor, in: Capsule())
+                    } else if node.isRoot && node.hasChildren {
                         Image(systemName: "asterisk.circle.fill")
                             .font(.caption2.weight(.black))
                             .foregroundStyle(.secondary)
@@ -230,19 +289,292 @@ struct ConversationTreeView: View {
                     .fill(.regularMaterial)
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(LinearGradient(
-                        colors: [mode.kownTint.opacity(selected ? 0.24 : 0.10), Color.clear],
+                        colors: [(isComparePicked ? slotColor : mode.kownTint).opacity((isComparePicked || selected) ? 0.24 : 0.10), Color.clear],
                         startPoint: .topLeading, endPoint: .bottomTrailing))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(selected ? mode.kownTint : mode.kownTint.opacity(0.22),
-                                  lineWidth: selected ? 2 : 1)
+                    .strokeBorder(
+                        isComparePicked
+                            ? slotColor
+                            : (selected ? mode.kownTint : mode.kownTint.opacity(0.22)),
+                        lineWidth: (isComparePicked || selected) ? 2.2 : 1
+                    )
             }
-            .shadow(color: mode.kownTint.opacity(selected ? 0.20 : 0.06), radius: selected ? 12 : 6, x: 0, y: 5)
+            .shadow(color: (isComparePicked ? slotColor : mode.kownTint).opacity((isComparePicked || selected) ? 0.22 : 0.06),
+                    radius: (isComparePicked || selected) ? 12 : 6, x: 0, y: 5)
         }
         .buttonStyle(.plain)
         .help(node.title)
         .accessibilityLabel("会话 \(node.title),\(node.turnCount) 轮" + (node.forkedFromTurnID != nil ? ",分支" : ""))
+    }
+
+    // MARK: - 双分支对比与合并收敛面板
+
+    private func toggleBranchSelection(_ id: UUID) {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            if let existing = selectedBranchIDs.firstIndex(of: id) {
+                selectedBranchIDs.remove(at: existing)
+            } else if selectedBranchIDs.count < 2 {
+                selectedBranchIDs.append(id)
+            } else {
+                selectedBranchIDs[1] = id
+            }
+        }
+    }
+
+    private var selectedPair: (Conversation, Conversation)? {
+        guard selectedBranchIDs.count == 2,
+              let a = viewModel.conversations.first(where: { $0.id == selectedBranchIDs[0] }),
+              let b = viewModel.conversations.first(where: { $0.id == selectedBranchIDs[1] }) else {
+            return nil
+        }
+        return (a, b)
+    }
+
+    @ViewBuilder
+    private var branchCompareDock: some View {
+        let store = MoAAndStitchStore.shared
+        if let (branchA, branchB) = selectedPair {
+            let diff = BranchComparisonEngine.compare(
+                branchA: branchA,
+                branchB: branchB,
+                allConversations: viewModel.conversations.filter { $0.deletedAt == nil }
+            )
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("双分支增量对比", systemImage: "arrow.triangle.merge")
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(branchBTint)
+                    if diff.sharedTurnCount > 0 {
+                        Text("共同起点：前 \(diff.sharedTurnCount) 轮")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.11), in: Capsule())
+                    } else {
+                        Text("独立支线对比")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.11), in: Capsule())
+                    }
+                    if let divPrompt = diff.divergencePrompt, !divPrompt.isEmpty {
+                        Text("分叉点：\(String(divPrompt.prefix(42)))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button("重选") {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            selectedBranchIDs.removeAll()
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                }
+
+                ScrollView {
+                    #if os(iOS)
+                    if hSizeClass == .compact {
+                        VStack(alignment: .leading, spacing: 10) {
+                            branchPreviewCard(label: "分支 A", conv: diff.branchA, deltaTurns: diff.deltaTurnsA,
+                                              finalConclusion: diff.finalConclusionA, accent: tint)
+                            branchPreviewCard(label: "分支 B", conv: diff.branchB, deltaTurns: diff.deltaTurnsB,
+                                              finalConclusion: diff.finalConclusionB, accent: branchBTint)
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 10) {
+                            branchPreviewCard(label: "分支 A", conv: diff.branchA, deltaTurns: diff.deltaTurnsA,
+                                              finalConclusion: diff.finalConclusionA, accent: tint)
+                            branchPreviewCard(label: "分支 B", conv: diff.branchB, deltaTurns: diff.deltaTurnsB,
+                                              finalConclusion: diff.finalConclusionB, accent: branchBTint)
+                        }
+                    }
+                    #else
+                    HStack(alignment: .top, spacing: 10) {
+                        branchPreviewCard(label: "分支 A", conv: diff.branchA, deltaTurns: diff.deltaTurnsA,
+                                          finalConclusion: diff.finalConclusionA, accent: tint)
+                        branchPreviewCard(label: "分支 B", conv: diff.branchB, deltaTurns: diff.deltaTurnsB,
+                                          finalConclusion: diff.finalConclusionB, accent: branchBTint)
+                    }
+                    #endif
+                }
+                .frame(maxHeight: 210)
+
+                if let err = store.branchMergeError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                HStack(spacing: 10) {
+                    Toggle(isOn: $mergeUsesAI) {
+                        Text("AI 智能综合收敛")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        Task { @MainActor in
+                            if await viewModel.mergeBranches(
+                                branchAID: branchA.id,
+                                branchBID: branchB.id,
+                                appendToBranchAID: true,
+                                useAI: mergeUsesAI
+                            ) != nil {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("追加综合结论到分支 A", systemImage: "plus.bubble.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(tint.opacity(0.13), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.mergingBranches)
+
+                    Button {
+                        Task { @MainActor in
+                            if await viewModel.mergeBranches(
+                                branchAID: branchA.id,
+                                branchBID: branchB.id,
+                                appendToBranchAID: false,
+                                useAI: mergeUsesAI
+                            ) != nil {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if store.mergingBranches {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .font(.caption.weight(.bold))
+                            }
+                            Text(store.mergingBranches ? "正在合并收敛…" : "合并分支结论（新建综合会话）")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(branchBTint, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.mergingBranches)
+                }
+            }
+            .padding(14)
+            .background(.ultraThinMaterial)
+        } else {
+            HStack(spacing: 10) {
+                Image(systemName: "hand.tap.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(branchBTint)
+                Text("已选 \(selectedBranchIDs.count)/2 条分支 — 点击上方树节点勾选任意 2 条分支以并排对比与合并。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                if !selectedBranchIDs.isEmpty {
+                    Button("清空") {
+                        withAnimation(.easeInOut(duration: 0.14)) { selectedBranchIDs.removeAll() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(branchBTint)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background(.ultraThinMaterial)
+        }
+    }
+
+    private func branchPreviewCard(
+        label: String,
+        conv: Conversation,
+        deltaTurns: [Turn],
+        finalConclusion: String,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.caption2.weight(.black))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accent, in: Capsule())
+                Text(conv.title)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("增量 \(deltaTurns.count) 轮")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(accent)
+            }
+
+            if deltaTurns.isEmpty {
+                Text("自叉点后暂无新增问答轮次。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(deltaTurns.prefix(4).enumerated()), id: \.element.id) { idx, turn in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Q\(idx + 1)：\(turn.prompt)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            let ans = BranchComparisonEngine.primaryConclusion(of: turn)
+                            if !ans.isEmpty {
+                                Text(ans)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            if !finalConclusion.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("终轮结论摘要")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(accent)
+                    Text(finalConclusion)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(Color.platformControlBackground.opacity(0.60), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(accent.opacity(0.24), lineWidth: 1)
+        }
     }
 
     private var emptyState: some View {

@@ -23,6 +23,8 @@ struct CouncilTurnsView: View {
 
     /// 已折叠的历史轮(整轮收起)。
     @State private var collapsedTurns: Set<UUID> = []
+    /// 每轮的「标准卡片 / 差异洞察 / 摘录拼装」视图切换态。
+    @State private var turnViewModes: [UUID: TurnComparisonViewMode] = [:]
     /// iPhone compact 宽度下 panel 改成垂直堆叠;iPad / Mac 仍并排
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
@@ -86,26 +88,51 @@ struct CouncilTurnsView: View {
                          onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
                          onExportReport: onExportTurn.map { f in { f(turn.id) } },
                          onShareImage: onShareTurn.map { f in { f(turn.id) } })
-            panelStack(count: turn.orderedPanelConfigs.count) {
-                ForEach(turn.orderedPanelConfigs) { cfg in
-                    let key = cfg.id.uuidString
-                    HistoricalResponseCard(
-                        config: cfg,
-                        text: turn.responses[key] ?? "",
-                        error: turn.errors[key],
-                        onRetry: turn.errors[key] != nil ? {
-                            viewModel.retryProvider(turnID: turn.id, configID: cfg.id)
-                        } : nil,
-                        isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id),
-                        regenerateProviders: viewModel.regenerateCandidates,
-                        onRegenerate: { viewModel.regenerateWithModel(turnID: turn.id, newProviderID: $0) },
-                        reasoning: turn.reasoningByProvider?[key],
-                        tokenUsage: turn.tokenUsage?[key],
-                        sources: turn.sourcesByProvider?[key] ?? [],
-                        knowledgeSources: turn.knowledgeSources ?? []
-                    )
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            let nonEmptyResponses = turn.responses.values.filter {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.count
+            let activeViewMode = turnViewModes[turn.id] ?? .standard
+            if nonEmptyResponses >= 2 {
+                TurnDiffModePicker(
+                    mode: Binding(
+                        get: { turnViewModes[turn.id] ?? .standard },
+                        set: { turnViewModes[turn.id] = $0 }
+                    ),
+                    clipCount: viewModel.clips(for: turn.id).count,
+                    tint: councilTint
+                )
+            }
+            if nonEmptyResponses >= 2, activeViewMode != .standard {
+                TurnDiffAndClipWorkspace(
+                    viewModel: viewModel,
+                    turn: turn,
+                    mode: activeViewMode,
+                    maxModels: nil,
+                    tint: councilTint
+                )
+            } else {
+                panelStack(count: turn.orderedPanelConfigs.count) {
+                    ForEach(turn.orderedPanelConfigs) { cfg in
+                        let key = cfg.id.uuidString
+                        HistoricalResponseCard(
+                            config: cfg,
+                            text: turn.responses[key] ?? "",
+                            error: turn.errors[key],
+                            onRetry: turn.errors[key] != nil ? {
+                                viewModel.retryProvider(turnID: turn.id, configID: cfg.id)
+                            } : nil,
+                            isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id),
+                            regenerateProviders: viewModel.regenerateCandidates,
+                            onRegenerate: { viewModel.regenerateWithModel(turnID: turn.id, newProviderID: $0) },
+                            reasoning: turn.reasoningByProvider?[key],
+                            tokenUsage: turn.tokenUsage?[key],
+                            sources: turn.sourcesByProvider?[key] ?? [],
+                            knowledgeSources: turn.knowledgeSources ?? []
+                        )
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
                 }
+                ClipAndStitchBarView(viewModel: viewModel, turnID: turn.id, tint: councilTint)
             }
             if turn.chairConfig != nil || turn.summaryConfig != nil {
                 FullWidthConvergenceDivider(
@@ -156,8 +183,8 @@ struct CouncilTurnsView: View {
             if let votes = turn.councilVotes, !votes.scores.isEmpty {
                 VoteResultsCard(vote: votes, names: voteNames(turn))
             }
-            // 合成最优终稿 —— opt-in「合成最优答案」按钮 + 结果卡。≥2 家非空回答才显示。
-            if turn.responses.values.filter({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }).count >= 2 {
+            // 合成最优终稿 & 多层 MoA 交叉审稿精炼 —— ≥2 家非空回答才显示。
+            if nonEmptyResponses >= 2 {
                 SynthesisSection(
                     conclusion: turn.synthesizedConclusion,
                     providerName: turn.synthesizedConclusion.flatMap { turn.providerSnapshot[$0.providerID]?.displayName },
@@ -165,14 +192,18 @@ struct CouncilTurnsView: View {
                     error: viewModel.synthesisErrors[turn.id],
                     onSynthesize: { viewModel.synthesizeTurn(turnID: turn.id) }
                 )
+                MoACrossReviewSection(viewModel: viewModel, turn: turn)
             }
-            // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板。
+            // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板(注入定向追问回调到分歧雷达)。
             ConsensusSection(
                 analysis: turn.consensusAnalysis,
                 isAnalyzing: viewModel.isAnalyzingConsensus(turnID: turn.id),
                 error: viewModel.consensusErrors[turn.id],
                 onAnalyze: { viewModel.analyzeConsensus(turnID: turn.id) }
             )
+            .environment(\.disagreementFollowUpHandler) { followUpPrompt in
+                viewModel.prefillFollowUpPrompt(followUpPrompt)
+            }
             if let writes = turn.appliedWrites, !writes.isEmpty {
                 AppliedWritesStrip(
                     writes: writes,
