@@ -1,0 +1,1043 @@
+import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+/// 跨平台串推（X Thread / Threads / 微博 / 即刻）仿真时间线编辑器。
+///
+/// 布局与安全特性：
+/// - 仿真头像 + 纵向时间线连接线，实时渲染每楼编号后缀与字符环形进度条；
+/// - 超字数楼层内置「一键拆成两楼」「一键瘦身」及可选流式 AI 润色精简；
+/// - 集成首推 Hook 0–100 评分卡与 3 套备选钩子一键替换、SafeShare 脱敏保护；
+/// - 深度适配 iPhone Duo 5.4" 外屏单列 / 7.6" 内屏 24pt 折痕安全双栏 / 桌面宽屏；
+/// - 严守 iOS 1MB 主线程栈红线：单个修饰符链 ≤ 5 层并通过 `.kownEraseToAnyView()` 截断深层泛型。
+struct SocialThreadComposerView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoLayout
+
+    @State private var draft: SocialThreadDraft
+    @State private var rawSourceText: String
+    @State private var feedbackMessage: String?
+    @State private var feedbackIsError = false
+    @State private var showHookDrawer = false
+    @State private var polishingPostID: UUID?
+    @State private var activePolishTask: Task<Void, Never>?
+
+    /// 可选流式 LLM 润色配置（提供时解锁单楼「AI 润色瘦身」流式交互）。
+    let polishConfig: ProviderConfig?
+    let polishAPIKey: String
+
+    init(
+        draft: SocialThreadDraft,
+        rawSourceText: String? = nil,
+        polishConfig: ProviderConfig? = nil,
+        polishAPIKey: String = ""
+    ) {
+        _draft = State(initialValue: draft)
+        let fallbackSource = rawSourceText ?? draft.posts.map(\.body).joined(separator: "\n\n")
+        _rawSourceText = State(initialValue: fallbackSource)
+        self.polishConfig = polishConfig
+        self.polishAPIKey = polishAPIKey
+    }
+
+    init(
+        sourceText: String,
+        title: String = "Kown 串推草稿",
+        platform: SocialThreadPlatform = .x,
+        polishConfig: ProviderConfig? = nil,
+        polishAPIKey: String = ""
+    ) {
+        let initial = SocialThreadSplitterService.split(
+            text: sourceText,
+            title: title,
+            platform: platform,
+            includeClosingCTA: true
+        )
+        self.init(
+            draft: initial,
+            rawSourceText: sourceText,
+            polishConfig: polishConfig,
+            polishAPIKey: polishAPIKey
+        )
+    }
+
+    init(
+        turn: Turn,
+        platform: SocialThreadPlatform = .x,
+        polishConfig: ProviderConfig? = nil,
+        polishAPIKey: String = ""
+    ) {
+        let initial = SocialThreadSplitterService.buildMultiModelDebateThread(
+            from: turn,
+            platform: platform
+        )
+        self.init(
+            draft: initial,
+            rawSourceText: turn.prompt,
+            polishConfig: polishConfig,
+            polishAPIKey: polishAPIKey
+        )
+    }
+
+    private var hookAnalysis: SocialThreadHookAnalysis {
+        SocialThreadSplitterService.evaluateHook(draft.posts.first?.body ?? "")
+    }
+
+    private var sanitizationReport: ExportSanitizationReport {
+        draft.resolvedForExport().report
+    }
+
+    private var usesSideBySideLayout: Bool {
+        !duoLayout.isOuterCompact
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar.kownEraseToAnyView()
+            Divider()
+            mainAdaptiveContent.kownEraseToAnyView()
+            Divider()
+            statusFooterBar.kownEraseToAnyView()
+        }
+        .background(Color.platformWindowBackground)
+        .onDisappear {
+            activePolishTask?.cancel()
+            activePolishTask = nil
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 顶部标题与平台快切栏
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            headerBrandIcon.kownEraseToAnyView()
+            headerTitleBlock.kownEraseToAnyView()
+            Spacer(minLength: 6)
+            headerActionButtons.kownEraseToAnyView()
+        }
+        .padding(.horizontal, duoLayout.contentHorizontalInset)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var headerBrandIcon: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(platformTint(for: draft.platform).gradient)
+            Image(systemName: draft.platform.systemImage)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 34, height: 34)
+        .kownEraseToAnyView()
+    }
+
+    private var headerTitleBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("裂变拆楼工坊 · \(draft.platform.shortLabel)")
+                .font(.system(.headline, design: .rounded).weight(.bold))
+                .lineLimit(1)
+            Text("\(draft.posts.count) 楼 · 上限 \(draft.platform.maxCharacterLimit) \(draft.platform.unitLabel)\(draft.hasOverLimitPosts ? " · \(draft.overLimitPostIndices.count) 楼超限" : " · 全部合规")")
+                .font(.caption)
+                .foregroundStyle(draft.hasOverLimitPosts ? Color.red : Color.secondary)
+                .lineLimit(1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var headerActionButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                appendNewPost()
+            } label: {
+                Label("加一楼", systemImage: "plus")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                dismiss()
+            } label: {
+                Text("完成")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - Duo 外屏单列 / 内屏折痕安全双栏主体
+
+    private var mainAdaptiveContent: some View {
+        Group {
+            if usesSideBySideLayout {
+                sideBySideBody.kownEraseToAnyView()
+            } else {
+                compactSingleColumnBody.kownEraseToAnyView()
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var sideBySideBody: some View {
+        let gutter = max(12, duoLayout.hingeGutter)
+        let inspectorWidth: CGFloat = duoLayout.isInnerUnfolded ? 286 : 332
+
+        return HStack(alignment: .top, spacing: gutter) {
+            timelineEditorScrollView
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .kownEraseToAnyView()
+
+            ScrollView {
+                inspectorColumn
+                    .padding(.vertical, 14)
+                    .padding(.trailing, duoLayout.contentHorizontalInset)
+            }
+            .frame(width: inspectorWidth)
+            .kownEraseToAnyView()
+        }
+        .padding(.leading, duoLayout.contentHorizontalInset)
+        .kownEraseToAnyView()
+    }
+
+    private var compactSingleColumnBody: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                inspectorColumn.kownEraseToAnyView()
+                timelineCardsStack.kownEraseToAnyView()
+            }
+            .padding(.horizontal, duoLayout.contentHorizontalInset)
+            .padding(.vertical, 12)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var timelineEditorScrollView: some View {
+        ScrollView {
+            timelineCardsStack
+                .padding(.vertical, 14)
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 仿真时间线楼层列表
+
+    private var timelineCardsStack: some View {
+        LazyVStack(spacing: 0) {
+            if draft.posts.isEmpty {
+                emptyTimelineCard.kownEraseToAnyView()
+            } else {
+                ForEach(Array(draft.posts.enumerated()), id: \.element.id) { idx, post in
+                    timelineRow(index: idx, post: post)
+                        .kownEraseToAnyView()
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var emptyTimelineCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "text.badge.plus")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+            Text("还没有串推楼层")
+                .font(.subheadline.weight(.semibold))
+            Button("新建首楼") {
+                appendNewPost()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(28)
+        .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private func timelineRow(index: Int, post: SocialThreadPost) -> some View {
+        let total = draft.posts.count
+        let meter = draft.meter(at: index)
+        let isLast = (index == total - 1)
+
+        return HStack(alignment: .top, spacing: 10) {
+            timelineRail(index: index, post: post, isLast: isLast)
+                .kownEraseToAnyView()
+
+            postCardContent(index: index, total: total, post: post, meter: meter)
+                .kownEraseToAnyView()
+        }
+        .padding(.bottom, isLast ? 4 : 10)
+        .kownEraseToAnyView()
+    }
+
+    /// 左侧仿真头像 + 纵向时间线连接线。
+    private func timelineRail(index: Int, post: SocialThreadPost, isLast: Bool) -> some View {
+        let tint = roleTint(for: post.role)
+
+        return VStack(spacing: 4) {
+            ZStack {
+                Circle()
+                    .fill(tint.gradient)
+                Text("\(index + 1)")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 34, height: 34)
+            .kownEraseToAnyView()
+
+            if !isLast {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(width: 2)
+                    .frame(maxHeight: .infinity, alignment: .center)
+                    .padding(.vertical, 2)
+            }
+        }
+        .frame(width: 36)
+        .kownEraseToAnyView()
+    }
+
+    /// 右侧单楼仿真卡片：作者头栏 + 文本编辑器 + 编号预览 + 环形进度条 + 超限瘦身条。
+    private func postCardContent(
+        index: Int,
+        total: Int,
+        post: SocialThreadPost,
+        meter: SocialThreadMeterResult
+    ) -> some View {
+        let borderColor: Color = meter.isOverLimit
+            ? Color.red.opacity(0.55)
+            : KownTheme.hairline
+
+        return VStack(alignment: .leading, spacing: 8) {
+            postCardHeader(index: index, total: total, post: post)
+                .kownEraseToAnyView()
+
+            postBodyEditor(index: index, post: post)
+                .kownEraseToAnyView()
+
+            if meter.isOverLimit {
+                overLimitActionBanner(index: index, post: post, meter: meter)
+                    .kownEraseToAnyView()
+            }
+
+            postCardFooter(index: index, total: total, post: post, meter: meter)
+                .kownEraseToAnyView()
+        }
+        .padding(12)
+        .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: meter.isOverLimit ? 1.5 : 1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func postCardHeader(index: Int, total: Int, post: SocialThreadPost) -> some View {
+        HStack(spacing: 6) {
+            Text(post.speakerLabel ?? draft.authorName)
+                .font(.subheadline.weight(.bold))
+                .lineLimit(1)
+
+            Text(draft.authorHandle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Text(post.role.badgeLabel)
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(roleTint(for: post.role).opacity(0.14), in: Capsule())
+                .kownEraseToAnyView()
+
+            Spacer(minLength: 4)
+
+            postReorderButtons(index: index, total: total)
+                .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func postReorderButtons(index: Int, total: Int) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                movePost(from: index, offset: -1)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(index == 0)
+            .help("上移一楼")
+
+            Button {
+                movePost(from: index, offset: 1)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(index >= total - 1)
+            .help("下移一楼")
+
+            Button {
+                insertPost(after: index)
+            } label: {
+                Image(systemName: "plus.circle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .help("在此楼后插入新楼")
+
+            Button(role: .destructive) {
+                deletePost(at: index)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(total <= 1)
+            .help("删除此楼")
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func postBodyEditor(index: Int, post: SocialThreadPost) -> some View {
+        let binding = Binding<String>(
+            get: {
+                guard draft.posts.indices.contains(index) else { return "" }
+                return draft.posts[index].body
+            },
+            set: { next in
+                guard draft.posts.indices.contains(index) else { return }
+                draft.posts[index].body = next
+                draft.updatedAt = Date()
+            }
+        )
+
+        return TextEditor(text: binding)
+            .font(.system(.body))
+            .scrollContentBackground(.hidden)
+            .frame(minHeight: 74, maxHeight: 170)
+            .padding(6)
+            .background(KownTheme.quietFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .kownEraseToAnyView()
+    }
+
+    /// 超字数楼层内联警示与「一键拆成两楼 / 一键瘦身 / AI 润色瘦身」交互条。
+    private func overLimitActionBanner(
+        index: Int,
+        post: SocialThreadPost,
+        meter: SocialThreadMeterResult
+    ) -> some View {
+        let isPolishing = polishingPostID == post.id
+
+        return HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+
+            Text("超出 \(meter.overflowAmount) \(draft.platform.unitLabel)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                splitSinglePost(at: index)
+            } label: {
+                Label("一键拆楼", systemImage: "scissors")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            Button {
+                condenseSinglePost(at: index)
+            } label: {
+                Label("一键瘦身", systemImage: "wand.and.stars")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.mini)
+
+            if polishConfig != nil {
+                Button {
+                    triggerAIPolish(at: index, mode: .condense)
+                } label: {
+                    if isPolishing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("AI 瘦身", systemImage: "sparkles")
+                            .font(.caption2.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isPolishing)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private func postCardFooter(
+        index: Int,
+        total: Int,
+        post: SocialThreadPost,
+        meter: SocialThreadMeterResult
+    ) -> some View {
+        let suffixBadge = draft.numberingStyle.badgeText(index: index + 1, total: total)
+
+        return HStack(spacing: 8) {
+            if !suffixBadge.isEmpty {
+                Text("后缀 \(suffixBadge)")
+                    .font(.system(.caption2, design: .monospaced).weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(KownTheme.quietFill, in: Capsule())
+                    .kownEraseToAnyView()
+            }
+
+            if meter.urlCount > 0 && draft.platform.usesXWeightedCounting {
+                Text("\(meter.urlCount) URL×23")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                copySinglePost(at: index)
+            } label: {
+                Label("复制本楼", systemImage: "doc.on.doc")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.borderless)
+
+            SocialThreadMeterRingView(meter: meter, platform: draft.platform)
+                .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 右侧 / 顶部控制面板（平台规格 + 编号 + Hook 评分 + SafeShare）
+
+    private var inspectorColumn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            platformAndNumberingCard.kownEraseToAnyView()
+            hookScoreCard.kownEraseToAnyView()
+            safeShareCard.kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var platformAndNumberingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("平台与楼层规格")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            Picker("目标平台", selection: $draft.platform) {
+                ForEach(SocialThreadPlatform.allCases) { p in
+                    Text(p.shortLabel).tag(p)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .kownEraseToAnyView()
+
+            HStack(spacing: 8) {
+                Text("编号后缀")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("编号后缀", selection: $draft.numberingStyle) {
+                    ForEach(SocialThreadNumberingStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    resplitFromSource()
+                } label: {
+                    Label("按当前平台重拆", systemImage: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    appendClosingCTA()
+                } label: {
+                    Label("补尾楼 CTA", systemImage: "text.append")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .kownEraseToAnyView()
+        }
+        .padding(12)
+        .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous)
+                .strokeBorder(KownTheme.hairline, lineWidth: 1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var hookScoreCard: some View {
+        let analysis = hookAnalysis
+
+        return VStack(alignment: .leading, spacing: 10) {
+            hookScoreHeader(analysis: analysis).kownEraseToAnyView()
+            hookDimensionBars(analysis: analysis).kownEraseToAnyView()
+
+            if let firstTip = analysis.suggestions.first {
+                Text("💡 \(firstTip)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showHookDrawer.toggle()
+                }
+            } label: {
+                HStack {
+                    Label("3 套备选黄金 Hook", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Image(systemName: showHookDrawer ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .kownEraseToAnyView()
+
+            if showHookDrawer {
+                hookCandidatesList.kownEraseToAnyView()
+            }
+        }
+        .padding(12)
+        .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous)
+                .strokeBorder(KownTheme.hairline, lineWidth: 1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func hookScoreHeader(analysis: SocialThreadHookAnalysis) -> some View {
+        let scoreColor = hookScoreTint(for: analysis.score)
+
+        return HStack(spacing: 8) {
+            Text("首推 Hook 吸引力")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Text("\(analysis.score)/100 · \(analysis.grade.label)")
+                .font(.system(.caption, design: .rounded).weight(.bold))
+                .foregroundStyle(scoreColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(scoreColor.opacity(0.14), in: Capsule())
+                .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func hookDimensionBars(analysis: SocialThreadHookAnalysis) -> some View {
+        HStack(spacing: 6) {
+            hookMiniPill(title: "悬念", value: analysis.suspenseScore, max: 35)
+            hookMiniPill(title: "数字", value: analysis.numericContrastScore, max: 30)
+            hookMiniPill(title: "反常识", value: analysis.counterIntuitiveScore, max: 25)
+            hookMiniPill(title: "节奏", value: analysis.punchinessScore, max: 10)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func hookMiniPill(title: String, value: Int, max: Int) -> some View {
+        VStack(spacing: 3) {
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text("\(value)/\(max)")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 5)
+        .background(KownTheme.quietFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private var hookCandidatesList: some View {
+        let candidates = draft.hookCandidates.isEmpty
+            ? SocialThreadSplitterService.generateHookCandidates(
+                from: rawSourceText,
+                topic: draft.title,
+                platform: draft.platform,
+                numberingStyle: draft.numberingStyle,
+                estimatedThreadCount: max(3, draft.posts.count)
+            )
+            : draft.hookCandidates
+
+        return VStack(spacing: 8) {
+            ForEach(candidates) { candidate in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label(candidate.style.title, systemImage: candidate.style.symbol)
+                            .font(.caption2.weight(.bold))
+                        Spacer()
+                        Text("\(candidate.analysis.score) 分")
+                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(hookScoreTint(for: candidate.analysis.score))
+                        Button("采用") {
+                            applyHookCandidate(candidate)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    Text(candidate.text)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .background(KownTheme.quietFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .kownEraseToAnyView()
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var safeShareCard: some View {
+        let report = sanitizationReport
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $draft.sanitizePII) {
+                Label("SafeShare 隐私与密钥脱敏", systemImage: "checkmark.shield.fill")
+                    .font(.caption.weight(.bold))
+            }
+            .toggleStyle(.switch)
+
+            Text(report.summaryText)
+                .font(.caption2)
+                .foregroundStyle(report.hasSensitiveContent ? Color.orange : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: KownTheme.Radius.md, style: .continuous)
+                .strokeBorder(KownTheme.hairline, lineWidth: 1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 底部状态与导出动作条
+
+    private var statusFooterBar: some View {
+        HStack(spacing: 10) {
+            if let message = feedbackMessage {
+                Label(message, systemImage: feedbackIsError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(feedbackIsError ? Color.red : Color.green)
+                    .lineLimit(1)
+            } else {
+                Text("总计 \(draft.posts.count) 楼 · \(draft.totalWeightedLength) \(draft.platform.unitLabel)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                copyEntireThread()
+            } label: {
+                Label("复制整串", systemImage: "doc.on.clipboard")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, duoLayout.contentHorizontalInset)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 交互逻辑
+
+    private func appendNewPost() {
+        let role: SocialThreadPost.Role = draft.posts.isEmpty ? .hook : .body
+        draft.posts.append(SocialThreadPost(role: role, body: ""))
+        draft.updatedAt = Date()
+        showFeedback("已新增第 \(draft.posts.count) 楼", isError: false)
+    }
+
+    private func insertPost(after index: Int) {
+        let insertionIndex = min(draft.posts.count, index + 1)
+        draft.posts.insert(SocialThreadPost(role: .body, body: ""), at: insertionIndex)
+        draft.updatedAt = Date()
+        showFeedback("已在第 \(index + 1) 楼后插入新楼层", isError: false)
+    }
+
+    private func deletePost(at index: Int) {
+        guard draft.posts.count > 1, draft.posts.indices.contains(index) else { return }
+        draft.posts.remove(at: index)
+        if !draft.posts.isEmpty && draft.posts[0].role != .hook {
+            draft.posts[0].role = .hook
+        }
+        draft.updatedAt = Date()
+        showFeedback("已删除第 \(index + 1) 楼", isError: false)
+    }
+
+    private func movePost(from index: Int, offset: Int) {
+        let target = index + offset
+        guard draft.posts.indices.contains(index),
+              draft.posts.indices.contains(target) else { return }
+        draft.posts.swapAt(index, target)
+        draft.updatedAt = Date()
+    }
+
+    private func splitSinglePost(at index: Int) {
+        guard draft.posts.indices.contains(index) else { return }
+        let pieces = SocialThreadSplitterService.splitOverLimitPost(
+            draft.posts[index],
+            platform: draft.platform,
+            numberingStyle: draft.numberingStyle,
+            index: index + 1,
+            total: draft.posts.count
+        )
+        draft.posts.replaceSubrange(index...index, with: pieces)
+        draft.updatedAt = Date()
+        showFeedback("已将超限楼层无损拆分为 \(pieces.count) 楼", isError: false)
+    }
+
+    private func condenseSinglePost(at index: Int) {
+        guard draft.posts.indices.contains(index) else { return }
+        let slimmed = SocialThreadSplitterService.condensePostLocally(
+            draft.posts[index],
+            platform: draft.platform,
+            numberingStyle: draft.numberingStyle,
+            index: index + 1,
+            total: draft.posts.count
+        )
+        draft.posts[index] = slimmed
+        draft.updatedAt = Date()
+        showFeedback("已完成第 \(index + 1) 楼一键瘦身", isError: false)
+    }
+
+    private func triggerAIPolish(at index: Int, mode: SocialThreadSplitterService.SocialThreadPolishMode) {
+        guard let config = polishConfig,
+              draft.posts.indices.contains(index) else { return }
+        let targetPost = draft.posts[index]
+        let postID = targetPost.id
+        let platform = draft.platform
+        let numbering = draft.numberingStyle
+        let total = draft.posts.count
+
+        activePolishTask?.cancel()
+        polishingPostID = postID
+        activePolishTask = Task {
+            do {
+                let stream = SocialThreadSplitterService.streamPolishPost(
+                    targetPost,
+                    platform: platform,
+                    numberingStyle: numbering,
+                    index: index + 1,
+                    total: total,
+                    mode: mode,
+                    config: config,
+                    apiKey: polishAPIKey
+                )
+                for try await partial in stream {
+                    if Task.isCancelled { break }
+                    if let currentIdx = draft.posts.firstIndex(where: { $0.id == postID }) {
+                        draft.posts[currentIdx].body = partial
+                    }
+                }
+                if let currentIdx = draft.posts.firstIndex(where: { $0.id == postID }),
+                   draft.meter(at: currentIdx).isOverLimit {
+                    draft.posts[currentIdx] = SocialThreadSplitterService.condensePostLocally(
+                        draft.posts[currentIdx],
+                        platform: platform,
+                        numberingStyle: numbering,
+                        index: currentIdx + 1,
+                        total: draft.posts.count
+                    )
+                }
+                polishingPostID = nil
+                showFeedback("AI 流式润色完成", isError: false)
+            } catch {
+                polishingPostID = nil
+                showFeedback("AI 润色失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func applyHookCandidate(_ candidate: SocialThreadHookCandidate) {
+        if draft.posts.isEmpty {
+            draft.posts = [SocialThreadPost(role: .hook, body: candidate.text)]
+        } else {
+            draft.posts[0].body = candidate.text
+            draft.posts[0].role = .hook
+        }
+        draft.hookAnalysis = candidate.analysis
+        draft.updatedAt = Date()
+        showFeedback("已应用「\(candidate.style.title)」首推钩子（\(candidate.analysis.score) 分）", isError: false)
+    }
+
+    private func resplitFromSource() {
+        let source = rawSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? draft.posts.map(\.body).joined(separator: "\n\n")
+            : rawSourceText
+        let rebuilt = SocialThreadSplitterService.split(
+            text: source,
+            title: draft.title,
+            platform: draft.platform,
+            numberingStyle: draft.numberingStyle,
+            includeClosingCTA: true,
+            authorName: draft.authorName,
+            authorHandle: draft.authorHandle
+        )
+        var next = rebuilt
+        next.sanitizePII = draft.sanitizePII
+        draft = next
+        showFeedback("已按 \(draft.platform.shortLabel) 规则重新拆分为 \(draft.posts.count) 楼", isError: false)
+    }
+
+    private func appendClosingCTA() {
+        let nextIndex = draft.posts.count + 1
+        let closing = SocialThreadSplitterService.buildClosingCTA(
+            from: rawSourceText,
+            topic: draft.title,
+            platform: draft.platform,
+            numberingStyle: draft.numberingStyle,
+            index: nextIndex,
+            total: nextIndex
+        )
+        draft.posts.append(closing)
+        draft.updatedAt = Date()
+        showFeedback("已追加尾楼 TL;DR 互动引导", isError: false)
+    }
+
+    private func copySinglePost(at index: Int) {
+        let resolved = draft.resolvedForExport()
+        let text = resolved.draft.renderedPost(at: index)
+        guard !text.isEmpty else {
+            showFeedback("本楼正文为空", isError: true)
+            return
+        }
+        Platform.copyText(text)
+        showFeedback("已复制第 \(index + 1) 楼（\(resolved.report.hasSensitiveContent ? "已 SafeShare 脱敏" : "可直接发布")）", isError: false)
+    }
+
+    private func copyEntireThread() {
+        let exported = draft.exportPlainText()
+        guard !exported.text.isEmpty else {
+            showFeedback("暂无可复制内容", isError: true)
+            return
+        }
+        Platform.copyText(exported.text)
+        showFeedback("已复制整串 \(draft.posts.count) 楼带分隔符文本", isError: false)
+    }
+
+    private func showFeedback(_ message: String, isError: Bool) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            feedbackMessage = message
+            feedbackIsError = isError
+        }
+    }
+
+    // MARK: - 主题语义色辅助
+
+    private func platformTint(for platform: SocialThreadPlatform) -> Color {
+        switch platform {
+        case .x: return Color(red: 0.11, green: 0.58, blue: 0.94)
+        case .threads: return Color(red: 0.22, green: 0.22, blue: 0.26)
+        case .weibo: return Color(red: 0.90, green: 0.24, blue: 0.18)
+        case .jike: return Color(red: 0.95, green: 0.76, blue: 0.08)
+        }
+    }
+
+    private func roleTint(for role: SocialThreadPost.Role) -> Color {
+        switch role {
+        case .hook: return Color(red: 0.12, green: 0.52, blue: 0.96)
+        case .body: return Color(red: 0.34, green: 0.44, blue: 0.62)
+        case .aiStance: return Color(red: 0.10, green: 0.66, blue: 0.56)
+        case .closingCTA: return Color(red: 0.88, green: 0.52, blue: 0.16)
+        }
+    }
+
+    private func hookScoreTint(for score: Int) -> Color {
+        switch score {
+        case 85...: return .green
+        case 70..<85: return .blue
+        case 50..<70: return .orange
+        default: return .red
+        }
+    }
+}
+
+// MARK: - 单楼实时字符环形进度条组件
+
+/// 单楼实时字符权重环形进度条（安全绿 → 预警琥珀 → 超限红）。
+struct SocialThreadMeterRingView: View {
+    let meter: SocialThreadMeterResult
+    let platform: SocialThreadPlatform
+
+    private var ringColor: Color {
+        if meter.isOverLimit { return .red }
+        if meter.usageRatio >= 0.85 { return .orange }
+        return .accentColor
+    }
+
+    private var clampedProgress: CGFloat {
+        CGFloat(min(1.0, max(0.0, meter.usageRatio)))
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(meter.isOverLimit ? "-\(meter.overflowAmount)" : "\(meter.remaining)")
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                .foregroundStyle(meter.isOverLimit ? Color.red : Color.secondary)
+
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.12), lineWidth: 2.5)
+                Circle()
+                    .trim(from: 0, to: clampedProgress)
+                    .stroke(ringColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 18, height: 18)
+        }
+        .accessibilityLabel(meter.statusSummary(platform: platform))
+        .kownEraseToAnyView()
+    }
+}
