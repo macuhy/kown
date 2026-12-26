@@ -776,3 +776,99 @@ struct PosterGlanceCanvasMetrics: Equatable, Sendable {
         }
     }
 }
+
+// MARK: - 创作者个人 IP 署名与二维码配置
+
+/// 创作者个人 IP 署名与分享二维码嵌入配置，持久化于 `UserDefaults` 下次自动带出。
+struct SocialPosterCreatorSignature: Equatable, Codable, Sendable {
+    var isEnabled: Bool = false
+    /// 创作者昵称（例如「Kown 评测君」）。
+    var displayName: String = ""
+    /// 社媒账号 `@handle`（可自动补全 `@` 前缀）。
+    var handle: String = ""
+    /// 一句话 Slogan / 简介。
+    var slogan: String = ""
+    /// 是否在署名角标右侧嵌入原生 CoreImage 分享二维码。
+    var showQRCode: Bool = false
+    /// 创作者主页 / 文章 / 公开对战页链接。
+    var shareURLString: String = ""
+    /// 二维码旁微型引导文案（如「扫码看原文」）。
+    var qrCaption: String = "扫码看原文"
+
+    static let empty = SocialPosterCreatorSignature()
+
+    var trimmedDisplayName: String {
+        displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var normalizedHandle: String {
+        let trimmed = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
+    }
+
+    var trimmedSlogan: String {
+        slogan.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var trimmedQRCaption: String {
+        let trimmed = qrCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "扫码看原文" : String(trimmed.prefix(10))
+    }
+
+    /// 规范化后的可扫码分享链接；空白时返回 `nil`。
+    var sanitizedShareURL: String? {
+        let trimmed = shareURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("://") {
+            return trimmed
+        }
+        return "https://\(trimmed)"
+    }
+
+    /// 署名徽章首字母单字头像。
+    var monogramLetter: String {
+        if let first = trimmedDisplayName.first {
+            return String(first).uppercased()
+        }
+        let rawHandle = normalizedHandle.dropFirst()
+        if let first = rawHandle.first {
+            return String(first).uppercased()
+        }
+        return "K"
+    }
+
+    var hasVisibleIdentity: Bool {
+        !trimmedDisplayName.isEmpty || !normalizedHandle.isEmpty || !trimmedSlogan.isEmpty
+    }
+
+    var shouldRenderQRCode: Bool {
+        isEnabled && showQRCode && sanitizedShareURL != nil
+    }
+
+    var shouldRenderCreatorBar: Bool {
+        isEnabled && (hasVisibleIdentity || shouldRenderQRCode)
+    }
+}
+
+/// 创作者个人 IP 署名 `UserDefaults` 持久化存储（支持注入隔离 `UserDefaults` 便于单元测试）。
+enum SocialPosterCreatorStore {
+    static let storageKey = "kown.socialPoster.creatorSignature.v1"
+
+    static func load(from defaults: UserDefaults = .standard) -> SocialPosterCreatorSignature {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode(SocialPosterCreatorSignature.self, from: data) else {
+            return .empty
+        }
+        return decoded
+    }
+
+    static func save(_ signature: SocialPosterCreatorSignature, to defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(signature) else { return }
+        defaults.set(data, forKey: storageKey)
+    }
+
+    static func clear(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: storageKey)
+    }
+}

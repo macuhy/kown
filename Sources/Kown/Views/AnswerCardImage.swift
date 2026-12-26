@@ -1,5 +1,7 @@
 import SwiftUI
 import Textual
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import ImageIO
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -1161,6 +1163,8 @@ struct PosterGlanceRenderOptions: Equatable, Sendable {
     var skin: SocialPosterSkinID = SocialPosterSkinCatalog.defaultSkinID
     /// 可选社媒画幅比例；为 `nil` 时保持既有经典自然高度排版以 100% 兼容既有调用方。
     var aspectStyle: PosterGlanceAspectStyle? = nil
+    /// 可选创作者个人 IP 署名角标与 CoreImage 分享二维码配置。
+    var creatorSignature: SocialPosterCreatorSignature = .empty
 
     init(
         style: PosterGlanceStyle = .royalPoster,
@@ -1169,7 +1173,8 @@ struct PosterGlanceRenderOptions: Equatable, Sendable {
         sanitizationOptions: ExportSanitizationOptions = .safeDefault,
         exportScale: CGFloat = PosterGlanceRenderer.defaultExportScale,
         skin: SocialPosterSkinID = SocialPosterSkinCatalog.defaultSkinID,
-        aspectStyle: PosterGlanceAspectStyle? = nil
+        aspectStyle: PosterGlanceAspectStyle? = nil,
+        creatorSignature: SocialPosterCreatorSignature = .empty
     ) {
         self.style = style
         self.labelMode = labelMode
@@ -1178,6 +1183,7 @@ struct PosterGlanceRenderOptions: Equatable, Sendable {
         self.exportScale = exportScale
         self.skin = skin
         self.aspectStyle = aspectStyle
+        self.creatorSignature = creatorSignature
     }
 }
 
@@ -1805,6 +1811,76 @@ enum PosterGlanceBuilder {
     }
 }
 
+// MARK: - CoreImage 原生高清矢量感二维码生成器
+
+/// 基于 `CIFilter.qrCodeGenerator()` 的离线高清二维码生成器，采用最近邻整数倍率放大保证 3× 导出锐利无模糊。
+enum PosterGlanceQRCodeGenerator {
+    static func makeQRCodeCGImage(
+        content: String,
+        targetPixelSize: Int = 240,
+        foreground: SocialPosterRGB = SocialPosterRGB(hex: 0x081633),
+        background: SocialPosterRGB = SocialPosterRGB(hex: 0xFFFFFF)
+    ) -> CGImage? {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let messageData = trimmed.data(using: .utf8) else {
+            return nil
+        }
+
+        let qrFilter = CIFilter.qrCodeGenerator()
+        qrFilter.message = messageData
+        qrFilter.correctionLevel = "M"
+
+        guard let rawQR = qrFilter.outputImage,
+              rawQR.extent.width > 0,
+              rawQR.extent.height > 0 else {
+            return nil
+        }
+
+        let colorFilter = CIFilter.falseColor()
+        colorFilter.inputImage = rawQR
+        colorFilter.color0 = CIColor(
+            red: foreground.red,
+            green: foreground.green,
+            blue: foreground.blue,
+            alpha: 1.0
+        )
+        colorFilter.color1 = CIColor(
+            red: background.red,
+            green: background.green,
+            blue: background.blue,
+            alpha: 1.0
+        )
+
+        guard let colored = colorFilter.outputImage else { return nil }
+        let clampedTarget = max(64, targetPixelSize)
+        let integerScale = max(1, Int(ceil(Double(clampedTarget) / Double(colored.extent.width))))
+        let transform = CGAffineTransform(scaleX: CGFloat(integerScale), y: CGFloat(integerScale))
+        let crispScaled = colored
+            .samplingNearest()
+            .transformed(by: transform)
+
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        return ciContext.createCGImage(crispScaled, from: crispScaled.extent)
+    }
+
+    static func makeSwiftUIImage(
+        content: String,
+        targetPixelSize: Int = 240,
+        foreground: SocialPosterRGB = SocialPosterRGB(hex: 0x081633),
+        background: SocialPosterRGB = SocialPosterRGB(hex: 0xFFFFFF)
+    ) -> Image? {
+        guard let cgImage = makeQRCodeCGImage(
+            content: content,
+            targetPixelSize: targetPixelSize,
+            foreground: foreground,
+            background: background
+        ) else {
+            return nil
+        }
+        return Image(decorative: cgImage, scale: 1.0, orientation: .up)
+    }
+}
+
 // MARK: - 1:1 海报画布渲染视图 (PosterGlanceCanvasView)
 
 /// 1:1 复刻参考图构图的「一眼看结论」分享海报画布（供实时预览与 `ImageRenderer` 3× 导出共用）。
@@ -1854,11 +1930,12 @@ struct PosterGlanceCanvasView: View {
 
     private func aspectFramedBody(aspect: PosterGlanceAspectStyle) -> some View {
         let isCompact = (options.style == .compactCard)
+        let hasCreatorFooter = options.creatorSignature.shouldRenderCreatorBar
         let metrics = PosterGlanceCanvasMetrics.resolve(
             aspect: aspect,
             isCompactStyle: isCompact,
             cardCount: payload.cards.count,
-            hasCreatorFooter: false
+            hasCreatorFooter: hasCreatorFooter
         )
         return Group {
             switch aspect {
@@ -1892,6 +1969,10 @@ struct PosterGlanceCanvasView: View {
 
             adaptiveBezelContainer(metrics: metrics, includeBanner: true, includePromptBar: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if options.creatorSignature.shouldRenderCreatorBar {
+                creatorSignatureBar(compact: aspect == .square1x1)
+            }
         }
         .padding(.horizontal, metrics.outerPaddingHorizontal)
         .padding(.top, metrics.outerPaddingTop)
@@ -1927,7 +2008,11 @@ struct PosterGlanceCanvasView: View {
             adaptiveBezelContainer(metrics: metrics, includeBanner: true, includePromptBar: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            storyBrandFooter
+            if options.creatorSignature.shouldRenderCreatorBar {
+                creatorSignatureBar(compact: false)
+            } else {
+                storyBrandFooter
+            }
         }
         .padding(.horizontal, metrics.outerPaddingHorizontal)
         .padding(.top, metrics.outerPaddingTop)
@@ -1940,9 +2025,12 @@ struct PosterGlanceCanvasView: View {
 
     /// 16:9 X / B站 / 公众号横版头图双区排版：左侧大标题+分歧横幅+提问，右侧 2×2 巨字结论卡。
     private func landscapeDualZoneBody(metrics: PosterGlanceCanvasMetrics) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                storyEyebrowPill
+        let hasCreator = options.creatorSignature.shouldRenderCreatorBar
+        return HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: hasCreator ? 6 : 8) {
+                if !hasCreator {
+                    storyEyebrowPill
+                }
 
                 Text(payload.posterTitle.isEmpty ? "四个 AI，一眼看结论" : payload.posterTitle)
                     .font(.system(size: metrics.titleFontSize, weight: .heavy, design: .rounded))
@@ -1957,13 +2045,17 @@ struct PosterGlanceCanvasView: View {
 
                 Spacer(minLength: 2)
 
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(skin.bannerFill.color)
-                    Text("Kown · Multi-AI Verdict")
-                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(skin.subtitleInk.color)
+                if hasCreator {
+                    creatorSignatureBar(compact: true)
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(skin.bannerFill.color)
+                        Text("Kown · Multi-AI Verdict")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(skin.subtitleInk.color)
+                    }
                 }
             }
             .frame(width: 184, alignment: .topLeading)
@@ -1984,13 +2076,20 @@ struct PosterGlanceCanvasView: View {
 
     /// 16:9 紧凑纯卡片版：1×4 横向卡片带 + 顶部汇总横幅 + 底部提问栏。
     private func landscapeStripCompactBody(metrics: PosterGlanceCanvasMetrics) -> some View {
-        adaptiveBezelContainer(metrics: metrics, includeBanner: true, includePromptBar: true)
-            .padding(.horizontal, metrics.outerPaddingHorizontal)
-            .padding(.top, metrics.outerPaddingTop)
-            .padding(.bottom, metrics.outerPaddingBottom)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(skin.compactOuterCanvas.color)
-            .kownEraseToAnyView()
+        VStack(spacing: 6) {
+            adaptiveBezelContainer(metrics: metrics, includeBanner: true, includePromptBar: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if options.creatorSignature.shouldRenderCreatorBar {
+                creatorSignatureBar(compact: true)
+            }
+        }
+        .padding(.horizontal, metrics.outerPaddingHorizontal)
+        .padding(.top, metrics.outerPaddingTop)
+        .padding(.bottom, metrics.outerPaddingBottom)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(skin.compactOuterCanvas.color)
+        .kownEraseToAnyView()
     }
 
     private func aspectTitleHeader(
@@ -2244,6 +2343,10 @@ struct PosterGlanceCanvasView: View {
                 .padding(.leading, 2)
 
             bezelCardContainer
+
+            if options.creatorSignature.shouldRenderCreatorBar {
+                creatorSignatureBar(compact: false)
+            }
         }
         .padding(.horizontal, 26)
         .padding(.top, 26)
@@ -2269,11 +2372,122 @@ struct PosterGlanceCanvasView: View {
 
     /// 紧凑纯卡片版：仅保留中央圆角卡片容器，四周配皮肤协调窄边。
     private var compactCardBody: some View {
-        bezelCardContainer
-            .padding(14)
-            .frame(width: canvasWidth, alignment: .center)
-            .background(skin.compactOuterCanvas.color)
-            .kownEraseToAnyView()
+        VStack(spacing: 10) {
+            bezelCardContainer
+            if options.creatorSignature.shouldRenderCreatorBar {
+                creatorSignatureBar(compact: true)
+            }
+        }
+        .padding(14)
+        .frame(width: canvasWidth, alignment: .center)
+        .background(skin.compactOuterCanvas.color)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 创作者个人 IP 署名角标与 CoreImage 原生二维码
+
+    private func creatorSignatureBar(compact: Bool) -> some View {
+        let sig = options.creatorSignature
+        let avatarSize: CGFloat = compact ? 24 : 30
+        let qrSize: CGFloat = compact ? 32 : 44
+
+        return HStack(alignment: .center, spacing: compact ? 7 : 10) {
+            ZStack {
+                Circle()
+                    .fill(skin.bannerGradient)
+                Text(sig.monogramLetter)
+                    .font(.system(size: compact ? 11 : 13.5, weight: .black, design: .rounded))
+                    .foregroundStyle(skin.bannerInkPrimary.color)
+            }
+            .frame(width: avatarSize, height: avatarSize)
+
+            VStack(alignment: .leading, spacing: compact ? 1 : 2) {
+                HStack(spacing: 5) {
+                    if !sig.trimmedDisplayName.isEmpty {
+                        Text(sig.trimmedDisplayName)
+                            .font(.system(size: compact ? 10.5 : 12.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(skin.creatorInkPrimary.color)
+                            .lineLimit(1)
+                    }
+                    if !sig.normalizedHandle.isEmpty {
+                        Text(sig.normalizedHandle)
+                            .font(.system(size: compact ? 9 : 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(skin.creatorInkSecondary.color)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                }
+
+                if !sig.trimmedSlogan.isEmpty {
+                    Text(sig.trimmedSlogan)
+                        .font(.system(size: compact ? 8.5 : 10, weight: .medium))
+                        .foregroundStyle(skin.creatorInkSecondary.color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                } else if !sig.hasVisibleIdentity {
+                    Text(sig.trimmedQRCaption)
+                        .font(.system(size: compact ? 9 : 10.5, weight: .semibold))
+                        .foregroundStyle(skin.creatorInkPrimary.color)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if sig.shouldRenderQRCode,
+               let shareURL = sig.sanitizedShareURL,
+               let qrImage = PosterGlanceQRCodeGenerator.makeSwiftUIImage(
+                   content: shareURL,
+                   targetPixelSize: Int(qrSize * 6),
+                   foreground: skin.qrForeground,
+                   background: skin.qrBackground
+               ) {
+                creatorQRCodeBadge(qrImage: qrImage, caption: sig.trimmedQRCaption, size: qrSize, compact: compact)
+            }
+        }
+        .padding(.horizontal, compact ? 9 : 12)
+        .padding(.vertical, compact ? 6 : 8)
+        .fixedSize(horizontal: false, vertical: true)
+        .kownEraseToAnyView()
+        .background(
+            skin.creatorBarFill.color,
+            in: RoundedRectangle(cornerRadius: compact ? 11 : 14, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: compact ? 11 : 14, style: .continuous)
+                .strokeBorder(skin.creatorBarBorder.color, lineWidth: 1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func creatorQRCodeBadge(
+        qrImage: Image,
+        caption: String,
+        size: CGFloat,
+        compact: Bool
+    ) -> some View {
+        HStack(spacing: 5) {
+            if !compact {
+                Text(caption)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(skin.creatorInkSecondary.color)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 46, alignment: .trailing)
+            }
+            qrImage
+                .interpolation(.none)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .padding(compact ? 2.5 : 3.5)
+                .kownEraseToAnyView()
+                .background(
+                    skin.qrBackground.color,
+                    in: RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous)
+                )
+        }
+        .fixedSize()
+        .kownEraseToAnyView()
     }
 
     /// 中央圆角边框容器 → 内层托底 → 主题横幅 + 2×2 巨字结论宫格 + 底部问题栏。
