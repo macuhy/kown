@@ -28,11 +28,17 @@ struct MainContentView: View {
     @State private var findQuery: String = ""
     @State private var findIndex: Int = 0
     @State private var scrollTarget: UUID?
+    /// 跨折展阅读锚点：绑定到对话 ScrollView 的顶边可见轮次 ID，保证外屏单列 ⇄ 内屏双列切换不跳偏。
+    @State private var scrolledTurnID: UUID?
     @FocusState private var findFocused: Bool
     /// 内置 iPhone Duo 形态预览模式（供顶栏和更多操作菜单快速切换）。
     @AppStorage(DuoPreviewMode.storageKey) private var duoPreviewModeRaw: String = DuoPreviewMode.auto.rawValue
     /// 当前 iPhone Duo 形态上下文。
     @Environment(\.duoLayoutContext) private var duoContext
+    /// 当前是否激活 7.6" 内屏折痕双栏 Studio 工作台（由 RootView 注入，激活时自动收起左对话列右侧悬浮模式轨）。
+    @Environment(\.isDuoWorkbenchSplitActive) private var isDuoWorkbenchSplitActive
+    /// 由 DuoPreviewStage / RootView 注入的视口实时度量（配合 `kown.duoViewport` 命名坐标空间使用）。
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
     /// iPhone Duo 折痕双栏 Studio 工作台与外屏展开一键升舱协调器。
     @State private var duoWorkbench = DuoWorkbenchCoordinator.shared
     /// 批量执行 / 提示词队列 sheet 开关。
@@ -68,17 +74,15 @@ struct MainContentView: View {
     #if os(iOS)
     /// 模式栏实测宽度。用来决定模式按钮显示文字还是图标。
     @State private var modeBarWidth: CGFloat = 0
-    /// 模式按钮这一段实际分到的宽度。比整条模式栏更准，窄对话列才不会把图标画到更多和新建下面。
-    @State private var modeTabSlotWidth: CGFloat = 0
     /// 空会话滚动区的高度。输入坞变高时，用这块高度决定要不要收紧示例提问。
     @State private var emptyStateViewportHeight: CGFloat = 0
     /// 键盘盖住对话列时额外抬起的高度。Duo 外屏横屏的键盘会浮在输入框上，系统安全区不会自己让开。
     @State private var keyboardBottomInset: CGFloat = 0
-    /// 对话列当前在屏幕上的位置。用来判断键盘有没有盖住列底。
+    /// 对话列当前在 `kown.duoViewport` 坐标系里的位置。用来判断键盘有没有盖住列底。
     @State private var composerColumnFrame: CGRect = .zero
-    /// 最近一次键盘框。列高变化时用它重新计算要抬起多少。
+    /// 最近一次键盘框（已换算到完整视口坐标系）。列高变化时用它重新计算要抬起多少。
     @State private var lastKeyboardFrame: CGRect = .null
-    /// 对话列当前尺寸。旋转后滚动区高度可能还停在上一个方向，尺寸一变就丢掉旧高度重新测。
+    /// 对话列当前尺寸（仅做 >= 0.5pt 容差更新，不再清零滚动区高度或模式条宽度引发重排风暴）。
     @State private var columnLayoutSize: CGSize = .zero
     /// 横屏时状态图标那一侧要额外让开的宽度。系统安全区已经够宽时保持 0。
     @State private var leadingStatusClearance: CGFloat = 0
@@ -86,25 +90,36 @@ struct MainContentView: View {
     /// 对话列自己收到的安全区。窗口安全区报 0 时，用它判断系统是不是已经让开。
     @State private var columnSafeAreaLeading: CGFloat = 0
     @State private var columnSafeAreaTrailing: CGFloat = 0
-    /// 对话列在补白之前离窗口左右边缘的距离。导航容器有时会先让开一侧，安全区却仍报 0。
+    @State private var columnSafeAreaBottom: CGFloat = 0
+    /// 对话列在补白之前离视口左右边缘的距离。导航容器有时会先让开一侧，安全区却仍报 0。
     @State private var columnMeasuredLeading: CGFloat = 0
     @State private var columnMeasuredTrailing: CGFloat = 0
+    /// 上一次用于边距平衡计算的内容列框（带 >= 0.5pt 容差防抖）。
+    @State private var lastMarginBalanceFrame: CGRect = .zero
     /// 左右边距补齐量。状态条只占一侧，这里保持 0，空着的一侧不再跟着拉开。
     @State private var leadingMarginBalance: CGFloat = 0
     @State private var trailingMarginBalance: CGFloat = 0
-    /// 当前窗口尺寸。竖屏且右侧状态轨够宽时，模式选择改放到这条轨上。
+    /// 当前视口尺寸缓存（优先取 `viewportMetrics.size`，消除盲读 `UIWindow.bounds` 偏移）。
     @State private var compactWindowSize: CGSize = .zero
     /// 紧凑壳标题相对顶栏中线的偏移。标题留在内容列正中，和下面的卡片对齐。
     /// 左右让开不一样时，也不再为了窗口中线把标题挪出这一列。
     @State private var compactTitleOffset: CGFloat = 0
     /// 紧凑壳标题实测宽度。偏移时用它判断会不会压住会话列表或右侧状态轨。
     @State private var compactTitleWidth: CGFloat = 156
-    /// 紧凑壳顶栏在屏幕上的位置。标题宽度变化时，用这块位置重新计算偏移。
+    /// 紧凑壳顶栏在 `kown.duoViewport` 中的位置。标题宽度变化时，用这块位置重新计算偏移。
     @State private var compactHeaderFrame: CGRect = .zero
-    /// 对话列右边缘离窗口右边的距离。含系统已经让开的状态轨。
+    /// 对话列右边缘离视口右边的距离。含系统已经让开的状态轨。
     @State private var compactTrailingReserved: CGFloat = 0
-    /// 分栏对话列在补模式轨之前，右边缘离窗口右边的距离。已经够宽时不再追加留白。
+    /// 分栏对话列在补模式轨之前，右边缘离视口右边的距离。已经够宽时不再追加留白。
     @State private var splitContentTrailingGap: CGFloat = 0
+
+    private struct ColumnOuterGeometry: Equatable {
+        let size: CGSize
+        let frameInViewport: CGRect
+        let safeLeading: CGFloat
+        let safeTrailing: CGFloat
+        let safeBottom: CGFloat
+    }
     #endif
 
     var body: some View {
@@ -148,67 +163,71 @@ struct MainContentView: View {
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.width
                     } action: { width in
-                        chatColumnWidth = width
+                        if width.isFinite, abs(chatColumnWidth - width) >= 0.5 {
+                            chatColumnWidth = width
+                        }
                     }
                 mobileComposerDock
             }
-            // 列底量在键盘留白之前。留白加在外层后外框底边不动，再用旧底边计算会把主线程拖进布局循环。
+            // 列底量在键盘留白之前（命名坐标空间 kown.duoViewport），避免外框底边循环累加。
             .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .global)
+                proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName))
             } action: { frame in
-                if composerColumnFrame != frame {
-                    composerColumnFrame = frame
-                }
+                guard rectChangedSignificantly(composerColumnFrame, frame) else { return }
+                composerColumnFrame = frame
                 refreshKeyboardBottomInset(keyboardFrame: lastKeyboardFrame)
             }
             // 只抬起仍被键盘盖住的高度。系统安全区已经让开时，这里保持 0。
             .padding(.bottom, keyboardBottomInset)
-            .onGeometryChange(for: CGSize.self) { proxy in
-                proxy.size
-            } action: { size in
-                // 旋转或折叠后，上一方向的滚动区高度和模式条宽度都不能继续用。
-                if columnLayoutSize != .zero && columnLayoutSize != size {
-                    emptyStateViewportHeight = 0
-                    modeTabSlotWidth = 0
-                    modeBarWidth = 0
+            // 合并尺寸、安全区与视口内列框测量（>= 0.5pt 容差，不再清零滚动区高度/模式栏宽度引发重排风暴）。
+            .onGeometryChange(for: ColumnOuterGeometry.self) { proxy in
+                ColumnOuterGeometry(
+                    size: proxy.size,
+                    frameInViewport: proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName)),
+                    safeLeading: proxy.safeAreaInsets.leading,
+                    safeTrailing: proxy.safeAreaInsets.trailing,
+                    safeBottom: proxy.safeAreaInsets.bottom
+                )
+            } action: { geo in
+                var changed = false
+                if abs(columnLayoutSize.width - geo.size.width) >= 0.5 || abs(columnLayoutSize.height - geo.size.height) >= 0.5 {
+                    columnLayoutSize = geo.size
+                    changed = true // pragma: allowlist secret
                 }
-                if columnLayoutSize != size {
-                    columnLayoutSize = size
+                if abs(columnSafeAreaLeading - geo.safeLeading) >= 0.5 {
+                    columnSafeAreaLeading = geo.safeLeading
+                    changed = true // pragma: allowlist secret
                 }
-                refreshLandscapeStatusClearance()
-                refreshTrailingModeRail()
-            }
-            // 先量系统安全区和列的位置，再决定还要补多少。量在补白之前，补白不会反过来改测量结果。
-            .onGeometryChange(for: EdgeInsets.self) { proxy in
-                proxy.safeAreaInsets
-            } action: { insets in
-                if abs(columnSafeAreaLeading - insets.leading) > 0.5 {
-                    columnSafeAreaLeading = insets.leading
+                if abs(columnSafeAreaTrailing - geo.safeTrailing) >= 0.5 {
+                    columnSafeAreaTrailing = geo.safeTrailing
+                    changed = true // pragma: allowlist secret
                 }
-                if abs(columnSafeAreaTrailing - insets.trailing) > 0.5 {
-                    columnSafeAreaTrailing = insets.trailing
+                if abs(columnSafeAreaBottom - geo.safeBottom) >= 0.5 {
+                    columnSafeAreaBottom = geo.safeBottom
+                    changed = true // pragma: allowlist secret
                 }
-                refreshLandscapeStatusClearance()
-                refreshTrailingModeRail()
-            }
-            .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .global)
-            } action: { frame in
-                updateMeasuredColumnInsets(frame)
-                refreshTrailingModeRail()
+                if updateMeasuredColumnInsets(geo.frameInViewport) {
+                    changed = true // pragma: allowlist secret
+                }
+                if changed {
+                    refreshLandscapeStatusClearance()
+                    refreshTrailingModeRail()
+                }
             }
             // 横屏状态图标可能落在左侧或右侧。系统安全区不够时，整列一起让开，模式栏和输入坞仍对齐。
             .padding(.leading, leadingStatusClearance)
             .padding(.trailing, trailingStatusClearance)
-            // 量的是补齐之前的内容边缘。补齐加在外层，测量结果不会跟着来回变。
+            // 量的是补齐之前的内容边缘（kown.duoViewport 命名坐标空间）。补齐加在外层，测量结果不会来回跳。
             .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .global)
+                proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName))
             } action: { frame in
+                guard rectChangedSignificantly(lastMarginBalanceFrame, frame) else { return }
+                lastMarginBalanceFrame = frame
                 refreshLandscapeMarginBalance(contentFrame: frame)
             }
             .padding(.leading, leadingMarginBalance)
             .padding(.trailing, trailingMarginBalance)
-            // 分栏右侧空位不够时，对话列再让开模式轨。已经够宽的横屏空位不再追加，右侧不会空出第二条。
+            // 分栏右侧空位不够时，对话列再让开模式轨。已经够宽的横屏空位或双栏工作台激活时返回 0。
             .padding(.trailing, splitModeRailTrailingPadding)
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
                 let frame = keyboardFrame(from: notification)
@@ -217,7 +236,18 @@ struct MainContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
                 lastKeyboardFrame = .null
-                keyboardBottomInset = 0
+                if keyboardBottomInset != 0 {
+                    keyboardBottomInset = 0
+                }
+            }
+            .onChange(of: viewportMetrics) { _, _ in
+                refreshTrailingModeRail()
+                refreshLandscapeStatusClearance()
+                refreshCompactTitleOffset(headerFrame: compactHeaderFrame)
+                refreshKeyboardBottomInset(keyboardFrame: lastKeyboardFrame)
+            }
+            .onChange(of: isDuoWorkbenchSplitActive) { _, _ in
+                refreshCompactTitleOffset(headerFrame: compactHeaderFrame)
             }
             #else
             VStack(spacing: 0) {
@@ -231,12 +261,14 @@ struct MainContentView: View {
                 foldEscalationBanner
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // 用对话列实际宽度决定回答是否堆叠；背景 GeometryReader 在 Duo 上会一直报 0。
+                    // 用对话列实际宽度决定回答是否堆叠；补齐 >= 0.5pt 容差避免亚像素抖动。
                     .environment(\.chatColumnWidth, chatColumnWidth)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.width
                     } action: { width in
-                        chatColumnWidth = width
+                        if width.isFinite, abs(chatColumnWidth - width) >= 0.5 {
+                            chatColumnWidth = width
+                        }
                     }
                 PendingFileWritesView()
                     .padding(.horizontal, 14)
@@ -291,6 +323,13 @@ struct MainContentView: View {
         // Duo 的导航栏会把额外按钮挤出工具栏、叠到内容上。更多操作改画在模式栏里，位置由当前窗口宽度决定。
         .sheet(isPresented: $showBatch) {
             BatchView(viewModel: viewModel)
+                #if os(iOS)
+                .presentationDetents([.large])
+                .presentationSizing(.page)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationContentInteraction(.scrolls)
+                #endif
         }
         #if os(iOS)
         .sheet(item: $shareSheet) { payload in
@@ -299,9 +338,23 @@ struct MainContentView: View {
         #endif
         .sheet(item: $editRequest) { req in
             EditTurnSheet(viewModel: viewModel, turnID: req.id, initialText: req.text)
+                #if os(iOS)
+                .presentationDetents([.medium, .large])
+                .presentationSizing(.page)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationContentInteraction(.scrolls)
+                #endif
         }
         .sheet(item: $glancePosterRequest) { req in
             GlancePosterShareSheetView(request: req)
+                #if os(iOS)
+                .presentationDetents([.large])
+                .presentationSizing(.page)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationContentInteraction(.scrolls)
+                #endif
         }
         .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding( // pragma: allowlist secret
             get: { viewModel.budgetGate != nil },
@@ -313,11 +366,13 @@ struct MainContentView: View {
             Text(gate.message)
         }
         #if os(iOS)
-        // 用对话列实际高度决定空会话页顺序。不看设备型号；背景 GeometryReader 在 Duo 上会一直报 0。
+        // 用对话列实际高度决定空会话页顺序。不看设备型号；补齐 >= 0.5pt 容差避免亚像素抖动。
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.height
         } action: { height in
-            emptyStateAvailableHeight = height
+            if height.isFinite, abs(emptyStateAvailableHeight - height) >= 0.5 {
+                emptyStateAvailableHeight = height
+            }
         }
         #endif
         .onAppear {
@@ -339,16 +394,17 @@ struct MainContentView: View {
             if !running,
                duoWorkbench.pendingEscalationConversationID == viewModel.selectedConversationID,
                duoContext.isInnerUnfolded {
-                viewModel.evaluateFoldEscalationOnUnfold(coordinator: duoWorkbench)
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    viewModel.evaluateFoldEscalationOnUnfold(coordinator: duoWorkbench)
+                }
             }
         }
         .onChange(of: viewModel.selectedConversationID) { _, nextID in
+            scrolledTurnID = nil
             if duoWorkbench.escalationCandidate?.conversationID != nextID {
                 duoWorkbench.clearEscalationBanner()
             }
         }
-        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: viewModel.showFind)
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: duoWorkbench.escalationCandidate?.id)
         .kownConversationHandoff(
             conversation: viewModel.selectedConversation,
             draftPrompt: viewModel.prompt
@@ -1295,13 +1351,14 @@ struct MainContentView: View {
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             .contentMargins(.bottom, 10, for: .scrollContent)
-            // 结构化空会话也要量滚动区高度。整页高度会高估，外屏横屏编辑器就收不起来。
+            // 结构化空会话量滚动区高度（>= 0.5pt 容差）；不再挂 .id(...) 销毁重建 ScrollView，修复弹键盘编辑 Schema 时失焦收起。
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { height in
-                emptyStateViewportHeight = height
+                if height.isFinite, height > 1, abs(emptyStateViewportHeight - height) >= 0.5 {
+                    emptyStateViewportHeight = height
+                }
             }
-            .id(emptyStateScrollID)
             #endif
         } else if !hasTurns && !hasLive {
             ScrollView {
@@ -1327,15 +1384,14 @@ struct MainContentView: View {
             // 顶边距交给空会话页自己的留白，介绍卡才能和侧栏第一张卡片齐平。
             .contentMargins(.top, 0, for: .scrollContent)
             .clipped()
-            // 量滚动区自己的高度。整页高度包含模式栏和输入坞，会高估空会话页能放下的内容。
+            // 量滚动区自己的高度（>= 0.5pt 容差）；不再挂 .id(...) 销毁重建 ScrollView。
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { height in
-                emptyStateViewportHeight = height
+                if height.isFinite, height > 1, abs(emptyStateViewportHeight - height) >= 0.5 {
+                    emptyStateViewportHeight = height
+                }
             }
-            // 旋转后重建滚动区，避免继续用竖屏测到的高度，横屏介绍卡才收得起来。
-            // 布局过程中宽高可能是无穷大，这时不能转成 Int，否则会直接崩掉。
-            .id(emptyStateScrollID)
             #endif
         } else {
             ScrollViewReader { proxy in
@@ -1480,7 +1536,16 @@ struct MainContentView: View {
                             postAnswerTools
                         }
                     }
+                    .scrollTargetLayout()
                     Color.clear.frame(height: 12).id("bottom")
+                }
+                .scrollPosition(id: $scrolledTurnID, anchor: .top)
+                // 外屏单列 ⇄ 内屏双列切换时锚定既有阅读轮次，避免文本重排导致位置大幅跳偏。
+                .onChange(of: duoContext.posture) { oldPosture, newPosture in
+                    guard oldPosture != newPosture, let anchorID = scrolledTurnID else { return }
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(anchorID, anchor: .top)
+                    }
                 }
                 // 滚动用明确的短动画:默认 withAnimation(0.35s easeInOut)会把整个可见子树
                 // 拉进隐式动画事务,流式输出时切回会话会明显卡顿。
@@ -1710,7 +1775,7 @@ struct MainContentView: View {
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.width
             } action: { width in
-                if width > 1, abs(compactTitleWidth - width) > 0.5 {
+                if width.isFinite, width > 1, abs(compactTitleWidth - width) >= 0.5 {
                     compactTitleWidth = width
                     refreshCompactTitleOffset(headerFrame: compactHeaderFrame)
                 }
@@ -1721,10 +1786,11 @@ struct MainContentView: View {
         .padding(.horizontal, phoneContentInset)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
-        // 顶栏中线就是内容列中线。标题已经居中时偏移为 0；量的是顶栏外框，标题偏移不会反过来改这次测量。
+        // 在 kown.duoViewport 命名坐标空间测量顶栏外框，内置预览态与真机一致居中不偏移。
         .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .global)
+            proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName))
         } action: { frame in
+            guard rectChangedSignificantly(compactHeaderFrame, frame) else { return }
             compactHeaderFrame = frame
             refreshCompactTitleOffset(headerFrame: frame)
         }
@@ -1859,15 +1925,12 @@ struct MainContentView: View {
 
     private var mobileModeBar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            // 更多和新建叠在右侧。模式条先裁进自己的宽度，再给这两个按钮留出空位。
-            // Duo 上宽度测量可能晚一帧，留白不依赖测量，图标就不会先画到按钮下面。
+            // 更多和新建叠在右侧。模式条按精确 48pt 步进约束宽度，不再使用 .frame(height: 44).clipped() 裁切胶囊上下描边。
             ModeTabsView(
                 viewModel: viewModel,
                 offeredWidth: resolvedModeTabSlotWidth
             )
             .frame(maxWidth: .infinity, alignment: .leading)
-            // 横滑图标会画到格子外面。clipped 在 Duo 上挡不住，改用矩形遮罩把多出来的图标裁掉。
-            .mask(Rectangle())
             .padding(.trailing, 104)
             .overlay(alignment: .trailing) {
                 HStack(spacing: 8) {
@@ -1879,8 +1942,7 @@ struct MainContentView: View {
                         .fixedSize()
                 }
             }
-            .frame(height: 44)
-            .clipped()
+            .frame(minHeight: 52)
             // 外屏横屏高度不够时收起模式说明，把首屏留给示例提问。
             // 分栏时侧栏已经写了当前模式，这里再留一行会把介绍卡压到会话卡片下面。
             if usesCompactPhoneChrome && !EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight) {
@@ -1901,10 +1963,8 @@ struct MainContentView: View {
                 .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
             }
         }
-        // 紧凑壳继续留上下边距。分栏的留白放到标识外面，模式栏量到的高度才和搜索框一样是 44 点。
-        .padding(.vertical, usesCompactPhoneChrome ? 5 : 0)
-        // 分栏时模式按钮锁成和搜索框一样的 44 点。底色只包住这一行，顶边和底边才能跟搜索框对齐。
-        .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlHeight)
+        // 紧凑壳留 5pt 上下留白；分栏（含双栏工作台左栏回退）留 4pt 上下留白，完整容纳 52pt 胶囊描边且总高保持 60pt 与搜索栏齐平。
+        .padding(.vertical, usesCompactPhoneChrome ? 5 : 4)
         // 底色和分割线先画在内容宽度上，再加左右边距。先拉满再上背景时，模式栏会比下面的介绍卡宽出一截。
         .background {
             ZStack {
@@ -1929,9 +1989,7 @@ struct MainContentView: View {
         .accessibilityElement(children: .contain)
         // 标识放在左右边距里面。放到外层时，量到的是整列宽度，对不上介绍卡。
         .accessibilityIdentifier("kown.modeBar")
-        // 分栏时再补回上下留白。整行仍是 60 点，介绍卡继续和会话卡片顶边齐平。
-        .padding(.vertical, usesCompactPhoneChrome ? 0 : AdaptiveLayoutPolicy.splitControlVerticalPadding)
-        .frame(height: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlRowHeight())
+        .frame(minHeight: usesCompactPhoneChrome ? nil : AdaptiveLayoutPolicy.splitControlRowHeight())
         // 左右内边距和示例提问、输入坞用同一个值，避免模式栏比下面的内容更靠里或更靠外。
         .padding(.horizontal, phoneContentInset)
         .frame(maxWidth: .infinity)
@@ -1940,7 +1998,7 @@ struct MainContentView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            if abs(modeBarWidth - width) > 0.5 {
+            if width.isFinite, width > 1, abs(modeBarWidth - width) >= 0.5 {
                 modeBarWidth = width
             }
         }
@@ -1978,21 +2036,36 @@ struct MainContentView: View {
         AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: usesCompactPhoneChrome)
     }
 
-    /// 竖屏紧凑窗口或分栏大屏把模式、更多和新建放到右侧轨上。切换会话时这条轨留在原位。
+    /// 当前活跃视口尺寸：优先取 DuoPreviewStage / RootView 注入的 `viewportMetrics.size`，
+    /// 彻底消除内置形态预览（5.4"/7.6"）下盲读 `UIWindow.bounds` 导致的偏移。
+    private var effectiveViewportSize: CGSize {
+        if viewportMetrics.size.width > 0, viewportMetrics.size.height > 0 {
+            return viewportMetrics.size
+        }
+        if duoContext.containerSize.width > 0, duoContext.containerSize.height > 0 {
+            return duoContext.containerSize
+        }
+        return compactWindowSize
+    }
+
+    /// 竖屏紧凑窗口或分栏大屏把模式、更多和新建放到右侧轨上。
+    /// 7.6" 内屏激活 Duo 双栏工作台时立即收起右侧悬浮模式轨并回退到左栏顶部模式条，避免压死左对话列。
     private var usesTrailingModeRail: Bool {
         AdaptiveLayoutPolicy.usesTrailingModeRail(
             compactChrome: usesCompactPhoneChrome,
-            windowSize: compactWindowSize,
-            trailingReservedWidth: compactTrailingReserved
+            windowSize: effectiveViewportSize,
+            trailingReservedWidth: compactTrailingReserved,
+            isWorkbenchSplitActive: isDuoWorkbenchSplitActive
         )
     }
 
-    /// 分栏对话列还要再让开多少，模式轨才不会盖住介绍卡和输入坞。
+    /// 分栏对话列还要再让开多少，模式轨才不会盖住介绍卡和输入坞。双栏工作台激活时归零。
     private var splitModeRailTrailingPadding: CGFloat {
         guard !usesCompactPhoneChrome else { return 0 }
         return AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
-            windowSize: compactWindowSize,
-            currentTrailingReserved: splitContentTrailingGap
+            windowSize: effectiveViewportSize,
+            currentTrailingReserved: splitContentTrailingGap,
+            isWorkbenchSplitActive: isDuoWorkbenchSplitActive
         )
     }
 
@@ -2055,19 +2128,21 @@ struct MainContentView: View {
         .frame(height: AdaptiveLayoutPolicy.splitControlRowHeight())
     }
 
-    /// 键盘顶边在窗口里的位置。键盘没有弹起时等于窗口高度。
+    /// 键盘顶边在完整视口里的位置。键盘没有弹起时等于视口高度。
     private var keyboardTopInWindow: CGFloat {
-        guard !lastKeyboardFrame.isNull else { return compactWindowSize.height }
+        let viewportHeight = effectiveViewportSize.height
+        guard !lastKeyboardFrame.isNull else { return viewportHeight }
         // 键盘开着时旋转，通知里的键盘框还是上一个方向的。对话列底边已经跟着安全区收好，取更靠上的一个。
-        guard composerColumnFrame.maxY > 0 else { return lastKeyboardFrame.minY }
-        return min(lastKeyboardFrame.minY, composerColumnFrame.maxY)
+        let composerMaxY = viewportMetrics.fullViewportRect(from: composerColumnFrame).maxY
+        guard composerMaxY > 0 else { return lastKeyboardFrame.minY }
+        return min(lastKeyboardFrame.minY, composerMaxY)
     }
 
     /// 矮窗口弹出键盘时，先收起标题行和模式栏。
     private var collapsesChromeForKeyboard: Bool {
         AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
             compactChrome: usesCompactPhoneChrome,
-            windowSize: compactWindowSize,
+            windowSize: effectiveViewportSize,
             keyboardMinY: keyboardTopInWindow
         )
     }
@@ -2080,127 +2155,124 @@ struct MainContentView: View {
         )
     }
 
-    /// 当前窗口里，模式轨顶边离窗口顶部的距离。
+    /// 当前视口里，模式轨顶边离视口顶部的距离。
     private var trailingModeRailTopInset: CGFloat {
         AdaptiveLayoutPolicy.modeRailTopInset(
             compactChrome: usesCompactPhoneChrome,
-            windowSize: compactWindowSize
+            windowSize: effectiveViewportSize
         )
     }
 
-    /// 窗口右侧的模式轨。时间和 Wi-Fi 留在轨的上方，按钮从状态图标下面开始。分栏切换会话时这条轨不跟着挪走。
+    /// 窗口右侧的模式轨。时间和 Wi-Fi 留在轨的上方，5.4" 外屏竖屏避让底部 Home Indicator 安全区。
     private var trailingModeRail: some View {
-        VStack(spacing: 8) {
+        let bottomSafe = max(columnSafeAreaBottom, viewportMetrics.safeAreaBottom)
+        return VStack(spacing: usesCompactPhoneChrome ? 6 : 8) {
             ModeTabsView(viewModel: viewModel, axis: .vertical)
-            Spacer(minLength: 8)
+            Spacer(minLength: usesCompactPhoneChrome ? 4 : 8)
             // 更多和新建跟着模式一起离开主屏，标题下面就不用再留一排按钮。
             sessionActionsMenu
             newConversationButton
         }
         .padding(.top, trailingModeRailTopInset)
-        .padding(.bottom, 16)
+        .padding(.bottom, AdaptiveLayoutPolicy.modeRailBottomPadding(
+            compactChrome: usesCompactPhoneChrome,
+            bottomSafeArea: bottomSafe
+        ))
         .frame(width: AdaptiveLayoutPolicy.trailingModeRailWidth)
         .frame(maxHeight: .infinity, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("kown.modeRail")
     }
 
-    /// 按顶栏在窗口里的位置，把标题留在内容列正中。左右空位不够时，标题停在两侧控件之间。
+    /// 矩形变化是否超过 0.5pt 容差，用于屏蔽 SwiftUI 亚像素抖动触发的无谓重排。
+    private func rectChangedSignificantly(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = 0.5) -> Bool {
+        abs(lhs.minX - rhs.minX) >= tolerance
+            || abs(lhs.minY - rhs.minY) >= tolerance
+            || abs(lhs.width - rhs.width) >= tolerance
+            || abs(lhs.height - rhs.height) >= tolerance
+    }
+
+    /// 按顶栏在 `kown.duoViewport` 视口里的位置，把标题留在内容列正中。左右空位不够时，标题停在两侧控件之间。
     private func refreshCompactTitleOffset(headerFrame: CGRect) {
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
-        guard headerFrame.width > 1, headerFrame.midX.isFinite else { return }
-        // 几何回调给的是屏幕坐标。窗口不在屏幕原点时，先换到窗口坐标再和内容列中线比。
-        let headerInWindow = headerFrame.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
+        let viewportSize = effectiveViewportSize
+        guard viewportSize.width > 1, headerFrame.width > 1, headerFrame.midX.isFinite else { return }
+        let headerInViewport = viewportMetrics.fullViewportRect(from: headerFrame)
         // 会话列表按钮在顶栏左侧。标题左缘要停在这颗按钮右边。
-        let leadingLimit = headerInWindow.minX + phoneContentInset + 44
+        let leadingLimit = headerInViewport.minX + phoneContentInset + 44
         // 右侧状态轨出现时，标题右缘停在轨的左边。轨在状态列里居中后，这条右缘跟着轨一起左移。
-        // 卡片比对话列再收进一段内边距。Wi-Fi 落在卡片右缘到窗口右缘的正中，居中宽度要把这段内边距算进去。
         let railTrailingInset = AdaptiveLayoutPolicy.trailingModeRailTrailingInset(reservedWidth: modeRailCenteringWidth)
         let trailingLimit = usesTrailingModeRail
-            ? window.bounds.maxX - railTrailingInset - AdaptiveLayoutPolicy.trailingModeRailWidth
-            : headerInWindow.maxX - phoneContentInset
+            ? viewportSize.width - railTrailingInset - AdaptiveLayoutPolicy.trailingModeRailWidth
+            : headerInViewport.maxX - phoneContentInset
         // 目标中线是顶栏自己的中线，也就是下面卡片所在列的中线。
         let offset = AdaptiveLayoutPolicy.compactTitleColumnOffset(
-            headerMidX: headerInWindow.midX,
+            headerMidX: headerInViewport.midX,
             titleWidth: compactTitleWidth,
             leadingLimit: leadingLimit,
             trailingLimit: trailingLimit
         )
-        if abs(compactTitleOffset - offset) > 0.5 {
+        if abs(compactTitleOffset - offset) >= 0.5 {
             compactTitleOffset = offset
         }
     }
 
-    /// 记下窗口尺寸和右侧让开的宽度。安全区报 0 时，用对话列实测边距判断紧凑壳状态轨够不够宽，也用来决定分栏还要不要补轨宽。
+    /// 记下视口尺寸和右侧让开的宽度。基于 `viewportMetrics` 与 `kown.duoViewport` 实测边距，不盲读 `UIWindow.bounds`。
     private func refreshTrailingModeRail() {
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
-        let size = window.bounds.size
-        if compactWindowSize != size {
+        let size = effectiveViewportSize
+        if size.width > 0, size.height > 0,
+           (abs(compactWindowSize.width - size.width) >= 0.5 || abs(compactWindowSize.height - size.height) >= 0.5) {
             compactWindowSize = size
         }
-        let reserved = max(window.safeAreaInsets.right, columnMeasuredTrailing, columnSafeAreaTrailing)
-        if abs(compactTrailingReserved - reserved) > 0.5 {
+        let safeRight = duoContext.isSimulatedPreview ? 0 : viewportMetrics.safeAreaTrailing
+        let reserved = max(safeRight, columnMeasuredTrailing, columnSafeAreaTrailing)
+        if abs(compactTrailingReserved - reserved) >= 0.5 {
             compactTrailingReserved = reserved
         }
     }
 
-    /// 模式按钮这一段的宽度。优先用这一行的实测宽度，扣掉更多和新建。
+    /// 模式按钮这一段的宽度。优先用模式栏实测宽度，扣掉更多和新建。
     private var resolvedModeTabSlotWidth: CGFloat {
-        let measured = modeTabSlotWidth
         // 模式栏还没量到时，先用对话列宽度估算，首帧也不要把图标画到更多下面。
         let barWidth = modeBarWidth > 0 ? modeBarWidth : chatColumnWidth
-        let estimated = ModeTabBarLayout.slotWidth(
+        return ModeTabBarLayout.slotWidth(
             // 模式栏宽度含左右内边距，先扣掉再留给更多和新建。
             barWidth: max(0, barWidth - phoneContentInset * 2),
             trailingControlsWidth: 88,
             spacing: 16
         )
-        // 实测槽位如果比估算还宽，说明上一轮把图标行量宽了，改回估算，避免继续叠住按钮。
-        if measured > 0, estimated > 0 {
-            return min(measured, estimated)
-        }
-        return measured > 0 ? measured : estimated
     }
 
-    /// 横屏时按对话列实际安全区决定左右要再让开多少。竖屏状态栏在顶部，这里保持 0。
-    /// 窗口安全区报 0 时，仍看对话列自己收到的安全区，避免和系统已经让开的边距叠两次。
+    /// 横屏时按视口安全区和对话列实测边距决定左右要再让开多少。竖屏状态栏在顶部，这里保持 0。
     private func refreshLandscapeStatusClearance() {
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
-        let size = window.bounds.size
+        let size = effectiveViewportSize
+        guard size.width > 0, size.height > 0 else { return }
+        let safeLeft = duoContext.isSimulatedPreview ? 0 : viewportMetrics.safeAreaLeading
+        let safeRight = duoContext.isSimulatedPreview ? 0 : viewportMetrics.safeAreaTrailing
         let leading = AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
             windowSize: size,
             measuredInset: max(columnSafeAreaLeading, columnMeasuredLeading),
-            safeArea: window.safeAreaInsets.left,
+            safeArea: safeLeft,
             // 右侧已经留出状态列时，左侧不再额外让开，避免空边叠在系统边距外面。
-            oppositeSafeArea: window.safeAreaInsets.right
+            oppositeSafeArea: safeRight
         )
         let trailing = AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
             windowSize: size,
             measuredInset: max(columnSafeAreaTrailing, columnMeasuredTrailing),
-            safeArea: window.safeAreaInsets.right,
+            safeArea: safeRight,
             // 左侧已经留出状态列时，右侧不再额外让开。外屏横屏的状态列在左侧，右侧安全区是 0。
-            oppositeSafeArea: window.safeAreaInsets.left
+            oppositeSafeArea: safeLeft
         )
-        if abs(leadingStatusClearance - leading) > 0.5 {
+        if abs(leadingStatusClearance - leading) >= 0.5 {
             leadingStatusClearance = leading
         }
-        if abs(trailingStatusClearance - trailing) > 0.5 {
+        if abs(trailingStatusClearance - trailing) >= 0.5 {
             trailingStatusClearance = trailing
         }
-        reportLandscapeTrailingMargin(window: window, size: size)
+        reportLandscapeTrailingMargin(safeRight: safeRight, size: size)
     }
 
-    /// 对话列内容右边缘离窗口右边的距离。分栏横屏用它决定左侧要补多少。
-    private func reportLandscapeTrailingMargin(window: UIWindow, size: CGSize) {
+    /// 对话列内容右边缘离视口右边的距离。分栏横屏用它决定左侧要补多少。
+    private func reportLandscapeTrailingMargin(safeRight: CGFloat, size: CGSize) {
         guard let onLandscapeTrailingMargin else { return }
         // 竖屏状态栏在顶部，右侧不用额外让位，边距回到普通内边距。
         guard size.width > size.height, size.height > 0 else {
@@ -2209,105 +2281,85 @@ struct MainContentView: View {
         }
         let reserved = AdaptiveLayoutPolicy.landscapeReservedInset(
             measuredInset: max(columnSafeAreaTrailing, columnMeasuredTrailing),
-            safeArea: window.safeAreaInsets.right
+            safeArea: safeRight
         )
         // 内容边距 = 已经让开的宽度 + 状态条补齐 + 对话列自己的 16 点内边距。
         let margin = reserved + trailingStatusClearance + phoneContentInset
         onLandscapeTrailingMargin(margin)
     }
 
-    /// 单栏窗口记下右侧状态轨宽度。分栏对话列不贴窗口左边，不能按窗口边缘去量。
-    /// 左右不再为了对称互相补齐。状态条占住的那一侧继续让开，另一侧保持普通边距。
+    /// 单栏窗口记下右侧状态轨宽度；分栏记录对话列右缘离视口右边的距离（全基于 `kown.duoViewport` 坐标空间）。
     private func refreshLandscapeMarginBalance(contentFrame: CGRect) {
+        let size = effectiveViewportSize
         guard usesCompactPhoneChrome else {
             if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
             if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
-            // 分栏也记下对话列右缘离窗口的距离。补白会把右缘往左推，计算时减掉当前留白，空位才不会来回跳。
-            let windows = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .flatMap(\.windows)
-            if let window = windows.first(where: \.isKeyWindow) ?? windows.first, contentFrame.width > 1 {
-                let local = window.convert(contentFrame, from: nil) // pragma: allowlist secret
+            if size.width > 1, contentFrame.width > 1 {
+                let local = viewportMetrics.fullViewportRect(from: contentFrame)
                 // 外层已经加上模式轨留白时，内容右缘会跟着左移。先减掉当前留白，量到的才是补白前的空位，留白不会在 0 和轨宽之间来回跳。
-                let gap = max(0, window.bounds.maxX - local.maxX - splitModeRailTrailingPadding) // pragma: allowlist secret
-                if abs(splitContentTrailingGap - gap) > 0.5 {
+                let gap = max(0, size.width - local.maxX - splitModeRailTrailingPadding)
+                if abs(splitContentTrailingGap - gap) >= 0.5 {
                     splitContentTrailingGap = gap
                 }
-                if compactWindowSize != window.bounds.size {
-                    compactWindowSize = window.bounds.size
+                if abs(compactWindowSize.width - size.width) >= 0.5 || abs(compactWindowSize.height - size.height) >= 0.5 {
+                    compactWindowSize = size
                 }
             }
             return
         }
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
-        let size = window.bounds.size
         guard size.width > 0, size.height > 0, contentFrame.width > 1 else {
             if leadingMarginBalance != 0 { leadingMarginBalance = 0 }
             if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
             return
         }
-        let local = window.convert(contentFrame, from: nil) // pragma: allowlist secret
+        let local = viewportMetrics.fullViewportRect(from: contentFrame)
         // 测量含当前补齐。先减掉，再用补齐前的边距计算，避免每次回调都继续往上加。
-        let leadingMargin = max(0, local.minX - window.bounds.minX) - leadingMarginBalance // pragma: allowlist secret
-        let trailingMargin = max(0, window.bounds.maxX - local.maxX) - trailingMarginBalance // pragma: allowlist secret
+        let leadingMargin = max(0, local.minX) - leadingMarginBalance
+        let trailingMargin = max(0, size.width - local.maxX) - trailingMarginBalance
         let balance = AdaptiveLayoutPolicy.landscapeMarginBalance(
             windowSize: size,
             leadingMargin: leadingMargin,
             trailingMargin: trailingMargin
         )
-        if abs(leadingMarginBalance - balance.leading) > 0.5 {
+        if abs(leadingMarginBalance - balance.leading) >= 0.5 {
             leadingMarginBalance = balance.leading
         }
-        if abs(trailingMarginBalance - balance.trailing) > 0.5 {
+        if abs(trailingMarginBalance - balance.trailing) >= 0.5 {
             trailingMarginBalance = balance.trailing
         }
         // 右侧距离就是状态轨让开的宽度。左侧不再补成和它一样宽。
-        let railWidth = max(trailingMargin, window.safeAreaInsets.right)
-        if abs(compactTrailingReserved - railWidth) > 0.5 {
+        let safeRight = duoContext.isSimulatedPreview ? 0 : viewportMetrics.safeAreaTrailing
+        let railWidth = max(trailingMargin, safeRight)
+        if abs(compactTrailingReserved - railWidth) >= 0.5 {
             compactTrailingReserved = railWidth
         }
-        if compactWindowSize != size {
+        if abs(compactWindowSize.width - size.width) >= 0.5 || abs(compactWindowSize.height - size.height) >= 0.5 {
             compactWindowSize = size
         }
     }
 
-    /// 把对话列外框换成离窗口左右边缘的距离。外框还没量到时保持 0，先按安全区让位。
-    private func updateMeasuredColumnInsets(_ frame: CGRect) {
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return }
-        guard frame.width > 1 else { return }
-        let local = window.convert(frame, from: nil) // pragma: allowlist secret
-        let leading = max(0, local.minX - window.bounds.minX) // pragma: allowlist secret
-        let trailing = max(0, window.bounds.maxX - local.maxX) // pragma: allowlist secret
+    /// 把 `kown.duoViewport` 坐标空间内的对话列外框换算为离视口左右边缘的距离。
+    @discardableResult
+    private func updateMeasuredColumnInsets(_ frameInViewport: CGRect) -> Bool {
+        let size = effectiveViewportSize
+        guard size.width > 1, frameInViewport.width > 1 else { return false }
+        let local = viewportMetrics.fullViewportRect(from: frameInViewport)
+        let leading = max(0, local.minX)
+        let trailing = max(0, size.width - local.maxX)
         var changed = false
-        if abs(columnMeasuredLeading - leading) > 0.5 {
+        if abs(columnMeasuredLeading - leading) >= 0.5 {
             columnMeasuredLeading = leading
             changed = true // pragma: allowlist secret
         }
-        if abs(columnMeasuredTrailing - trailing) > 0.5 {
+        if abs(columnMeasuredTrailing - trailing) >= 0.5 {
             columnMeasuredTrailing = trailing
             changed = true // pragma: allowlist secret
         }
-        if changed {
-            refreshLandscapeStatusClearance()
-        }
+        return changed
     }
 
-    /// 空会话滚动区的身份。尺寸还没测到、不是有限值，或大到 Int 装不下时，先用固定名字。
-    private var emptyStateScrollID: String {
-        guard let width = AdaptiveLayoutPolicy.layoutIdentityComponent(columnLayoutSize.width),
-              let height = AdaptiveLayoutPolicy.layoutIdentityComponent(columnLayoutSize.height) else {
-            return "empty-unmeasured"
-        }
-        return "empty-\(width)x\(height)"
-    }
-
-    /// 把屏幕坐标里的键盘框换到当前窗口。Duo 横屏时屏幕坐标和窗口坐标可能对不上。
+    /// 把屏幕坐标里的键盘框换算到窗口坐标，再映射到当前 `kown.duoViewport` 完整视口坐标系，
+    /// 确保真机分屏、横屏与内置 5.4"/7.6" 模拟预览下的键盘遮挡高度换算精确一致。
     private func keyboardFrame(from notification: Notification) -> CGRect {
         guard let screenFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
             return .null
@@ -2315,21 +2367,31 @@ struct MainContentView: View {
         let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else {
-            return screenFrame
+        let windowFrame: CGRect
+        if let window = windows.first(where: \.isKeyWindow) ?? windows.first {
+            windowFrame = window.convert(screenFrame, from: window.screen.coordinateSpace) // pragma: allowlist secret
+        } else {
+            windowFrame = screenFrame
         }
-        return window.convert(screenFrame, from: window.screen.coordinateSpace) // pragma: allowlist secret
+        let minYInViewport = viewportMetrics.keyboardMinYInFullViewport(windowKeyboardMinY: windowFrame.minY)
+        return CGRect(
+            x: windowFrame.minX,
+            y: minYInViewport,
+            width: windowFrame.width,
+            height: windowFrame.height
+        )
     }
 
-    /// 按键盘和对话列的重叠高度抬起输入坞。列还没量到时先不抬，等几何回调再算一次。
+    /// 按键盘和对话列在完整视口坐标系中的重叠高度抬起输入坞。列还没量到时先不抬，等几何回调再算一次。
     private func refreshKeyboardBottomInset(keyboardFrame: CGRect) {
+        let composerMaxY = viewportMetrics.fullViewportRect(from: composerColumnFrame).maxY
         let next = AdaptiveLayoutPolicy.keyboardBottomInset(
-            containerMaxY: composerColumnFrame.maxY,
+            containerMaxY: composerMaxY,
             appliedInset: keyboardBottomInset,
             keyboardMinY: keyboardFrame.minY,
             keyboardHeight: keyboardFrame.isNull ? 0 : keyboardFrame.height
         )
-        if abs(next - keyboardBottomInset) > 0.5 {
+        if abs(next - keyboardBottomInset) >= 0.5 {
             keyboardBottomInset = next
         }
     }

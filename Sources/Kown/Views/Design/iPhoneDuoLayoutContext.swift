@@ -23,6 +23,44 @@ enum iPhoneDuoSpec {
     static let innerWorkbenchMinimumWidth: CGFloat = AdaptiveLayoutPolicy.duoSplitWorkbenchMinimumWidth
     /// 桌面宽屏态阈值（与 `AdaptiveLayoutPolicy.artifactInspectorMinimumWidth` 对齐）。
     static let desktopWideMinimumWidth: CGFloat = 1100
+    /// RootView / DuoPreviewStage 视口容器的命名坐标空间，统一替代子视图盲读 `UIWindow.bounds`。
+    static let viewportCoordinateSpaceName = "kown.duoViewport"
+}
+
+/// 由 DuoPreviewStage / RootView 注入的视口实时度量，供 MainContentView 在命名坐标空间 `kown.duoViewport` 内做几何换算。
+struct DuoViewportMetrics: Equatable, Sendable {
+    /// 完整视口尺寸（`.auto` 含安全区；模拟预览态为模拟设备框实际尺寸）。
+    let size: CGSize
+    let safeAreaTop: CGFloat
+    let safeAreaLeading: CGFloat
+    let safeAreaBottom: CGFloat
+    let safeAreaTrailing: CGFloat
+    /// 命名坐标空间 `kown.duoViewport` 原点相对窗口 `.global` 的垂直偏移（用于键盘坐标换算）。
+    let globalOriginY: CGFloat
+
+    static let zero = DuoViewportMetrics(
+        size: .zero,
+        safeAreaTop: 0,
+        safeAreaLeading: 0,
+        safeAreaBottom: 0,
+        safeAreaTrailing: 0,
+        globalOriginY: 0
+    )
+
+    /// 视口左上角（含顶部安全区之前的满屏顶边）相对窗口 `.global` 的垂直偏移。
+    var fullViewportGlobalOriginY: CGFloat {
+        globalOriginY - safeAreaTop
+    }
+
+    /// 把 `kown.duoViewport` 坐标空间内的矩形换算到以完整视口左上角为原点的坐标系。
+    func fullViewportRect(from localFrame: CGRect) -> CGRect {
+        localFrame.offsetBy(dx: safeAreaLeading, dy: safeAreaTop)
+    }
+
+    /// 把窗口 `.global` 坐标系里的键盘顶边换算到完整视口坐标系。
+    func keyboardMinYInFullViewport(windowKeyboardMinY: CGFloat) -> CGFloat {
+        windowKeyboardMinY - fullViewportGlobalOriginY
+    }
 }
 
 /// iPhone Duo 与跨平台当前所处的屏幕形态。
@@ -329,6 +367,12 @@ extension EnvironmentValues {
         get { self[iPhoneDuoLayoutContextKey.self] }
         set { self[iPhoneDuoLayoutContextKey.self] = newValue }
     }
+
+    /// 当前是否激活 7.6" 内屏「折痕双栏 Studio」工作台（由 RootView 注入，供 MainContentView 收起右侧模式轨）。
+    @Entry var isDuoWorkbenchSplitActive: Bool = false
+
+    /// 视口容器在 `kown.duoViewport` 命名坐标空间下的尺寸与安全区度量。
+    @Entry var duoViewportMetrics: DuoViewportMetrics = .zero
 }
 
 extension View {
@@ -526,84 +570,222 @@ struct DuoFoldContinuityTransition: Equatable, Sendable {
                 didUnfoldFromOuterCompact: didUnfold
             )
         } else {
-            // 折叠回外屏单栏：记住当前内屏侧栏开关状态，不强行弹出会话抽屉，保留当前对话聚焦；
+            // 折叠回外屏单栏：若工作台正处于激活态，侧栏是被工作台自动临时隐藏的，保留用户原本的侧栏偏好不被覆盖；
             // 若内屏正开着工作台，自动收纳为顶栏可恢复胶囊，避免全屏 Sheet 盖死外屏。
             let shouldCollapseToPill = wasWorkbenchActive || wasWorkbenchCollapsedToPill
+            let preservedSidebarPreference = shouldCollapseToPill
+                ? rememberedInnerSidebarVisible
+                : wasShowingInlineSidebar
             return DuoFoldContinuityTransition(
                 showConversationsSheet: false,
                 showInlineSidebar: false,
-                rememberedInnerSidebarVisible: wasShowingInlineSidebar,
+                rememberedInnerSidebarVisible: preservedSidebarPreference,
                 showWorkbench: false,
                 collapsedWorkbenchToPill: shouldCollapseToPill,
                 didUnfoldFromOuterCompact: false
             )
         }
     }
+
+    /// 在内屏分栏下开/关双栏工作台时的侧栏联动策略：
+    /// - 打开工作台：临时自动收起侧栏，但不覆盖用户的 `rememberedInnerSidebarVisible`；
+    /// - 关闭工作台：自动恢复到用户的 `rememberedInnerSidebarVisible` 偏好。
+    static func sidebarVisibilityForWorkbenchToggle(
+        isWorkbenchActive: Bool,
+        rememberedInnerSidebarVisible: Bool
+    ) -> Bool {
+        isWorkbenchActive ? false : rememberedInnerSidebarVisible
+    }
+
+    /// 判定当前是否应以 Sheet 形态展示 Artifacts 工作台。
+    /// 折展瞬态（`isFoldTransitioning == true` 或 `usesSplitNavigation` 与 `posture` 尚未同步的 1 帧）严格返回 `false`，
+    /// 杜绝折叠回 5.4" 外屏或展开到 7.6" 内屏瞬间闪弹 Sheet。
+    static func shouldPresentArtifactSheet(
+        showArtifactPanel: Bool,
+        usesArtifactInspector: Bool,
+        usesDuoSplitWorkbench: Bool,
+        isFoldTransitioning: Bool,
+        isWorkbenchCollapsedToPill: Bool,
+        posture: DuoDisplayPosture,
+        usesSplitNavigation: Bool
+    ) -> Bool {
+        guard showArtifactPanel else { return false }
+        guard !usesArtifactInspector, !usesDuoSplitWorkbench else { return false }
+        guard !isFoldTransitioning, !isWorkbenchCollapsedToPill else { return false }
+        if usesSplitNavigation && posture == .outerCompact { return false }
+        if !usesSplitNavigation && posture == .innerUnfolded { return false }
+        return true
+    }
+}
+
+/// `DuoPreviewStage` 宿主容器尺寸与安全区快照（独立于泛型视图之外，满足 Swift 6 SendableMetatypes 严格检查）。
+private struct DuoStageHostGeometry: Equatable, Sendable {
+    let size: CGSize
+    let safeTop: CGFloat
+    let safeLeading: CGFloat
+    let safeBottom: CGFloat
+    let safeTrailing: CGFloat
+}
+
+/// 预览视口裁切形状：模拟态按设备圆角裁切，`.auto` 态放大外扩避免裁掉安全区外的背景渐变。
+private struct DuoPreviewViewportClipShape: Shape {
+    let isSimulated: Bool
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        if isSimulated {
+            return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).path(in: rect)
+        }
+        return Path(rect.insetBy(dx: -240, dy: -240))
+    }
 }
 
 /// iPhone Duo 形态预览舞台。
-/// - `.auto` 模式零额外开销，直接透传原生视图；
-/// - `.outer54` / `.inner76` 模式下按真实物理比例居中框出设备视口，并带中央折痕参考线与退出按钮。
+/// - 始终保持 `content` 位于同一结构身份（无 `if/else` 分支切换），切 `.auto` ⇄ `.outer54/.inner76` 时不销毁重建子视图树，完整保留输入草稿与滚动状态；
+/// - 统一挂载 `.coordinateSpace(name: "kown.duoViewport")` 并注入 `duoViewportMetrics`，消除子视图盲读 `UIWindow.bounds` 导致的偏移。
 struct DuoPreviewStage<Content: View>: View {
     let context: iPhoneDuoLayoutContext
     var onResetAuto: () -> Void
     @ViewBuilder var content: Content
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var hostSize: CGSize = .zero
+    @State private var hostSafeTop: CGFloat = 0
+    @State private var hostSafeLeading: CGFloat = 0
+    @State private var hostSafeBottom: CGFloat = 0
+    @State private var hostSafeTrailing: CGFloat = 0
+    @State private var viewportGlobalOriginY: CGFloat = 0
+
+    private var simulatedSize: CGSize? {
+        context.previewMode.simulatedViewportSize
+    }
+
+    private var resolvedSimulatedViewportSize: CGSize {
+        guard let simulated = simulatedSize else { return .zero }
+        guard hostSize.width > 0, hostSize.height > 0 else { return simulated }
+        let maxW = max(320, hostSize.width - 28)
+        let maxH = max(420, hostSize.height - 64)
+        return CGSize(width: min(simulated.width, maxW), height: min(simulated.height, maxH))
+    }
+
+    private var currentViewportMetrics: DuoViewportMetrics {
+        if let _ = simulatedSize {
+            let fitted = resolvedSimulatedViewportSize
+            return DuoViewportMetrics(
+                size: fitted,
+                safeAreaTop: 0,
+                safeAreaLeading: 0,
+                safeAreaBottom: 0,
+                safeAreaTrailing: 0,
+                globalOriginY: viewportGlobalOriginY
+            )
+        }
+        let fullW = hostSize.width > 0
+            ? hostSize.width + hostSafeLeading + hostSafeTrailing
+            : context.containerSize.width
+        let fullH = hostSize.height > 0
+            ? hostSize.height + hostSafeTop + hostSafeBottom
+            : context.containerSize.height
+        return DuoViewportMetrics(
+            size: CGSize(width: fullW, height: fullH),
+            safeAreaTop: hostSafeTop,
+            safeAreaLeading: hostSafeLeading,
+            safeAreaBottom: hostSafeBottom,
+            safeAreaTrailing: hostSafeTrailing,
+            globalOriginY: viewportGlobalOriginY
+        )
+    }
 
     var body: some View {
-        if let simulated = context.previewMode.simulatedViewportSize {
-            GeometryReader { geo in
-                let maxW = max(320, geo.size.width - 28)
-                let maxH = max(420, geo.size.height - 64)
-                let fittedW = min(simulated.width, maxW)
-                let fittedH = min(simulated.height, maxH)
-                let cornerRadius: CGFloat = context.isOuterCompact ? 34 : 26
+        let isSimulated = simulatedSize != nil
+        let fitted = resolvedSimulatedViewportSize
+        let cornerRadius: CGFloat = isSimulated ? (context.isOuterCompact ? 34 : 26) : 0
+        let metrics = currentViewportMetrics
+
+        ZStack {
+            if isSimulated {
+                stageBackdrop
+            }
+            VStack(spacing: isSimulated ? 10 : 0) {
+                if isSimulated {
+                    stageHeader(fittedWidth: fitted.width, fittedHeight: fitted.height)
+                }
                 ZStack {
-                    stageBackdrop
-                    VStack(spacing: 10) {
-                        stageHeader(fittedWidth: fittedW, fittedHeight: fittedH)
-                        ZStack {
-                            content
-                                .frame(width: fittedW, height: fittedH)
-                                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                            if context.isInnerUnfolded {
-                                LinearGradient(
-                                    colors: [
-                                        Color.clear,
-                                        (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)),
-                                        Color.clear
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(width: 1)
-                                .padding(.vertical, 14)
-                                .allowsHitTesting(false)
+                    content
+                        .environment(\.duoViewportMetrics, metrics)
+                        .coordinateSpace(name: iPhoneDuoSpec.viewportCoordinateSpaceName)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.frame(in: .global).minY
+                        } action: { minY in
+                            if minY.isFinite, abs(viewportGlobalOriginY - minY) >= 0.5 {
+                                viewportGlobalOriginY = minY
                             }
                         }
-                        .frame(width: fittedW, height: fittedH)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [
-                                            Color.white.opacity(colorScheme == .dark ? 0.24 : 0.65),
-                                            Color.primary.opacity(0.14)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 2
-                                )
-                        }
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.18), radius: 26, x: 0, y: 14)
+                    if isSimulated && context.isInnerUnfolded {
+                        LinearGradient(
+                            colors: [
+                                Color.clear,
+                                (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(width: 1)
+                        .padding(.vertical, 14)
+                        .allowsHitTesting(false)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(
+                    width: isSimulated ? fitted.width : nil,
+                    height: isSimulated ? fitted.height : nil
+                )
+                .frame(
+                    maxWidth: isSimulated ? nil : .infinity,
+                    maxHeight: isSimulated ? nil : .infinity
+                )
+                .clipShape(DuoPreviewViewportClipShape(isSimulated: isSimulated, cornerRadius: cornerRadius))
+                .overlay {
+                    if isSimulated {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(colorScheme == .dark ? 0.24 : 0.65),
+                                        Color.primary.opacity(0.14)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 2
+                            )
+                    }
+                }
+                .shadow(
+                    color: isSimulated ? Color.black.opacity(colorScheme == .dark ? 0.55 : 0.18) : .clear,
+                    radius: isSimulated ? 26 : 0,
+                    x: 0,
+                    y: isSimulated ? 14 : 0
+                )
             }
-        } else {
-            content
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: DuoStageHostGeometry.self) { proxy in
+            DuoStageHostGeometry(
+                size: proxy.size,
+                safeTop: proxy.safeAreaInsets.top,
+                safeLeading: proxy.safeAreaInsets.leading,
+                safeBottom: proxy.safeAreaInsets.bottom,
+                safeTrailing: proxy.safeAreaInsets.trailing
+            )
+        } action: { geo in
+            if abs(hostSize.width - geo.size.width) >= 0.5 || abs(hostSize.height - geo.size.height) >= 0.5 {
+                hostSize = geo.size
+            }
+            if abs(hostSafeTop - geo.safeTop) >= 0.5 { hostSafeTop = geo.safeTop }
+            if abs(hostSafeLeading - geo.safeLeading) >= 0.5 { hostSafeLeading = geo.safeLeading }
+            if abs(hostSafeBottom - geo.safeBottom) >= 0.5 { hostSafeBottom = geo.safeBottom }
+            if abs(hostSafeTrailing - geo.safeTrailing) >= 0.5 { hostSafeTrailing = geo.safeTrailing }
         }
     }
 
