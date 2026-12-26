@@ -1768,6 +1768,18 @@ struct ModeTurnCard<Content: View>: View {
     }
 }
 
+private struct PanelColumnWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    /// 多模型网格中单个面板的估算列宽（0 表示非网格内或首帧尚未测得）。
+    var panelColumnWidth: CGFloat {
+        get { self[PanelColumnWidthKey.self] }
+        set { self[PanelColumnWidthKey.self] = newValue }
+    }
+}
+
 /// Multi-model panels should fill available width, then wrap instead of overflowing horizontally.
 struct AdaptivePanelGrid<Content: View>: View {
     /// 「每行显示几个面板」设置 key(设置 ▸ 性能)。0 = 自动按宽度;>=1 = 固定列数。
@@ -1775,9 +1787,29 @@ struct AdaptivePanelGrid<Content: View>: View {
     /// 与 GridItem.flexible(minimum:) 对齐的列宽下限。固定列数时用它按实测宽度封顶,
     /// 避免 Duo 内屏被侧栏吃掉宽度后仍硬塞更多列。
     nonisolated static var panelMinimumWidth: CGFloat { 220 }
+    /// iPhone Duo 7.6" 内屏（626–890pt）及中等双栏宽度下，自动升级为 2 列并排对照的默认阈值。
+    /// 560pt 搭配 20pt 中央折痕间距，每列约 270pt，兼顾可读性与双列对比体验。
+    nonisolated static var duoDualColumnMinWidth: CGFloat { 560 }
+    /// 双列模式下中央折痕呼吸间距（gutter spacing）的分档值。
+    nonisolated static var compactDualColumnCreaseGutter: CGFloat { 20 }
+    nonisolated static var dualColumnCreaseGutter: CGFloat { 22 }
+    nonisolated static var wideDualColumnCreaseGutter: CGFloat { 24 }
+
+    /// 解析后的网格度量：列数、列间距（双列时含中央折痕呼吸间距）、行间距与估算单列宽度。
+    struct GridMetrics: Equatable, Sendable {
+        let columnCount: Int
+        let columnSpacing: CGFloat
+        let rowSpacing: CGFloat
+        let estimatedColumnWidth: CGFloat
+        let usesDualColumnCreaseGutter: Bool
+    }
 
     var minColumnWidth: CGFloat = 540
+    /// 自动档允许升级到 2 列对照的最小宽度（nil 或 <= 0 表示仅按 minColumnWidth 计算）。
+    var dualColumnThreshold: CGFloat = AdaptivePanelGrid.duoDualColumnMinWidth
     var spacing: CGFloat = 14
+    /// 可选显式双列中央间距覆盖；nil 表示按宽度自动采用折痕呼吸间距。
+    var creaseGutterSpacing: CGFloat? = nil
     /// 实际面板数。自动模式下用它给列数封顶 —— 否则宽屏会算出比面板还多的列,
     /// 多出来的空列让面板「占不满整宽」(Compare 永远 2 张时尤其明显)。
     var count: Int? = nil
@@ -1785,18 +1817,22 @@ struct AdaptivePanelGrid<Content: View>: View {
 
     /// 用户在设置里选的每行面板数。0(默认)= 自动按宽度铺(历史行为)。
     @AppStorage("kown.panelsPerRow.v1") private var panelsPerRow: Int = 0
-    /// 测得的可用宽度(经 background GeometryReader 上报),用于自动模式算列数。
+    /// 测得的可用宽度(经 onGeometryChange 上报),用于自动模式算列数。
     /// 背景 GeometryReader 在 Duo 上会一直报 0，旋转后也不会更新，所以改用 onGeometryChange。
     @State private var measuredWidth: CGFloat = 0
 
     init(
         minColumnWidth: CGFloat = 540,
+        dualColumnThreshold: CGFloat = AdaptivePanelGrid.duoDualColumnMinWidth,
         spacing: CGFloat = 14,
+        creaseGutterSpacing: CGFloat? = nil,
         count: Int? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.minColumnWidth = minColumnWidth
+        self.dualColumnThreshold = dualColumnThreshold
         self.spacing = spacing
+        self.creaseGutterSpacing = creaseGutterSpacing
         self.count = count
         self.content = content()
     }
@@ -1811,7 +1847,32 @@ struct AdaptivePanelGrid<Content: View>: View {
         return max(1, Int((width + spacing) / (minimumColumnWidth + spacing)))
     }
 
-    /// 解析实际列数。
+    /// 计算水平列间距：双列模式在足够宽时放大中央折痕呼吸间距，单列或 3 列以上保持基础间距。
+    nonisolated static func resolvedColumnSpacing(
+        columnCount: Int,
+        measuredWidth: CGFloat,
+        baseSpacing: CGFloat,
+        creaseGutterOverride: CGFloat? = nil
+    ) -> CGFloat {
+        guard columnCount == 2, measuredWidth > 0 else { return baseSpacing }
+        let ideal: CGFloat
+        if let creaseGutterOverride {
+            ideal = max(baseSpacing, creaseGutterOverride)
+        } else if measuredWidth >= 720 {
+            ideal = max(baseSpacing, wideDualColumnCreaseGutter)
+        } else if measuredWidth >= 620 {
+            ideal = max(baseSpacing, dualColumnCreaseGutter)
+        } else if measuredWidth >= 520 {
+            ideal = max(baseSpacing, compactDualColumnCreaseGutter)
+        } else {
+            ideal = baseSpacing
+        }
+        // 确保扩大中央折痕间距后，每列仍不低于 220pt 下限。
+        let maxSafeGutter = max(baseSpacing, measuredWidth - panelMinimumWidth * 2)
+        return min(ideal, maxSafeGutter)
+    }
+
+    /// 解析实际列数（保持既有 5 参数签名与纯 minColumnWidth 语义兼容）。
     /// 自动档仍按 minColumnWidth 计算,再按面板数封顶,保持原有换列行为。
     /// 固定档继续尊重用户的 panelsPerRow,但要用实测宽度和 220pt 下限封顶,
     /// 否则 Duo 内屏在侧栏占宽后会把多列回答挤扁。
@@ -1825,7 +1886,6 @@ struct AdaptivePanelGrid<Content: View>: View {
     ) -> Int {
         if panelsPerRow >= 1 {
             let requested = max(1, panelsPerRow)
-            // 首帧还没测到宽度时先用用户档;测到后再按 220pt 下限收列。
             // 宽度为 0 时不能保留多列请求,先单列,测到后再封顶。
             guard measuredWidth > 0 else { return 1 }
             return min(requested, maxColumnsFitting(width: measuredWidth, spacing: spacing))
@@ -1841,33 +1901,122 @@ struct AdaptivePanelGrid<Content: View>: View {
         return byWidth
     }
 
-    /// 解析出的实际列数。固定档不再无条件采用用户列数,窄聊天列会按宽度收束。
-    private var resolvedColumnCount: Int {
-        Self.resolvedColumnCount(
+    /// Duo 适配版列数解析：
+    /// - 桌面宽屏（>= 2*minColumnWidth+spacing）完全沿用 minColumnWidth 档位，不会挤成过窄的 3~4 列；
+    /// - Duo 内屏 regular / 中等双栏宽度（>= dualColumnThreshold，如 560–900pt）自动升级为舒适的 2 列并排；
+    /// - 固定档依然按 220pt 下限封顶，单面板自动收束为 1 列。
+    nonisolated static func resolvedColumnCount(
+        panelsPerRow: Int,
+        measuredWidth: CGFloat,
+        minColumnWidth: CGFloat,
+        dualColumnThreshold: CGFloat,
+        spacing: CGFloat,
+        creaseGutterOverride: CGFloat? = nil,
+        panelCount: Int?
+    ) -> Int {
+        if panelsPerRow >= 1 {
+            return resolvedColumnCount(
+                panelsPerRow: panelsPerRow,
+                measuredWidth: measuredWidth,
+                minColumnWidth: minColumnWidth,
+                spacing: spacing,
+                panelCount: panelCount
+            )
+        }
+        guard measuredWidth > 0 else { return 1 }
+
+        var byWidth = max(1, Int((measuredWidth + spacing) / (minColumnWidth + spacing)))
+        if byWidth == 1, dualColumnThreshold > 0, measuredWidth >= dualColumnThreshold {
+            let gutter = resolvedColumnSpacing(
+                columnCount: 2,
+                measuredWidth: measuredWidth,
+                baseSpacing: spacing,
+                creaseGutterOverride: creaseGutterOverride
+            )
+            if measuredWidth >= panelMinimumWidth * 2 + gutter {
+                byWidth = 2
+            }
+        }
+        if let panelCount, panelCount > 0 { return min(byWidth, panelCount) }
+        return byWidth
+    }
+
+    /// 一次性解析列数、折痕列间距、行间距和单列估算宽度。
+    nonisolated static func resolvedMetrics(
+        panelsPerRow: Int,
+        measuredWidth: CGFloat,
+        minColumnWidth: CGFloat = 540,
+        dualColumnThreshold: CGFloat = duoDualColumnMinWidth,
+        spacing: CGFloat = 14,
+        creaseGutterOverride: CGFloat? = nil,
+        panelCount: Int? = nil
+    ) -> GridMetrics {
+        let cols = resolvedColumnCount(
             panelsPerRow: panelsPerRow,
             measuredWidth: measuredWidth,
             minColumnWidth: minColumnWidth,
+            dualColumnThreshold: dualColumnThreshold,
             spacing: spacing,
+            creaseGutterOverride: creaseGutterOverride,
+            panelCount: panelCount
+        )
+        let colSpacing = resolvedColumnSpacing(
+            columnCount: cols,
+            measuredWidth: measuredWidth,
+            baseSpacing: spacing,
+            creaseGutterOverride: creaseGutterOverride
+        )
+        let estimatedWidth: CGFloat
+        if measuredWidth > 0 {
+            let totalGutter = CGFloat(max(0, cols - 1)) * colSpacing
+            estimatedWidth = max(0, (measuredWidth - totalGutter) / CGFloat(max(1, cols)))
+        } else {
+            estimatedWidth = 0
+        }
+        return GridMetrics(
+            columnCount: cols,
+            columnSpacing: colSpacing,
+            rowSpacing: spacing,
+            estimatedColumnWidth: estimatedWidth,
+            usesDualColumnCreaseGutter: cols == 2 && colSpacing > spacing
+        )
+    }
+
+    private var resolvedGridMetrics: GridMetrics {
+        Self.resolvedMetrics(
+            panelsPerRow: panelsPerRow,
+            measuredWidth: measuredWidth,
+            minColumnWidth: minColumnWidth,
+            dualColumnThreshold: dualColumnThreshold,
+            spacing: spacing,
+            creaseGutterOverride: creaseGutterSpacing,
             panelCount: count
         )
     }
 
-    /// flexible 均分填满整宽;minimum 给下限,窗口太窄时面板会偏挤而非压没。
+    /// flexible 均分填满整宽;minimum 给下限,双列时使用中央折痕呼吸间距。
     private var columns: [GridItem] {
-        Array(
-            repeating: GridItem(.flexible(minimum: Self.panelMinimumWidth), spacing: spacing, alignment: .top),
-            count: max(1, resolvedColumnCount)
+        let metrics = resolvedGridMetrics
+        return Array(
+            repeating: GridItem(
+                .flexible(minimum: Self.panelMinimumWidth),
+                spacing: metrics.columnSpacing,
+                alignment: .top
+            ),
+            count: max(1, metrics.columnCount)
         )
     }
 
     var body: some View {
+        let metrics = resolvedGridMetrics
         LazyVGrid(
             columns: columns,
             alignment: .leading,
-            spacing: spacing
+            spacing: metrics.rowSpacing
         ) {
             content
         }
+        .environment(\.panelColumnWidth, metrics.estimatedColumnWidth)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         // 与 RootView 测量窗口宽度同一做法：直接读当前视图尺寸，折叠和旋转后也会更新。
         .onGeometryChange(for: CGFloat.self) { proxy in

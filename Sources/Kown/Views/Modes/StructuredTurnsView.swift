@@ -264,7 +264,7 @@ struct StructuredTurnsView: View {
         if stacksVertically {
             VStack(alignment: .leading, spacing: 14) { content() }
         } else {
-            AdaptivePanelGrid(minColumnWidth: 460, count: count) { content() }
+            AdaptivePanelGrid(minColumnWidth: 460, dualColumnThreshold: 520, count: count) { content() }
         }
     }
 

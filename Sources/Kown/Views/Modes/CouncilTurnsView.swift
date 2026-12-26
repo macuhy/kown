@@ -210,13 +210,17 @@ struct CouncilTurnsView: View {
         }
     }
 
-    /// 紧凑(iPhone)用 VStack,常规(iPad / Mac)按可用宽度自动换列。
+    /// 紧凑(iPhone 外屏)用 VStack,常规(Duo 7.6" 内屏 / iPad / Mac)按可用宽度自动换列并保留折痕间距。
     @ViewBuilder
     private func panelStack<Content: View>(count: Int, @ViewBuilder content: () -> Content) -> some View {
         if stacksVertically {
             VStack(alignment: .leading, spacing: 14) { content() }
         } else {
-            AdaptivePanelGrid(count: count) { content() }
+            AdaptivePanelGrid(
+                minColumnWidth: 540,
+                dualColumnThreshold: AdaptivePanelGrid<Content>.duoDualColumnMinWidth,
+                count: count
+            ) { content() }
         }
     }
 

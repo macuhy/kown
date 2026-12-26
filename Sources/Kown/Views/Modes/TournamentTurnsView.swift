@@ -356,7 +356,11 @@ struct TournamentTurnsView: View {
         if stacksVertically {
             VStack(alignment: .leading, spacing: 14) { content() }
         } else {
-            AdaptivePanelGrid(count: count) { content() }
+            AdaptivePanelGrid(
+                minColumnWidth: 540,
+                dualColumnThreshold: AdaptivePanelGrid<Content>.duoDualColumnMinWidth,
+                count: count
+            ) { content() }
         }
     }
 

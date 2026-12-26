@@ -174,13 +174,13 @@ struct CompareTurnsView: View {
         }
     }
 
-    /// iPhone 用 VStack;其他按可用宽度自动换列。
+    /// iPhone 紧凑单列用 VStack; Duo 7.6" 内屏（>=540pt）及桌面端并排双列对照。
     @ViewBuilder
     private func comparePanels<Content: View>(count: Int, @ViewBuilder content: () -> Content) -> some View {
         if stacksVertically {
             VStack(alignment: .leading, spacing: 14) { content() }
         } else {
-            AdaptivePanelGrid(minColumnWidth: 520, count: count) { content() }
+            AdaptivePanelGrid(minColumnWidth: 520, dualColumnThreshold: 540, count: count) { content() }
         }
     }
 
