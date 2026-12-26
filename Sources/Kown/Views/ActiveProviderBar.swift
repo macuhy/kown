@@ -271,6 +271,7 @@ struct ActiveProviderBar: View {
                 )
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: chipsKey)
         .padding(.horizontal, contentHorizontalPadding)
         .padding(.vertical, compactChrome ? 4 : contentVerticalPadding)
@@ -436,7 +437,9 @@ struct ActiveProviderBar: View {
                 )
                 readinessActionButtons(mode: mode, isZero: isZero, dockMode: dockMode)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, contentHorizontalPadding)
         .padding(.vertical, compactChrome ? 5 : contentVerticalPadding)
         .background {

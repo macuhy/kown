@@ -56,10 +56,22 @@ enum GlanceVerdictGridMetrics {
         cardCount <= 1 ? 1 : 2
     }
 
+    /// 结合可用宽度与 Dynamic Type 的自适应列数：极窄屏（< 290pt）或特大辅助字号（>= .accessibility2）降级为单列防止截断。
+    static func columnCount(
+        for cardCount: Int,
+        availableWidth: CGFloat,
+        dynamicTypeSize: DynamicTypeSize
+    ) -> Int {
+        guard cardCount > 1 else { return 1 }
+        if dynamicTypeSize >= .accessibility2 { return 1 }
+        if availableWidth.isFinite, availableWidth > 0, availableWidth < 290 { return 1 }
+        return 2
+    }
+
     /// 将卡片切分为等高行数组。
-    static func rows(for cards: [GlanceVerdictCardItem]) -> [[GlanceVerdictCardItem]] {
+    static func rows(for cards: [GlanceVerdictCardItem], columns: Int? = nil) -> [[GlanceVerdictCardItem]] {
         guard !cards.isEmpty else { return [] }
-        let cols = columnCount(for: cards.count)
+        let cols = max(1, columns ?? columnCount(for: cards.count))
         if cols == 1 {
             return cards.map { [$0] }
         }
@@ -102,15 +114,20 @@ struct GlanceVerdictBentoCardView: View {
     /// 点击单张模型卡片回调（可选，便于跳转对应模型全文）。
     var onTapCard: ((GlanceVerdictCardItem) -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+
     private var outerCornerRadius: CGFloat { compact ? 24 : 28 }
     private var innerCornerRadius: CGFloat { compact ? 18 : 20 }
     private var tileCornerRadius: CGFloat { compact ? 13 : 15 }
     private var gridSpacing: CGFloat { 8 }
     private var cardMinHeight: CGFloat { compact ? 142 : 172 }
     private var heroFontSize: CGFloat { compact ? 36 : 42 }
+    private var actionHitTarget: CGFloat { TapTarget.chipHeight ?? 32 }
 
     var body: some View {
-        VStack(spacing: gridSpacing) {
+        let innerCard = VStack(spacing: gridSpacing) {
             topVerdictBanner
             verdictCardGrid
             if showBottomDock {
@@ -122,65 +139,40 @@ struct GlanceVerdictBentoCardView: View {
             RoundedRectangle(cornerRadius: innerCornerRadius, style: .continuous)
                 .fill(GlanceVerdictPalette.innerSurface)
         )
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: outerCornerRadius, style: .continuous)
-                .fill(GlanceVerdictPalette.outerBezel)
-        )
-        .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 10)
+        .kownEraseToAnyView()
+
+        innerCard
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: outerCornerRadius, style: .continuous)
+                    .fill(GlanceVerdictPalette.outerBezel)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: outerCornerRadius, style: .continuous)
+                    .strokeBorder(
+                        Color.white.opacity(colorScheme == .dark ? 0.14 : 0.06),
+                        lineWidth: 1
+                    )
+            }
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.24), radius: 18, x: 0, y: 10)
+            .kownEraseToAnyView()
     }
 
     // MARK: - 顶部琥珀金结论横幅
 
     private var topVerdictBanner: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(summary.consensusHeadline)
-                    .font(.system(size: compact ? 16 : 17, weight: .bold))
-                    .foregroundStyle(GlanceVerdictPalette.bannerInk)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let divergence = summary.divergenceSubtitle,
-                   !divergence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(divergence)
-                        .font(.system(size: compact ? 15 : 16, weight: .bold))
-                        .foregroundStyle(GlanceVerdictPalette.bannerInk)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                bannerTextBlock
+                Spacer(minLength: 8)
+                bannerActionButtons
             }
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 10) {
-                if let onTapSharePoster {
-                    Button(action: onTapSharePoster) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(GlanceVerdictPalette.bannerInk)
-                            .frame(width: 28, height: 28)
-                            .background(
-                                Circle()
-                                    .fill(GlanceVerdictPalette.bannerInk.opacity(0.10))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("分享结论海报")
+            VStack(alignment: .leading, spacing: 8) {
+                bannerTextBlock
+                HStack {
+                    Spacer(minLength: 0)
+                    bannerActionButtons
                 }
-
-                Button {
-                    onTapCompare?()
-                } label: {
-                    Text(compareButtonTitle)
-                        .font(.system(size: compact ? 14 : 15, weight: .semibold))
-                        .foregroundStyle(GlanceVerdictPalette.bannerInk)
-                        .underline(true, color: GlanceVerdictPalette.bannerInk)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(compareButtonTitle)
             }
         }
         .padding(.horizontal, compact ? 14 : 16)
@@ -192,11 +184,71 @@ struct GlanceVerdictBentoCardView: View {
         )
     }
 
+    private var bannerTextBlock: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(summary.consensusHeadline)
+                .font(.system(size: compact ? 16 : 17, weight: .bold))
+                .foregroundStyle(GlanceVerdictPalette.bannerInk)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let divergence = summary.divergenceSubtitle,
+               !divergence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(divergence)
+                    .font(.system(size: compact ? 15 : 16, weight: .bold))
+                    .foregroundStyle(GlanceVerdictPalette.bannerInk)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var bannerActionButtons: some View {
+        HStack(spacing: 10) {
+            if let onTapSharePoster {
+                Button(action: onTapSharePoster) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(GlanceVerdictPalette.bannerInk)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            Circle()
+                                .fill(GlanceVerdictPalette.bannerInk.opacity(0.10))
+                        )
+                        .frame(minWidth: actionHitTarget, minHeight: actionHitTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("分享结论海报")
+            }
+
+            Button {
+                onTapCompare?()
+            } label: {
+                Text(compareButtonTitle)
+                    .font(.system(size: compact ? 14 : 15, weight: .semibold))
+                    .foregroundStyle(GlanceVerdictPalette.bannerInk)
+                    .underline(true, color: GlanceVerdictPalette.bannerInk)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+                    .frame(minWidth: actionHitTarget, minHeight: actionHitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(compareButtonTitle)
+        }
+        .fixedSize()
+    }
+
     // MARK: - 中部自适应等高卡片宫格
 
     private var verdictCardGrid: some View {
-        let rows = GlanceVerdictGridMetrics.rows(for: summary.cards)
-        let columns = GlanceVerdictGridMetrics.columnCount(for: summary.cards.count)
+        let columns = GlanceVerdictGridMetrics.columnCount(
+            for: summary.cards.count,
+            availableWidth: chatColumnWidth,
+            dynamicTypeSize: dynamicTypeSize
+        )
+        let rows = GlanceVerdictGridMetrics.rows(for: summary.cards, columns: columns)
 
         return Grid(alignment: .topLeading, horizontalSpacing: gridSpacing, verticalSpacing: gridSpacing) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
@@ -268,30 +320,18 @@ struct GlanceVerdictBentoCardView: View {
     // MARK: - 底部深海军蓝提问坞
 
     private var bottomPromptDock: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text(summary.prompt)
-                .font(.system(size: compact ? 14 : 15, weight: .medium))
-                .foregroundStyle(GlanceVerdictPalette.dockPrompt)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                onTapAskAgain?()
-            } label: {
-                Text(askAgainButtonTitle)
-                    .font(.system(size: compact ? 14 : 15, weight: .bold))
-                    .foregroundStyle(GlanceVerdictPalette.heroVerdict)
-                    .padding(.horizontal, compact ? 14 : 16)
-                    .padding(.vertical, compact ? 9 : 10)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white)
-                    )
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                dockPromptLabel
+                askAgainButton
             }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: true)
-            .accessibilityLabel(askAgainButtonTitle)
+            VStack(alignment: .leading, spacing: 9) {
+                dockPromptLabel
+                HStack {
+                    Spacer(minLength: 0)
+                    askAgainButton
+                }
+            }
         }
         .padding(.horizontal, compact ? 14 : 16)
         .padding(.vertical, compact ? 10 : 12)
@@ -300,6 +340,36 @@ struct GlanceVerdictBentoCardView: View {
             RoundedRectangle(cornerRadius: tileCornerRadius, style: .continuous)
                 .fill(GlanceVerdictPalette.bottomDock)
         )
+    }
+
+    private var dockPromptLabel: some View {
+        Text(summary.prompt)
+            .font(.system(size: compact ? 14 : 15, weight: .medium))
+            .foregroundStyle(GlanceVerdictPalette.dockPrompt)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var askAgainButton: some View {
+        Button {
+            onTapAskAgain?()
+        } label: {
+            Text(askAgainButtonTitle)
+                .font(.system(size: compact ? 14 : 15, weight: .bold))
+                .foregroundStyle(GlanceVerdictPalette.heroVerdict)
+                .padding(.horizontal, compact ? 14 : 16)
+                .padding(.vertical, compact ? 9 : 10)
+                .frame(minHeight: TapTarget.chipHeight ?? 36)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white)
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: true)
+        .accessibilityLabel(askAgainButtonTitle)
     }
 }
 

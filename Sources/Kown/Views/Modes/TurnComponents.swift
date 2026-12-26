@@ -76,6 +76,11 @@ enum AnswerFooterLayout {
     nonisolated static func regenerateTitle(for density: Density) -> String {
         density == .dualColumnNarrow ? "重答" : "换模型"
     }
+
+    /// 窄双列面板把 0.39.0 新增的「转社媒」缩短为 2 字「社媒」，避免双列窄卡底部 9 颗胶囊多出一行孤儿按钮。
+    nonisolated static func socialButtonTitle(for density: Density) -> String {
+        density == .dualColumnNarrow ? "社媒" : "转社媒"
+    }
 }
 
 /// 底部操作胶囊按钮的轻量弹簧微交互反馈（触控按压缩放 + 透明度响应）。
@@ -191,9 +196,11 @@ private struct FooterFavoriteLeafButton: View {
     var onToggled: ((Bool) -> Void)? = nil
 
     @ObservedObject private var favorites = FavoritesStore.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let faved = favorites.contains(text)
+        let activeStarTint = KownSemanticContrast.amberForeground(for: colorScheme)
         Button {
             let adding = !faved
             withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
@@ -204,7 +211,7 @@ private struct FooterFavoriteLeafButton: View {
             FooterActionChip(
                 title: faved ? "已收藏" : "收藏",
                 systemImage: faved ? "star.fill" : "star",
-                tint: faved ? .yellow : .secondary,
+                tint: faved ? activeStarTint : .secondary,
                 isActive: faved,
                 density: density,
                 compactIconOnly: compactIconOnly
@@ -341,6 +348,7 @@ struct AnswerFooterBar: View {
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     @Environment(\.panelColumnWidth) private var panelColumnWidth
     @Environment(\.openSocialStudio) private var openSocialStudio
+    @Environment(\.colorScheme) private var colorScheme
 
     private var isCompactEnvironment: Bool {
         #if os(iOS)
@@ -558,7 +566,7 @@ struct AnswerFooterBar: View {
                 recordDeliverableSignal()
                 showDeliverableStudio = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "shippingbox.and.arrow.backward")
                         .font(.caption.weight(.black))
                     Text("交付")
@@ -566,9 +574,12 @@ struct AnswerFooterBar: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(tint)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, AnswerFooterLayout.chipHorizontalPadding(for: density) + 1)
                 .padding(.vertical, 6)
-                .frame(minHeight: TapTarget.chipHeight)
+                .frame(
+                    minWidth: AnswerFooterLayout.chipMinimumWidth(for: density),
+                    minHeight: TapTarget.chipHeight
+                )
                 .background(
                     LinearGradient(
                         colors: [tint.opacity(0.16), tint.opacity(0.07)],
@@ -581,9 +592,11 @@ struct AnswerFooterBar: View {
                     Capsule(style: .continuous)
                         .strokeBorder(tint.opacity(0.22), lineWidth: 1)
                 }
+                .contentShape(Capsule())
                 .fixedSize()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FooterChipButtonStyle())
+            .accessibilityLabel("整理为交付物")
             .help("整理为交付物并发布/导出")
 
             Button {
@@ -599,13 +612,14 @@ struct AnswerFooterBar: View {
                 }
             } label: {
                 FooterActionChip(
-                    title: "转社媒",
+                    title: AnswerFooterLayout.socialButtonTitle(for: density),
                     systemImage: "sparkles.rectangle.stack",
-                    tint: Color(red: 0.90, green: 0.32, blue: 0.34),
+                    tint: KownSemanticContrast.socialCoralForeground(for: colorScheme),
                     density: density
                 )
             }
             .buttonStyle(FooterChipButtonStyle())
+            .accessibilityLabel("转社媒创作")
             .help("一键转小红书轮播、公众号排版、X 串推或短视频提词")
         }
     }
@@ -753,6 +767,7 @@ struct TurnGlanceCollapseBar: View {
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.colorScheme) private var colorScheme
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -794,7 +809,7 @@ struct TurnGlanceCollapseBar: View {
         HStack(spacing: 7) {
             Image(systemName: hasDisagreement ? "bolt.horizontal.circle.fill" : "checkmark.seal.fill")
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(InlineGlancePalette.bannerAmber)
+                .foregroundStyle(KownSemanticContrast.amberForeground(for: colorScheme))
             Text(summary)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.primary)
@@ -1144,6 +1159,7 @@ struct HistoricalResponseCard: View {
     /// 多模型网格中单卡估算宽度（Duo 7.6" 内屏双列约 270–360pt）。
     @Environment(\.panelColumnWidth) private var panelColumnWidth
     @Environment(\.openSocialStudio) private var openSocialStudio
+    @Environment(\.colorScheme) private var colorScheme
     /// iOS 紧凑宽度:footer 动作按钮只显示图标,避免窄卡片里文字被逐字竖排。
     /// 窄列也改回短标题。只显示图标时，保存会单独换到下一行，和交付分不清。
     private var compactFooter: Bool {
@@ -1575,7 +1591,7 @@ struct HistoricalResponseCard: View {
                 recordCardImplicit(.createDeliverable)
                 showDeliverableStudio = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "shippingbox.and.arrow.backward")
                         .font(.caption.weight(.black))
                     Text("交付")
@@ -1583,9 +1599,12 @@ struct HistoricalResponseCard: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(accentColor)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, AnswerFooterLayout.chipHorizontalPadding(for: footerDensity) + 1)
                 .padding(.vertical, 6)
-                .frame(minHeight: TapTarget.chipHeight)
+                .frame(
+                    minWidth: AnswerFooterLayout.chipMinimumWidth(for: footerDensity),
+                    minHeight: TapTarget.chipHeight
+                )
                 .background(
                     LinearGradient(
                         colors: [accentColor.opacity(0.16), accentColor.opacity(0.07)],
@@ -1598,9 +1617,11 @@ struct HistoricalResponseCard: View {
                     Capsule(style: .continuous)
                         .strokeBorder(accentColor.opacity(0.22), lineWidth: 1)
                 }
+                .contentShape(Capsule())
                 .fixedSize()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FooterChipButtonStyle())
+            .accessibilityLabel("整理为交付物")
             .help("整理为交付物并发布/导出")
 
             Button {
@@ -1612,12 +1633,13 @@ struct HistoricalResponseCard: View {
                 )
             } label: {
                 chipLabel(
-                    "转社媒",
+                    AnswerFooterLayout.socialButtonTitle(for: footerDensity),
                     systemImage: "sparkles.rectangle.stack",
-                    tint: Color(red: 0.90, green: 0.32, blue: 0.34)
+                    tint: KownSemanticContrast.socialCoralForeground(for: colorScheme)
                 )
             }
             .buttonStyle(FooterChipButtonStyle())
+            .accessibilityLabel("转社媒创作")
             .help("一键转小红书轮播、公众号排版、X 串推或短视频提词")
         }
     }
