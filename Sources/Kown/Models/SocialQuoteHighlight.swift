@@ -1406,3 +1406,174 @@ enum SocialShowNotesGenerator {
         return Array(tags.prefix(5))
     }
 }
+
+
+// MARK: - 社交金句画报模板、比例与载荷定义
+
+/// 5 款社交金句画报风格模板（同时驱动静态画报与动态声波 MP4 视觉主题）。
+enum SocialQuotePosterStyle: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    /// 黑胶唱片：深黑爵士录音室质感 + 旋转唱片纹理 + 唱针 + 声波底轨
+    case vinylRecord
+    /// 毛玻璃歌词：Apple Music / Spotify 歌词卡质感 + 弥散渐变 + 霜化玻璃卡片
+    case frostedLyrics
+    /// 纽约客书摘：经典纸媒刊物风 + 复古米白纸底 + 双线边框 + 衬线排印
+    case newYorkerExcerpt
+    /// 极客终端：碳黑 CRT 终端窗口 + 红黄绿灯 + 荧光翠绿等宽代码排印
+    case geekTerminal
+    /// 双 AI 对话：对立金句/双主播双气泡交锋卡 + 对比标识 + 张力结论栏
+    case dualAIDialogue
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .vinylRecord:      return "黑胶唱片"
+        case .frostedLyrics:    return "毛玻璃歌词"
+        case .newYorkerExcerpt: return "纽约客书摘"
+        case .geekTerminal:     return "极客终端"
+        case .dualAIDialogue:   return "双AI对话"
+        }
+    }
+
+    var shortSubtitle: String {
+        switch self {
+        case .vinylRecord:      return "深邃黑胶唱片 · 播客质感"
+        case .frostedLyrics:    return "弥散流光玻璃 · 歌词氛围"
+        case .newYorkerExcerpt: return "典雅纸媒书摘 · 衬线排印"
+        case .geekTerminal:     return "开发者命令行 · 极客硬核"
+        case .dualAIDialogue:   return "双视角气泡碰撞 · 辩论出片"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .vinylRecord:      return "opticaldisc.fill"
+        case .frostedLyrics:    return "music.quarternote.3"
+        case .newYorkerExcerpt: return "book.pages.fill"
+        case .geekTerminal:     return "terminal.fill"
+        case .dualAIDialogue:   return "bubble.left.and.bubble.right.fill"
+        }
+    }
+}
+
+/// 社交媒体画幅比例（1:1 朋友圈/IG，3:4 小红书，9:16 抖音/视频号/Reels）。
+enum SocialQuoteAspectRatio: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case square1x1
+    case portrait3x4
+    case vertical9x16
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .square1x1:    return "1:1 方图"
+        case .portrait3x4:  return "3:4 小红书"
+        case .vertical9x16: return "9:16 短视频"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .square1x1:    return "1:1"
+        case .portrait3x4:  return "3:4"
+        case .vertical9x16: return "9:16"
+        }
+    }
+
+    var platformHint: String {
+        switch self {
+        case .square1x1:    return "朋友圈 / X / 播客封面"
+        case .portrait3x4:  return "小红书 / 即刻 / 图文帖"
+        case .vertical9x16: return "抖音 / 视频号 / Reels"
+        }
+    }
+
+    /// 静态画报逻辑点尺寸（配合 3× 缩放精准输出 1080×1080 / 1080×1440 / 1080×1920 高清 PNG）。
+    var canvasPointSize: CGSize {
+        switch self {
+        case .square1x1:    return CGSize(width: 360, height: 360)
+        case .portrait3x4:  return CGSize(width: 360, height: 480)
+        case .vertical9x16: return CGSize(width: 360, height: 640)
+        }
+    }
+
+    /// 1080p 基准像素尺寸（保证偶数像素，完全兼容 H.264 编码器）。
+    func pixelSize(shortEdge: Int = 1080) -> (width: Int, height: Int) {
+        let clamped = max(180, shortEdge)
+        let evenWidth = (clamped / 2) * 2
+        let rawHeight: Int
+        switch self {
+        case .square1x1:    rawHeight = evenWidth
+        case .portrait3x4:  rawHeight = Int((Double(evenWidth) * 4.0 / 3.0).rounded())
+        case .vertical9x16: rawHeight = Int((Double(evenWidth) * 16.0 / 9.0).rounded())
+        }
+        let evenHeight = (rawHeight / 2) * 2
+        return (evenWidth, evenHeight)
+    }
+
+    var widthToHeightRatio: CGFloat {
+        let size = canvasPointSize
+        return size.width / size.height
+    }
+}
+
+/// 金句画报渲染载荷（驱动 5 款卡片与 3× PNG 导出）。
+struct SocialQuotePosterPayload: Equatable, Hashable, Sendable {
+    var quote: SocialQuoteHighlight
+    var contrastingPair: SocialContrastingQuotePair?
+    var style: SocialQuotePosterStyle
+    var aspectRatio: SocialQuoteAspectRatio
+    var showTimestamp: Bool
+    var showWatermark: Bool
+    var watermarkText: String
+    var editionDateText: String
+    /// 静态声波装饰或动画帧时的波形包络样本（0...1）。
+    var waveformSamples: [Float]
+
+    init(
+        quote: SocialQuoteHighlight,
+        contrastingPair: SocialContrastingQuotePair? = nil,
+        style: SocialQuotePosterStyle = .vinylRecord,
+        aspectRatio: SocialQuoteAspectRatio = .portrait3x4,
+        showTimestamp: Bool = true,
+        showWatermark: Bool = true,
+        watermarkText: String = "KOWN · AI 金句画报工坊",
+        editionDateText: String = ConversationChromeCopy.exportDate(Date()),
+        waveformSamples: [Float] = []
+    ) {
+        self.quote = quote
+        self.contrastingPair = contrastingPair
+        self.style = style
+        self.aspectRatio = aspectRatio
+        self.showTimestamp = showTimestamp
+        self.showWatermark = showWatermark
+        self.watermarkText = watermarkText
+        self.editionDateText = editionDateText
+        self.waveformSamples = waveformSamples.isEmpty
+            ? Self.deterministicDecorationBars(seedText: quote.text, count: 28)
+            : waveformSamples
+    }
+
+    /// 当未绑定外部真实音频时，根据金句文本生成美观且确定性的装饰声波柱。
+    static func deterministicDecorationBars(seedText: String, count: Int) -> [Float] {
+        let n = max(8, count)
+        let scalarSum = seedText.unicodeScalars.reduce(UInt64(17)) { ($0 &* 31) &+ UInt64($1.value) }
+        return (0..<n).map { idx in
+            let progress = Double(idx) / Double(max(1, n - 1))
+            let bell = sin(progress * .pi)
+            let waveA = sin(Double(idx) * 0.72 + Double(scalarSum % 19))
+            let waveB = cos(Double(idx) * 1.45 + Double((scalarSum / 7) % 13))
+            let raw = 0.22 + 0.52 * bell + 0.16 * waveA + 0.10 * waveB
+            return Float(max(0.14, min(1.0, raw)))
+        }
+    }
+}
+
+/// 3× 高清 PNG 导出结果。
+struct SocialQuotePosterRenderOutput: Sendable {
+    let pngData: Data
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let pointSize: CGSize
+    let appliedScale: CGFloat
+}
