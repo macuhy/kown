@@ -842,3 +842,1582 @@ struct SocialCarouselSlideCanvasView: View {
         .kownEraseToAnyView()
     }
 }
+
+
+// MARK: - 工坊入口载荷与 Duo 双屏自适应布局策略
+
+/// 打开「小红书 / Instagram 多页爆款图文轮播工坊」的请求载荷。
+struct SocialCarouselStudioRequest: Identifiable, Sendable {
+    let id = UUID()
+    let conversationTitle: String
+    let mode: ConversationMode
+    let turns: [Turn]
+    let initialTurnID: UUID?
+    let rawFallbackText: String
+    let availableProviders: [ProviderConfig]
+    var initialAspectRatio: SocialCarouselAspectRatio
+    var initialTheme: SocialCarouselTheme
+
+    init(
+        conversationTitle: String,
+        mode: ConversationMode = .council,
+        turns: [Turn],
+        initialTurnID: UUID? = nil,
+        availableProviders: [ProviderConfig] = [],
+        initialAspectRatio: SocialCarouselAspectRatio = .xiaohongshu3x4,
+        initialTheme: SocialCarouselTheme = .creamMagazine
+    ) {
+        self.conversationTitle = conversationTitle
+        self.mode = mode
+        self.turns = turns
+        self.initialTurnID = initialTurnID ?? turns.last?.id
+        self.rawFallbackText = ""
+        self.availableProviders = availableProviders
+        self.initialAspectRatio = initialAspectRatio
+        self.initialTheme = initialTheme
+    }
+
+    init(
+        title: String,
+        rawText: String,
+        mode: ConversationMode = .direct,
+        availableProviders: [ProviderConfig] = [],
+        initialAspectRatio: SocialCarouselAspectRatio = .xiaohongshu3x4,
+        initialTheme: SocialCarouselTheme = .creamMagazine
+    ) {
+        self.conversationTitle = title
+        self.mode = mode
+        self.turns = []
+        self.initialTurnID = nil
+        self.rawFallbackText = rawText
+        self.availableProviders = availableProviders
+        self.initialAspectRatio = initialAspectRatio
+        self.initialTheme = initialTheme
+    }
+
+    var initialTurn: Turn? {
+        if let initialTurnID, let matched = turns.first(where: { $0.id == initialTurnID }) {
+            return matched
+        }
+        return turns.last
+    }
+}
+
+/// 轮播工坊跨平台 & iPhone Duo 双屏自适应布局决策（纯函数，便于单测验证）。
+enum SocialCarouselStudioLayout {
+    enum Mode: String, Equatable, Sendable {
+        /// iPhone Duo 5.4" 外屏紧凑态：上下结构（上方滑页预览舞台 + 下方内联编辑）。
+        case outerStacked
+        /// iPhone Duo 7.6" 内屏展开态：左预览 + 24pt 折痕安全槽 + 右编辑双栏。
+        case innerDualPane
+        /// macOS / 大屏宽屏态：左侧高保真滑页预览舞台 + 右侧 410pt 专业工作面板。
+        case desktopWide
+    }
+
+    struct Metrics: Equatable, Sendable {
+        let mode: Mode
+        let hingeGutter: CGFloat
+        let previewColumnWidth: CGFloat?
+        let editorColumnWidth: CGFloat?
+        let showsCompactHeader: Bool
+    }
+
+    static func resolve(
+        posture: DuoDisplayPosture,
+        availableWidth: CGFloat,
+        isMacOS: Bool
+    ) -> Metrics {
+        let safeWidth = availableWidth.isFinite ? max(0, availableWidth) : 0
+        switch posture {
+        case .outerCompact:
+            return Metrics(
+                mode: .outerStacked,
+                hingeGutter: 0,
+                previewColumnWidth: nil,
+                editorColumnWidth: nil,
+                showsCompactHeader: true
+            )
+
+        case .innerUnfolded:
+            let gutter = iPhoneDuoSpec.innerHingeSafeGutter
+            if safeWidth >= 560 {
+                let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                    totalWidth: safeWidth,
+                    hingeGutter: gutter
+                )
+                return Metrics(
+                    mode: .innerDualPane,
+                    hingeGutter: gutter,
+                    previewColumnWidth: panes.chatWidth,
+                    editorColumnWidth: panes.workbenchWidth,
+                    showsCompactHeader: false
+                )
+            }
+            return Metrics(
+                mode: .outerStacked,
+                hingeGutter: 0,
+                previewColumnWidth: nil,
+                editorColumnWidth: nil,
+                showsCompactHeader: true
+            )
+
+        case .desktopWide:
+            if !isMacOS && safeWidth > 0 && safeWidth < 740 {
+                return Metrics(
+                    mode: .outerStacked,
+                    hingeGutter: 0,
+                    previewColumnWidth: nil,
+                    editorColumnWidth: nil,
+                    showsCompactHeader: true
+                )
+            }
+            let editorW: CGFloat = safeWidth >= 1160 ? 420 : 380
+            let previewW: CGFloat? = safeWidth > editorW + 16
+                ? max(320, safeWidth - editorW - 16)
+                : nil
+            return Metrics(
+                mode: .desktopWide,
+                hingeGutter: 16,
+                previewColumnWidth: previewW,
+                editorColumnWidth: editorW,
+                showsCompactHeader: false
+            )
+        }
+    }
+}
+
+/// 右侧 / 下方工坊控制面板的 3 个分区标签。
+private enum SocialCarouselInspectorTab: String, CaseIterable, Identifiable, Sendable {
+    case slideEditor
+    case themeAndRatio
+    case captionWriter
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .slideEditor:   return "单页编辑"
+        case .themeAndRatio: return "主题与画幅"
+        case .captionWriter: return "种草文案"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .slideEditor:   return "square.and.pencil"
+        case .themeAndRatio: return "paintpalette"
+        case .captionWriter: return "text.quote"
+        }
+    }
+}
+
+// MARK: - 红书 / IG 多页图文轮播工坊主视图
+
+/// 小红书 / Instagram 多页爆款图文轮播工坊主视图：
+/// - 支持 5.4" Duo 外屏上下预览编辑、7.6" Duo 内屏左预览右编辑双栏（避开 24pt 铰链折痕）与 macOS 宽屏；
+/// - 内置实时滑页预览、单页内联编辑、6 款杂志主题、3 种黄金画幅、SafeShare 隐私脱敏开关与流式种草文案改写；
+/// - 严格遵守 iOS 1MB 主线程栈安全红线：每段修饰符链 ≤ 5 层并通过 `AnyView` / `kownEraseToAnyView()` 分段擦除类型。
+struct SocialCarouselStudioView: View {
+    let request: SocialCarouselStudioRequest
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
+
+    @State private var selectedTurnID: UUID?
+    @State private var deck: SocialCarouselDeck
+    @State private var currentSlideIndex: Int = 0
+    @State private var activeTab: SocialCarouselInspectorTab = .slideEditor
+    @State private var containerWidth: CGFloat = 960
+
+    // 流式大模型种草文案改写状态
+    @State private var isStreamingCaption = false
+    @State private var streamingPreviewText = ""
+    @State private var captionTask: Task<Void, Never>?
+
+    // 导出与状态反馈（Round 5 将接入 3× 批量 PNG 渲染导出器）
+    @State private var isExporting = false
+    @State private var exportProgressText = ""
+    @State private var feedbackMessage: String?
+    @State private var feedbackIsError = false
+    @State private var newHashtagInput = ""
+    #if os(iOS)
+    @State private var shareActivityItems: SocialCarouselSharePayload?
+    #endif
+
+    init(request: SocialCarouselStudioRequest) {
+        self.request = request
+        let initialTurn = request.initialTurn
+        _selectedTurnID = State(initialValue: initialTurn?.id)
+        let builtDeck: SocialCarouselDeck
+        if let initialTurn {
+            builtDeck = SocialCarouselGenerator.generateDeck(
+                from: initialTurn,
+                mode: request.mode,
+                conversationTitle: request.conversationTitle,
+                aspectRatio: request.initialAspectRatio,
+                theme: request.initialTheme
+            )
+        } else {
+            builtDeck = SocialCarouselGenerator.generateDeck(
+                title: request.conversationTitle,
+                rawText: request.rawFallbackText,
+                mode: request.mode,
+                aspectRatio: request.initialAspectRatio,
+                theme: request.initialTheme
+            )
+        }
+        _deck = State(initialValue: builtDeck)
+    }
+
+    private var isMacOS: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    private var layoutMetrics: SocialCarouselStudioLayout.Metrics {
+        SocialCarouselStudioLayout.resolve(
+            posture: duoContext.posture,
+            availableWidth: containerWidth,
+            isMacOS: isMacOS
+        )
+    }
+
+    private var resolvedOutput: (deck: SocialCarouselDeck, report: ExportSanitizationReport) {
+        deck.resolvedForExport()
+    }
+
+    private var safeSlideIndex: Int {
+        guard !deck.slides.isEmpty else { return 0 }
+        return min(max(0, currentSlideIndex), deck.slides.count - 1)
+    }
+
+    private var preferredCaptionProvider: ProviderConfig? {
+        SocialCarouselGenerator.preferredProvider(from: request.availableProviders)
+    }
+
+    var body: some View {
+        let baseContent = VStack(spacing: 0) {
+            headerBar
+            Divider()
+            adaptiveBodyContent
+            Divider()
+            footerActionBar
+        }
+        .background(Color.platformWindowBackground)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 120, abs(containerWidth - width) > 2 {
+                containerWidth = width
+            }
+        }
+        .kownEraseToAnyView()
+
+        let sizedContent = applyPlatformChrome(to: baseContent)
+
+        let withTurnObserver = sizedContent
+            .onChange(of: selectedTurnID) { _, nextID in
+                guard let nextID,
+                      let turn = request.turns.first(where: { $0.id == nextID }) else { return }
+                regenerateDeck(from: turn)
+            }
+            .onDisappear {
+                captionTask?.cancel()
+            }
+            .kownEraseToAnyView()
+
+        #if os(iOS)
+        return withTurnObserver
+            .sheet(item: $shareActivityItems) { payload in
+                SocialCarouselActivitySheet(activityItems: payload.items)
+            }
+            .kownEraseToAnyView()
+        #else
+        return withTurnObserver
+        #endif
+    }
+
+    private func applyPlatformChrome(to view: AnyView) -> AnyView {
+        #if os(macOS)
+        return view
+            .frame(minWidth: 900, idealWidth: 1080, minHeight: 700, idealHeight: 800)
+            .kownEraseToAnyView()
+        #else
+        return view
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .kownEraseToAnyView()
+        #endif
+    }
+
+    // MARK: - 顶栏
+
+    private var headerBar: some View {
+        let metrics = layoutMetrics
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(SocialCarouselThemePalette.palette(for: deck.theme).accent)
+                Image(systemName: "rectangle.stack.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(SocialCarouselThemePalette.palette(for: deck.theme).accentTextOnFill)
+            }
+            .frame(width: 32, height: 32)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(metrics.showsCompactHeader ? "轮播图文工坊" : "小红书 / IG 多页爆款图文工坊")
+                    .font(.system(.headline, design: .rounded).weight(.bold))
+                    .lineLimit(1)
+                Text("\(deck.aspectRatio.shortLabel) · \(deck.aspectRatio.resolutionBadge) · 共 \(deck.slides.count) 页")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if !metrics.showsCompactHeader && request.turns.count > 1 {
+                Picker("选择轮次", selection: $selectedTurnID) {
+                    ForEach(Array(request.turns.enumerated()), id: \.element.id) { idx, turn in
+                        Text("第 \(idx + 1) 轮 · \(String(turn.prompt.prefix(10)))")
+                            .tag(Optional(turn.id))
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 170)
+            }
+
+            Button {
+                regenerateCurrentSource()
+            } label: {
+                Label(metrics.showsCompactHeader ? "重拆" : "一键重拆", systemImage: "wand.and.stars")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button("完成") {
+                dismiss()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - Duo 三形态自适应主体
+
+    private var adaptiveBodyContent: AnyView {
+        let metrics = layoutMetrics
+        let resolved = resolvedOutput
+
+        switch metrics.mode {
+        case .outerStacked:
+            return AnyView(
+                ScrollView {
+                    VStack(spacing: 14) {
+                        SocialCarouselPreviewStageView(
+                            displayDeck: resolved.deck,
+                            sanitizationReport: resolved.report,
+                            currentIndex: $currentSlideIndex,
+                            compactMode: true,
+                            onAddSlide: addNewSlide,
+                            onDuplicateSlide: duplicateCurrentSlide,
+                            onDeleteSlide: deleteCurrentSlide,
+                            onMoveSlide: moveCurrentSlide
+                        )
+                        inspectorPanel(report: resolved.report)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 16)
+                    }
+                    .padding(.top, 10)
+                }
+                .kownEraseToAnyView()
+            )
+
+        case .innerDualPane:
+            let leftW = metrics.previewColumnWidth ?? 360
+            let rightW = metrics.editorColumnWidth ?? 360
+            return AnyView(
+                HStack(spacing: 0) {
+                    ScrollView {
+                        SocialCarouselPreviewStageView(
+                            displayDeck: resolved.deck,
+                            sanitizationReport: resolved.report,
+                            currentIndex: $currentSlideIndex,
+                            compactMode: false,
+                            onAddSlide: addNewSlide,
+                            onDuplicateSlide: duplicateCurrentSlide,
+                            onDeleteSlide: deleteCurrentSlide,
+                            onMoveSlide: moveCurrentSlide
+                        )
+                        .padding(.vertical, 12)
+                    }
+                    .frame(width: leftW)
+                    .kownEraseToAnyView()
+
+                    // 7.6" 内屏中央 24pt 折痕安全槽
+                    ZStack {
+                        Color.platformWindowBackground
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: 1)
+                            .padding(.vertical, 20)
+                    }
+                    .frame(width: metrics.hingeGutter)
+
+                    ScrollView {
+                        inspectorPanel(report: resolved.report)
+                            .padding(14)
+                    }
+                    .frame(width: rightW)
+                    .kownEraseToAnyView()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .kownEraseToAnyView()
+            )
+
+        case .desktopWide:
+            let editorW = metrics.editorColumnWidth ?? 400
+            return AnyView(
+                HStack(spacing: 0) {
+                    ScrollView {
+                        SocialCarouselPreviewStageView(
+                            displayDeck: resolved.deck,
+                            sanitizationReport: resolved.report,
+                            currentIndex: $currentSlideIndex,
+                            compactMode: false,
+                            onAddSlide: addNewSlide,
+                            onDuplicateSlide: duplicateCurrentSlide,
+                            onDeleteSlide: deleteCurrentSlide,
+                            onMoveSlide: moveCurrentSlide
+                        )
+                        .padding(.vertical, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .kownEraseToAnyView()
+
+                    Divider()
+
+                    ScrollView {
+                        inspectorPanel(report: resolved.report)
+                            .padding(18)
+                    }
+                    .frame(width: editorW)
+                    .kownEraseToAnyView()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .kownEraseToAnyView()
+            )
+        }
+    }
+
+    // MARK: - 右侧 / 下方工坊控制面板
+
+    private func inspectorPanel(report: ExportSanitizationReport) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("编辑分区", selection: $activeTab) {
+                ForEach(SocialCarouselInspectorTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            activeInspectorTabContent(report: report)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func activeInspectorTabContent(report: ExportSanitizationReport) -> AnyView {
+        switch activeTab {
+        case .slideEditor:
+            if deck.slides.indices.contains(safeSlideIndex) {
+                return AnyView(
+                    SocialCarouselSlideEditorPanel(
+                        slide: $deck.slides[safeSlideIndex],
+                        pageIndex: safeSlideIndex,
+                        totalPages: deck.slides.count
+                    )
+                )
+            }
+            return AnyView(
+                Text("暂无可编辑卡片")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            )
+
+        case .themeAndRatio:
+            return AnyView(
+                SocialCarouselThemeAndPrivacyPanel(
+                    aspectRatio: $deck.aspectRatio,
+                    theme: $deck.theme,
+                    sanitizePII: $deck.sanitizePII,
+                    author: $deck.author,
+                    sanitizationReport: report
+                )
+            )
+
+        case .captionWriter:
+            return AnyView(
+                SocialCarouselCaptionEditorPanel(
+                    caption: $deck.caption,
+                    newHashtagInput: $newHashtagInput,
+                    providerName: preferredCaptionProvider?.displayName,
+                    isStreaming: isStreamingCaption,
+                    streamingPreview: streamingPreviewText,
+                    onStartStreamRewrite: startStreamingCaptionRewrite,
+                    onCancelStreamRewrite: cancelStreamingCaptionRewrite,
+                    onCopyCaption: copyFormattedCaption
+                )
+            )
+        }
+    }
+
+    // MARK: - 底部操作栏（将在 Round 5 升级接入 3× 批量 PNG 导出）
+
+    private var footerActionBar: some View {
+        VStack(spacing: 6) {
+            if let feedbackMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: feedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(feedbackIsError ? Color.orange : Color.green)
+                    Text(feedbackMessage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(feedbackIsError ? Color.orange : Color.primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            } else if isExporting && !exportProgressText.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(exportProgressText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
+
+            studioExportButtonsBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+        }
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var studioExportButtonsBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                copyCaptionButton
+                Spacer(minLength: 6)
+                exportImageButtons
+            }
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    exportImageButtons
+                }
+                HStack {
+                    copyCaptionButton
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var copyCaptionButton: some View {
+        Button {
+            copyFormattedCaption()
+        } label: {
+            Label("一键复制种草文案", systemImage: "doc.on.clipboard")
+                .font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .disabled(isExporting)
+        .kownEraseToAnyView()
+    }
+
+    private var exportImageButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                performCopyCurrentSlideAction()
+            } label: {
+                Label("复制当前页 3× PNG", systemImage: "photo.on.rectangle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .disabled(isExporting || deck.slides.isEmpty)
+
+            Button {
+                performBatchExportAction()
+            } label: {
+                #if os(macOS)
+                Label("批量导出整套 \(deck.slides.count) 张 3× PNG…", systemImage: "square.and.arrow.down.on.square.fill")
+                    .font(.subheadline.weight(.bold))
+                #else
+                Label("批量分享 \(deck.slides.count) 张 3× PNG", systemImage: "square.and.arrow.up.on.square.fill")
+                    .font(.subheadline.weight(.bold))
+                #endif
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(SocialCarouselThemePalette.palette(for: deck.theme).accent)
+            .disabled(isExporting || deck.slides.isEmpty)
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 卡片增删改排与流式改写动作
+
+    private func regenerateCurrentSource() {
+        if let selectedTurnID,
+           let turn = request.turns.first(where: { $0.id == selectedTurnID }) {
+            regenerateDeck(from: turn)
+        } else {
+            let regenerated = SocialCarouselGenerator.generateDeck(
+                title: request.conversationTitle,
+                rawText: request.rawFallbackText,
+                mode: request.mode,
+                aspectRatio: deck.aspectRatio,
+                theme: deck.theme,
+                author: deck.author,
+                sanitizePII: deck.sanitizePII
+            )
+            deck = regenerated
+            currentSlideIndex = 0
+            showFeedback("已按语义重新智能拆分为 \(regenerated.slides.count) 张卡片", isError: false)
+        }
+    }
+
+    private func regenerateDeck(from turn: Turn) {
+        let regenerated = SocialCarouselGenerator.generateDeck(
+            from: turn,
+            mode: request.mode,
+            conversationTitle: request.conversationTitle,
+            aspectRatio: deck.aspectRatio,
+            theme: deck.theme,
+            author: deck.author,
+            sanitizePII: deck.sanitizePII
+        )
+        deck = regenerated
+        currentSlideIndex = 0
+        showFeedback("已重新从本轮回答拆分为 \(regenerated.slides.count) 张轮播卡", isError: false)
+    }
+
+    private func addNewSlide() {
+        guard deck.slides.count < SocialCarouselDeck.maximumAutoSlideCount else {
+            showFeedback("最多支持 \(SocialCarouselDeck.maximumAutoSlideCount) 张轮播卡片", isError: true)
+            return
+        }
+        let insertIndex = min(deck.slides.count, safeSlideIndex + 1)
+        let newSlide = SocialCarouselSlide(
+            kind: .actionChecklist,
+            kicker: "新增要点",
+            title: "补充核心干货",
+            subtitle: "建议单页控制在 110 字以内",
+            bulletPoints: ["在这里补充第一条高密度建议", "在这里补充第二条避坑要点"],
+            highlightQuote: "一句值得划重点的金句",
+            showsSwipeHint: true
+        )
+        deck.slides.insert(newSlide, at: insertIndex)
+        currentSlideIndex = insertIndex
+    }
+
+    private func duplicateCurrentSlide() {
+        guard deck.slides.count < SocialCarouselDeck.maximumAutoSlideCount,
+              deck.slides.indices.contains(safeSlideIndex) else {
+            showFeedback("已达 9 张卡片上限，无法继续复制", isError: true)
+            return
+        }
+        let source = deck.slides[safeSlideIndex]
+        let copy = SocialCarouselSlide(
+            kind: source.kind,
+            kicker: source.kicker,
+            title: source.title,
+            subtitle: source.subtitle,
+            body: source.body,
+            bulletPoints: source.bulletPoints,
+            aiPoints: source.aiPoints.map {
+                SocialCarouselAIPoint(
+                    modelName: $0.modelName,
+                    stanceBadge: $0.stanceBadge,
+                    summary: $0.summary,
+                    isHighlighted: $0.isHighlighted
+                )
+            },
+            highlightQuote: source.highlightQuote,
+            ctaPrompt: source.ctaPrompt,
+            showsSwipeHint: source.showsSwipeHint
+        )
+        let targetIndex = safeSlideIndex + 1
+        deck.slides.insert(copy, at: targetIndex)
+        currentSlideIndex = targetIndex
+    }
+
+    private func deleteCurrentSlide() {
+        guard deck.slides.count > 1, deck.slides.indices.contains(safeSlideIndex) else {
+            showFeedback("至少需保留 1 张轮播卡片", isError: true)
+            return
+        }
+        deck.slides.remove(at: safeSlideIndex)
+        currentSlideIndex = min(safeSlideIndex, max(0, deck.slides.count - 1))
+    }
+
+    private func moveCurrentSlide(offset: Int) {
+        let from = safeSlideIndex
+        let to = from + offset
+        guard deck.slides.indices.contains(from), deck.slides.indices.contains(to) else { return }
+        let item = deck.slides.remove(at: from)
+        deck.slides.insert(item, at: to)
+        currentSlideIndex = to
+    }
+
+    private func startStreamingCaptionRewrite() {
+        guard let provider = preferredCaptionProvider else {
+            showFeedback("未检测到已启用大模型，请先在设置中启用任意模型", isError: true)
+            return
+        }
+        captionTask?.cancel()
+        isStreamingCaption = true
+        streamingPreviewText = ""
+        let snapshotDeck = resolvedOutput.deck
+
+        captionTask = Task { @MainActor in
+            do {
+                let rewritten = try await SocialCarouselGenerator.streamCaptionRewrite(
+                    for: snapshotDeck,
+                    provider: provider,
+                    onStreamChunk: { partial in
+                        streamingPreviewText = partial
+                    }
+                )
+                if !Task.isCancelled {
+                    deck.caption = rewritten
+                    showFeedback("已由 \(provider.displayName) 流式生成爆款种草文案与 \(rewritten.normalizedHashtags.count) 个标签", isError: false)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    showFeedback("流式改写失败：\(error.localizedDescription)", isError: true)
+                }
+            }
+            isStreamingCaption = false
+        }
+    }
+
+    private func cancelStreamingCaptionRewrite() {
+        captionTask?.cancel()
+        isStreamingCaption = false
+        showFeedback("已取消流式改写", isError: false)
+    }
+
+    private func copyFormattedCaption() {
+        let resolved = resolvedOutput.deck
+        let postText = resolved.caption.formattedPostText
+        guard !postText.isEmpty else {
+            showFeedback("当前种草文案为空，请先输入内容", isError: true)
+            return
+        }
+        Platform.copyText(postText)
+        let suffix = deck.sanitizePII ? "（已通过 SafeShare 隐私校验）" : ""
+        showFeedback("已复制爆款标题 + Emoji 正文 + \(resolved.caption.normalizedHashtags.count) 个标签\(suffix)", isError: false)
+    }
+
+    // Round 5 将在此处接入完整的 3× ImageRenderer 批量 PNG 导出与剪贴板写入实现
+    private func performCopyCurrentSlideAction() {
+        showFeedback("3× 单页 PNG 渲染导出将在 Round 5 接入", isError: false)
+    }
+
+    private func performBatchExportAction() {
+        showFeedback("3× 批量 PNG 渲染导出将在 Round 5 接入", isError: false)
+    }
+
+    private func showFeedback(_ message: String, isError: Bool) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            feedbackMessage = message
+            feedbackIsError = isError
+        }
+    }
+}
+
+// MARK: - 实时滑页预览舞台与缩略胶片轨
+
+private struct SocialCarouselPreviewStageView: View {
+    let displayDeck: SocialCarouselDeck
+    let sanitizationReport: ExportSanitizationReport
+    @Binding var currentIndex: Int
+    let compactMode: Bool
+    let onAddSlide: () -> Void
+    let onDuplicateSlide: () -> Void
+    let onDeleteSlide: () -> Void
+    let onMoveSlide: (Int) -> Void
+
+    @State private var stageWidth: CGFloat = 460
+    @State private var dragOffsetX: CGFloat = 0
+
+    private var safeIndex: Int {
+        guard !displayDeck.slides.isEmpty else { return 0 }
+        return min(max(0, currentIndex), displayDeck.slides.count - 1)
+    }
+
+    private var previewScale: CGFloat {
+        let pointSize = displayDeck.aspectRatio.pointSize
+        let maxDisplayWidth = max(220, min(stageWidth - (compactMode ? 32 : 84), compactMode ? 330 : 410))
+        let maxDisplayHeight: CGFloat = compactMode ? 390 : 510
+        let scaleW = maxDisplayWidth / max(1, pointSize.width)
+        let scaleH = maxDisplayHeight / max(1, pointSize.height)
+        return min(1.0, scaleW, scaleH)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            stageStatusHeader
+            swipeableCardViewport
+            slideFilmstripBar
+            sanitizationPill
+        }
+        .padding(.horizontal, compactMode ? 12 : 18)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 120, abs(stageWidth - width) > 2 {
+                stageWidth = width
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var stageStatusHeader: some View {
+        HStack(spacing: 8) {
+            Label(displayDeck.theme.displayName, systemImage: "sparkles")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+
+            Text(displayDeck.pageBadge(at: safeIndex))
+                .font(.system(.caption, design: .monospaced).weight(.bold))
+                .foregroundStyle(.secondary)
+
+            Spacer(minLength: 4)
+
+            Text("3× \(displayDeck.aspectRatio.resolutionBadge)")
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.platformControlBackground, in: Capsule())
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var swipeableCardViewport: some View {
+        let pointSize = displayDeck.aspectRatio.pointSize
+        let scale = previewScale
+        let fittedW = pointSize.width * scale
+        let fittedH = pointSize.height * scale
+
+        return HStack(spacing: 8) {
+            if !compactMode {
+                pageNavButton(symbol: "chevron.left", disabled: safeIndex <= 0) {
+                    stepPage(-1)
+                }
+            }
+
+            Group {
+                if displayDeck.slides.indices.contains(safeIndex) {
+                    SocialCarouselSlideCanvasView(
+                        slide: displayDeck.slides[safeIndex],
+                        pageIndex: safeIndex,
+                        totalPages: displayDeck.slides.count,
+                        aspectRatio: displayDeck.aspectRatio,
+                        theme: displayDeck.theme,
+                        author: displayDeck.author
+                    )
+                    .scaleEffect(scale, anchor: .topLeading)
+                    .frame(width: fittedW, height: fittedH, alignment: .topLeading)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .kownEraseToAnyView()
+                    .shadow(color: Color.black.opacity(0.18), radius: 18, x: 0, y: 10)
+                    .offset(x: dragOffsetX * 0.25)
+                    .gesture(swipeGesture)
+                    .kownEraseToAnyView()
+                }
+            }
+
+            if !compactMode {
+                pageNavButton(symbol: "chevron.right", disabled: safeIndex >= displayDeck.slides.count - 1) {
+                    stepPage(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .kownEraseToAnyView()
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 20)
+            .onChanged { value in
+                dragOffsetX = value.translation.width
+            }
+            .onEnded { value in
+                let threshold: CGFloat = 42
+                if value.translation.width < -threshold {
+                    stepPage(1)
+                } else if value.translation.width > threshold {
+                    stepPage(-1)
+                }
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                    dragOffsetX = 0
+                }
+            }
+    }
+
+    private func pageNavButton(symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .bold))
+                .frame(width: 30, height: 30)
+                .background(Color.platformControlBackground, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.32 : 1.0)
+        .kownEraseToAnyView()
+    }
+
+    private var slideFilmstripBar: some View {
+        VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(displayDeck.slides.enumerated()), id: \.element.id) { idx, slide in
+                        let selected = idx == safeIndex
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                currentIndex = idx
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(format: "%02d", idx + 1))
+                                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                    .foregroundStyle(selected ? Color.white : .secondary)
+                                Text(slide.kind.shortBadge)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(selected ? Color.white : .primary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                selected
+                                    ? SocialCarouselThemePalette.palette(for: displayDeck.theme).accent
+                                    : Color.platformControlBackground,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            HStack(spacing: 6) {
+                Button { onMoveSlide(-1) } label: {
+                    Image(systemName: "arrow.left")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(safeIndex <= 0)
+
+                Button { onMoveSlide(1) } label: {
+                    Image(systemName: "arrow.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(safeIndex >= displayDeck.slides.count - 1)
+
+                Spacer(minLength: 4)
+
+                Button { onDuplicateSlide() } label: {
+                    Label("复制页", systemImage: "plus.square.on.square")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(displayDeck.slides.count >= SocialCarouselDeck.maximumAutoSlideCount)
+
+                Button { onAddSlide() } label: {
+                    Label("加一页", systemImage: "plus")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(displayDeck.slides.count >= SocialCarouselDeck.maximumAutoSlideCount)
+
+                Button(role: .destructive) { onDeleteSlide() } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(displayDeck.slides.count <= 1)
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var sanitizationPill: some View {
+        let icon: String
+        let tint: Color
+        if !sanitizationReport.sanitizationEnabled {
+            icon = "exclamationmark.shield"
+            tint = .orange
+        } else if sanitizationReport.hasSensitiveContent {
+            icon = "checkmark.shield.fill"
+            tint = .green
+        } else {
+            icon = "lock.shield"
+            tint = .secondary
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+            Text(sanitizationReport.summaryText)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private func stepPage(_ delta: Int) {
+        let target = min(max(0, safeIndex + delta), max(0, displayDeck.slides.count - 1))
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            currentIndex = target
+        }
+    }
+}
+
+// MARK: - 单页内联编辑面板
+
+private struct SocialCarouselSlideEditorPanel: View {
+    @Binding var slide: SocialCarouselSlide
+    let pageIndex: Int
+    let totalPages: Int
+
+    private var charCount: Int { slide.bodyReadingCharCount }
+    private var overBudget: Bool { !slide.isWithinReadingBudget() }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("正在编辑第 \(SocialCarouselSlide.formattedPageNumber(index: pageIndex, total: totalPages)) 页")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text("\(charCount) / \(SocialCarouselSlideKind.recommendedMaxBodyChars) 字")
+                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                    .foregroundStyle(overBudget ? Color.orange : Color.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        (overBudget ? Color.orange : Color.green).opacity(0.14),
+                        in: Capsule()
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("页面类型")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker("页面类型", selection: $slide.kind) {
+                    ForEach(SocialCarouselSlideKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .labelsHidden()
+            }
+
+            inlineField("顶部眉标", placeholder: "例如：核心结论 / 干货 01", text: $slide.kicker)
+            inlineField("卡片主标题", placeholder: "输入高点击标题", text: $slide.title)
+            inlineField("副标题 / 引导语", placeholder: "补充上下文或痛点说明", text: $slide.subtitle)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("正文内容（建议 ≤110 字）")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $slide.body)
+                    .font(.callout)
+                    .frame(minHeight: 74, maxHeight: 112)
+                    .padding(6)
+                    .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    }
+                    .kownEraseToAnyView()
+            }
+
+            inlineField("荧光笔重点金句", placeholder: "将渲染荧光笔下划线高亮", text: $slide.highlightQuote)
+
+            if slide.kind == .actionChecklist || !slide.bulletPoints.isEmpty {
+                bulletsEditorSection
+            }
+
+            if slide.kind == .aiPerspective || !slide.aiPoints.isEmpty {
+                aiPointsEditorSection
+            }
+
+            if slide.kind == .interactiveOutro {
+                inlineField("评论区互动引导语", placeholder: "例如：如果是你，你会怎么选？", text: $slide.ctaPrompt)
+            }
+
+            Toggle("右下角显示「左滑继续 →」引导角标", isOn: $slide.showsSwipeHint)
+                .font(.caption.weight(.medium))
+                .toggleStyle(.switch)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var bulletsEditorSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("干货清单项（\(slide.bulletPoints.count) 条）")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    slide.bulletPoints.append("新增一条干货要点")
+                } label: {
+                    Label("新增要点", systemImage: "plus.circle")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .disabled(slide.bulletPoints.count >= 5)
+            }
+
+            ForEach(slide.bulletPoints.indices, id: \.self) { idx in
+                HStack(spacing: 6) {
+                    TextField("要点 \(idx + 1)", text: $slide.bulletPoints[idx])
+                        .textFieldStyle(.roundedBorder)
+                    Button(role: .destructive) {
+                        slide.bulletPoints.remove(at: idx)
+                    } label: {
+                        Image(systemName: "minus.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var aiPointsEditorSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("多 AI 观点条目（\(slide.aiPoints.count) 条）")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    slide.aiPoints.append(
+                        SocialCarouselAIPoint(modelName: "AI", stanceBadge: "视角", summary: "补充核心观点")
+                    )
+                } label: {
+                    Label("新增模型观点", systemImage: "plus.circle")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .disabled(slide.aiPoints.count >= 4)
+            }
+
+            ForEach($slide.aiPoints) { $point in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        TextField("模型名", text: $point.modelName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 96)
+                        TextField("立场", text: $point.stanceBadge)
+                            .textFieldStyle(.roundedBorder)
+                        Toggle("高亮", isOn: $point.isHighlighted)
+                            .font(.caption2)
+                            .toggleStyle(.checkboxOrSwitch)
+                    }
+                    TextField("观点摘要", text: $point.summary)
+                        .textFieldStyle(.roundedBorder)
+                }
+                .padding(8)
+                .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func inlineField(_ label: String, placeholder: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.roundedBorder)
+        }
+        .kownEraseToAnyView()
+    }
+}
+
+private extension ToggleStyle where Self == SwitchToggleStyle {
+    static var checkboxOrSwitch: SwitchToggleStyle { .switch }
+}
+
+// MARK: - 6 款杂志主题、3 种画幅、SafeShare 脱敏与署名设置面板
+
+private struct SocialCarouselThemeAndPrivacyPanel: View {
+    @Binding var aspectRatio: SocialCarouselAspectRatio
+    @Binding var theme: SocialCarouselTheme
+    @Binding var sanitizePII: Bool
+    @Binding var author: SocialCarouselAuthorSignature
+    let sanitizationReport: ExportSanitizationReport
+
+    private let themeColumns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8)
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            aspectRatioSection
+            themeGridSection
+            safeShareSection
+            authorSignatureSection
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var aspectRatioSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("社媒画幅比例", systemImage: "aspectratio")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                ForEach(SocialCarouselAspectRatio.allCases) { ratio in
+                    let selected = aspectRatio == ratio
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            aspectRatio = ratio
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Text(ratio.shortLabel)
+                                .font(.caption.weight(.bold))
+                            Text(ratio.resolutionBadge)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(selected ? Color.white.opacity(0.85) : .secondary)
+                        }
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity)
+                        .foregroundStyle(selected ? Color.white : Color.primary)
+                        .background(
+                            selected ? Color.accentColor : Color.platformControlBackground,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var themeGridSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("6 款杂志级视觉主题", systemImage: "paintpalette.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            LazyVGrid(columns: themeColumns, spacing: 8) {
+                ForEach(SocialCarouselTheme.allCases) { candidate in
+                    themeSwatchCard(candidate)
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func themeSwatchCard(_ candidate: SocialCarouselTheme) -> some View {
+        let palette = SocialCarouselThemePalette.palette(for: candidate)
+        let selected = theme == candidate
+        return Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                theme = candidate
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Circle().fill(palette.canvasTop).frame(width: 12, height: 12)
+                        .overlay { Circle().strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.6) }
+                    Circle().fill(palette.accent).frame(width: 12, height: 12)
+                    Circle().fill(palette.highlighterStroke).frame(width: 12, height: 12)
+                    Spacer(minLength: 2)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(palette.accent)
+                    }
+                }
+                Text(candidate.displayName)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(candidate.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(selected ? palette.accent : Color.primary.opacity(0.08), lineWidth: selected ? 1.8 : 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    private var safeShareSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("SafeShare 隐私脱敏", systemImage: "hand.raised.shield.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            Toggle(isOn: $sanitizePII) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动脱敏轮播图与文案中的敏感信息")
+                        .font(.caption.weight(.semibold))
+                    Text(sanitizationReport.summaryText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .toggleStyle(.switch)
+            .padding(10)
+            .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var authorSignatureSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("创作者署名栏", systemImage: "signature")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            TextField("创作者昵称（如 @Kown AI 实验室）", text: $author.handle)
+                .textFieldStyle(.roundedBorder)
+            TextField("副签名（如 多模型交叉验证 · 高密度图文）", text: $author.tagline)
+                .textFieldStyle(.roundedBorder)
+            Toggle("显示 via Kown 轻印记", isOn: $author.showBrandBadge)
+                .font(.caption.weight(.medium))
+                .toggleStyle(.switch)
+        }
+        .kownEraseToAnyView()
+    }
+}
+
+// MARK: - 配套种草文案与 10 个 #话题标签工作区
+
+private struct SocialCarouselCaptionEditorPanel: View {
+    @Binding var caption: SocialCarouselCaption
+    @Binding var newHashtagInput: String
+    let providerName: String?
+    let isStreaming: Bool
+    let streamingPreview: String
+    let onStartStreamRewrite: () -> Void
+    let onCancelStreamRewrite: () -> Void
+    let onCopyCaption: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            aiRewriteHeaderBar
+
+            if isStreaming && !streamingPreview.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("大模型流式生成中…")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Text(streamingPreview)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("爆款标题（小红书建议 ≤20 字）")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(caption.headline.count) 字")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(caption.headline.count > 22 ? Color.orange : .secondary)
+                }
+                TextField("输入带 Emoji 的爆款标题", text: $caption.headline)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Emoji 种草正文")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $caption.body)
+                    .font(.callout)
+                    .frame(minHeight: 110, maxHeight: 160)
+                    .padding(6)
+                    .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    }
+                    .kownEraseToAnyView()
+            }
+
+            hashtagsSection
+
+            Button {
+                onCopyCaption()
+            } label: {
+                Label("复制完整发帖文案（标题 + 正文 + 标签）", systemImage: "doc.on.doc.fill")
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var aiRewriteHeaderBar: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(caption.isLLMEnhanced ? "AI 爆款文案已生成" : "本地即时种草文案")
+                    .font(.caption.weight(.bold))
+                Text(providerName.map { "可用模型：\($0)" } ?? "启用任意模型即可解锁 AI 流式润色")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+
+            if isStreaming {
+                Button("停止") {
+                    onCancelStreamRewrite()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button {
+                    onStartStreamRewrite()
+                } label: {
+                    Label("AI 流式改写", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(providerName == nil)
+            }
+        }
+        .padding(10)
+        .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private var hashtagsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("#话题标签（\(caption.normalizedHashtags.count)/\(SocialCarouselCaption.targetHashtagCount)）")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(caption.normalizedHashtags, id: \.self) { tag in
+                    HStack(spacing: 4) {
+                        Text(tag)
+                            .font(.caption2.weight(.semibold))
+                        Button {
+                            caption.hashtags.removeAll {
+                                SocialCarouselCaption.normalizeHashtags([$0]).first == tag
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("添加 #话题标签", text: $newHashtagInput)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { appendNewHashtag() }
+                Button("添加") {
+                    appendNewHashtag()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(newHashtagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func appendNewHashtag() {
+        let trimmed = newHashtagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        caption.hashtags = SocialCarouselCaption.normalizeHashtags(caption.hashtags + [trimmed])
+        newHashtagInput = ""
+    }
+}
+
+#if os(iOS)
+private struct SocialCarouselSharePayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
+private struct SocialCarouselActivitySheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif
