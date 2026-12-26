@@ -1158,19 +1158,22 @@ struct PosterGlanceRenderOptions: Equatable, Sendable {
     var sanitizePII: Bool = ExportSanitizer.isDefaultEnabled
     var sanitizationOptions: ExportSanitizationOptions = .safeDefault
     var exportScale: CGFloat = PosterGlanceRenderer.defaultExportScale
+    var skin: SocialPosterSkinID = SocialPosterSkinCatalog.defaultSkinID
 
     init(
         style: PosterGlanceStyle = .royalPoster,
         labelMode: PosterGlanceLabelMode = .anonymous,
         sanitizePII: Bool = ExportSanitizer.isDefaultEnabled,
         sanitizationOptions: ExportSanitizationOptions = .safeDefault,
-        exportScale: CGFloat = PosterGlanceRenderer.defaultExportScale
+        exportScale: CGFloat = PosterGlanceRenderer.defaultExportScale,
+        skin: SocialPosterSkinID = SocialPosterSkinCatalog.defaultSkinID
     ) {
         self.style = style
         self.labelMode = labelMode
         self.sanitizePII = sanitizePII
         self.sanitizationOptions = sanitizationOptions
         self.exportScale = exportScale
+        self.skin = skin
     }
 }
 
@@ -1805,6 +1808,10 @@ struct PosterGlanceCanvasView: View {
     let payload: PosterGlancePayload
     let options: PosterGlanceRenderOptions
 
+    private var skin: SocialPosterSkinTokens {
+        SocialPosterSkinCatalog.tokens(for: options.skin)
+    }
+
     private var canvasWidth: CGFloat {
         options.style == .royalPoster
             ? PosterGlanceRenderer.posterCanvasWidth
@@ -1829,16 +1836,18 @@ struct PosterGlanceCanvasView: View {
             }
         }
         .environment(\.colorScheme, .light)
+        .kownEraseToAnyView()
     }
 
-    /// 深海蓝大标题海报版：皇家深海蓝外框 + 左上角纯白大标题 + 中央黑色圆角边框容器。
+    /// 大标题海报版：主题皮肤渐变画布 + 左上角大标题 + 中央圆角边框容器。
     private var royalPosterBody: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text(payload.posterTitle.isEmpty ? "四个 AI，一眼看结论" : payload.posterTitle)
                 .font(.system(size: 31, weight: .heavy, design: .rounded))
-                .foregroundStyle(Color.white)
+                .foregroundStyle(skin.titleInk.color)
                 .tracking(0.3)
                 .lineLimit(2)
+                .kownEraseToAnyView()
                 .minimumScaleFactor(0.72)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 2)
@@ -1849,18 +1858,34 @@ struct PosterGlanceCanvasView: View {
         .padding(.top, 26)
         .padding(.bottom, 30)
         .frame(width: canvasWidth, alignment: .leading)
-        .background(PosterGlancePalette.royalBlueCanvas)
+        .kownEraseToAnyView()
+        .background(posterBackdrop)
+        .kownEraseToAnyView()
     }
 
-    /// 紧凑纯卡片版：仅保留中央黑色圆角卡片容器，四周配清爽窄边。
+    private var posterBackdrop: some View {
+        ZStack {
+            skin.canvasGradient
+            RadialGradient(
+                colors: [skin.canvasAccentGlow.color, Color.clear],
+                center: .topTrailing,
+                startRadius: 12,
+                endRadius: canvasWidth * 0.72
+            )
+        }
+        .kownEraseToAnyView()
+    }
+
+    /// 紧凑纯卡片版：仅保留中央圆角卡片容器，四周配皮肤协调窄边。
     private var compactCardBody: some View {
         bezelCardContainer
             .padding(14)
             .frame(width: canvasWidth, alignment: .center)
-            .background(PosterGlancePalette.compactOuterCanvas)
+            .background(skin.compactOuterCanvas.color)
+            .kownEraseToAnyView()
     }
 
-    /// 中央黑色圆角边框容器（#0B101B）→ 内层浅灰白托底 → 琥珀金横幅 + 2×2 巨字结论宫格 + 深藏青底部问题栏。
+    /// 中央圆角边框容器 → 内层托底 → 主题横幅 + 2×2 巨字结论宫格 + 底部问题栏。
     private var bezelCardContainer: some View {
         VStack(spacing: 10) {
             amberSummaryBanner
@@ -1869,30 +1894,36 @@ struct PosterGlanceCanvasView: View {
         }
         .padding(10)
         .background(
-            PosterGlancePalette.innerTraySurface,
+            skin.innerTraySurface.color,
             in: RoundedRectangle(cornerRadius: 22, style: .continuous)
         )
         .padding(10)
+        .kownEraseToAnyView()
         .background(
-            PosterGlancePalette.bezelBlack,
+            skin.bezelFill.color,
             in: RoundedRectangle(cornerRadius: 31, style: .continuous)
         )
-        .shadow(color: Color.black.opacity(0.28), radius: 20, x: 0, y: 12)
+        .overlay {
+            RoundedRectangle(cornerRadius: 31, style: .continuous)
+                .strokeBorder(skin.bezelBorder.color, lineWidth: 1.2)
+        }
+        .shadow(color: Color.black.opacity(skin.isDarkCanvas ? 0.34 : 0.18), radius: 20, x: 0, y: 12)
+        .kownEraseToAnyView()
     }
 
-    /// 顶部琥珀金横幅（#F7B519）：左侧汇总 + 分歧，右侧「看对比」下划线标识。
+    /// 顶部汇总横幅：左侧汇总 + 分歧，右侧「看对比」下划线标识。
     private var amberSummaryBanner: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(payload.bannerSummary)
                     .font(.system(size: 16, weight: .heavy))
-                    .foregroundStyle(PosterGlancePalette.inkPrimary)
+                    .foregroundStyle(skin.bannerInkPrimary.color)
                     .lineLimit(2)
                     .minimumScaleFactor(0.82)
                 if !payload.bannerDivergence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(payload.bannerDivergence)
                         .font(.system(size: 14.5, weight: .bold))
-                        .foregroundStyle(PosterGlancePalette.inkPrimary.opacity(0.92))
+                        .foregroundStyle(skin.bannerInkSecondary.color)
                         .lineLimit(2)
                         .minimumScaleFactor(0.85)
                 }
@@ -1902,17 +1933,18 @@ struct PosterGlanceCanvasView: View {
             if !payload.bannerActionLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(payload.bannerActionLabel)
                     .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(PosterGlancePalette.inkPrimary)
-                    .underline(true, color: PosterGlancePalette.inkPrimary.opacity(0.88))
+                    .foregroundStyle(skin.bannerInkPrimary.color)
+                    .underline(true, color: skin.bannerInkPrimary.color.opacity(0.88))
                     .fixedSize()
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
         .background(
-            PosterGlancePalette.amberBanner,
+            skin.bannerGradient,
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
+        .kownEraseToAnyView()
     }
 
     /// 中部 2×2 巨字结论卡片宫格。
@@ -1926,33 +1958,38 @@ struct PosterGlanceCanvasView: View {
                 }
             }
         }
+        .kownEraseToAnyView()
     }
 
     private func verdictCardTile(_ card: PosterGlanceCardItem) -> some View {
-        let fill = card.isDissenting
-            ? PosterGlancePalette.dissentCardFill
-            : PosterGlancePalette.majorityCardFill
+        let fill = card.isDissenting ? skin.dissentCardFill.color : skin.majorityCardFill.color
+        let border = card.isDissenting ? skin.dissentCardBorder.color : skin.majorityCardBorder.color
+        let primaryInk = card.isDissenting ? skin.dissentInkPrimary.color : skin.majorityInkPrimary.color
+        let secondaryInk = card.isDissenting ? skin.dissentInkSecondary.color : skin.majorityInkSecondary.color
+        let mutedInk = card.isDissenting ? skin.dissentInkMuted.color : skin.majorityInkMuted.color
         let cardHeight: CGFloat = payload.cards.count <= 2 ? 200 : 194
 
         return VStack(alignment: .leading, spacing: 0) {
             Text(card.headerLabel(for: options.labelMode))
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(PosterGlancePalette.inkMutedLabel)
+                .foregroundStyle(mutedInk)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
 
             Text(card.verdict.isEmpty ? "—" : card.verdict)
                 .font(.system(size: 46, weight: .black))
-                .foregroundStyle(PosterGlancePalette.inkPrimary)
+                .foregroundStyle(primaryInk)
                 .lineLimit(1)
                 .minimumScaleFactor(0.42)
                 .padding(.top, 5)
+                .kownEraseToAnyView()
 
             Text(card.rationale)
                 .font(.system(size: 15.5, weight: .medium))
-                .foregroundStyle(PosterGlancePalette.inkSecondary)
+                .foregroundStyle(secondaryInk)
                 .lineSpacing(4)
                 .lineLimit(3)
+                .kownEraseToAnyView()
                 .minimumScaleFactor(0.85)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 10)
@@ -1962,35 +1999,44 @@ struct PosterGlanceCanvasView: View {
         .padding(.horizontal, 15)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, minHeight: cardHeight, alignment: .topLeading)
+        .kownEraseToAnyView()
         .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(border, lineWidth: card.isDissenting ? 1.5 : 0.9)
+        }
+        .kownEraseToAnyView()
     }
 
-    /// 底部深藏青问题栏（#0D1B36）：左侧白色提问原文 + 右侧白色圆角胶囊「再问一次」。
+    /// 底部问题栏：左侧提问原文 + 右侧圆角胶囊「再问一次」。
     private var bottomPromptBar: some View {
         HStack(alignment: .center, spacing: 12) {
             Text(payload.promptText)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.95))
+                .foregroundStyle(skin.promptBarInk.color)
                 .lineLimit(2)
+                .kownEraseToAnyView()
                 .minimumScaleFactor(0.82)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if !payload.promptBadgeLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(payload.promptBadgeLabel)
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(PosterGlancePalette.promptBarNavy)
+                    .foregroundStyle(skin.promptBadgeInk.color)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .kownEraseToAnyView()
+                    .background(skin.promptBadgeFill.color, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .fixedSize()
             }
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 11)
         .background(
-            PosterGlancePalette.promptBarNavy,
+            skin.promptBarFill.color,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
+        .kownEraseToAnyView()
     }
 }
 
