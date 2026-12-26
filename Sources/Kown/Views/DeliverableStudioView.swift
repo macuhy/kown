@@ -54,14 +54,14 @@ struct DeliverableStudioView: View {
     }
 
     var body: some View {
-        ZStack {
-            studioBackground
+        let rootStage = ZStack {
+            eraseView(studioBackground)
             #if os(iOS)
-            iOSStudioBody
+            eraseView(iOSStudioBody)
             #else
             VStack(spacing: 0) {
-                header
-                contentArea
+                eraseView(header)
+                eraseView(contentArea)
             }
             #endif
         }
@@ -81,14 +81,20 @@ struct DeliverableStudioView: View {
         .onDisappear {
             generationTask?.cancel()
         }
-        .sheet(item: $publishPayload) { payload in
-            ArtifactPublishSheet(payload: payload)
-        }
+
+        let publishStage = eraseView(rootStage)
+            .sheet(item: $publishPayload) { payload in
+                ArtifactPublishSheet(payload: payload)
+            }
+
         #if os(iOS)
-        .presentationDetents([.large])
-        .sheet(item: $sharePayload) { payload in
-            DeliverableShareSheet(activityItems: [payload.url])
-        }
+        eraseView(publishStage)
+            .presentationDetents([.large])
+            .sheet(item: $sharePayload) { payload in
+                DeliverableShareSheet(activityItems: [payload.url])
+            }
+        #else
+        eraseView(publishStage)
         #endif
     }
 
@@ -341,11 +347,13 @@ struct DeliverableStudioView: View {
             }
 
             sectionCard(title: "原始素材", icon: "text.alignleft") {
-                TextEditor(text: $request.sourceText)
+                let editorBase = TextEditor(text: $request.sourceText)
                     .font(.system(.callout, design: .monospaced))
                     .lineSpacing(3)
                     .frame(minHeight: 220)
                     .padding(10)
+
+                eraseView(editorBase)
                     .scrollContentBackground(.hidden)
                     .background(Color.platformTextBackground.opacity(0.68), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay {
@@ -371,7 +379,7 @@ struct DeliverableStudioView: View {
         return Button {
             request.targetKind = kind
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            let cardBase = VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: kind.systemImage)
                         .font(.caption.weight(.bold))
@@ -390,19 +398,21 @@ struct DeliverableStudioView: View {
             .padding(11)
             .frame(minHeight: 86, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(
-                        selected
-                        ? LinearGradient(colors: [studioTint, studioWarm.opacity(0.92)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        : LinearGradient(colors: [Color.platformControlBackground.opacity(0.58), Color.platformTextBackground.opacity(0.28)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder((selected ? Color.white : Color.primary).opacity(selected ? 0.26 : 0.08), lineWidth: 1)
-            }
-            .shadow(color: selected ? studioTint.opacity(0.18) : Color.clear, radius: 12, x: 0, y: 6)
+
+            eraseView(cardBase)
+                .background {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(
+                            selected
+                            ? LinearGradient(colors: [studioTint, studioWarm.opacity(0.92)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            : LinearGradient(colors: [Color.platformControlBackground.opacity(0.58), Color.platformTextBackground.opacity(0.28)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        )
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder((selected ? Color.white : Color.primary).opacity(selected ? 0.26 : 0.08), lineWidth: 1)
+                }
+                .shadow(color: selected ? studioTint.opacity(0.18) : Color.clear, radius: 12, x: 0, y: 6)
         }
         .buttonStyle(.plain)
     }
@@ -427,10 +437,10 @@ struct DeliverableStudioView: View {
     private var previewContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let exportStatus {
-                statusBanner(exportStatus)
+                eraseView(statusBanner(exportStatus))
             }
-            summaryCard
-            contentPreviewCard
+            eraseView(summaryCard)
+            eraseView(contentPreviewCard)
         }
         .padding(16)
     }
@@ -928,11 +938,13 @@ struct DeliverableStudioView: View {
     }
 
     private func metadataPill(_ text: String, systemImage: String, tint: Color) -> some View {
-        Label(text, systemImage: systemImage)
+        let base = Label(text, systemImage: systemImage)
             .font(.caption2.weight(.bold))
             .lineLimit(1)
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
+
+        return eraseView(base)
             .padding(.vertical, 5)
             .background(tint.opacity(0.10), in: Capsule(style: .continuous))
             .overlay {
@@ -1137,6 +1149,11 @@ private struct DeliverableShareSheet: UIViewControllerRepresentable {
 /// Small reusable launcher for "turn this content into a deliverable".
 /// The studio itself owns the final GitHub Pages publish step, so callers only
 /// need to provide source text and a sensible default format.
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 struct DeliverableStudioSheetButton: View {
     let title: String
     let sourceKind: DeliverableSourceKind
@@ -1156,7 +1173,7 @@ struct DeliverableStudioSheetButton: View {
         Button {
             showingStudio = true
         } label: {
-            HStack(spacing: compact ? 0 : 6) {
+            let labelBase = HStack(spacing: compact ? 0 : 6) {
                 Image(systemName: systemImage)
                     .font(.caption.weight(.black))
                 if !compact {
@@ -1169,21 +1186,23 @@ struct DeliverableStudioSheetButton: View {
             .frame(width: compact ? 28 : nil, height: compact ? 28 : nil)
             .padding(.horizontal, compact ? 0 : 10)
             .padding(.vertical, compact ? 0 : 6)
-            // iOS 上「交付」和旁边的回答操作一样高，至少 44 点。
-            .frame(minHeight: compact ? nil : TapTarget.chipHeight)
-            .background(
-                LinearGradient(
-                    colors: [tint.opacity(0.16), tint.opacity(0.07)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: Capsule(style: .continuous)
-            )
-            .overlay {
-                Capsule(style: .continuous)
-                    .strokeBorder(tint.opacity(0.22), lineWidth: 1)
-            }
-            .fixedSize()
+
+            eraseView(labelBase)
+                // iOS 上「交付」和旁边的回答操作一样高，至少 44 点。
+                .frame(minHeight: compact ? nil : TapTarget.chipHeight)
+                .background(
+                    LinearGradient(
+                        colors: [tint.opacity(0.16), tint.opacity(0.07)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: Capsule(style: .continuous)
+                )
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                }
+                .fixedSize()
         }
         .buttonStyle(.plain)
         .opacity(isDisabled ? 0.45 : 1)

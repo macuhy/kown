@@ -345,12 +345,12 @@ struct ResponseColumnView: View {
     private var isDark: Bool { colorScheme == .dark }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let cardStack = VStack(alignment: .leading, spacing: 0) {
             Rectangle()
                 .fill(accentGradient)
                 .frame(height: isNarrow ? 3 : 3.5)
 
-            header
+            eraseView(header)
                 .padding(.horizontal, horizontalPadding)
                 .padding(.top, isTightLayout ? 11 : 14)
                 .padding(.bottom, isTightLayout ? 9 : 11)
@@ -385,17 +385,19 @@ struct ResponseColumnView: View {
                 cardWidth = newWidth
             }
         }
-        .background(cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
-        .overlay { cardBorderOverlay }
-        .shadow(
-            color: isDark
-                ? Color.black.opacity(isStreamingPhase ? 0.42 : 0.28)
-                : accentColor.opacity(isStreamingPhase ? 0.13 : 0.08),
-            radius: isDark ? 14 : 20,
-            x: 0,
-            y: isDark ? 6 : 10
-        )
+
+        eraseView(cardStack)
+            .background(cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
+            .overlay { cardBorderOverlay }
+            .shadow(
+                color: isDark
+                    ? Color.black.opacity(isStreamingPhase ? 0.42 : 0.28)
+                    : accentColor.opacity(isStreamingPhase ? 0.13 : 0.08),
+                radius: isDark ? 14 : 20,
+                x: 0,
+                y: isDark ? 6 : 10
+            )
     }
 
     private var cardBackground: some View {
@@ -1099,11 +1101,13 @@ private struct ResponseBodyScrollView: View {
                     .buttonStyle(.borderless)
                 }
 
-                Text(message)
+                let errorBody = Text(message)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.primary.opacity(isDark ? 0.80 : 0.74))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+
+                eraseView(errorBody)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .background(
@@ -1187,7 +1191,7 @@ private struct ResponseBodyScrollView: View {
                 expanded.toggle()
             }
         } label: {
-            HStack(spacing: 6) {
+            let toggleLabel = HStack(spacing: 6) {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.system(size: 11, weight: .bold))
                 Text(
@@ -1202,18 +1206,20 @@ private struct ResponseBodyScrollView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .frame(minHeight: TapTarget.chipHeight ?? 32)
-            .background {
-                ZStack {
-                    Capsule().fill(.ultraThinMaterial)
-                    Capsule().fill(accentColor.opacity(isDark ? 0.18 : 0.10))
+
+            eraseView(toggleLabel)
+                .background {
+                    ZStack {
+                        Capsule().fill(.ultraThinMaterial)
+                        Capsule().fill(accentColor.opacity(isDark ? 0.18 : 0.10))
+                    }
                 }
-            }
-            .overlay {
-                Capsule()
-                    .strokeBorder(accentColor.opacity(isDark ? 0.38 : 0.25), lineWidth: 1)
-            }
-            .shadow(color: accentColor.opacity(isDark ? 0.18 : 0.10), radius: 8, x: 0, y: 3)
-            .contentShape(Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(accentColor.opacity(isDark ? 0.38 : 0.25), lineWidth: 1)
+                }
+                .shadow(color: accentColor.opacity(isDark ? 0.18 : 0.10), radius: 8, x: 0, y: 3)
+                .contentShape(Capsule())
         }
         .buttonStyle(.borderless)
         .frame(maxWidth: .infinity, alignment: .center)
@@ -1302,12 +1308,14 @@ private struct ResponseFooterBarView: View {
                 withAnimation(.easeInOut(duration: 0.15)) { copied = false }
             }
         } label: {
-            Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+            let labelBase = Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(copied ? .green : .secondary)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
+
+            eraseView(labelBase)
                 .frame(minHeight: TapTarget.chipHeight)
                 .background(
                     (copied ? Color.green : Color.secondary).opacity(isDark ? 0.16 : 0.10),
@@ -1327,12 +1335,14 @@ private struct ResponseFooterBarView: View {
     }
 
     private func footerPill(_ text: String, icon: String, highlighted: Bool = false) -> some View {
-        Label(text, systemImage: icon)
+        let base = Label(text, systemImage: icon)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(highlighted ? accentColor : Color.secondary)
             .monospacedDigit()
             .lineLimit(1)
             .padding(.horizontal, 8)
+
+        return eraseView(base)
             .padding(.vertical, 4.5)
             .background(
                 highlighted
@@ -1358,6 +1368,11 @@ private struct ResponseFooterBarView: View {
 /// - 流式思考中通过已输出字数驱动轻量动态微光扫掠（零额外定时器，避免多列并发空转 CPU）；
 /// - 展示实时字数摘要与收起态单行摘录；
 /// - 展开后带左侧渐变引导竖线、柔和衬底与一键复制思考过程。
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct ResponseReasoningDrawer: View {
     let reasoning: String
     let streaming: Bool
@@ -1400,7 +1415,7 @@ private struct ResponseReasoningDrawer: View {
 
     var body: some View {
         if !reasoning.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
+            let styledCard = VStack(alignment: .leading, spacing: 0) {
                 drawerHeader
                 if expanded {
                     drawerBody
@@ -1420,22 +1435,24 @@ private struct ResponseReasoningDrawer: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onAppear {
-                expanded = isThinkingActive
-            }
-            .onChange(of: isThinkingActive) { _, active in
-                guard !userOverrode else { return }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                    expanded = active
+
+            eraseView(styledCard)
+                .onAppear {
+                    expanded = isThinkingActive
                 }
-            }
-            .onChange(of: streaming) { _, nowStreaming in
-                if !nowStreaming, !userOverrode {
+                .onChange(of: isThinkingActive) { _, active in
+                    guard !userOverrode else { return }
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        expanded = false
+                        expanded = active
                     }
                 }
-            }
+                .onChange(of: streaming) { _, nowStreaming in
+                    if !nowStreaming, !userOverrode {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            expanded = false
+                        }
+                    }
+                }
         }
     }
 
@@ -1469,11 +1486,13 @@ private struct ResponseReasoningDrawer: View {
                         .foregroundStyle(tint)
                         .lineLimit(1)
 
-                    Text(ResponseCardMetrics.reasoningSummary(charCount: charCount, isThinkingActive: isThinkingActive))
+                    let summaryBase = Text(ResponseCardMetrics.reasoningSummary(charCount: charCount, isThinkingActive: isThinkingActive))
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(isThinkingActive ? tint.opacity(0.92) : Color.secondary)
                         .lineLimit(1)
+
+                    eraseView(summaryBase)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(

@@ -57,7 +57,7 @@ struct CouncilTurnsView: View {
         LazyVStack(alignment: .leading, spacing: turnSpacing) {
             ForEach(conversation.turns) { turn in
                 // 显式稳定身份:切换会话时 conversation 整体替换,靠 turn.id 让 SwiftUI 做增量 diff,避免全量重建。
-                historicalTurn(turn)
+                eraseView(historicalTurn(turn))
                     .id(turn.id)
                 // 「全新上下文」截断点:分隔线提示以上轮次不再随请求发送,可点击撤销。
                 if conversation.contextCutoffTurnID == turn.id {
@@ -65,7 +65,7 @@ struct CouncilTurnsView: View {
                 }
             }
             if let livePrompt {
-                liveTurn(prompt: livePrompt)
+                eraseView(liveTurn(prompt: livePrompt))
             }
         }
         .padding(.horizontal, horizontalPadding)
@@ -184,84 +184,92 @@ struct CouncilTurnsView: View {
                 }
                 ClipAndStitchBarView(viewModel: viewModel, turnID: turn.id, tint: councilTint)
             }
-            if turn.chairConfig != nil || turn.summaryConfig != nil {
-                FullWidthConvergenceDivider(
-                    label: turn.chairConfig != nil ? "主席跨栏综合" : "全员汇总结论",
-                    icon: turn.chairConfig != nil ? "crown.fill" : "list.bullet.rectangle.fill",
-                    tint: turn.chairConfig != nil ? ChairSummaryCard.Role.chair.tint : ChairSummaryCard.Role.summary.tint
-                )
-            }
-            if let chair = turn.chairConfig {
-                ChairSummaryCard(
-                    config: chair,
-                    text: turn.chairSummary,
-                    error: turn.chairError,
-                    liveText: nil,
-                    isStreaming: false,
-                    onRetry: turn.chairError != nil ? {
-                        viewModel.retryChair(turnID: turn.id, target: .chair)
-                    } : nil,
-                    isRetrying: viewModel.isRetryingChair(turnID: turn.id, target: .chair),
-                    reasoning: turn.reasoningByProvider?[chair.id.uuidString],
-                    tokenUsage: turn.tokenUsage?[chair.id.uuidString],
-                    sources: turn.sources ?? [],
-                    knowledgeSources: turn.knowledgeSources ?? [],
-                    regenerateProviders: viewModel.regenerateCandidates,
-                    onRegenerate: { viewModel.regenerateChairWithModel(turnID: turn.id, target: .chair, newProviderID: $0) }
-                )
-            }
-            if let summary = turn.summaryConfig {
-                ChairSummaryCard(
-                    config: summary,
-                    text: turn.summaryText,
-                    error: turn.summaryError,
-                    liveText: nil,
-                    isStreaming: false,
-                    role: .summary,
-                    onRetry: turn.summaryError != nil ? {
-                        viewModel.retryChair(turnID: turn.id, target: .summary)
-                    } : nil,
-                    isRetrying: viewModel.isRetryingChair(turnID: turn.id, target: .summary),
-                    reasoning: turn.reasoningByProvider?[summary.id.uuidString],
-                    tokenUsage: turn.tokenUsage?[summary.id.uuidString],
-                    sources: turn.sources ?? [],
-                    knowledgeSources: turn.knowledgeSources ?? [],
-                    regenerateProviders: viewModel.regenerateCandidates,
-                    onRegenerate: { viewModel.regenerateChairWithModel(turnID: turn.id, target: .summary, newProviderID: $0) }
-                )
-            }
-            if let votes = turn.councilVotes, !votes.scores.isEmpty {
-                VoteResultsCard(vote: votes, names: voteNames(turn))
-            }
-            // 合成最优终稿 & 多层 MoA 交叉审稿精炼 —— ≥2 家非空回答才显示。
-            if nonEmptyResponses >= 2 {
-                SynthesisSection(
-                    conclusion: turn.synthesizedConclusion,
-                    providerName: turn.synthesizedConclusion.flatMap { turn.providerSnapshot[$0.providerID]?.displayName },
-                    isSynthesizing: viewModel.isSynthesizing(turnID: turn.id),
-                    error: viewModel.synthesisErrors[turn.id],
-                    onSynthesize: { viewModel.synthesizeTurn(turnID: turn.id) }
-                )
-                MoACrossReviewSection(viewModel: viewModel, turn: turn)
-            }
-            // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板(注入定向追问回调到分歧雷达)。
-            ConsensusSection(
-                analysis: turn.consensusAnalysis,
-                isAnalyzing: viewModel.isAnalyzingConsensus(turnID: turn.id),
-                error: viewModel.consensusErrors[turn.id],
-                onAnalyze: { viewModel.analyzeConsensus(turnID: turn.id) }
+            eraseView(
+                VStack(alignment: .leading, spacing: 12) {
+                    if turn.chairConfig != nil || turn.summaryConfig != nil {
+                        FullWidthConvergenceDivider(
+                            label: turn.chairConfig != nil ? "主席跨栏综合" : "全员汇总结论",
+                            icon: turn.chairConfig != nil ? "crown.fill" : "list.bullet.rectangle.fill",
+                            tint: turn.chairConfig != nil ? ChairSummaryCard.Role.chair.tint : ChairSummaryCard.Role.summary.tint
+                        )
+                    }
+                    if let chair = turn.chairConfig {
+                        ChairSummaryCard(
+                            config: chair,
+                            text: turn.chairSummary,
+                            error: turn.chairError,
+                            liveText: nil,
+                            isStreaming: false,
+                            onRetry: turn.chairError != nil ? {
+                                viewModel.retryChair(turnID: turn.id, target: .chair)
+                            } : nil,
+                            isRetrying: viewModel.isRetryingChair(turnID: turn.id, target: .chair),
+                            reasoning: turn.reasoningByProvider?[chair.id.uuidString],
+                            tokenUsage: turn.tokenUsage?[chair.id.uuidString],
+                            sources: turn.sources ?? [],
+                            knowledgeSources: turn.knowledgeSources ?? [],
+                            regenerateProviders: viewModel.regenerateCandidates,
+                            onRegenerate: { viewModel.regenerateChairWithModel(turnID: turn.id, target: .chair, newProviderID: $0) }
+                        )
+                    }
+                    if let summary = turn.summaryConfig {
+                        ChairSummaryCard(
+                            config: summary,
+                            text: turn.summaryText,
+                            error: turn.summaryError,
+                            liveText: nil,
+                            isStreaming: false,
+                            role: .summary,
+                            onRetry: turn.summaryError != nil ? {
+                                viewModel.retryChair(turnID: turn.id, target: .summary)
+                            } : nil,
+                            isRetrying: viewModel.isRetryingChair(turnID: turn.id, target: .summary),
+                            reasoning: turn.reasoningByProvider?[summary.id.uuidString],
+                            tokenUsage: turn.tokenUsage?[summary.id.uuidString],
+                            sources: turn.sources ?? [],
+                            knowledgeSources: turn.knowledgeSources ?? [],
+                            regenerateProviders: viewModel.regenerateCandidates,
+                            onRegenerate: { viewModel.regenerateChairWithModel(turnID: turn.id, target: .summary, newProviderID: $0) }
+                        )
+                    }
+                    if let votes = turn.councilVotes, !votes.scores.isEmpty {
+                        VoteResultsCard(vote: votes, names: voteNames(turn))
+                    }
+                }
             )
-            .environment(\.disagreementFollowUpHandler) { followUpPrompt in
-                viewModel.prefillFollowUpPrompt(followUpPrompt)
-            }
-            if let writes = turn.appliedWrites, !writes.isEmpty {
-                AppliedWritesStrip(
-                    writes: writes,
-                    onApply: { viewModel.applyWrite(turnID: turn.id, write: $0) },
-                    onUndo: { viewModel.undoWrite(turnID: turn.id, write: $0) }
-                )
-            }
-            TurnSourcesStrip(turn: turn)
+            eraseView(
+                VStack(alignment: .leading, spacing: 12) {
+                    // 合成最优终稿 & 多层 MoA 交叉审稿精炼 —— ≥2 家非空回答才显示。
+                    if nonEmptyResponses >= 2 {
+                        SynthesisSection(
+                            conclusion: turn.synthesizedConclusion,
+                            providerName: turn.synthesizedConclusion.flatMap { turn.providerSnapshot[$0.providerID]?.displayName },
+                            isSynthesizing: viewModel.isSynthesizing(turnID: turn.id),
+                            error: viewModel.synthesisErrors[turn.id],
+                            onSynthesize: { viewModel.synthesizeTurn(turnID: turn.id) }
+                        )
+                        MoACrossReviewSection(viewModel: viewModel, turn: turn)
+                    }
+                    // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板(注入定向追问回调到分歧雷达)。
+                    ConsensusSection(
+                        analysis: turn.consensusAnalysis,
+                        isAnalyzing: viewModel.isAnalyzingConsensus(turnID: turn.id),
+                        error: viewModel.consensusErrors[turn.id],
+                        onAnalyze: { viewModel.analyzeConsensus(turnID: turn.id) }
+                    )
+                    .environment(\.disagreementFollowUpHandler) { followUpPrompt in
+                        viewModel.prefillFollowUpPrompt(followUpPrompt)
+                    }
+                    if let writes = turn.appliedWrites, !writes.isEmpty {
+                        AppliedWritesStrip(
+                            writes: writes,
+                            onApply: { viewModel.applyWrite(turnID: turn.id, write: $0) },
+                            onUndo: { viewModel.undoWrite(turnID: turn.id, write: $0) }
+                        )
+                    }
+                    TurnSourcesStrip(turn: turn)
+                }
+            )
                 }
                 .transition(.asymmetric(
                     insertion: .opacity.combined(with: .move(edge: .top)),
@@ -364,6 +372,11 @@ struct CouncilTurnsView: View {
 
 /// 隔离直播态主席综合 / 总结汇总卡片的流式观察孤岛：
 /// 将 `state.text / reasoning / phase` 读取收束到子视图内部，切断 `CouncilTurnsView.body` 对高频 token 的依赖。
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct LiveCouncilSummaryCard: View {
     let config: ProviderConfig
     let state: ResponseState

@@ -627,7 +627,7 @@ struct RealtimeVoiceView: View {
     private var tint: Color { viewModel.currentMode.kownTint }
 
     var body: some View {
-        ZStack {
+        let stage = ZStack {
             LinearGradient(
                 colors: [tint.opacity(0.16), Color.purple.opacity(0.06), Color.platformWindowBackground],
                 startPoint: .topLeading, endPoint: .bottomTrailing
@@ -635,28 +635,30 @@ struct RealtimeVoiceView: View {
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                header
+                eraseView(header)
                 if controller.isSharingVision {
-                    visionPrivacyCapsule
+                    eraseView(visionPrivacyCapsule)
                 }
                 if let toolText = controller.activeToolActivity {
-                    toolActivityBar(toolText)
+                    eraseView(toolActivityBar(toolText))
                 }
                 if let notice = controller.notice {
-                    noticeBar(notice)
+                    eraseView(noticeBar(notice))
                 }
                 Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
-                captions
-                controls
+                eraseView(captions)
+                eraseView(controls)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
             }
         }
         .onAppear { controller.start() }
         .onDisappear { controller.shutdownIfNeeded() }
-        .sheet(isPresented: $showSettings) {
-            RealtimeVoiceSettingsSheet()
-        }
+
+        eraseView(stage)
+            .sheet(isPresented: $showSettings) {
+                RealtimeVoiceSettingsSheet()
+            }
     }
 
     // MARK: 顶部状态
@@ -777,7 +779,7 @@ struct RealtimeVoiceView: View {
 
     private var captions: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            let scrollContent = ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if controller.rounds.isEmpty, controller.currentInput.isEmpty,
                        controller.currentOutput.isEmpty {
@@ -814,8 +816,10 @@ struct RealtimeVoiceView: View {
                 .frame(maxWidth: .infinity)
             }
             .onChange(of: controller.rounds.count) { _, _ in scrollToBottom(proxy) }
-            .onChange(of: controller.currentInput) { _, _ in scrollToBottom(proxy) }
-            .onChange(of: controller.currentOutput) { _, _ in scrollToBottom(proxy) }
+
+            eraseView(scrollContent)
+                .onChange(of: controller.currentInput) { _, _ in scrollToBottom(proxy) }
+                .onChange(of: controller.currentOutput) { _, _ in scrollToBottom(proxy) }
         }
     }
 
@@ -1004,6 +1008,11 @@ struct RealtimeVoiceView: View {
 // MARK: - 设置(双引擎 / 模型 / 音色 / 中转地址)
 
 /// 实时双工的可调项：支持在 Gemini Live 与 OpenAI Realtime 双引擎间自由切换。
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct RealtimeVoiceSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var engine = RealtimeVoiceConfig.engine

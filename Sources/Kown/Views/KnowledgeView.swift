@@ -29,67 +29,73 @@ struct KnowledgeView: View {
     private let tint = Color(red: 0.10, green: 0.58, blue: 0.52)
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    heroCard
-                    bindingCard
-                    foldersSection
-                    createFolderCard
-                    retrievalEngineCard
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 18)
-                .padding(.bottom, 28)
+        let scrollContent = ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                eraseView(heroCard)
+                eraseView(bindingCard)
+                eraseView(foldersSection)
+                eraseView(createFolderCard)
+                eraseView(retrievalEngineCard)
             }
-            .scrollIndicators(.hidden)
-            #if os(iOS)
-            .scrollDismissesKeyboard(.interactively)
-            #endif
-            .background(KnowledgeBackdrop())
-            .navigationTitle("知识库")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if podcastController.isGenerating || podcastController.currentEpisode != nil {
-                    PodcastPlayerBarView(controller: podcastController) {
-                        showPodcastStudio = true
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial)
-                }
-            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 28)
         }
-        .sheet(isPresented: $showPodcastStudio) {
-            PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
-        }
-        .confirmationDialog(
-            "删除资料夹「\(folderName(confirmDeleteFolderID))」?",
-            isPresented: Binding(
-                get: { confirmDeleteFolderID != nil },
-                set: { if !$0 { confirmDeleteFolderID = nil } }
-            )
-        ) {
-            Button("删除资料夹", role: .destructive) {
-                if let id = confirmDeleteFolderID {
-                    viewModel.deleteKnowledgeFolder(id)
-                }
-                confirmDeleteFolderID = nil
-            }
-            Button("取消", role: .cancel) { confirmDeleteFolderID = nil }
-        } message: {
-            Text("其中的文档也会一起移除。此操作不可恢复。")
-        }
-        #if os(macOS)
-        .frame(minWidth: 460, minHeight: 520)
+        .scrollIndicators(.hidden)
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
         #endif
+        .background(KnowledgeBackdrop())
+
+        let navigated = NavigationStack {
+            eraseView(scrollContent)
+                .navigationTitle("知识库")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if podcastController.isGenerating || podcastController.currentEpisode != nil {
+                        PodcastPlayerBarView(controller: podcastController) {
+                            showPodcastStudio = true
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial)
+                    }
+                }
+        }
+
+        let withSheet = eraseView(navigated)
+            .sheet(isPresented: $showPodcastStudio) {
+                PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
+            }
+
+        eraseView(withSheet)
+            .confirmationDialog(
+                "删除资料夹「\(folderName(confirmDeleteFolderID))」?",
+                isPresented: Binding(
+                    get: { confirmDeleteFolderID != nil },
+                    set: { if !$0 { confirmDeleteFolderID = nil } }
+                )
+            ) {
+                Button("删除资料夹", role: .destructive) {
+                    if let id = confirmDeleteFolderID {
+                        viewModel.deleteKnowledgeFolder(id)
+                    }
+                    confirmDeleteFolderID = nil
+                }
+                Button("取消", role: .cancel) { confirmDeleteFolderID = nil }
+            } message: {
+                Text("其中的文档也会一起移除。此操作不可恢复。")
+            }
+            #if os(macOS)
+            .frame(minWidth: 460, minHeight: 520)
+            #endif
     }
 
     @ViewBuilder
@@ -608,7 +614,7 @@ private struct KnowledgeFolderDetail: View {
     }
 
     var body: some View {
-        List {
+        let listContent = List {
             Section("名称") {
                 TextField("资料夹名称", text: $name)
                     .onSubmit { viewModel.renameKnowledgeFolder(folderID, name: name) }
@@ -753,93 +759,104 @@ private struct KnowledgeFolderDetail: View {
                 }
             }
         }
-        .navigationTitle(folder?.name ?? "资料夹")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    if let current = folder {
-                        podcastController.generate(from: current, using: viewModel)
+
+        // 分段类型擦除：截断 14 层连续修饰符（含 5 个 fileImporter + 2 个 sheet + alert），防止 iOS 1MB 主线程栈溢出。
+        let chromeStage = eraseView(listContent)
+            .navigationTitle(folder?.name ?? "资料夹")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        if let current = folder {
+                            podcastController.generate(from: current, using: viewModel)
+                        }
+                    } label: {
+                        if podcastController.isGenerating {
+                            Label("播客生成中…", systemImage: "waveform")
+                        } else {
+                            Text("🎧 生成双人播客")
+                        }
                     }
-                } label: {
-                    if podcastController.isGenerating {
-                        Label("播客生成中…", systemImage: "waveform")
-                    } else {
-                        Text("🎧 生成双人播客")
+                    .disabled(!KnowledgePodcastHelper.canGeneratePodcast(for: folder) || podcastController.isGenerating)
+                    .help("调用 PodcastStudioService 将本资料夹一键生成双主播对谈 .m4a 播客")
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if podcastController.isGenerating || podcastController.currentEpisode != nil {
+                    PodcastPlayerBarView(controller: podcastController) {
+                        showPodcastStudio = true
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
                 }
-                .disabled(!KnowledgePodcastHelper.canGeneratePodcast(for: folder) || podcastController.isGenerating)
-                .help("调用 PodcastStudioService 将本资料夹一键生成双主播对谈 .m4a 播客")
             }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if podcastController.isGenerating || podcastController.currentEpisode != nil {
-                PodcastPlayerBarView(controller: podcastController) {
-                    showPodcastStudio = true
+
+        let sheetsStage = eraseView(chromeStage)
+            .onAppear { name = folder?.name ?? "" }
+            .onChange(of: name) { _, _ in viewModel.renameKnowledgeFolder(folderID, name: name) }
+            .sheet(isPresented: $showPodcastStudio) {
+                PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
+            }
+            .sheet(isPresented: $showAddDoc) {
+                AddDocSheet { docName, text in
+                    viewModel.addKnowledgeDoc(folderID: folderID, name: docName, text: text)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial)
             }
-        }
-        .sheet(isPresented: $showPodcastStudio) {
-            PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
-        }
-        .onAppear { name = folder?.name ?? "" }
-        .onChange(of: name) { _, _ in viewModel.renameKnowledgeFolder(folderID, name: name) }
-        .sheet(isPresented: $showAddDoc) {
-            AddDocSheet { docName, text in
-                viewModel.addKnowledgeDoc(folderID: folderID, name: docName, text: text)
+
+        let docImportersStage = eraseView(sheetsStage)
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.plainText, .text, .sourceCode, .json, .yaml, .xml, .commaSeparatedText],
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    for url in urls { importFile(url) }
+                }
             }
-        }
-        .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: [.plainText, .text, .sourceCode, .json, .yaml, .xml, .commaSeparatedText],
-                      allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
-                for url in urls { importFile(url) }
+            .fileImporter(isPresented: $showPDFImporter,
+                          allowedContentTypes: [.pdf],
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    ingestURLs(urls, kind: .files)
+                }
             }
-        }
-        .fileImporter(isPresented: $showPDFImporter,
-                      allowedContentTypes: [.pdf],
-                      allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
-                ingestURLs(urls, kind: .files)
+
+        let batchImportersStage = eraseView(docImportersStage)
+            .fileImporter(isPresented: $showOfficeImporter,
+                          allowedContentTypes: Self.officeAndEPUBTypes,
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    ingestURLs(urls, kind: .files)
+                }
             }
-        }
-        .fileImporter(isPresented: $showOfficeImporter,
-                      allowedContentTypes: Self.officeAndEPUBTypes,
-                      allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
-                ingestURLs(urls, kind: .files)
+            .fileImporter(isPresented: $showFolderImporter,
+                          allowedContentTypes: [.folder],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let folder = urls.first {
+                    ingestURLs([folder], kind: .folder)
+                }
             }
-        }
-        .fileImporter(isPresented: $showFolderImporter,
-                      allowedContentTypes: [.folder],
-                      allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let folder = urls.first {
-                ingestURLs([folder], kind: .folder)
+
+        eraseView(batchImportersStage)
+            .fileImporter(isPresented: $showLiveFolderPicker,
+                          allowedContentTypes: [.folder],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let folderURL = urls.first {
+                    bindLiveFolder(at: folderURL)
+                }
             }
-        }
-        .fileImporter(isPresented: $showLiveFolderPicker,
-                      allowedContentTypes: [.folder],
-                      allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let folderURL = urls.first {
-                bindLiveFolder(at: folderURL)
+            .alert("从网页链接导入", isPresented: $showAddURL) {
+                TextField("https://…", text: $urlDraft)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                Button("取消", role: .cancel) {}
+                Button("抓取") { scrapeURL() }
+            } message: {
+                Text("用 Firecrawl 抓取网页正文,作为一篇文档加入本资料夹。需已配置 Web Search。")
             }
-        }
-        .alert("从网页链接导入", isPresented: $showAddURL) {
-            TextField("https://…", text: $urlDraft)
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.URL)
-                #endif
-            Button("取消", role: .cancel) {}
-            Button("抓取") { scrapeURL() }
-        } message: {
-            Text("用 Firecrawl 抓取网页正文,作为一篇文档加入本资料夹。需已配置 Web Search。")
-        }
     }
 
     private func scrapeURL() {
@@ -1066,6 +1083,11 @@ private struct AddDocSheet: View {
         .frame(minWidth: 440, minHeight: 420)
         #endif
     }
+}
+
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
 }
 
 private struct KnowledgeBackdrop: View {

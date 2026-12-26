@@ -86,11 +86,11 @@ struct StructuredTurnsView: View {
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: turnSpacing) {
-            schemaEditorCard
+        let listStage = LazyVStack(alignment: .leading, spacing: turnSpacing) {
+            eraseView(schemaEditorCard)
             ForEach(conversation.turns) { turn in
                 // 显式稳定身份:切换会话时 conversation 整体替换,靠 turn.id 让 SwiftUI 做增量 diff,避免全量重建。
-                historicalTurn(turn)
+                eraseView(historicalTurn(turn))
                     .id(turn.id)
                 // 「全新上下文」截断点:分隔线提示以上轮次不再随请求发送,可点击撤销。
                 if conversation.contextCutoffTurnID == turn.id {
@@ -98,13 +98,15 @@ struct StructuredTurnsView: View {
                 }
             }
             if let livePrompt {
-                liveTurn(prompt: livePrompt)
+                eraseView(liveTurn(prompt: livePrompt))
             }
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
-        .onAppear { loadSchemaIfNeeded() }
-        .onChange(of: conversation.id) { _, _ in loadSchemaIfNeeded(force: true) } // pragma: allowlist secret
+
+        eraseView(listStage)
+            .onAppear { loadSchemaIfNeeded() }
+            .onChange(of: conversation.id) { _, _ in loadSchemaIfNeeded(force: true) } // pragma: allowlist secret
     }
 
     /// 切会话 / 首次出现时,把会话里的 schema 灌进编辑草稿。
@@ -138,11 +140,13 @@ struct StructuredTurnsView: View {
                                 schemaDraft = preset.schema
                                 viewModel.setStructuredSchema(preset.schema)
                             } label: {
-                                Text(preset.title)
+                                let presetBase = Text(preset.title)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(isSelected ? Color.white : structuredTint)
                                     .lineLimit(1)
                                     .padding(.horizontal, 11)
+
+                                eraseView(presetBase)
                                     .padding(.vertical, 6)
                                     .background(
                                         isSelected ? structuredTint : structuredTint.opacity(0.12),
@@ -161,13 +165,15 @@ struct StructuredTurnsView: View {
                 }
 
                 // schema 文本编辑器
-                TextEditor(text: $schemaDraft)
+                let editorBase = TextEditor(text: $schemaDraft)
                     .font(.system(usesCompactEditor ? .caption : .callout, design: .monospaced))
                     // 外屏横屏只留两行编辑高度。普通 iPhone 横屏再收成一行，校验行才不会落到输入坞下面。
                     // 完整 Schema 仍可在编辑器里滚动查看。
                     .frame(minHeight: schemaEditorHeight, maxHeight: schemaEditorMaxHeight)
                     .scrollContentBackground(.hidden)
                     .padding(usesTightEditor ? 4 : 8)
+
+                eraseView(editorBase)
                     .background(Color.platformControlBackground.opacity(0.5),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
@@ -392,6 +398,11 @@ struct StructuredTurnsView: View {
 
 /// 隔离直播态结构化卡片的流式观察孤岛：
 /// 4 路模型并发吐字时各自仅刷新自身 `LiveStructuredResultCard`，彻底切断父级 `StructuredTurnsView.body` 与历史轮次的观察依赖。
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct LiveStructuredResultCard: View {
     let config: ProviderConfig
     let state: ResponseState
@@ -493,11 +504,13 @@ private struct StructuredResultCard: View {
                     .frame(height: 1)
 
                 if let error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                    let errorBase = Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    eraseView(errorBase)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -678,11 +691,13 @@ private struct StructuredResultCard: View {
                     withAnimation(.easeInOut(duration: 0.16)) { copiedJSON = false }
                 }
             } label: {
-                Label(copiedJSON ? "已复制" : "复制 JSON", systemImage: copiedJSON ? "checkmark" : "doc.on.doc")
+                let copyBase = Label(copiedJSON ? "已复制" : "复制 JSON", systemImage: copiedJSON ? "checkmark" : "doc.on.doc")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(copiedJSON ? .green : .secondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
+
+                eraseView(copyBase)
                     .frame(minHeight: TapTarget.chipHeight)
                     .background((copiedJSON ? Color.green : Color.secondary).opacity(0.11), in: Capsule())
                     .fixedSize()

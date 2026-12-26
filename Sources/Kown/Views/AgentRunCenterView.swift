@@ -56,38 +56,40 @@ struct AgentRunCenterView: View {
     }
 
     var body: some View {
-        platformBody
-        #if os(macOS)
-        .frame(minWidth: embeddedInSettings ? 0 : 880, minHeight: embeddedInSettings ? 0 : 560)
-        #endif
-        .onAppear {
-            if selectedRunID == nil {
-                selectedRunID = filteredRuns.first?.id
+        let contentStage = eraseView(platformBody)
+            #if os(macOS)
+            .frame(minWidth: embeddedInSettings ? 0 : 880, minHeight: embeddedInSettings ? 0 : 560)
+            #endif
+            .onAppear {
+                if selectedRunID == nil {
+                    selectedRunID = filteredRuns.first?.id
+                }
             }
-        }
-        .onChange(of: filteredRuns.map(\.id)) { _, ids in
-            guard let selectedRunID, ids.contains(selectedRunID) else {
-                self.selectedRunID = ids.first
-                return
+            .onChange(of: filteredRuns.map(\.id)) { _, ids in
+                guard let selectedRunID, ids.contains(selectedRunID) else {
+                    self.selectedRunID = ids.first
+                    return
+                }
             }
-        }
-        .sheet(item: $forkDraft) { draft in
-            ForkStepPromptSheet(
-                draft: draft,
-                tint: tint,
-                onConfirm: { updatedPrompt in
-                    forkDraft = nil
-                    if let fork = executor.forkFromStep(
-                        runID: draft.run.id,
-                        stepID: draft.step.id,
-                        updatedPrompt: updatedPrompt
-                    ) {
-                        showRun(fork.id)
-                    }
-                },
-                onCancel: { forkDraft = nil }
-            )
-        }
+
+        eraseView(contentStage)
+            .sheet(item: $forkDraft) { draft in
+                ForkStepPromptSheet(
+                    draft: draft,
+                    tint: tint,
+                    onConfirm: { updatedPrompt in
+                        forkDraft = nil
+                        if let fork = executor.forkFromStep(
+                            runID: draft.run.id,
+                            stepID: draft.step.id,
+                            updatedPrompt: updatedPrompt
+                        ) {
+                            showRun(fork.id)
+                        }
+                    },
+                    onCancel: { forkDraft = nil }
+                )
+            }
     }
 
     @ViewBuilder
@@ -109,11 +111,11 @@ struct AgentRunCenterView: View {
     private var embeddedBody: some View {
         ScrollView {
             VStack(spacing: 0) {
-                overviewBar
-                searchField
-                filterBar
-                kindFilterBar
-                attentionStrip
+                eraseView(overviewBar)
+                eraseView(searchField)
+                eraseView(filterBar)
+                eraseView(kindFilterBar)
+                eraseView(attentionStrip)
                 Divider()
                 if store.runs.isEmpty {
                     emptyState
@@ -201,11 +203,11 @@ struct AgentRunCenterView: View {
 
     private var runList: some View {
         VStack(spacing: 0) {
-            overviewBar
-            searchField
-            filterBar
-            kindFilterBar
-            attentionStrip
+            eraseView(overviewBar)
+            eraseView(searchField)
+            eraseView(filterBar)
+            eraseView(kindFilterBar)
+            eraseView(attentionStrip)
             Divider()
             List(selection: $selectedRunID) {
                 if filteredRuns.isEmpty {
@@ -638,42 +640,44 @@ private struct AgentRunDetailView: View {
     @State private var replayCopied = false
 
     var body: some View {
-        ScrollView {
+        let scrollContent = ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                header
-                metricsGrid
-                resultActions
-                if !run.prompt.isEmpty { textSection("任务输入", text: run.prompt) }
-                if let summary = run.summary, !summary.isEmpty { textSection("结果摘要", text: summary) }
-                if let error = run.errorMessage, !error.isEmpty { textSection("错误信息", text: error, color: .red) }
-                stepsSection
-                toolCallsSection
-                metadataSection
+                eraseView(header)
+                eraseView(metricsGrid)
+                eraseView(resultActions)
+                if !run.prompt.isEmpty { eraseView(textSection("任务输入", text: run.prompt)) }
+                if let summary = run.summary, !summary.isEmpty { eraseView(textSection("结果摘要", text: summary)) }
+                if let error = run.errorMessage, !error.isEmpty { eraseView(textSection("错误信息", text: error, color: .red)) }
+                eraseView(stepsSection)
+                eraseView(toolCallsSection)
+                eraseView(metadataSection)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .navigationTitle(run.title.isEmpty ? run.kind.displayName : run.title)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-            if showsToolbarActions {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if run.needsApproval {
-                        Button("批准") { onApprove() }
-                        Button("拒绝", role: .destructive) { onReject() }
+
+        eraseView(scrollContent)
+            .navigationTitle(run.title.isEmpty ? run.kind.displayName : run.title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                if showsToolbarActions {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if run.needsApproval {
+                            Button("批准") { onApprove() }
+                            Button("拒绝", role: .destructive) { onReject() }
+                        }
+                        Button(run.canResume ? "继续" : "暂停") { onPause() }
+                            .disabled(!run.canPause && !run.canResume)
+                        Button("取消", role: .destructive) { onCancel() }
+                            .disabled(!run.canCancel)
+                        Button("重跑") { onRerun() }
+                            .disabled(!run.canRerun)
+                        Button(replayCopied ? "已复制回放" : "复制回放") { copyReplay() }
                     }
-                    Button(run.canResume ? "继续" : "暂停") { onPause() }
-                        .disabled(!run.canPause && !run.canResume)
-                    Button("取消", role: .destructive) { onCancel() }
-                        .disabled(!run.canCancel)
-                    Button("重跑") { onRerun() }
-                        .disabled(!run.canRerun)
-                    Button(replayCopied ? "已复制回放" : "复制回放") { copyReplay() }
                 }
             }
-        }
     }
 
     private var header: some View {
@@ -1156,6 +1160,11 @@ private struct ForkStepDraft: Identifiable {
     var id: String { "\(run.id.uuidString)-\(step.id.uuidString)" }
     let run: AgentRun
     let step: AgentRun.Step
+}
+
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
 }
 
 private struct ForkStepPromptSheet: View {

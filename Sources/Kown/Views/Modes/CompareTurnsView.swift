@@ -52,7 +52,7 @@ struct CompareTurnsView: View {
         LazyVStack(alignment: .leading, spacing: turnSpacing) {
             ForEach(conversation.turns) { turn in
                 // 显式稳定身份:切换会话时 conversation 整体替换,靠 turn.id 让 SwiftUI 做增量 diff,避免全量重建。
-                historicalTurn(turn)
+                eraseView(historicalTurn(turn))
                     .id(turn.id)
                 // 「全新上下文」截断点:分隔线提示以上轮次不再随请求发送,可点击撤销。
                 if conversation.contextCutoffTurnID == turn.id {
@@ -60,7 +60,7 @@ struct CompareTurnsView: View {
                 }
             }
             if let livePrompt {
-                liveTurn(prompt: livePrompt)
+                eraseView(liveTurn(prompt: livePrompt))
             }
         }
         .padding(.horizontal, horizontalPadding)
@@ -178,62 +178,70 @@ struct CompareTurnsView: View {
                 }
                 ClipAndStitchBarView(viewModel: viewModel, turnID: turn.id, tint: compareTint)
             }
-            if turn.compareVerdict != nil || turn.chairConfig != nil {
-                FullWidthConvergenceDivider(
-                    label: "跨栏综合裁决",
-                    icon: "scale.3d",
-                    tint: verdictTint
-                )
-            }
-            compareVerdictSection(turn)
-            if let judge = turn.chairConfig {
-                ChairSummaryCard(
-                    config: judge,
-                    text: turn.chairSummary,
-                    error: turn.chairError,
-                    liveText: nil,
-                    isStreaming: false,
-                    role: .judge,
-                    onRetry: turn.chairError != nil ? {
-                        viewModel.retryChair(turnID: turn.id, target: .chair)
-                    } : nil,
-                    isRetrying: viewModel.isRetryingChair(turnID: turn.id, target: .chair),
-                    reasoning: turn.reasoningByProvider?[judge.id.uuidString],
-                    tokenUsage: turn.tokenUsage?[judge.id.uuidString],
-                    sources: turn.sources ?? [],
-                    knowledgeSources: turn.knowledgeSources ?? [],
-                    regenerateProviders: viewModel.regenerateCandidates,
-                    onRegenerate: { viewModel.regenerateChairWithModel(turnID: turn.id, target: .chair, newProviderID: $0) }
-                )
-            }
-            // 合成最优终稿 —— opt-in「合成最优答案」按钮 + 结果卡。≥2 家非空回答才显示。
-            if turn.responses.values.filter({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }).count >= 2 {
-                SynthesisSection(
-                    conclusion: turn.synthesizedConclusion,
-                    providerName: turn.synthesizedConclusion.flatMap { turn.providerSnapshot[$0.providerID]?.displayName },
-                    isSynthesizing: viewModel.isSynthesizing(turnID: turn.id),
-                    error: viewModel.synthesisErrors[turn.id],
-                    onSynthesize: { viewModel.synthesizeTurn(turnID: turn.id) }
-                )
-            }
-            // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板(注入定向追问回调到分歧雷达)。
-            ConsensusSection(
-                analysis: turn.consensusAnalysis,
-                isAnalyzing: viewModel.isAnalyzingConsensus(turnID: turn.id),
-                error: viewModel.consensusErrors[turn.id],
-                onAnalyze: { viewModel.analyzeConsensus(turnID: turn.id) }
+            eraseView(
+                VStack(alignment: .leading, spacing: 12) {
+                    if turn.compareVerdict != nil || turn.chairConfig != nil {
+                        FullWidthConvergenceDivider(
+                            label: "跨栏综合裁决",
+                            icon: "scale.3d",
+                            tint: verdictTint
+                        )
+                    }
+                    eraseView(compareVerdictSection(turn))
+                    if let judge = turn.chairConfig {
+                        ChairSummaryCard(
+                            config: judge,
+                            text: turn.chairSummary,
+                            error: turn.chairError,
+                            liveText: nil,
+                            isStreaming: false,
+                            role: .judge,
+                            onRetry: turn.chairError != nil ? {
+                                viewModel.retryChair(turnID: turn.id, target: .chair)
+                            } : nil,
+                            isRetrying: viewModel.isRetryingChair(turnID: turn.id, target: .chair),
+                            reasoning: turn.reasoningByProvider?[judge.id.uuidString],
+                            tokenUsage: turn.tokenUsage?[judge.id.uuidString],
+                            sources: turn.sources ?? [],
+                            knowledgeSources: turn.knowledgeSources ?? [],
+                            regenerateProviders: viewModel.regenerateCandidates,
+                            onRegenerate: { viewModel.regenerateChairWithModel(turnID: turn.id, target: .chair, newProviderID: $0) }
+                        )
+                    }
+                }
             )
-            .environment(\.disagreementFollowUpHandler) { followUpPrompt in
-                viewModel.prefillFollowUpPrompt(followUpPrompt)
-            }
-            if let writes = turn.appliedWrites, !writes.isEmpty {
-                AppliedWritesStrip(
-                    writes: writes,
-                    onApply: { viewModel.applyWrite(turnID: turn.id, write: $0) },
-                    onUndo: { viewModel.undoWrite(turnID: turn.id, write: $0) }
-                )
-            }
-            TurnSourcesStrip(turn: turn)
+            eraseView(
+                VStack(alignment: .leading, spacing: 12) {
+                    // 合成最优终稿 —— opt-in「合成最优答案」按钮 + 结果卡。≥2 家非空回答才显示。
+                    if turn.responses.values.filter({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }).count >= 2 {
+                        SynthesisSection(
+                            conclusion: turn.synthesizedConclusion,
+                            providerName: turn.synthesizedConclusion.flatMap { turn.providerSnapshot[$0.providerID]?.displayName },
+                            isSynthesizing: viewModel.isSynthesizing(turnID: turn.id),
+                            error: viewModel.synthesisErrors[turn.id],
+                            onSynthesize: { viewModel.synthesizeTurn(turnID: turn.id) }
+                        )
+                    }
+                    // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板(注入定向追问回调到分歧雷达)。
+                    ConsensusSection(
+                        analysis: turn.consensusAnalysis,
+                        isAnalyzing: viewModel.isAnalyzingConsensus(turnID: turn.id),
+                        error: viewModel.consensusErrors[turn.id],
+                        onAnalyze: { viewModel.analyzeConsensus(turnID: turn.id) }
+                    )
+                    .environment(\.disagreementFollowUpHandler) { followUpPrompt in
+                        viewModel.prefillFollowUpPrompt(followUpPrompt)
+                    }
+                    if let writes = turn.appliedWrites, !writes.isEmpty {
+                        AppliedWritesStrip(
+                            writes: writes,
+                            onApply: { viewModel.applyWrite(turnID: turn.id, write: $0) },
+                            onUndo: { viewModel.undoWrite(turnID: turn.id, write: $0) }
+                        )
+                    }
+                    TurnSourcesStrip(turn: turn)
+                }
+            )
                 }
                 .transition(.asymmetric(
                     insertion: .opacity.combined(with: .move(edge: .top)),
@@ -335,7 +343,7 @@ struct CompareTurnsView: View {
             Button {
                 viewModel.judgeCompare(turnID: turn.id)
             } label: {
-                HStack(spacing: 7) {
+                let buttonBase = HStack(spacing: 7) {
                     if judging {
                         ProgressView().controlSize(.small)
                     } else {
@@ -347,17 +355,19 @@ struct CompareTurnsView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .frame(minHeight: TapTarget.chipHeight)
-                .background(
-                    LinearGradient(
-                        colors: [compareTint.opacity(0.16), compareTint.opacity(0.08)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: Capsule()
-                )
                 .foregroundStyle(compareTint)
-                .overlay { Capsule().strokeBorder(compareTint.opacity(0.32), lineWidth: 1) }
-                .contentShape(Capsule())
+
+                eraseView(buttonBase)
+                    .background(
+                        LinearGradient(
+                            colors: [compareTint.opacity(0.16), compareTint.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: Capsule()
+                    )
+                    .overlay { Capsule().strokeBorder(compareTint.opacity(0.32), lineWidth: 1) }
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(judging)
@@ -594,6 +604,11 @@ struct CompareTurnsView: View {
 
 /// 隔离直播态裁判卡片的流式观察孤岛：
 /// 内部读取 `state.text / reasoning / phase`，确保 Compare 直播吐字期间历史轮次零重算。
+@inline(never)
+private func eraseView<V: View>(_ view: V) -> AnyView {
+    AnyView(view)
+}
+
 private struct LiveCompareJudgeCard: View {
     let config: ProviderConfig
     let state: ResponseState
