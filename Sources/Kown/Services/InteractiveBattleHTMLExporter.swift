@@ -52,6 +52,8 @@ struct InteractiveBattleExportOptions: Equatable, Sendable {
     var glanceSummariesByTurnID: [UUID: GlanceVerdictSummary]
     /// 访客点击投票后是否自动流畅翻转揭晓全部模型真实身份、耗时指标与礼花动效。
     var autoRevealOnVote: Bool
+    /// 是否内置纯前端 HTML5 Canvas「我的盲测评审战绩卡」一键生成下载与 Web Share 分享面板。
+    var enableScorecardGenerator: Bool
 
     init(
         startInBlindMode: Bool = true,
@@ -62,7 +64,8 @@ struct InteractiveBattleExportOptions: Equatable, Sendable {
         showGlanceSummary: Bool = true,
         modelLatenciesMs: [String: Int] = [:],
         glanceSummariesByTurnID: [UUID: GlanceVerdictSummary] = [:],
-        autoRevealOnVote: Bool = true
+        autoRevealOnVote: Bool = true,
+        enableScorecardGenerator: Bool = true
     ) {
         self.startInBlindMode = startInBlindMode
         self.sanitization = sanitization
@@ -73,6 +76,7 @@ struct InteractiveBattleExportOptions: Equatable, Sendable {
         self.modelLatenciesMs = modelLatenciesMs
         self.glanceSummariesByTurnID = glanceSummariesByTurnID
         self.autoRevealOnVote = autoRevealOnVote
+        self.enableScorecardGenerator = enableScorecardGenerator
     }
 }
 
@@ -141,6 +145,15 @@ enum InteractiveBattleHTMLExporter {
 
         let initialBodyClass = options.startInBlindMode ? "blind-active" : "revealed-active"
         let safeScript = MiniMarkdown.safeInlineScript(javascript)
+        let battleDataJSON = encodeBattleScorecardJSON(
+            title: title,
+            conversation: safeConv,
+            modelCount: uniqueModels.count,
+            options: options
+        )
+        let scorecardPanelHTML = options.enableScorecardGenerator
+            ? renderScorecardPanelHTML(modelCount: uniqueModels.count)
+            : ""
         let blindLineupBadge: String
         if uniqueModels.count == 4 {
             blindLineupBadge = "<span class=\"lineup-badge\">🎭 四个 AI 盲猜谁是谁</span>"
@@ -194,12 +207,14 @@ enum InteractiveBattleHTMLExporter {
 
         <main class="container">
         \(turnsHTML)
+        \(scorecardPanelHTML)
         </main>
 
         <footer class="footer">
           <p>由 <strong>Kown</strong> 生成 · 单文件零依赖互动对战页 · \(MiniMarkdown.escape(report.summaryText))</p>
         </footer>
 
+        <script type="application/json" id="kown-battle-data">\(battleDataJSON)</script>
         <script>
         \(safeScript)
         </script>
@@ -727,6 +742,134 @@ enum InteractiveBattleHTMLExporter {
         return String(format: "%.2fs", sec)
     }
 
+    private static func renderScorecardPanelHTML(modelCount: Int) -> String {
+        let lineupHint = modelCount >= 2 ? "\(modelCount) 模型盲测" : "AI 盲测"
+        return """
+        <section class="scorecard-panel" id="scorecard-panel" aria-label="我的盲测评审战绩卡">
+          <div class="scorecard-head">
+            <div>
+              <span class="scorecard-tag">🎨 战绩海报 · 100% 离线 Canvas 绘制</span>
+              <h2 class="scorecard-title">我的盲测评审战绩卡</h2>
+              <p class="scorecard-desc">在上方完成\(MiniMarkdown.escape(lineupHint))投票后，无需后端即可一键生成高颜值 PNG 战绩分享图，直接下载或调用系统分享发朋友圈 / 小红书 / X。</p>
+            </div>
+            <div class="scorecard-actions">
+              <button type="button" id="generate-scorecard-btn" class="btn btn-primary" data-action="generate-scorecard">🎨 生成我的评审战绩海报</button>
+              <button type="button" id="download-scorecard-btn" class="btn" data-action="download-scorecard" disabled>⬇️ 下载 PNG 战绩卡</button>
+              <button type="button" id="share-scorecard-btn" class="btn" data-action="share-scorecard" disabled>📤 一键分享战绩图</button>
+            </div>
+          </div>
+          <p id="scorecard-status" class="scorecard-status">先在上方投出你的一票，再点击「生成我的评审战绩海报」绘制专属战绩图。</p>
+          <div class="scorecard-stage">
+            <canvas id="scorecard-canvas" width="1080" height="1440" hidden></canvas>
+            <img id="scorecard-preview" class="scorecard-preview" alt="我的盲测评审战绩卡 PNG 预览" hidden>
+          </div>
+        </section>
+        """
+    }
+
+    private struct ScorecardPayload: Encodable, Sendable {
+        struct ModelItem: Encodable, Sendable {
+            let slot: String
+            let alias: String
+            let real: String
+            let slug: String
+            let latency: String
+            let heroVerdict: String
+            let oneLineReason: String
+            let excerpt: String
+            let isWinner: Bool
+        }
+        struct TurnItem: Encodable, Sendable {
+            let index: Int
+            let prompt: String
+            let glanceHeadline: String
+            let judgeWinnerReal: String
+            let models: [ModelItem]
+        }
+
+        let title: String
+        let mode: String
+        let modelCount: Int
+        let turns: [TurnItem]
+    }
+
+    private static func encodeBattleScorecardJSON(
+        title: String,
+        conversation: Conversation,
+        modelCount: Int,
+        options: InteractiveBattleExportOptions
+    ) -> String {
+        var turnItems: [ScorecardPayload.TurnItem] = []
+        turnItems.reserveCapacity(conversation.turns.count)
+
+        for (turnIndex, turn) in conversation.turns.enumerated() {
+            let ids = orderedIDs(turn)
+            let aliases = aliasMap(for: ids)
+            let slots = slotCodeMap(for: ids)
+            let glance = ids.count >= 2 ? resolveGlanceSummary(for: turn, ids: ids, options: options) : nil
+            let winnerPID = resolvedTurnWinnerID(turn: turn)
+            let winnerReal = winnerPID.map { modelDisplayName($0, in: turn) } ?? ""
+
+            var models: [ScorecardPayload.ModelItem] = []
+            for (idx, pid) in ids.enumerated() {
+                let real = modelDisplayName(pid, in: turn)
+                let alias = aliases[pid] ?? "模型 \(idx + 1)"
+                let slot = slots[pid] ?? "\(idx + 1)"
+                let slug = turn.providerSnapshot[pid]?.model ?? ""
+                let latency = options.modelLatenciesMs[pid].map { formatLatency($0) } ?? ""
+                let glanceCard = (glance != nil && idx < glance!.cards.count) ? glance!.cards[idx] : nil
+                let rawBody = turn.responses[pid] ?? ""
+                let plainBody = GlanceVerdictExtractor.stripMarkdown(rawBody)
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let excerpt = plainBody.count > 120 ? String(plainBody.prefix(119)) + "…" : plainBody
+
+                models.append(
+                    ScorecardPayload.ModelItem(
+                        slot: slot,
+                        alias: alias,
+                        real: real,
+                        slug: slug,
+                        latency: latency,
+                        heroVerdict: glanceCard?.heroVerdict ?? "",
+                        oneLineReason: glanceCard?.oneLineReason ?? "",
+                        excerpt: excerpt,
+                        isWinner: isTurnWinner(pid: pid, turn: turn)
+                    )
+                )
+            }
+
+            let plainPrompt = GlanceVerdictExtractor.stripMarkdown(turn.prompt)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clampedPrompt = plainPrompt.count > 140 ? String(plainPrompt.prefix(139)) + "…" : plainPrompt
+
+            turnItems.append(
+                ScorecardPayload.TurnItem(
+                    index: turnIndex,
+                    prompt: clampedPrompt,
+                    glanceHeadline: glance?.consensusHeadline ?? "",
+                    judgeWinnerReal: winnerReal,
+                    models: models
+                )
+            )
+        }
+
+        let payload = ScorecardPayload(
+            title: title,
+            mode: conversation.mode.localizedDisplayName,
+            modelCount: modelCount,
+            turns: turnItems
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(payload),
+              let rawJSON = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return MiniMarkdown.escapeForInlineScript(rawJSON)
+    }
+
     // MARK: - Helpers
 
     private static func orderedIDs(_ turn: Turn) -> [String] {
@@ -1012,6 +1155,26 @@ enum InteractiveBattleHTMLExporter {
       background: var(--surface-soft); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
     }
     .section-tag { font-size: 12px; font-weight: 800; color: var(--accent); margin-bottom: 6px; }
+    .scorecard-panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
+      padding: 20px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px;
+    }
+    .scorecard-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 14px; }
+    .scorecard-tag {
+      display: inline-block; font-size: 11px; font-weight: 800; padding: 3px 10px; border-radius: 999px;
+      background: linear-gradient(135deg, rgba(37,99,235,0.14), rgba(124,58,237,0.16)); color: var(--accent);
+      margin-bottom: 6px;
+    }
+    .scorecard-title { margin: 0 0 4px; font-size: 20px; font-weight: 800; }
+    .scorecard-desc { margin: 0; font-size: 13px; color: var(--muted); max-width: 600px; }
+    .scorecard-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .scorecard-actions .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .scorecard-status { margin: 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+    .scorecard-stage { display: flex; justify-content: center; }
+    .scorecard-preview {
+      max-width: min(420px, 100%); height: auto; border-radius: 18px;
+      border: 1px solid var(--border); box-shadow: 0 18px 42px rgba(15, 23, 42, 0.22);
+    }
     .footer { text-align: center; color: var(--muted); font-size: 12px; padding: 24px 16px 40px; border-top: 1px solid var(--border); }
     """
 
@@ -1147,6 +1310,10 @@ enum InteractiveBattleHTMLExporter {
           return '第' + (Number(k) + 1) + '轮投给 ' + (blindMode ? v.alias : v.real);
         }).join(' · ');
         el.textContent = '你的投票：' + summary;
+        const scStatus = document.getElementById('scorecard-status');
+        if (scStatus && !lastScorecardDataURL) {
+          scStatus.textContent = '🎉 投票已记录！点击上方「🎨 生成我的评审战绩海报」即可离线绘制你的 PNG 战绩分享图。';
+        }
       }
 
       const toggleBtn = document.getElementById('toggle-blind-btn');
@@ -1206,6 +1373,334 @@ enum InteractiveBattleHTMLExporter {
           }
         });
       });
+
+      let lastScorecardDataURL = '';
+
+      function parseBattleData() {
+        const el = document.getElementById('kown-battle-data');
+        if (!el) return null;
+        try { return JSON.parse(el.textContent || '{}'); } catch (_) { return null; }
+      }
+
+      function drawRoundedRect(ctx, x, y, w, h, r) {
+        const radius = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + radius, y);
+        ctx.arcTo(x + w, y, x + w, y + h, radius);
+        ctx.arcTo(x + w, y + h, x, y + h, radius);
+        ctx.arcTo(x, y + h, x, y, radius);
+        ctx.arcTo(x, y, x + w, y, radius);
+        ctx.closePath();
+      }
+
+      function wrapCanvasLines(ctx, text, maxWidth, maxLines) {
+        const chars = Array.from(String(text || '').trim());
+        if (chars.length === 0) return [];
+        const lines = [];
+        let current = '';
+        for (let i = 0; i < chars.length; i++) {
+          const next = current + chars[i];
+          if (ctx.measureText(next).width > maxWidth && current.length > 0) {
+            lines.push(current);
+            current = chars[i];
+            if (lines.length >= maxLines) {
+              const last = lines[maxLines - 1];
+              lines[maxLines - 1] = last.slice(0, Math.max(1, last.length - 1)) + '…';
+              return lines;
+            }
+          } else {
+            current = next;
+          }
+        }
+        if (current && lines.length < maxLines) lines.push(current);
+        return lines;
+      }
+
+      function renderScorecardCanvas() {
+        const statusEl = document.getElementById('scorecard-status');
+        const canvas = document.getElementById('scorecard-canvas');
+        const preview = document.getElementById('scorecard-preview');
+        const dlBtn = document.getElementById('download-scorecard-btn');
+        const shareBtn = document.getElementById('share-scorecard-btn');
+        if (!canvas || !canvas.getContext) return;
+
+        const voteKeys = Object.keys(votes);
+        if (voteKeys.length === 0) {
+          if (statusEl) statusEl.textContent = '请先在上方任选一个回答点击「👍 投它一票」，再生成你的盲测评审战绩海报！';
+          const firstVote = document.querySelector('.vote-btn');
+          if (firstVote && firstVote.scrollIntoView) {
+            firstVote.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+          return;
+        }
+
+        const data = parseBattleData();
+        if (!data || !Array.isArray(data.turns) || data.turns.length === 0) return;
+
+        const chosenTurnKey = voteKeys[voteKeys.length - 1];
+        const turnIdx = Number(chosenTurnKey) || 0;
+        const turnData = data.turns[turnIdx] || data.turns[0];
+        const vote = votes[chosenTurnKey];
+        const pickedModel = (turnData.models || []).find(m => m.real === vote.real || m.alias === vote.alias)
+          || { slot: vote.slot || 'A', alias: vote.alias, real: vote.real, slug: '', latency: vote.latency || '', heroVerdict: '', oneLineReason: '', excerpt: '' };
+
+        const W = 1080, H = 1440;
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        const fontSans = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif';
+
+        // 1) Background gradient + glow orbs
+        const bg = ctx.createLinearGradient(0, 0, W, H);
+        bg.addColorStop(0, '#0b1120');
+        bg.addColorStop(0.52, '#172554');
+        bg.addColorStop(1, '#1e1b4b');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, W, H);
+
+        const orb1 = ctx.createRadialGradient(180, 200, 20, 180, 200, 380);
+        orb1.addColorStop(0, 'rgba(59, 130, 246, 0.34)');
+        orb1.addColorStop(1, 'rgba(59, 130, 246, 0)');
+        ctx.fillStyle = orb1;
+        ctx.fillRect(0, 0, W, H);
+
+        const orb2 = ctx.createRadialGradient(900, 1180, 20, 900, 1180, 420);
+        orb2.addColorStop(0, 'rgba(16, 185, 129, 0.28)');
+        orb2.addColorStop(1, 'rgba(16, 185, 129, 0)');
+        ctx.fillStyle = orb2;
+        ctx.fillRect(0, 0, W, H);
+
+        // 2) Top brand bar
+        drawRoundedRect(ctx, 64, 62, 340, 52, 26);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+        ctx.fill();
+        ctx.fillStyle = '#93c5fd';
+        ctx.font = '700 22px ' + fontSans;
+        ctx.fillText('KOWN · 盲测评审战绩卡', 94, 96);
+
+        const rosterText = (data.modelCount || (turnData.models || []).length) + ' 模型匿名盲测 · ' + (data.mode || '对比');
+        ctx.font = '600 22px ' + fontSans;
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+        const rtWidth = ctx.measureText(rosterText).width;
+        ctx.fillText(rosterText, W - 64 - rtWidth, 96);
+
+        // 3) Battle Title
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '800 46px ' + fontSans;
+        const titleLines = wrapCanvasLines(ctx, data.title || 'Kown AI 盲测对战', W - 128, 2);
+        let y = 186;
+        for (const line of titleLines) {
+          ctx.fillText(line, 64, y);
+          y += 60;
+        }
+
+        // 4) Prompt Card
+        y += 14;
+        drawRoundedRect(ctx, 64, y, W - 128, 200, 28);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = '#93c5fd';
+        ctx.font = '700 22px ' + fontSans;
+        ctx.fillText('🎯 盲测考题', 98, y + 48);
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.font = '600 30px ' + fontSans;
+        const promptLines = wrapCanvasLines(ctx, turnData.prompt || '多模型匿名盲测', W - 196, 3);
+        let py = y + 96;
+        for (const line of promptLines) {
+          ctx.fillText(line, 98, py);
+          py += 44;
+        }
+        y += 232;
+
+        // 5) My Pick Champion Spotlight Card
+        const heroGrad = ctx.createLinearGradient(64, y, W - 64, y + 450);
+        heroGrad.addColorStop(0, 'rgba(37, 99, 235, 0.34)');
+        heroGrad.addColorStop(1, 'rgba(16, 185, 129, 0.26)');
+        drawRoundedRect(ctx, 64, y, W - 128, 450, 32);
+        ctx.fillStyle = heroGrad;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(96, 165, 250, 0.65)';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.fillStyle = '#fde68a';
+        ctx.font = '800 24px ' + fontSans;
+        ctx.fillText('🏆 我盲选的冠军模型 · 匿名 ' + pickedModel.alias + ' 真身揭晓', 102, y + 58);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '900 62px ' + fontSans;
+        const pickLines = wrapCanvasLines(ctx, pickedModel.real, W - 204, 1);
+        ctx.fillText(pickLines[0] || pickedModel.real, 102, y + 146);
+
+        // Slug + Latency + Judge Match chip
+        const metaParts = [];
+        if (pickedModel.slug) metaParts.push(pickedModel.slug);
+        if (pickedModel.latency) metaParts.push('耗时 ' + pickedModel.latency);
+        if (turnData.judgeWinnerReal) {
+          metaParts.push(turnData.judgeWinnerReal === pickedModel.real ? '🎯 与裁判一致' : '💡 独到评审眼光');
+        }
+        ctx.fillStyle = '#bfdbfe';
+        ctx.font = '600 24px ' + fontSans;
+        ctx.fillText(metaParts.join('  ·  ') || '单文件离线盲测投票认证', 102, y + 196);
+
+        // Verdict / Reason box inside Spotlight
+        drawRoundedRect(ctx, 102, y + 228, W - 204, 184, 22);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.48)';
+        ctx.fill();
+        const verdictLead = pickedModel.heroVerdict
+          ? ('核心结论：' + pickedModel.heroVerdict)
+          : (turnData.glanceHeadline ? ('本轮共识：' + turnData.glanceHeadline) : '入选亮点摘要');
+        ctx.fillStyle = '#34d399';
+        ctx.font = '800 26px ' + fontSans;
+        ctx.fillText(verdictLead, 130, y + 276);
+
+        const takeawayText = pickedModel.oneLineReason || pickedModel.excerpt || '回答结构清晰、洞察精准，赢得我的盲测一票。';
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '500 26px ' + fontSans;
+        const takeLines = wrapCanvasLines(ctx, takeawayText, W - 260, 3);
+        let ty = y + 322;
+        for (const line of takeLines) {
+          ctx.fillText(line, 130, ty);
+          ty += 38;
+        }
+        y += 486;
+
+        // 6) Full Roster Lineup Strip (2~4 models)
+        const roster = (turnData.models || []).slice(0, 4);
+        if (roster.length > 0) {
+          ctx.fillStyle = '#cbd5e1';
+          ctx.font = '700 22px ' + fontSans;
+          ctx.fillText('📋 同台盲测全阵容揭晓', 64, y + 12);
+          y += 32;
+
+          const cols = roster.length <= 2 ? roster.length : 2;
+          const gap = 20;
+          const cardW = (W - 128 - gap * (cols - 1)) / cols;
+          const cardH = roster.length <= 2 ? 156 : 114;
+
+          roster.forEach((m, idx) => {
+            const col = idx % cols;
+            const row = Math.floor(idx / cols);
+            const cx = 64 + col * (cardW + gap);
+            const cy = y + row * (cardH + gap);
+            const isPick = m.real === pickedModel.real && m.alias === pickedModel.alias;
+
+            drawRoundedRect(ctx, cx, cy, cardW, cardH, 20);
+            ctx.fillStyle = isPick ? 'rgba(59, 130, 246, 0.24)' : 'rgba(255, 255, 255, 0.07)';
+            ctx.fill();
+            ctx.strokeStyle = isPick ? '#60a5fa' : 'rgba(148, 163, 184, 0.22)';
+            ctx.lineWidth = isPick ? 2.5 : 1.5;
+            ctx.stroke();
+
+            ctx.fillStyle = isPick ? '#fde68a' : '#94a3b8';
+            ctx.font = '700 20px ' + fontSans;
+            ctx.fillText((isPick ? '★ ' : '') + m.alias + (m.latency ? ' · ' + m.latency : ''), cx + 22, cy + 38);
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '800 26px ' + fontSans;
+            const mName = wrapCanvasLines(ctx, m.real, cardW - 44, 1)[0] || m.real;
+            ctx.fillText(mName, cx + 22, cy + 74);
+
+            if (m.heroVerdict) {
+              ctx.fillStyle = '#34d399';
+              ctx.font = '700 20px ' + fontSans;
+              ctx.fillText('结论：' + m.heroVerdict, cx + 22, cy + 102);
+            }
+          });
+        }
+
+        // 7) Footer Branding
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(64, H - 110);
+        ctx.lineTo(W - 64, H - 110);
+        ctx.stroke();
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '600 22px ' + fontSans;
+        ctx.fillText('由 Kown 互动盲测页纯前端离线生成 · 来测测你的 AI 眼力', 64, H - 62);
+        const today = new Date();
+        const dateStr = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+        const dateW = ctx.measureText(dateStr).width;
+        ctx.fillText(dateStr, W - 64 - dateW, H - 62);
+
+        lastScorecardDataURL = canvas.toDataURL('image/png');
+        if (preview) {
+          preview.src = lastScorecardDataURL;
+          preview.hidden = false;
+        }
+        if (dlBtn) dlBtn.disabled = false;
+        if (shareBtn) shareBtn.disabled = false;
+        if (statusEl) {
+          statusEl.textContent = '✅ 战绩海报已生成（1080×1440 PNG）！可一键下载或调用系统分享。';
+        }
+      }
+
+      const genBtn = document.getElementById('generate-scorecard-btn');
+      if (genBtn) {
+        genBtn.addEventListener('click', renderScorecardCanvas);
+      }
+
+      const dlBtn = document.getElementById('download-scorecard-btn');
+      if (dlBtn) {
+        dlBtn.addEventListener('click', () => {
+          if (!lastScorecardDataURL) renderScorecardCanvas();
+          if (!lastScorecardDataURL) return;
+          const a = document.createElement('a');
+          a.href = lastScorecardDataURL;
+          a.download = 'kown-blind-battle-scorecard.png';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        });
+      }
+
+      const shareBtn = document.getElementById('share-scorecard-btn');
+      if (shareBtn) {
+        shareBtn.addEventListener('click', async () => {
+          const statusEl = document.getElementById('scorecard-status');
+          const canvas = document.getElementById('scorecard-canvas');
+          if (!lastScorecardDataURL) renderScorecardCanvas();
+          if (!canvas || !lastScorecardDataURL) return;
+
+          const data = parseBattleData() || {};
+          const voteKeys = Object.keys(votes);
+          const pick = voteKeys.length > 0 ? votes[voteKeys[voteKeys.length - 1]] : null;
+          const shareTitle = (data.title || 'Kown AI 盲测对战') + ' · 我的评审战绩卡';
+          const shareText = pick
+            ? ('我在 Kown 匿名盲测中盲选了「' + pick.alias + '」，揭晓真身是 ' + pick.real + '！来测测你会选哪家 AI？')
+            : '来参加这场 Kown 多模型匿名盲测，看看你的眼力！';
+
+          try {
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+            const file = blob ? new File([blob], 'kown-blind-battle-scorecard.png', { type: 'image/png' }) : null;
+            if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+              await navigator.share({ files: [file], title: shareTitle, text: shareText });
+              if (statusEl) statusEl.textContent = '✅ 已调起系统分享发送战绩海报！';
+              return;
+            }
+            if (navigator.share) {
+              await navigator.share({ title: shareTitle, text: shareText, url: window.location.href });
+              if (statusEl) statusEl.textContent = '✅ 已调起系统分享！';
+              return;
+            }
+          } catch (err) {
+            if (err && err.name === 'AbortError') return;
+          }
+
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            try { await navigator.clipboard.writeText(shareText); } catch (_) {}
+          }
+          if (dlBtn) dlBtn.click();
+          if (statusEl) statusEl.textContent = 'ℹ️ 当前浏览器不支持文件直传分享，已为你自动下载 PNG 并复制分享文案！';
+        });
+      }
 
       updateModelLabels(false);
     })();
