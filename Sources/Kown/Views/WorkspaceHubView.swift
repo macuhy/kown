@@ -174,7 +174,7 @@ enum WorkspaceHubSection: String, CaseIterable, Identifiable, Hashable, Sendable
         case .inboxAndAutonomous:
             return [.projectLaunchpad, .taskInbox, .agentRuns, .connectorHub, .devicePairing]
         case .meetingAndDeliverables:
-            return [.meetingWorkflow, .deliverables, .safeShareStudio, .imageArena, .podcastStudio, .duoInterpreter]
+            return [.meetingWorkflow, .deliverables, .safeShareStudio, .storePreviewStage, .imageArena, .podcastStudio, .duoInterpreter]
         case .modelInsightsAndEval:
             return [.modelDoctor, .leaderboard, .eval, .usageDashboard, .costBudget, .evidenceCoverage]
         case .skillsAndAutomation:
@@ -263,6 +263,7 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
     case meetingWorkflow
     case deliverables
     case safeShareStudio
+    case storePreviewStage
     case imageArena
     case podcastStudio
     case duoInterpreter
@@ -293,6 +294,7 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .meetingWorkflow:     return "会议闭环工作台"
         case .deliverables:        return "交付物工作室"
         case .safeShareStudio:     return "SafeShare 对战分享 & 表格导出"
+        case .storePreviewStage:   return "宣传预览舞台"
         case .imageArena:          return "多模型画廊盲测工坊"
         case .podcastStudio:       return "双人播客音频简报"
         case .duoInterpreter:      return "面对面双屏实时同传"
@@ -321,6 +323,7 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .meetingWorkflow:     return "person.2.wave.2"
         case .deliverables:        return "shippingbox.and.arrow.backward.fill"
         case .safeShareStudio:     return "shield.checkered"
+        case .storePreviewStage:   return "rectangle.grid.2x2.fill"
         case .imageArena:          return "photo.stack.fill"
         case .podcastStudio:       return "headphones.circle.fill"
         case .duoInterpreter:      return "character.bubble.fill"
@@ -343,7 +346,7 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .projectLaunchpad, .taskInbox, .agentRuns, .connectorHub, .devicePairing:
             return .inboxAndAutonomous
-        case .meetingWorkflow, .deliverables, .safeShareStudio, .imageArena, .podcastStudio, .duoInterpreter:
+        case .meetingWorkflow, .deliverables, .safeShareStudio, .storePreviewStage, .imageArena, .podcastStudio, .duoInterpreter:
             return .meetingAndDeliverables
         case .modelDoctor, .leaderboard, .eval, .usageDashboard, .costBudget, .evidenceCoverage:
             return .modelInsightsAndEval
@@ -365,6 +368,8 @@ struct WorkspaceHubView: View {
     @State private var selectedSection: WorkspaceHubSection
     @State private var selectedTool: WorkspaceHubTool
     @State private var showOnboarding = false
+    @State private var showStorePreviewStage = false
+    @State private var storeStageInitialStoreMode = false
     @State private var activeFlagshipSheet: WorkspaceHubFlagshipLauncher?
     @State private var safeShareStatus: String?
     @State private var safeShareSanitizeEnabled: Bool = ExportSanitizer.isDefaultEnabled
@@ -418,6 +423,14 @@ struct WorkspaceHubView: View {
         }
         .sheet(item: $activeFlagshipSheet) { launcher in
             flagshipSheetView(for: launcher)
+        }
+        .sheet(isPresented: $showStorePreviewStage) {
+            StorePreviewStageView(
+                initialStoreMode: storeStageInitialStoreMode,
+                onAskQuestion: { question in
+                    launchStageQuestion(question)
+                }
+            )
         }
     }
 
@@ -631,6 +644,55 @@ struct WorkspaceHubView: View {
     private var flagshipQuickLaunchStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
+                // 宣传预览舞台直达卡片（四个 AI，一眼看结论 + App Store 多尺寸 PNG 导出）
+                Button {
+                    selectedSection = .meetingAndDeliverables
+                    selectedTool = .storePreviewStage
+                    storeStageInitialStoreMode = false
+                    showStorePreviewStage = true
+                } label: {
+                    HStack(spacing: 9) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(StageGlancePalette.stageNavy)
+                            StageGlanceMicroGridIcon(size: 16)
+                        }
+                        .frame(width: 32, height: 32)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(StageGlancePalette.divergenceAmber.opacity(0.65), lineWidth: 1)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text("宣传预览舞台")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("四个 AI 一眼看结论")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(StageGlancePalette.inkPrimary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(StageGlancePalette.divergenceAmber, in: Capsule())
+                            }
+                            Text("1:1 决策样板互动轮播 · App Store 4 尺寸高清导出")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(StageGlancePalette.divergenceAmber.opacity(0.45), lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开宣传预览舞台（四个 AI 一眼看结论）")
+
                 ForEach(WorkspaceHubFlagshipLauncher.allCases) { launcher in
                     Button {
                         selectedSection = launcher.tool.section
@@ -751,6 +813,8 @@ struct WorkspaceHubView: View {
             .id("hub-deliverable-\(ctx.conversationID?.uuidString ?? "example")-\(ctx.turnCount)")
         case .safeShareStudio:
             safeShareStudioView
+        case .storePreviewStage:
+            storePreviewStageHubView
         case .imageArena:
             VStack(spacing: 0) {
                 HStack {
@@ -1139,5 +1203,83 @@ struct WorkspaceHubView: View {
             .padding(20)
             .frame(maxWidth: 880, alignment: .leading)
         }
+    }
+
+    // MARK: - 宣传预览舞台工作台（四个 AI，一眼看结论 & App Store 多尺寸导出）
+
+    private var storePreviewStageHubView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                StageGlanceMiniPreviewCard(
+                    slide: .primary,
+                    compact: false,
+                    onOpenFullStage: {
+                        storeStageInitialStoreMode = false
+                        showStorePreviewStage = true
+                    },
+                    onOpenStoreExport: {
+                        storeStageInitialStoreMode = true
+                        showStorePreviewStage = true
+                    }
+                )
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("App Store 宣传图预设画布", systemImage: "photo.on.rectangle.angled")
+                        .font(.headline.weight(.bold))
+                    Text("内置 4 套精选生活/科技/职场/装备决策样板，点击「看对比」翻转四模型详评，点击「再问一次」一键带入真实会话，并支持以下 4 套官方分辨率一键渲染高清 PNG：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    WrappingHStack(horizontalSpacing: 8, verticalSpacing: 8) {
+                        ForEach(StageGlanceCanvasPreset.allCases) { preset in
+                            HStack(spacing: 6) {
+                                Image(systemName: preset.symbol)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(StageGlancePalette.stageNavy)
+                                Text("\(preset.displayName) · \(preset.resolutionLabel)")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(StageGlancePalette.dissenterYellow.opacity(0.55), in: Capsule())
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            storeStageInitialStoreMode = false
+                            showStorePreviewStage = true
+                        } label: {
+                            Label("打开全屏预览舞台", systemImage: "sparkles.rectangle.stack.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(StageGlancePalette.stageNavy)
+
+                        Button {
+                            storeStageInitialStoreMode = true
+                            showStorePreviewStage = true
+                        } label: {
+                            Label("进入商店宣传图批量导出", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .padding(20)
+            .frame(maxWidth: 880, alignment: .leading)
+        }
+    }
+
+    private func launchStageQuestion(_ question: String) {
+        viewModel.newConversation(mode: .council)
+        viewModel.prompt = question
+        if viewModel.providers.contains(where: \.enabled) {
+            viewModel.send()
+        }
+        dismiss()
     }
 }

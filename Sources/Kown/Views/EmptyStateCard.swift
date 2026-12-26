@@ -65,6 +65,7 @@ struct EmptyStateCard: View {
     /// 可选外部传入的 Persona 列表（缺省自动读取本地 PersonaStore）。
     var personas: [Persona]? = nil
     @State private var showOnboardingWizard = false
+    @State private var showStorePreviewStage = false
     @State private var formLaunchBot: Persona? = nil
     @State private var localPersonaStore = PersonaStore()
     #if os(iOS)
@@ -180,6 +181,13 @@ struct EmptyStateCard: View {
             MiniAppFormLauncherView(persona: bot) { assembled in
                 applyMiniAppLaunch(bot: bot, assembledPrompt: assembled)
             }
+        }
+        .sheet(isPresented: $showStorePreviewStage) {
+            StorePreviewStageView(
+                onAskQuestion: { question in
+                    onUseSamplePrompt(question)
+                }
+            )
         }
     }
 
@@ -478,6 +486,12 @@ struct EmptyStateCard: View {
 
                     settingsHeroButton
                 }
+
+                if !compact {
+                    StageGlanceCompactEntryButton {
+                        showStorePreviewStage = true
+                    }
+                }
             }
         }
         .padding(dense ? 8 : (compact ? 10 : 14))
@@ -675,6 +689,10 @@ struct EmptyStateCard: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                     .frame(maxWidth: 560)
+                StageGlanceCompactEntryButton {
+                    showStorePreviewStage = true
+                }
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 28)

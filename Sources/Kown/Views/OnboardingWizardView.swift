@@ -290,6 +290,8 @@ struct OnboardingWizardView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var completedSuccessfully = false
+    @State private var showStorePreviewStage = false
+    @State private var openStageInStoreMode = false
 
     private let tint = Color(red: 0.10, green: 0.66, blue: 0.56)
 
@@ -309,6 +311,18 @@ struct OnboardingWizardView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    StageGlanceMiniPreviewCard(
+                        slide: .primary,
+                        compact: true,
+                        onOpenFullStage: {
+                            openStageInStoreMode = false
+                            showStorePreviewStage = true
+                        },
+                        onOpenStoreExport: {
+                            openStageInStoreMode = true
+                            showStorePreviewStage = true
+                        }
+                    )
                     heroBanner
                     apiKeyInputCard
                     if detection != nil {
@@ -350,6 +364,14 @@ struct OnboardingWizardView: View {
             if let result = APIKeySmartDetector.detect(apiKey: newValue) {
                 applyCandidate(result.matched)
             }
+        }
+        .sheet(isPresented: $showStorePreviewStage) {
+            StorePreviewStageView(
+                initialStoreMode: openStageInStoreMode,
+                onAskQuestion: { question in
+                    launchStageQuestion(question)
+                }
+            )
         }
     }
 
@@ -740,5 +762,17 @@ struct OnboardingWizardView: View {
         let saved = upsertProvider(config: appleConfig)
         statusMessage = "已零密钥启用「\(saved.displayName)」，离线即可立即对话！"
         completedSuccessfully = true
+    }
+
+    private func launchStageQuestion(_ question: String) {
+        if let vm = viewModel {
+            vm.newConversation(mode: .council)
+            vm.prompt = question
+            if vm.providers.contains(where: \.enabled) {
+                vm.send()
+            }
+        }
+        onCompleted?()
+        dismiss()
     }
 }
