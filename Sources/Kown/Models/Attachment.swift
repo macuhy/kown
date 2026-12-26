@@ -1,9 +1,10 @@
+import CoreGraphics
 import Foundation
 import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
 
-/// 输入区附件：文本文件、PDF(抽出文本)或图片
+/// 输入区附件：文本文件、PDF(抽出文本 + 可选原始 PDF 载荷 + Vision OCR 兜底)或图片
 enum Attachment: Identifiable, Hashable, Sendable {
     case file(FilePayload)
     case pdf(PDFPayload)
@@ -33,7 +34,8 @@ enum Attachment: Identifiable, Hashable, Sendable {
         let url: URL
     }
 
-    /// PDF 附件:已抽出的纯文本 + 页数。发送时与文件一样并入 prompt 文本。
+    /// PDF 附件:已抽出的纯文本(含扫描页 Vision OCR 识别结果) + 页数 + 可选原始 PDF 字节。
+    /// 新字段均提供默认值,保持全仓既有调用方零修改向后兼容。
     struct PDFPayload: Identifiable, Hashable, Sendable {
         let id: UUID
         let name: String
@@ -41,6 +43,30 @@ enum Attachment: Identifiable, Hashable, Sendable {
         let pageCount: Int
         let byteCount: Int
         let url: URL
+        /// 原始 PDF 字节(保留供支持原生 PDF 载荷的多模态模型或二次解析使用)。
+        let rawPDFData: Data?
+        /// 触发 Vision OCR 兜底识别的页数(0 表示纯文本层 PDF)。
+        let ocrAppliedPages: Int
+
+        init(
+            id: UUID,
+            name: String,
+            extractedText: String,
+            pageCount: Int,
+            byteCount: Int,
+            url: URL,
+            rawPDFData: Data? = nil,
+            ocrAppliedPages: Int = 0
+        ) {
+            self.id = id
+            self.name = name
+            self.extractedText = extractedText
+            self.pageCount = pageCount
+            self.byteCount = byteCount
+            self.url = url
+            self.rawPDFData = rawPDFData
+            self.ocrAppliedPages = ocrAppliedPages
+        }
     }
 
     struct ImagePayload: Identifiable, Hashable, Sendable {
@@ -57,9 +83,12 @@ enum Attachment: Identifiable, Hashable, Sendable {
 /// 把附件文件读成文本（限大小）
 enum AttachmentLoader {
     static let maxFileBytes = 200 * 1024 // 200KB
+    static let maxOfficeFileBytes = 20 * 1024 * 1024 // 20MB(docx/pptx/xlsx/epub)
     static let maxImageBytes = 8 * 1024 * 1024 // 8MB
     static let maxPDFBytes = 10 * 1024 * 1024 // 10MB(原始 PDF 文件)
     static let maxPDFTextChars = 120 * 1024 // 抽出文本上限,超出截断避免撑爆上下文
+    /// 单页文本层非空白字符数低于该阈值时,判定为扫描件/图片页并自动触发本机 Vision OCR 兜底。
+    nonisolated static let scannedPageMinChars = 20
 
     enum LoadError: LocalizedError {
         case fileTooLarge(Int)
@@ -76,7 +105,7 @@ enum AttachmentLoader {
             switch self {
             case .fileTooLarge(let n): return "文件超过 \(maxFileBytes / 1024)KB（实际 \(n / 1024)KB）"
             case .readFailed(let m):   return "读取失败：\(m)"
-            case .notText:             return "无法解析为文本（请选 .txt/.md/.json 等纯文本文件,或 PDF）"
+            case .notText:             return "无法解析为文本（请选 .txt/.md/.json/.docx/.pptx/.xlsx/.epub 或 PDF）"
             case .imageTooLarge(let n): return "图片超过 \(maxImageBytes / 1024 / 1024)MB（实际 \(n / 1024 / 1024)MB）"
             case .imageDecode:         return "图片解码失败"
             case .pdfTooLarge(let n):  return "PDF 超过 \(maxPDFBytes / 1024 / 1024)MB（实际 \(n / 1024 / 1024)MB）"
@@ -90,6 +119,32 @@ enum AttachmentLoader {
     static func loadFile(at url: URL) throws -> Attachment.FilePayload {
         let attrs = try url.resourceValues(forKeys: [.fileSizeKey])
         let size = attrs.fileSize ?? 0
+        let ext = url.pathExtension.lowercased()
+
+        // Office OOXML / EPUB 直接走纯 Swift 提取器
+        if OfficeAndEPUBExtractor.supportedExtensions.contains(ext) {
+            if size > maxOfficeFileBytes {
+                throw LoadError.fileTooLarge(size)
+            }
+            let extracted: OfficeAndEPUBExtractor.ExtractedDocument
+            do {
+                extracted = try OfficeAndEPUBExtractor.extract(at: url)
+            } catch {
+                throw LoadError.readFailed(error.localizedDescription)
+            }
+            var content = extracted.fullText
+            if content.count > maxPDFTextChars {
+                content = String(content.prefix(maxPDFTextChars)) + "\n\n…(文档文本过长已截断)"
+            }
+            return Attachment.FilePayload(
+                id: UUID(),
+                name: url.lastPathComponent,
+                content: content,
+                byteCount: size,
+                url: url
+            )
+        }
+
         if size > maxFileBytes {
             throw LoadError.fileTooLarge(size)
         }
@@ -123,23 +178,157 @@ enum AttachmentLoader {
         return String(data: data, encoding: .isoLatin1)
     }
 
-    /// 用 PDFKit 抽取 PDF 全文(跨平台)。加密 / 损坏 / 无文本层各给明确错误。
-    static func loadPDF(at url: URL) throws -> Attachment.PDFPayload {
+    // MARK: - PDF 提取与扫描件 Vision OCR 自动兜底
+
+    /// 逐页抽取结果(供 `AttachmentLoader` 与 `DocumentIngestor` 共用)。
+    struct PDFPageExtractionResult: Sendable {
+        /// 与 PDF 页面一一对应的文本数组(下标 0 = 第 1 页)。
+        let pageTexts: [String]
+        /// 拼装好的全文。
+        let fullText: String
+        /// 总页数。
+        let pageCount: Int
+        /// 触发了 Vision OCR 并产出文字的页数。
+        let ocrAppliedPages: Int
+    }
+
+    /// 逐页提取 PDF 文本:遇到无文本层或单页非空白字符极少(< `scannedPageMinChars`)的扫描页,
+    /// 自动渲染页面位图并调用本机 `OCRService` 逐页识别,保留精准 1-based 页码顺序。
+    nonisolated static func extractPDFPages(
+        from doc: PDFDocument,
+        ocrRecognizer: (@Sendable (CGImage) -> String?)? = nil
+    ) -> PDFPageExtractionResult {
+        let total = doc.pageCount
+        var pageTexts: [String] = []
+        pageTexts.reserveCapacity(total)
+        var nonEmptyParts: [String] = []
+        var ocrApplied = 0
+
+        for idx in 0..<total {
+            if Task.isCancelled { break }
+            guard let page = doc.page(at: idx) else {
+                pageTexts.append("")
+                continue
+            }
+            let rawText = page.string ?? ""
+            let rawVisibleCount = visibleCharCount(rawText)
+            var finalPageText = rawText
+
+            if rawVisibleCount < scannedPageMinChars,
+               let cgImage = renderPDFPageToCGImage(page) {
+                let ocrText: String?
+                if let custom = ocrRecognizer {
+                    ocrText = custom(cgImage)
+                } else {
+                    ocrText = recognizeTextSyncWithOCRService(cgImage)
+                }
+                if let ocrText {
+                    let ocrVisible = visibleCharCount(ocrText)
+                    if ocrVisible > rawVisibleCount {
+                        finalPageText = ocrText
+                        ocrApplied += 1
+                    }
+                }
+            }
+
+            let trimmed = finalPageText.trimmingCharacters(in: .whitespacesAndNewlines)
+            pageTexts.append(trimmed)
+            if !trimmed.isEmpty {
+                nonEmptyParts.append(trimmed)
+            }
+        }
+
+        return PDFPageExtractionResult(
+            pageTexts: pageTexts,
+            fullText: nonEmptyParts.joined(separator: "\n\n"),
+            pageCount: total,
+            ocrAppliedPages: ocrApplied
+        )
+    }
+
+    /// 跨平台把 `PDFPage` 渲染为白底 RGB `CGImage`(不依赖 AppKit / UIKit,macOS 与 iOS 共用)。
+    nonisolated static func renderPDFPageToCGImage(
+        _ page: PDFPage,
+        scale: CGFloat = 2.0,
+        maxDimension: CGFloat = 2200
+    ) -> CGImage? {
+        let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let longest = max(bounds.width, bounds.height)
+        let effectiveScale = min(scale, maxDimension / longest)
+        let width = max(1, Int((bounds.width * effectiveScale).rounded()))
+        let height = max(1, Int((bounds.height * effectiveScale).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.interpolationQuality = .high
+        ctx.scaleBy(x: effectiveScale, y: effectiveScale)
+        ctx.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+        page.draw(with: .mediaBox, to: ctx)
+        return ctx.makeImage()
+    }
+
+    /// 同步桥接调用本机 `OCRService.recognizeText(in:)`(OCRService 在全局后台队列跑 Vision,
+    /// 不依赖 MainActor,在同步加载链路与后台 Task.detached 中均不会死锁)。
+    nonisolated private static func recognizeTextSyncWithOCRService(_ cgImage: CGImage) -> String? {
+        final class ResultBox: @unchecked Sendable {
+            var text: String?
+        }
+        let box = ResultBox()
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            box.text = try? await OCRService.recognizeText(in: cgImage)
+            sem.signal()
+        }
+        sem.wait()
+        return box.text
+    }
+
+    nonisolated private static func visibleCharCount(_ s: String) -> Int {
+        var count = 0
+        for scalar in s.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            count += 1
+        }
+        return count
+    }
+
+    /// 用 PDFKit 抽取 PDF 全文(跨平台),扫描件 / 无文本层页面自动走本机 Vision `OCRService` 逐页识别,
+    /// 并保留 `rawPDFData` 原始字节载荷,彻底消灭 `.pdfNoText` 失败。
+    static func loadPDF(
+        at url: URL,
+        ocrRecognizer: (@Sendable (CGImage) -> String?)? = nil
+    ) throws -> Attachment.PDFPayload {
         let attrs = try url.resourceValues(forKeys: [.fileSizeKey])
         let size = attrs.fileSize ?? 0
         if size > maxPDFBytes {
             throw LoadError.pdfTooLarge(size)
         }
-        guard let doc = PDFDocument(url: url) else {
+        let rawData = try? Data(contentsOf: url)
+        guard let doc = rawData.flatMap(PDFDocument.init(data:)) ?? PDFDocument(url: url) else {
             throw LoadError.pdfDecodeFailed
         }
         if doc.isLocked {
             throw LoadError.pdfEncrypted
         }
-        var text = doc.string ?? ""
+
+        let extracted = extractPDFPages(from: doc, ocrRecognizer: ocrRecognizer)
+        var text = extracted.fullText
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            throw LoadError.pdfNoText
+            // 极端情况(全空白或纯矢量图形页 OCR 仍无文字):保留 rawPDFData 并给出清晰占位说明,不报 pdfNoText 失败。
+            text = "[PDF 共 \(doc.pageCount) 页,未检测到可识别文字,已保留原始 PDF 数据载荷]"
         }
         if text.count > maxPDFTextChars {
             text = String(text.prefix(maxPDFTextChars)) + "\n\n…(PDF 文本过长已截断)"
@@ -149,8 +338,10 @@ enum AttachmentLoader {
             name: url.lastPathComponent,
             extractedText: text,
             pageCount: doc.pageCount,
-            byteCount: size,
-            url: url
+            byteCount: rawData?.count ?? size,
+            url: url,
+            rawPDFData: rawData,
+            ocrAppliedPages: extracted.ocrAppliedPages
         )
     }
 

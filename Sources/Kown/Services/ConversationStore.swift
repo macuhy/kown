@@ -5,8 +5,10 @@ import Foundation
 @MainActor
 enum ConversationStore {
     /// 启动时加载到内存的最大条数 — 防止重度用户累积上千条把内存挤爆。
-    /// 文件全部保留在磁盘,旧的需要时可显式 `loadOne` 拉回。nonisolated:供后台 loadAll 读取。
+    /// 文件全部保留在磁盘,旧的通过 SQLite FTS5 全量秒搜 / 分页 `loadPage` / 按需 `loadOne` 拉回。
     nonisolated static let maxLoadedOnStartup = 100
+    /// 分页加载默认每页条数。
+    nonisolated static let defaultPageSize = 50
 
     private static var dir: URL {
         let url = Platform.syncedDataDir.appendingPathComponent("conversations", isDirectory: true)
@@ -16,6 +18,9 @@ enum ConversationStore {
         )
         return url
     }
+
+    /// 供同模块扩展(如分页加载/索引同步)获取当前会话目录。
+    static var conversationsDirectory: URL { dir }
 
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -32,9 +37,25 @@ enum ConversationStore {
 
     /// loadAll 的后台版:主线程先解析 dir(Platform.syncedDataDir 是 @MainActor),再把扫描+解码挪后台。
     /// 冷启动时 init 用它,避免一启动就在主线程 O(N) 解码上百个 JSON(撑出 0.5–1.5s 白屏)。
+    /// 同时在后台低优先级触发一次 `ConversationIndexDB` 磁盘 mtime 增量同步,确保万级历史秒搜就绪。
     static func loadAllAsync() async -> [Conversation] {
         let dirURL = dir
-        return await Task.detached(priority: .userInitiated) { loadAll(from: dirURL) }.value
+        let loaded = await Task.detached(priority: .userInitiated) { loadAll(from: dirURL) }.value
+        if !isRunningUnderXCTest {
+            Task.detached(priority: .utility) {
+                _ = ConversationIndexDB.shared.syncDirectory(dirURL)
+            }
+        }
+        return loaded
+    }
+
+    /// 显式增量同步当前会话目录到 SQLite FTS5 全量索引(后台线程执行)。
+    @discardableResult
+    static func syncSearchIndexAsync() async -> ConversationIndexDB.SyncStats {
+        let dirURL = dir
+        return await Task.detached(priority: .utility) {
+            ConversationIndexDB.shared.syncDirectory(dirURL)
+        }.value
     }
 
     /// 启动时只加载最近 `maxLoadedOnStartup` 条(按文件 mtime 倒序),其他留在磁盘。
@@ -90,11 +111,131 @@ enum ConversationStore {
         return byID.values.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// 按 id 单独加载一条 — 给以后"加载更多"按钮用。
+    /// 按 id 单独加载一条 — 给"加载更多"、全局搜索命中未加载会话、记忆卡片跳回原会话使用。
     static func loadOne(id: UUID) -> Conversation? {
+        loadOne(id: id, from: dir)
+    }
+
+    /// 纯函数版按 id 加载单条会话(可在后台线程或临时目录单测中调用)。
+    nonisolated static func loadOne(id: UUID, from dir: URL) -> Conversation? {
         let url = dir.appendingPathComponent("\(id.uuidString).json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(Conversation.self, from: data)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: url),
+           let conv = try? decoder.decode(Conversation.self, from: data) {
+            return conv
+        }
+        // 兼容 iCloud 冲突副本("<uuid> 2.json")
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        let prefix = id.uuidString
+        var best: Conversation?
+        for candidate in urls where candidate.pathExtension == "json" && candidate.lastPathComponent.hasPrefix(prefix) {
+            guard let data = try? Data(contentsOf: candidate),
+                  let conv = try? decoder.decode(Conversation.self, from: data),
+                  conv.id == id else { continue }
+            if let prev = best, prev.updatedAt >= conv.updatedAt { continue }
+            best = conv
+        }
+        return best
+    }
+
+    /// 分页加载未在内存中的历史会话(主线程解析目录后在后台解码)。
+    static func loadPageAsync(
+        offset: Int = 0,
+        limit: Int = defaultPageSize,
+        excluding loadedIDs: Set<UUID> = []
+    ) async -> [Conversation] {
+        let dirURL = dir
+        let db = isRunningUnderXCTest ? nil : ConversationIndexDB.shared
+        return await Task.detached(priority: .userInitiated) {
+            loadPage(from: dirURL, offset: offset, limit: limit, excluding: loadedIDs, indexDB: db)
+        }.value
+    }
+
+    /// 纯函数版分页加载:优先通过 `ConversationIndexDB` 的 `conv_meta` 按 `updated_at DESC`
+    /// 直接取目标页的 UUID(避免全量扫上万个文件);若索引尚未构建则回退按文件 `mtime DESC` 扫描。
+    nonisolated static func loadPage(
+        from dir: URL,
+        offset: Int,
+        limit: Int,
+        excluding loadedIDs: Set<UUID> = [],
+        indexDB: ConversationIndexDB? = nil
+    ) -> [Conversation] {
+        guard limit > 0 else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        // 优先走 SQLite 轻量元数据分页(O(limit),无需扫盘)
+        if let db = indexDB, db.totalConversationCount(includeDeleted: true) > 0 {
+            var collected: [Conversation] = []
+            var cursor = max(0, offset)
+            let batchSize = max(limit * 2, 50)
+            while collected.count < limit {
+                let metas = db.listMetadata(offset: cursor, limit: batchSize, includeDeleted: true)
+                if metas.isEmpty { break }
+                cursor += metas.count
+                for meta in metas {
+                    if loadedIDs.contains(meta.id) { continue }
+                    if let conv = loadOne(id: meta.id, from: dir) {
+                        collected.append(conv)
+                        if collected.count >= limit { break }
+                    }
+                }
+                if metas.count < batchSize { break }
+            }
+            return dedupeByID(collected)
+        }
+
+        // 回退:按磁盘文件 mtime 倒序分页
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else {
+            return []
+        }
+        let sortedURLs = urls
+            .filter { $0.pathExtension == "json" }
+            .map { url -> (URL, Date) in
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))
+                    .flatMap { $0.contentModificationDate } ?? .distantPast
+                return (url, mtime)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+
+        var skipped = 0
+        var collected: [Conversation] = []
+        var seen = loadedIDs
+        for url in sortedURLs {
+            let stem = url.deletingPathExtension().lastPathComponent
+            if let stemID = UUID(uuidString: stem), seen.contains(stemID) {
+                continue
+            }
+            if skipped < offset {
+                skipped += 1
+                continue
+            }
+            guard let data = try? Data(contentsOf: url),
+                  let conv = try? decoder.decode(Conversation.self, from: data) else { continue }
+            if !seen.insert(conv.id).inserted { continue }
+            collected.append(conv)
+            if collected.count >= limit { break }
+        }
+        return dedupeByID(collected)
+    }
+
+    /// 磁盘/索引中存储的会话总数。
+    nonisolated static func totalStoredCount(from dir: URL, indexDB: ConversationIndexDB? = nil) -> Int {
+        if let db = indexDB {
+            let indexed = db.totalConversationCount(includeDeleted: false)
+            if indexed > 0 { return indexed }
+        }
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return 0
+        }
+        return urls.filter { $0.pathExtension == "json" }.count
     }
 
     /// 同一 conversation 的合并写盘缓冲(MainActor 隔离,无需锁)。
@@ -145,6 +286,11 @@ enum ConversationStore {
         let url = dir.appendingPathComponent("\(conv.id.uuidString).json")
         guard let data = try? encoder.encode(conv) else { return }
         try? data.write(to: url, options: .atomic)
+        if !isRunningUnderXCTest {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))
+                .flatMap { $0.contentModificationDate } ?? Date()
+            ConversationIndexDB.shared.upsert(conversation: conv, fileMtime: mtime)
+        }
     }
 
     static func delete(_ id: UUID) {
@@ -153,5 +299,8 @@ enum ConversationStore {
         pendingSaves.removeValue(forKey: id)
         let url = dir.appendingPathComponent("\(id.uuidString).json")
         try? FileManager.default.removeItem(at: url)
+        if !isRunningUnderXCTest {
+            ConversationIndexDB.shared.delete(conversationID: id)
+        }
     }
 }
