@@ -11,6 +11,8 @@ struct SchedulerView: View {
     @State private var confirmDeleteID: UUID?
     /// [趋势洞察] 正在查看走势的任务(nil = 未打开)。
     @State private var trendTask: ScheduledTask?
+    /// 立即试跑提示横幅。
+    @State private var testRunBanner: String?
 
     private var schedulerTint: Color { Color(red: 0.20, green: 0.56, blue: 0.78) }
     private var schedulerWarmTint: Color { Color(red: 0.92, green: 0.55, blue: 0.22) }
@@ -33,6 +35,30 @@ struct SchedulerView: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 heroHeader
                 metricsStrip
+                if let testRunBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(schedulerTint)
+                        Text(testRunBanner)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 0)
+                        Button {
+                            self.testRunBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(11)
+                    .background(schedulerTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(schedulerTint.opacity(0.22), lineWidth: 1)
+                    }
+                }
                 taskSectionHeader
 
                 if scheduler.tasks.isEmpty {
@@ -58,6 +84,7 @@ struct SchedulerView: View {
             SchedulerTaskEditor(
                 task: task,
                 isNew: isNew,
+                providers: viewModel.providers,
                 onSave: { updated in
                     if isNew {
                         scheduler.add(updated)
@@ -150,6 +177,7 @@ struct SchedulerView: View {
             HStack(spacing: 8) {
                 heroBadge("每分钟巡检", systemImage: "dot.radiowaves.left.and.right", tint: schedulerTint)
                 heroBadge("打开后补跑", systemImage: "arrow.triangle.2.circlepath", tint: schedulerWarmTint)
+                heroBadge("支持快捷指令自动化", systemImage: "bolt.horizontal.circle.fill", tint: .green)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -367,6 +395,18 @@ struct SchedulerView: View {
         return VStack(alignment: .leading, spacing: 12) {
             taskCardHeader(task, tint: tint)
             taskTitle(task)
+            if !task.governanceBadges.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(task.governanceBadges, id: \.self) { badge in
+                        Text(badge)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(tint.opacity(0.10), in: Capsule(style: .continuous))
+                    }
+                }
+            }
             promptPreview(task, tint: tint)
             if task.isAgent, let summary = task.lastRunSummary, !summary.isEmpty {
                 lastRunSummaryRow(task, summary: summary)
@@ -477,6 +517,7 @@ struct SchedulerView: View {
                 lastRunPill(task)
                 runStatusPill(task)
                 Spacer(minLength: 8)
+                runNowButton(task, tint: tint)
                 trendIconButton(task, tint: tint)
                 editIconButton(task, tint: tint)
                 deleteIconButton(task)
@@ -490,6 +531,7 @@ struct SchedulerView: View {
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 8) {
+                    runNowButton(task, tint: tint)
                     trendIconButton(task, tint: tint)
                     editIconButton(task, tint: tint)
                     deleteIconButton(task)
@@ -497,6 +539,42 @@ struct SchedulerView: View {
                 }
             }
         }
+    }
+
+    /// 立即试跑 ▶ 按钮：无需等待定时时刻，直接触发执行并写入 Agent 运行中心追踪。
+    private func runNowButton(_ task: ScheduledTask, tint: Color) -> some View {
+        let isRunning = scheduler.runningTestTaskIDs.contains(task.id)
+            || (task.isAgent && task.lastRunStatus == .running)
+        return Button {
+            _ = scheduler.runNow(task.id)
+            testRunBanner = "已触发「\(taskDisplayTitle(task))」立即试跑，可在 Agent 运行中心查看实时进度与耗时。"
+        } label: {
+            HStack(spacing: 4) {
+                if isRunning {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.caption2.weight(.black))
+                }
+                Text(isRunning ? "试跑中" : "立即试跑")
+                    .font(.caption2.weight(.black))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 29)
+            .background(
+                LinearGradient(
+                    colors: [schedulerTint, schedulerWarmTint.opacity(0.90)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule(style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isRunning)
+        .help("立即试跑一次该定时任务并记录到 Agent 运行中心")
+        .accessibilityLabel("立即试跑 \(taskDisplayTitle(task))")
     }
 
     private func statusPill(_ task: ScheduledTask, tint: Color) -> some View {
@@ -703,6 +781,7 @@ func modeLabel(_ mode: ConversationMode) -> String {
 private struct SchedulerTaskEditor: View {
     @State var task: ScheduledTask
     let isNew: Bool
+    let providers: [ProviderConfig]
     let onSave: (ScheduledTask) -> Void
     let onCancel: () -> Void
 
@@ -715,15 +794,19 @@ private struct SchedulerTaskEditor: View {
     @State private var kind: ScheduledTask.Kind
     /// 简报订阅话题,编辑时用「每行一个」的文本承载,保存时拆成数组。
     @State private var topicsText: String
+    /// 费用上限（0 表示不限）。
+    @State private var costCapSelection: Double
 
     private var schedulerTint: Color { Color(red: 0.20, green: 0.56, blue: 0.78) }
     private var schedulerWarmTint: Color { Color(red: 0.92, green: 0.55, blue: 0.22) }
 
     init(task: ScheduledTask, isNew: Bool,
+         providers: [ProviderConfig] = [],
          onSave: @escaping (ScheduledTask) -> Void,
          onCancel: @escaping () -> Void) {
         _task = State(initialValue: task)
         self.isNew = isNew
+        self.providers = providers
         self.onSave = onSave
         self.onCancel = onCancel
         var comps = DateComponents()
@@ -734,6 +817,7 @@ private struct SchedulerTaskEditor: View {
         _weekday = State(initialValue: task.weekday ?? 2)   // 默认周一
         _kind = State(initialValue: task.kind)
         _topicsText = State(initialValue: task.briefingTopics.joined(separator: "\n"))
+        _costCapSelection = State(initialValue: task.maxCostUSD ?? 0)
     }
 
     var body: some View {
@@ -866,6 +950,15 @@ private struct SchedulerTaskEditor: View {
                     tint: schedulerTint
                 ) {
                     incrementalControls
+                }
+
+                editorSection(
+                    "模型与治理",
+                    subtitle: "可指定该任务的首选执行模型、失败自动重试次数与单次费用上限。配合系统「快捷指令 → 个人自动化」可实现准点后台静默触发。",
+                    icon: "slider.horizontal.3",
+                    tint: schedulerWarmTint
+                ) {
+                    governanceControls
                 }
 
                 editorSection(
@@ -1161,6 +1254,56 @@ private struct SchedulerTaskEditor: View {
         }
     }
 
+    private var governanceControls: some View {
+        let eligibleProviders = providers.filter { $0.enabled && !$0.kind.isCLI }
+        return VStack(alignment: .leading, spacing: 11) {
+            controlCard(
+                title: "首选模型",
+                subtitle: "留空则自动按主席模型或首个已启用模型执行",
+                icon: "cpu.fill",
+                tint: schedulerTint
+            ) {
+                Picker("首选模型", selection: $task.preferredProviderID) {
+                    Text("自动选择").tag(UUID?.none)
+                    ForEach(eligibleProviders) { provider in
+                        Text("\(provider.displayName) (\(provider.model))")
+                            .tag(Optional(provider.id))
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 210)
+            }
+
+            controlCard(
+                title: "失败自动重试",
+                subtitle: "网络波动或空响应时自动重试（当前 \(task.maxRetries) 次）",
+                icon: "arrow.clockwise.circle.fill",
+                tint: schedulerWarmTint
+            ) {
+                Stepper("\(task.maxRetries) 次", value: $task.maxRetries, in: 0...5)
+                    .font(.caption.weight(.bold))
+                    .monospacedDigit()
+            }
+
+            controlCard(
+                title: "单次费用上限",
+                subtitle: "估算费用超过上限时自动中止流式调用",
+                icon: "dollarsign.circle.fill",
+                tint: .green
+            ) {
+                Picker("费用上限", selection: $costCapSelection) {
+                    Text("不限").tag(0.0)
+                    Text("$0.05").tag(0.05)
+                    Text("$0.20").tag(0.20)
+                    Text("$0.50").tag(0.50)
+                    Text("$1.00").tag(1.00)
+                    Text("$5.00").tag(5.00)
+                }
+                .labelsHidden()
+            }
+        }
+    }
+
     private var promptSectionTitle: String {
         switch kind {
         case .morningBriefing: return "额外指示(可选)"
@@ -1341,6 +1484,14 @@ private struct SchedulerTaskEditor: View {
             .split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        updated.maxRetries = min(max(0, updated.maxRetries), 5)
+        updated.maxCostUSD = costCapSelection > 0 ? costCapSelection : nil
+        if let pid = updated.preferredProviderID,
+           let matched = providers.first(where: { $0.id == pid }) {
+            updated.preferredModelName = matched.displayName
+        } else {
+            updated.preferredModelName = nil
+        }
         onSave(updated)
     }
 }

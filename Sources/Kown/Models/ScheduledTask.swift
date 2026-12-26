@@ -99,6 +99,19 @@ struct ScheduledTask: Identifiable, Codable, Hashable, Sendable {
     /// 历史序列封顶条数(超出从最旧丢弃)。盯一件事几周的体量足够,又不让 JSON 膨胀。
     static let maxRunDigestHistory = 30
 
+    // MARK: 任务级治理配置（首选模型 / 失败重试 / 费用上限 / AgentRun 关联）
+
+    /// 首选执行模型对应的 Provider ID（nil = 自动挑选可用模型）。
+    var preferredProviderID: UUID?
+    /// 首选模型展示名（用于在卡片/离线日志中展示所选模型，可选）。
+    var preferredModelName: String?
+    /// 失败自动重试次数（0 表示不重试，最大 5 次）。
+    var maxRetries: Int
+    /// 单次运行费用上限（美元；nil 表示不限）。
+    var maxCostUSD: Double?
+    /// 最近一次执行关联的 `AgentRun.id`（供 Agent 运行中心追踪）。
+    var lastAgentRunID: UUID?
+
     init(
         id: UUID = UUID(),
         title: String = "",
@@ -121,7 +134,12 @@ struct ScheduledTask: Identifiable, Codable, Hashable, Sendable {
         lastRunDate: Date? = nil,
         lastRunDigest: String? = nil,
         incrementalMode: Bool = true,
-        runDigestHistory: [DatedDigest]? = nil
+        runDigestHistory: [DatedDigest]? = nil,
+        preferredProviderID: UUID? = nil,
+        preferredModelName: String? = nil,
+        maxRetries: Int = 0,
+        maxCostUSD: Double? = nil,
+        lastAgentRunID: UUID? = nil
     ) {
         self.id = id
         self.title = title
@@ -145,6 +163,11 @@ struct ScheduledTask: Identifiable, Codable, Hashable, Sendable {
         self.lastRunDigest = lastRunDigest
         self.incrementalMode = incrementalMode
         self.runDigestHistory = runDigestHistory
+        self.preferredProviderID = preferredProviderID
+        self.preferredModelName = preferredModelName
+        self.maxRetries = min(max(0, maxRetries), 5)
+        self.maxCostUSD = maxCostUSD.flatMap { $0 > 0 ? $0 : nil }
+        self.lastAgentRunID = lastAgentRunID
     }
 
     // 兼容旧 JSON(缺字段容错,避免整份解码失败丢任务)。
@@ -152,6 +175,7 @@ struct ScheduledTask: Identifiable, Codable, Hashable, Sendable {
         case id, title, prompt, kind, briefingTopics, mode, hour, minute, repeatsDaily, weekday, enabled, lastRun
         case agentWebSearch, agentMCP, agentDeviceTools, agentDeepMode, lastRunStatus, lastRunSummary
         case lastRunDate, lastRunDigest, incrementalMode, runDigestHistory
+        case preferredProviderID, preferredModelName, maxRetries, maxCostUSD, lastAgentRunID
     }
 
     init(from decoder: Decoder) throws {
@@ -178,6 +202,28 @@ struct ScheduledTask: Identifiable, Codable, Hashable, Sendable {
         self.lastRunDigest = try c.decodeIfPresent(String.self, forKey: .lastRunDigest)
         self.incrementalMode = try c.decodeIfPresent(Bool.self, forKey: .incrementalMode) ?? true
         self.runDigestHistory = try c.decodeIfPresent([DatedDigest].self, forKey: .runDigestHistory)
+        self.preferredProviderID = try c.decodeIfPresent(UUID.self, forKey: .preferredProviderID)
+        self.preferredModelName = try c.decodeIfPresent(String.self, forKey: .preferredModelName)
+        let decodedRetries = try c.decodeIfPresent(Int.self, forKey: .maxRetries) ?? 0
+        self.maxRetries = min(max(0, decodedRetries), 5)
+        let decodedCap = try c.decodeIfPresent(Double.self, forKey: .maxCostUSD)
+        self.maxCostUSD = decodedCap.flatMap { $0 > 0 ? $0 : nil }
+        self.lastAgentRunID = try c.decodeIfPresent(UUID.self, forKey: .lastAgentRunID)
+    }
+
+    /// 任务治理标签（首选模型 / 失败重试 / 费用上限），供卡片紧凑展示。
+    var governanceBadges: [String] {
+        var badges: [String] = []
+        if let model = preferredModelName?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            badges.append("模型:\(model)")
+        }
+        if maxRetries > 0 {
+            badges.append("重试\(maxRetries)次")
+        }
+        if let cap = maxCostUSD, cap > 0 {
+            badges.append(String(format: "上限$%.2f", cap))
+        }
+        return badges
     }
 
     /// [趋势洞察] 历史序列(最旧→最新),供趋势分析/图表用。存储里最新在前,这里翻转成时间正序。

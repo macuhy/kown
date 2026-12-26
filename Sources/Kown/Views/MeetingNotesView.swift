@@ -21,6 +21,7 @@ struct MeetingNotesView: View {
     // 纪要
     @State private var notes: MeetingNotes?
     @State private var isSummarizing = false
+    @State private var showWorkflowStudio = false
 
     // 行动项写入
     @State private var selectedActionIDs: Set<UUID> = []
@@ -110,6 +111,30 @@ struct MeetingNotesView: View {
         }
         .onChange(of: recognizer.lastError) { _, new in
             if let new, !new.isEmpty { errorMessage = new }
+        }
+        .sheet(isPresented: $showWorkflowStudio) {
+            NavigationStack {
+                MeetingWorkflowView(
+                    title: inferredWorkflowTitle,
+                    attendees: inferredAttendees,
+                    transcript: transcript,
+                    notes: notes,
+                    preferredProvider: pickProvider(),
+                    autoRunLLM: true
+                )
+                .navigationTitle("会议闭环工作台")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showWorkflowStudio = false }
+                    }
+                }
+            }
+            #if os(macOS)
+            .frame(minWidth: 680, minHeight: 700)
+            #endif
         }
     }
 
@@ -311,6 +336,76 @@ struct MeetingNotesView: View {
             if !notes.actionItems.isEmpty {
                 actionItemsBlock(notes.actionItems)
             }
+
+            workflowStudioEntryCard
+        }
+    }
+
+    private var workflowStudioEntryCard: some View {
+        Button {
+            showWorkflowStudio = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color(red: 0.24, green: 0.58, blue: 0.35))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("送入会议闭环工作台")
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text("自动调用大模型生成议程复盘、带原句证据的决策、分级风险与分受众跟进邮件，支持一键写入提醒与日历。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color(red: 0.24, green: 0.58, blue: 0.35).opacity(0.10),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color(red: 0.24, green: 0.58, blue: 0.35).opacity(0.25), lineWidth: 1)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var inferredWorkflowTitle: String {
+        if let summary = notes?.summary.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            let first = summary.components(separatedBy: CharacterSet(charactersIn: "\n。！？!?")).first ?? summary
+            let cleaned = first.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                return String(cleaned.prefix(24))
+            }
+        }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "MM-dd HH:mm"
+        return "会议复盘 \(df.string(from: Date()))"
+    }
+
+    private var inferredAttendees: [String] {
+        var names: [String] = []
+        if let items = notes?.actionItems {
+            names.append(contentsOf: items.compactMap(\.owner))
+        }
+        if transcript.contains("我:") || transcript.contains("我：") {
+            names.append("我")
+        }
+        if transcript.contains("对方:") || transcript.contains("对方：") {
+            names.append("对方")
+        }
+        var seen = Set<String>()
+        return names.compactMap { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty, seen.insert(t).inserted else { return nil }
+            return t
         }
     }
 

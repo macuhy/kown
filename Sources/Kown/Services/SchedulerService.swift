@@ -34,6 +34,16 @@ final class SchedulerService {
     /// 仅存内存:app 中途退出最多丢一次摘要,下次运行退化为全量,无害。
     private var pendingDigestHarvests: [UUID: UUID] = [:]
 
+    /// 普通 / 简报任务会话 ID → 对应的 `AgentRun.id`，用于回答落盘后自动把 AgentRun 标记为 `.succeeded`。
+    private var pendingConversationAgentRuns: [UUID: UUID] = [:]
+
+    /// 当前正在执行「立即试跑」的任务 ID 集合（用于 UI 展示试跑中状态）。
+    private(set) var runningTestTaskIDs: Set<UUID> = []
+
+    /// 依赖的 AgentRunStore 与 AgentRunExecutor（默认指向全局 `.shared`，测试可替换）。
+    private var runStore: AgentRunStore = .shared
+    private var runExecutor: AgentRunExecutor = .shared
+
     private init() {
         self.tasks = ScheduledTaskStore.load()
     }
@@ -45,6 +55,31 @@ final class SchedulerService {
         self.viewModel = viewModel
         // 通知点按路由:点开「Agent 任务完成」通知时定位到结果会话。
         UNUserNotificationCenter.current().delegate = SchedulerNotificationDelegate.shared
+        // 注册 `.scheduledTask` 处理器到 AgentRunExecutor，支持在运行中心一键重跑定时任务。
+        runExecutor.registerHandler(for: .scheduledTask) { [weak self] context in
+            guard let self else { return "调度器已释放" }
+            if let run = self.runStore.run(id: context.runID),
+               let sourceID = run.sourceID,
+               let taskID = UUID(uuidString: sourceID),
+               let task = self.tasks.first(where: { $0.id == taskID }) {
+                let outcome = try await Self.executeHeadlessSingleTask(
+                    task,
+                    now: Date(),
+                    providers: self.viewModel?.providers ?? ProviderConfigStore.load(),
+                    runStore: self.runStore,
+                    existingRunID: context.runID,
+                    context: context
+                )
+                self.applyHeadlessOutcome(outcome)
+                return outcome.summary
+            }
+            let outcome = try await Self.runTaskHeadless(
+                taskID: nil,
+                taskTitle: nil,
+                onlyDueTasks: false
+            )
+            return outcome.summary
+        }
         // 上次 app 退出时还在跑的 Agent 任务永远等不到结果了:把滞留的「运行中」改判为失败留痕,
         // 否则列表会永远显示「运行中」误导用户。
         var staleFixed = false
@@ -116,33 +151,48 @@ final class SchedulerService {
         let cal = Calendar.current
         for task in tasks where task.enabled {
             guard isDue(task, now: now, calendar: cal) else { continue }
-            fire(task, now: now)
+            _ = fire(task, now: now, isManualTestRun: false)
         }
     }
 
-    /// 是否到点该发火:当前时间 >= 今天的 HH:mm,且 lastRun 不是今天(或 lastRun 早于今天的触发点)。
-    private func isDue(_ task: ScheduledTask, now: Date, calendar cal: Calendar) -> Bool {
+    /// 立即试跑一条定时任务（无视启用状态与触发时间，立即纳入 AgentRunStore 全生命周期追踪）。
+    @discardableResult
+    func runNow(_ taskID: UUID, now: Date = Date()) -> AgentRun? {
+        guard let task = tasks.first(where: { $0.id == taskID }) else { return nil }
+        return runNow(task, now: now)
+    }
+
+    @discardableResult
+    func runNow(_ task: ScheduledTask, now: Date = Date()) -> AgentRun? {
+        fire(task, now: now, isManualTestRun: true)
+    }
+
+    /// 公开的「是否到点」判断，供 `RunScheduledTaskIntent` 与单元测试复用。
+    static func isTaskDue(_ task: ScheduledTask, now: Date, calendar cal: Calendar = .current) -> Bool {
         var comps = cal.dateComponents([.year, .month, .day], from: now)
         comps.hour = task.hour
         comps.minute = task.minute
         comps.second = 0
         guard let fireToday = cal.date(from: comps) else { return false }
-        // 每周任务:今天的星期几必须匹配,否则跳过。
         if let wd = task.weekday {
             let today = cal.component(.weekday, from: now)
             guard today == wd else { return false }
         }
-        // 还没到今天的触发时刻 → 不发。
         guard now >= fireToday else { return false }
-        // 今天已经跑过(lastRun 落在今天触发点之后)→ 不重复。
         if let last = task.lastRun, last >= fireToday { return false }
         return true
     }
 
-    /// 真正发火:用任务的 prompt + mode 新建会话并发送;更新 lastRun;发本地通知。
+    /// 是否到点该发火:当前时间 >= 今天的 HH:mm,且 lastRun 不是今天(或 lastRun 早于今天的触发点)。
+    private func isDue(_ task: ScheduledTask, now: Date, calendar cal: Calendar) -> Bool {
+        Self.isTaskDue(task, now: now, calendar: cal)
+    }
+
+    /// 真正发火:用任务的 prompt + mode 新建会话并发送;更新 lastRun;纳入 AgentRunStore 追踪;发本地通知。
     /// 简报任务(`morningBriefing`)需异步组装(读日历是 async),故整段发送放进 `Task`。
-    /// Agent 任务(`agentTask`)走独立的后台执行管线(不占用 / 打断用户当前的发送)。
-    private func fire(_ task: ScheduledTask, now: Date) {
+    /// Agent 任务(`agentTask`)走独立的后台执行管线并由 `AgentRunExecutor` 托管真实 `Task`。
+    @discardableResult
+    private func fire(_ task: ScheduledTask, now: Date, isManualTestRun: Bool) -> AgentRun? {
         // 任务可能来自 iCloud 同步(本机从未走过 add()),发火前兜底申请一次通知权限(已授权时是无感 no-op)。
         ensureNotificationPermission()
         // 先标记 lastRun,避免同一分钟内定时器再次触发重复发(即便发送失败也算「今天已尝试」)。
@@ -152,15 +202,50 @@ final class SchedulerService {
         }
 
         if task.kind == .agentTask {
-            fireAgentTask(task, now: now)
-            return
+            return fireAgentTask(task, now: now, isManualTestRun: isManualTestRun)
+        }
+
+        let displayTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (task.isBriefing ? "晨间简报" : "定时提问")
+            : task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var tags = ["定时任务", task.isBriefing ? "晨间简报" : "普通提问"]
+        if isManualTestRun { tags.append("立即试跑") }
+        var meta: [String: String] = [
+            "taskID": task.id.uuidString,
+            "taskKind": task.kind.rawValue,
+            "trigger": isManualTestRun ? "manualTestRun" : "scheduled"
+        ]
+        if let modelName = task.preferredModelName, !modelName.isEmpty {
+            meta["preferredModel"] = modelName
+        }
+
+        let agentRun = runStore.create(
+            kind: .scheduledTask,
+            title: isManualTestRun ? "\(displayTitle)（试跑）" : displayTitle,
+            prompt: task.prompt,
+            status: .running,
+            sourceID: task.id.uuidString,
+            tags: tags,
+            metadata: meta,
+            at: now
+        )
+        setLastAgentRunID(task.id, runID: agentRun.id)
+        if isManualTestRun {
+            runningTestTaskIDs.insert(task.id)
         }
 
         let vm = viewModel
         Task { @MainActor [weak self] in
+            defer {
+                if isManualTestRun {
+                    self?.runningTestTaskIDs.remove(task.id)
+                }
+            }
             let promptText: String
             switch task.kind {
             case .morningBriefing:
+                _ = self?.runStore.appendStep(to: agentRun.id, title: "组装晨间简报上下文", status: .running)
                 promptText = await Self.buildBriefingPrompt(task: task)
             case .plainPrompt, .agentTask:
                 // [增量记忆] 固定 prompt 后附「上次运行回顾」,引导只报新增与变化。
@@ -182,14 +267,31 @@ final class SchedulerService {
                 }
                 vm.prompt = promptText
                 vm.send()
-                // [增量记忆] 登记结果采收:回答落盘后(下个巡检 tick)把答案摘要写回任务。
+                _ = self?.runStore.appendStep(
+                    to: agentRun.id,
+                    AgentRun.Step(
+                        title: "已派发对话会话",
+                        detail: "模式：\(task.mode.rawValue)",
+                        status: .done,
+                        resultSummary: "已提交至对话管线等待回复"
+                    )
+                )
+                // [增量记忆] 登记结果采收:回答落盘后(下个巡检 tick)把答案摘要写回任务并完结 AgentRun。
                 if let self, let convID = vm.selectedConversationID {
                     self.pendingDigestHarvests[convID] = task.id
+                    self.pendingConversationAgentRuns[convID] = agentRun.id
                 }
+            } else {
+                self?.runStore.transition(
+                    agentRun.id,
+                    to: .failed,
+                    reason: promptText.isEmpty ? "任务指令为空，未触发" : "未绑定主窗口 ViewModel"
+                )
             }
         }
 
         notify(task: task)
+        return agentRun
     }
 
     // MARK: - 晨间简报组装
@@ -272,49 +374,98 @@ final class SchedulerService {
         var error: String? = nil
     }
 
-    /// 到点执行一个 Agent 任务:按任务勾选的工具组装工具集,在后台跑「深入模式」工具循环,
-    /// 结果落成一个新会话(标题 = 任务名 + 日期,工具步骤树一并存档),并发带结果摘要的本地通知。
-    /// 失败同样留痕:会话里记错误 + 通知里说明原因,绝不静默。
-    private func fireAgentTask(_ task: ScheduledTask, now: Date) {
+    /// 按任务级首选模型配置解析 Provider：优先 `task.preferredProviderID`，再优先非 CLI，最后兜底任意启用项。
+    static func selectProvider(for task: ScheduledTask, from providers: [ProviderConfig]) -> ProviderConfig? {
+        if let preferredID = task.preferredProviderID,
+           let matched = providers.first(where: { $0.id == preferredID && $0.enabled }) {
+            return matched
+        }
+        if let chair = providers.first(where: { $0.isChair && $0.enabled && !$0.kind.isCLI }) {
+            return chair
+        }
+        return providers.first(where: { $0.enabled && !$0.kind.isCLI })
+            ?? providers.first(where: \.enabled)
+    }
+
+    /// 到点执行一个 Agent 任务:按任务勾选的工具组装工具集,通过 `AgentRunExecutor` 在后台跑「深入模式」工具循环,
+    /// 支持失败自动重试(`maxRetries`)、费用上限拦截(`maxCostUSD`)、以及运行中心真暂停/真取消;
+    /// 结果落成一个新会话 + AgentRun 全生命周期留痕 + 本地通知。
+    @discardableResult
+    private func fireAgentTask(_ task: ScheduledTask, now: Date, isManualTestRun: Bool) -> AgentRun? {
         let taskID = task.id
         let taskTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = taskTitle.isEmpty ? "Agent 任务" : taskTitle
         let promptText = task.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        var tags = ["定时任务", "Agent"]
+        if isManualTestRun { tags.append("立即试跑") }
+        var meta: [String: String] = [
+            "taskID": taskID.uuidString,
+            "taskKind": task.kind.rawValue,
+            "trigger": isManualTestRun ? "manualTestRun" : "scheduled",
+            "maxRetries": "\(task.maxRetries)"
+        ]
+        if let cap = task.maxCostUSD {
+            meta["maxCostUSD"] = String(format: "%.4f", cap)
+        }
+
+        let agentRun = runStore.create(
+            kind: .scheduledTask,
+            title: isManualTestRun ? "\(displayTitle)（试跑）" : displayTitle,
+            prompt: promptText,
+            status: .queued,
+            sourceID: taskID.uuidString,
+            tags: tags,
+            metadata: meta,
+            at: now
+        )
+        setLastAgentRunID(taskID, runID: agentRun.id)
+
         guard !promptText.isEmpty else {
             setRunResult(taskID, status: .failure, summary: "任务没有填写指令,无法执行")
+            runStore.transition(agentRun.id, to: .failed, reason: "任务没有填写指令,无法执行")
             notifyAgentResult(taskTitle: displayTitle, success: false,
                               summary: "任务没有填写指令,请编辑任务补上要做的事", conversationID: nil)
-            return
+            return agentRun
         }
         // [增量记忆] 目标后附「上次运行回顾」,Agent 聚焦上次之后的新增与变化。
         let fullPrompt = task.incrementalPromptBlock.map { promptText + "\n\n" + $0 } ?? promptText
-        guard let vm = viewModel else { return }
-        // 选执行模型:优先第一个启用的非 CLI provider(CLI 沙箱差异大且不支持工具循环),兜底任意启用项。
-        guard let provider = vm.providers.first(where: { $0.enabled && !$0.kind.isCLI })
-                ?? vm.providers.first(where: \.enabled) else {
+        let providers = viewModel?.providers ?? ProviderConfigStore.load()
+        guard let provider = Self.selectProvider(for: task, from: providers) else {
             setRunResult(taskID, status: .failure, summary: "没有可用的模型(请先启用一个 Provider)")
+            runStore.transition(agentRun.id, to: .failed, reason: "没有可用的模型(请先启用一个 Provider)")
             notifyAgentResult(taskTitle: displayTitle, success: false,
                               summary: "没有可用的模型,请先在设置里启用一个 Provider", conversationID: nil)
-            return
+            return agentRun
         }
 
         // 主线程只做轻量快照:API key / 联网会话 / MCP server 配置 / 工具集。
         let apiKey = provider.kind.isCLI ? "" : ((try? KeychainStore.load(id: provider.id)) ?? "")
         let webSession: WebSearchSession? = task.agentWebSearch
             ? WebSearchSession.makeIfReady(userToggle: true) : nil
-        let mcpServers: [MCPServerConfig] = task.agentMCP ? vm.mcpStore.enabledServers : []
+        let mcpServers: [MCPServerConfig] = task.agentMCP ? (viewModel?.mcpStore.enabledServers ?? []) : []
         let baseTools = ToolCatalog.enabledTools(
             webSearch: webSession,
             deviceTools: task.agentDeviceTools,
             extraToolNames: [])
         let deep = task.agentDeepMode
         let providerSnapshot = provider
+        let maxRetries = task.maxRetries
+        let maxCostUSD = task.maxCostUSD
 
         setRunResult(taskID, status: .running, summary: nil)
+        if isManualTestRun {
+            runningTestTaskIDs.insert(taskID)
+        }
 
-        Task { @MainActor [weak self] in
+        _ = runExecutor.start(runID: agentRun.id) { [weak self] context in
+            defer {
+                if isManualTestRun {
+                    self?.runningTestTaskIDs.remove(taskID)
+                }
+            }
             // MCP 连接(网络 / 子进程)与流式循环都是 async,await 期间不占主线程。
+            try await context.checkControlPoint()
             var tools = baseTools
             var ctx = ToolContext(webSearch: webSession)
             var mcpSession: MCPSession? = nil
@@ -323,39 +474,116 @@ final class SchedulerService {
                 tools.append(contentsOf: mcp.tools)
                 ctx.mcp = mcp
             }
+            defer {
+                if let mcp = mcpSession {
+                    Task { await mcp.closeAll() }
+                }
+            }
+
             var options = ChatOptions(
                 systemPrompt: nil,
                 temperature: providerSnapshot.temperature,
                 maxTokens: providerSnapshot.maxTokens)
             options.tools = tools
-            // 没有任何工具可用时不建 context(客户端据此跳过工具循环);Agent 退化为一次普通深入回答。
             options.toolContext = tools.isEmpty ? nil : ctx
             options.maxToolRounds = deep ? 12 : 6
             options.agentInstruction = deep ? AppViewModel.deepAgentInstruction : nil
 
-            // 流式收集在后台 executor 跑(nonisolated static),不碰主线程。
-            let result = await Self.collectAgentRun(
-                prompt: fullPrompt, provider: providerSnapshot, apiKey: apiKey, options: options)
-            if let mcp = mcpSession { await mcp.closeAll() }
+            let totalAttempts = max(1, maxRetries + 1)
+            var finalResult = AgentRunResult()
+
+            for attempt in 1...totalAttempts {
+                try await context.checkControlPoint()
+                let attemptStep = context.recordStep(
+                    title: totalAttempts > 1 ? "第 \(attempt)/\(totalAttempts) 次执行（\(providerSnapshot.displayName)）" : "调用 \(providerSnapshot.displayName)",
+                    detail: "模型：\(providerSnapshot.model)",
+                    status: .running
+                )
+
+                let attemptResult = await Self.collectAgentRun(
+                    prompt: fullPrompt,
+                    provider: providerSnapshot,
+                    apiKey: apiKey,
+                    options: options,
+                    maxCostUSD: maxCostUSD
+                )
+                try await context.checkControlPoint()
+                finalResult = attemptResult
+
+                let estUSD = ProviderModelCatalog.estimatedCost(
+                    model: providerSnapshot.model,
+                    providerKind: providerSnapshot.kind,
+                    input: attemptResult.inputTokens,
+                    output: attemptResult.outputTokens
+                ) ?? 0
+                context.recordCost(AgentRun.Cost(
+                    inputTokens: attemptResult.inputTokens,
+                    outputTokens: attemptResult.outputTokens,
+                    cachedInputTokens: attemptResult.cachedInputTokens,
+                    estimatedUSD: estUSD
+                ))
+
+                let succeeded = attemptResult.error == nil && !attemptResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let cpJSON = AgentRunExecutor.encodeCheckpoint([
+                    "attempt": "\(attempt)",
+                    "provider": providerSnapshot.displayName,
+                    "model": providerSnapshot.model,
+                    "preview": String(attemptResult.text.prefix(300))
+                ])
+
+                if let stepID = attemptStep?.id {
+                    context.updateStep(
+                        stepID: stepID,
+                        status: succeeded ? .done : .error,
+                        resultSummary: succeeded ? Self.oneLineSummary(attemptResult.text) : nil,
+                        errorMessage: succeeded ? nil : (attemptResult.error ?? "空响应"),
+                        checkpointJSON: cpJSON
+                    )
+                }
+
+                if succeeded { break }
+                // 费用超限不重试。
+                if let err = attemptResult.error, err.contains("超出上限") { break }
+                if attempt < totalAttempts {
+                    _ = context.recordStep(
+                        title: "准备自动重试（第 \(attempt + 1) 次）",
+                        detail: "上次失败原因：\(attemptResult.error ?? "空响应")",
+                        status: .done
+                    )
+                    try? await Task.sleep(for: .milliseconds(600))
+                }
+            }
 
             self?.archiveAgentRun(
                 taskID: taskID, taskTitle: displayTitle, prompt: fullPrompt,
-                provider: providerSnapshot, result: result, firedAt: now)
+                provider: providerSnapshot, result: finalResult, firedAt: now)
+
+            if let err = finalResult.error {
+                throw NSError(domain: "Kown.Scheduler", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
+            }
+            let trimmed = finalResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                throw NSError(domain: "Kown.Scheduler", code: 2, userInfo: [NSLocalizedDescriptionKey: "模型返回了空响应"])
+            }
+            return Self.oneLineSummary(trimmed)
         }
+        return agentRun
     }
 
     /// 在后台 executor 跑一次带工具循环的流式调用,把文本 / 思考 / 工具步骤 / 来源 / 用量全部收集回来。
-    /// 错误不抛出,统一写进 `result.error`(调用方据此留痕 + 通知)。
+    /// 支持费用上限保护(`maxCostUSD`)，超限时主动停止流并写明原因。
     nonisolated private static func collectAgentRun(
         prompt: String,
         provider: ProviderConfig,
         apiKey: String,
-        options: ChatOptions
+        options: ChatOptions,
+        maxCostUSD: Double? = nil
     ) async -> AgentRunResult {
         var result = AgentRunResult()
         let client = ProviderRegistry.client(for: provider.kind)
         do {
             for try await chunk in client.stream(prompt: prompt, options: options, config: provider, apiKey: apiKey) {
+                try Task.checkCancellation()
                 switch chunk {
                 case .text(let t):
                     // 封顶(CPU / 内存不变量):异常超长输出直接截断,避免后续归档 / 渲染被拖死。
@@ -378,8 +606,21 @@ final class SchedulerService {
                     result.inputTokens = max(result.inputTokens, input)
                     result.outputTokens = max(result.outputTokens, output)
                     result.cachedInputTokens = max(result.cachedInputTokens, cached)
+                    if let limit = maxCostUSD, limit > 0,
+                       let est = ProviderModelCatalog.estimatedCost(
+                            model: provider.model,
+                            providerKind: provider.kind,
+                            input: result.inputTokens,
+                            output: result.outputTokens
+                       ),
+                       est > limit {
+                        result.error = AgentRunExecutionError.costBudgetExceeded(limitUSD: limit, actualUSD: est).localizedDescription
+                        return result
+                    }
                 }
             }
+        } catch is CancellationError {
+            result.error = "任务已取消"
         } catch {
             result.error = error.localizedDescription
         }
@@ -467,6 +708,344 @@ final class SchedulerService {
         persist()
     }
 
+    private func setLastAgentRunID(_ id: UUID, runID: UUID) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        tasks[idx].lastAgentRunID = runID
+        persist()
+    }
+
+    // MARK: - 无 UI 后台静默执行（供快捷指令 RunScheduledTaskIntent 与自动化调用）
+
+    struct HeadlessTaskOutcome: Sendable, Equatable {
+        let taskID: UUID
+        let taskTitle: String
+        let succeeded: Bool
+        let summary: String
+        let fullOutput: String
+        let agentRunID: UUID
+        let conversationID: UUID?
+        let attemptsUsed: Int
+        let estimatedUSD: Double
+    }
+
+    struct HeadlessBatchOutcome: Sendable, Equatable {
+        let executed: [HeadlessTaskOutcome]
+        let summary: String
+    }
+
+    enum HeadlessRunError: Error, LocalizedError {
+        case taskNotFound(String)
+        case noMatchingTasks
+        case noProvider
+
+        var errorDescription: String? {
+            switch self {
+            case .taskNotFound(let name): return "未找到定时任务「\(name)」。"
+            case .noMatchingTasks: return "当前没有需要执行的定时任务。"
+            case .noProvider: return "没有可用的云端模型，请先打开 Kown 设置启用一个 Provider。"
+            }
+        }
+    }
+
+    /// 供 `RunScheduledTaskIntent` 调用的无 UI 静默执行入口：
+    /// 不依赖 `AppViewModel`，直接读盘执行任务、记录 `AgentRunStore`、保存会话并回写增量记忆。
+    static func runTaskHeadless(
+        taskID: UUID? = nil,
+        taskTitle: String? = nil,
+        onlyDueTasks: Bool = false,
+        now: Date = Date(),
+        tasksOverride: [ScheduledTask]? = nil,
+        providersOverride: [ProviderConfig]? = nil,
+        runStore: AgentRunStore = .shared,
+        persistTasks: Bool = true,
+        customRunner: (@Sendable (String, ProviderConfig) async throws -> AgentRunResult)? = nil
+    ) async throws -> HeadlessBatchOutcome {
+        var allTasks = tasksOverride ?? ScheduledTaskStore.load()
+        let providers = providersOverride ?? ProviderConfigStore.load()
+
+        let targets: [ScheduledTask]
+        if let taskID {
+            guard let found = allTasks.first(where: { $0.id == taskID }) else {
+                throw HeadlessRunError.taskNotFound(taskID.uuidString)
+            }
+            targets = [found]
+        } else if let rawTitle = taskTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty {
+            let matched = allTasks.filter {
+                $0.title.localizedCaseInsensitiveContains(rawTitle)
+            }
+            guard !matched.isEmpty else { throw HeadlessRunError.taskNotFound(rawTitle) }
+            targets = [matched[0]]
+        } else if onlyDueTasks {
+            targets = allTasks.filter { $0.enabled && isTaskDue($0, now: now) }
+            guard !targets.isEmpty else {
+                return HeadlessBatchOutcome(executed: [], summary: "当前没有已到点待执行的定时任务。")
+            }
+        } else {
+            let enabled = allTasks.filter(\.enabled)
+            guard !enabled.isEmpty else { throw HeadlessRunError.noMatchingTasks }
+            targets = enabled
+        }
+
+        var outcomes: [HeadlessTaskOutcome] = []
+        for task in targets {
+            let outcome = try await executeHeadlessSingleTask(
+                task,
+                now: now,
+                providers: providers,
+                runStore: runStore,
+                existingRunID: nil,
+                context: nil,
+                persistConversation: persistTasks,
+                customRunner: customRunner
+            )
+            outcomes.append(outcome)
+
+            if let idx = allTasks.firstIndex(where: { $0.id == task.id }) {
+                allTasks[idx].lastRun = now
+                allTasks[idx].lastRunStatus = outcome.succeeded ? .success : .failure
+                allTasks[idx].lastRunSummary = outcome.summary
+                allTasks[idx].lastAgentRunID = outcome.agentRunID
+                if outcome.succeeded && !outcome.fullOutput.isEmpty {
+                    let digest = makeDigest(outcome.fullOutput)
+                    allTasks[idx].lastRunDate = now
+                    allTasks[idx].lastRunDigest = digest
+                    var history = allTasks[idx].runDigestHistory ?? []
+                    history.insert(DatedDigest(date: now, digest: digest), at: 0)
+                    if history.count > ScheduledTask.maxRunDigestHistory {
+                        history.removeLast(history.count - ScheduledTask.maxRunDigestHistory)
+                    }
+                    allTasks[idx].runDigestHistory = history
+                }
+            }
+        }
+
+        if persistTasks {
+            ScheduledTaskStore.save(allTasks)
+            runStore.flushPendingWrites()
+            // 若主 app 进程存活，同步刷新内存中的任务列表。
+            if tasksOverride == nil {
+                SchedulerService.shared.reload()
+            }
+        }
+
+        let summary: String
+        if outcomes.count == 1, let only = outcomes.first {
+            summary = "「\(only.taskTitle)」\(only.succeeded ? "执行完成" : "执行失败")：\(only.summary)"
+        } else {
+            let okCount = outcomes.filter(\.succeeded).count
+            summary = "已静默执行 \(outcomes.count) 条定时任务（成功 \(okCount) 条）。"
+        }
+        return HeadlessBatchOutcome(executed: outcomes, summary: summary)
+    }
+
+    private static func executeHeadlessSingleTask(
+        _ task: ScheduledTask,
+        now: Date,
+        providers: [ProviderConfig],
+        runStore: AgentRunStore,
+        existingRunID: UUID?,
+        context: AgentRunContext?,
+        persistConversation: Bool = true,
+        customRunner: (@Sendable (String, ProviderConfig) async throws -> AgentRunResult)? = nil
+    ) async throws -> HeadlessTaskOutcome {
+        let trimmedTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = trimmedTitle.isEmpty ? (task.isBriefing ? "晨间简报" : "定时任务") : trimmedTitle
+
+        let fullPrompt: String
+        switch task.kind {
+        case .morningBriefing:
+            fullPrompt = await buildBriefingPrompt(task: task)
+        case .plainPrompt, .agentTask:
+            let base = task.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            fullPrompt = task.incrementalPromptBlock.map { base + "\n\n" + $0 } ?? base
+        }
+
+        let runID: UUID
+        if let existingRunID {
+            runID = existingRunID
+        } else {
+            let created = runStore.create(
+                kind: .scheduledTask,
+                title: "\(displayTitle)（后台静默）",
+                prompt: fullPrompt,
+                status: .running,
+                sourceID: task.id.uuidString,
+                tags: ["定时任务", "快捷指令"],
+                metadata: [
+                    "taskID": task.id.uuidString,
+                    "taskKind": task.kind.rawValue,
+                    "trigger": "shortcutsIntent",
+                    "maxRetries": "\(task.maxRetries)"
+                ],
+                at: now
+            )
+            runID = created.id
+        }
+
+        guard !fullPrompt.isEmpty else {
+            if existingRunID == nil {
+                runStore.transition(runID, to: .failed, reason: "任务指令为空")
+            }
+            return HeadlessTaskOutcome(
+                taskID: task.id, taskTitle: displayTitle, succeeded: false,
+                summary: "任务指令为空", fullOutput: "", agentRunID: runID,
+                conversationID: nil, attemptsUsed: 0, estimatedUSD: 0
+            )
+        }
+
+        guard let provider = selectProvider(for: task, from: providers) else {
+            if existingRunID == nil {
+                runStore.transition(runID, to: .failed, reason: HeadlessRunError.noProvider.localizedDescription)
+            }
+            throw HeadlessRunError.noProvider
+        }
+
+        let apiKey = (customRunner != nil || provider.kind.isCLI)
+            ? ""
+            : ((try? KeychainStore.load(id: provider.id)) ?? "")
+
+        let totalAttempts = max(1, task.maxRetries + 1)
+        var lastResult = AgentRunResult()
+        var attemptsUsed = 0
+        var totalEstimatedUSD: Double = 0
+
+        for attempt in 1...totalAttempts {
+            if let context { try await context.checkControlPoint() }
+            attemptsUsed = attempt
+            let step = runStore.appendStep(
+                to: runID,
+                title: totalAttempts > 1 ? "静默执行第 \(attempt)/\(totalAttempts) 次" : "静默调用 \(provider.displayName)",
+                detail: "模型：\(provider.model)",
+                status: .running
+            )
+
+            let attemptResult: AgentRunResult
+            if let customRunner {
+                do {
+                    attemptResult = try await customRunner(fullPrompt, provider)
+                } catch {
+                    var failed = AgentRunResult()
+                    failed.error = error.localizedDescription
+                    attemptResult = failed
+                }
+            } else {
+                var options = ChatOptions(
+                    systemPrompt: nil,
+                    temperature: provider.temperature ?? 0.3,
+                    maxTokens: provider.maxTokens ?? 2048
+                )
+                if task.isAgent {
+                    let webSession: WebSearchSession? = task.agentWebSearch
+                        ? WebSearchSession.makeIfReady(userToggle: true) : nil
+                    let tools = ToolCatalog.enabledTools(
+                        webSearch: webSession,
+                        deviceTools: task.agentDeviceTools,
+                        extraToolNames: []
+                    )
+                    options.tools = tools
+                    options.toolContext = tools.isEmpty ? nil : ToolContext(webSearch: webSession)
+                    options.maxToolRounds = task.agentDeepMode ? 12 : 6
+                    options.agentInstruction = task.agentDeepMode ? AppViewModel.deepAgentInstruction : nil
+                }
+                attemptResult = await collectAgentRun(
+                    prompt: fullPrompt,
+                    provider: provider,
+                    apiKey: apiKey,
+                    options: options,
+                    maxCostUSD: task.maxCostUSD
+                )
+            }
+
+            lastResult = attemptResult
+            let estUSD = ProviderModelCatalog.estimatedCost(
+                model: provider.model,
+                providerKind: provider.kind,
+                input: attemptResult.inputTokens,
+                output: attemptResult.outputTokens
+            ) ?? 0
+            totalEstimatedUSD = estUSD
+            runStore.setCost(runID: runID, cost: AgentRun.Cost(
+                inputTokens: attemptResult.inputTokens,
+                outputTokens: attemptResult.outputTokens,
+                cachedInputTokens: attemptResult.cachedInputTokens,
+                estimatedUSD: estUSD
+            ))
+
+            if let cap = task.maxCostUSD, cap > 0, estUSD > cap, lastResult.error == nil {
+                lastResult.error = AgentRunExecutionError.costBudgetExceeded(limitUSD: cap, actualUSD: estUSD).localizedDescription
+            }
+
+            let trimmed = lastResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ok = lastResult.error == nil && !trimmed.isEmpty
+            if let stepID = step?.id {
+                runStore.updateStep(
+                    runID: runID,
+                    stepID: stepID,
+                    status: ok ? .done : .error,
+                    resultSummary: ok ? oneLineSummary(trimmed) : nil,
+                    errorMessage: ok ? nil : (lastResult.error ?? "空响应")
+                )
+            }
+            if ok { break }
+            if let err = lastResult.error, err.contains("超出上限") { break }
+        }
+
+        let cleanText = lastResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let succeeded = lastResult.error == nil && !cleanText.isEmpty
+        let summary = succeeded ? oneLineSummary(cleanText) : (lastResult.error ?? "模型返回了空响应")
+
+        var savedConvID: UUID? = nil
+        if persistConversation {
+            let pid = provider.id.uuidString
+            let turn = Turn(
+                timestamp: now,
+                prompt: fullPrompt,
+                systemPrompt: "",
+                responses: cleanText.isEmpty ? [:] : [pid: cleanText],
+                errors: succeeded ? [:] : [pid: summary],
+                providerSnapshot: [pid: provider],
+                panelOrder: [pid],
+                sources: lastResult.sources.isEmpty ? nil : lastResult.sources,
+                reasoningByProvider: lastResult.reasoning.isEmpty ? nil : [pid: lastResult.reasoning],
+                tokenUsage: (lastResult.inputTokens > 0 || lastResult.outputTokens > 0)
+                    ? [pid: TurnTokenUsage(input: lastResult.inputTokens, output: lastResult.outputTokens, cachedInput: lastResult.cachedInputTokens)]
+                    : nil,
+                toolSteps: lastResult.toolSteps.isEmpty ? nil : lastResult.toolSteps
+            )
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "zh_CN")
+            df.dateFormat = "yyyy-MM-dd"
+            var conv = Conversation(title: "\(displayTitle) \(df.string(from: now))", mode: .direct, turns: [turn])
+            conv.updatedAt = Date()
+            ConversationStore.save(conv)
+            savedConvID = conv.id
+        }
+
+        if existingRunID == nil {
+            runStore.transition(runID, to: succeeded ? .succeeded : .failed, reason: summary)
+        }
+
+        return HeadlessTaskOutcome(
+            taskID: task.id,
+            taskTitle: displayTitle,
+            succeeded: succeeded,
+            summary: summary,
+            fullOutput: cleanText,
+            agentRunID: runID,
+            conversationID: savedConvID,
+            attemptsUsed: attemptsUsed,
+            estimatedUSD: totalEstimatedUSD
+        )
+    }
+
+    private func applyHeadlessOutcome(_ outcome: HeadlessTaskOutcome) {
+        setRunResult(outcome.taskID, status: outcome.succeeded ? .success : .failure, summary: outcome.summary)
+        setLastAgentRunID(outcome.taskID, runID: outcome.agentRunID)
+        if outcome.succeeded && !outcome.fullOutput.isEmpty {
+            setLastRunDigest(outcome.taskID, digest: Self.makeDigest(outcome.fullOutput), date: Date())
+        }
+    }
+
     // MARK: - 增量记忆(结果摘要写回 + 采收)
 
     /// 写回一次运行的「完成时间 + 结果摘要」(增量模式下注入下次运行)并落盘。
@@ -495,12 +1074,21 @@ final class SchedulerService {
         for (convID, taskID) in pendingDigestHarvests {
             guard let conv = vm.conversations.first(where: { $0.id == convID }) else {
                 pendingDigestHarvests.removeValue(forKey: convID)   // 会话被删 → 放弃采收
+                pendingConversationAgentRuns.removeValue(forKey: convID)
                 continue
             }
             // 任务发火时新建的会话,第一轮即任务结果;还没落盘说明仍在跑,下个 tick 再看。
             guard let turn = conv.turns.first else { continue }
             pendingDigestHarvests.removeValue(forKey: convID)
+            let linkedRunID = pendingConversationAgentRuns.removeValue(forKey: convID)
             let answer = Self.bestAnswerText(turn)
+            if let linkedRunID {
+                if answer.isEmpty {
+                    runStore.transition(linkedRunID, to: .failed, reason: "未收到有效回答")
+                } else {
+                    runStore.transition(linkedRunID, to: .succeeded, reason: Self.oneLineSummary(answer))
+                }
+            }
             guard !answer.isEmpty else { continue }
             setLastRunDigest(taskID, digest: Self.makeDigest(answer), date: turn.timestamp)
         }

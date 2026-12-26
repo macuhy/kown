@@ -16,9 +16,19 @@ enum DeliverableStudioLayout {
 }
 
 struct DeliverableStudioView: View {
+    private enum PreviewMode: String, CaseIterable {
+        case rendered
+        case source
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var request: DeliverableRequest
     @State private var deliverable: Deliverable
+    @State private var previewMode: PreviewMode = .rendered
+    @State private var selectedSlideIndex = 0
+    @State private var isGeneratingLLM = false
+    @State private var aiProviderLabel: String?
+    @State private var generationTask: Task<Void, Never>?
     @State private var copied = false
     @State private var publishPayload: ArtifactPublishPayload?
     @State private var exportStatus: String?
@@ -63,7 +73,14 @@ struct DeliverableStudioView: View {
             idealHeight: showsCloseButton ? 760 : nil
         )
         #endif
-        .onChange(of: request) { _, _ in regenerate() }
+        .onChange(of: request) { _, _ in
+            if !isGeneratingLLM {
+                regenerate()
+            }
+        }
+        .onDisappear {
+            generationTask?.cancel()
+        }
         .sheet(item: $publishPayload) { payload in
             ArtifactPublishSheet(payload: payload)
         }
@@ -467,10 +484,67 @@ struct DeliverableStudioView: View {
                     .padding(.vertical, 7)
                     .background(Color.green.opacity(0.10), in: Capsule(style: .continuous))
             }
+            if isGeneratingLLM {
+                Button {
+                    stopLLMGeneration()
+                } label: {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("停止生成")
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Color.red.opacity(0.85), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    startLLMGeneration(rewriteAudience: nil)
+                } label: {
+                    Label("AI 深度生成", systemImage: "sparkles")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            LinearGradient(
+                                colors: [studioTint, studioWarm],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule(style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(sourceCharacterCount == 0)
+
+                Menu {
+                    ForEach(DeliverableStudioService.AudiencePreset.allCases) { preset in
+                        Button {
+                            request.audience = preset.displayName
+                            startLLMGeneration(rewriteAudience: preset.displayName, rewriteCurrent: true)
+                        } label: {
+                            Text(preset.displayName)
+                        }
+                    }
+                } label: {
+                    Label("按受众改写", systemImage: "person.2.wave.2")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(studioTint.opacity(0.12), in: Capsule(style: .continuous))
+                        .foregroundStyle(studioTint)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .disabled(sourceCharacterCount == 0)
+            }
             previewActionButton("复制", systemImage: "doc.on.doc") { copy(deliverable.content) }
             previewActionButton("导出", systemImage: "square.and.arrow.down") { exportFile() }
             previewActionButton("发布", systemImage: "globe") { preparePublish() }
-            previewActionButton("刷新", systemImage: "arrow.clockwise") { regenerate() }
+            previewActionButton("草稿", systemImage: "arrow.clockwise") { regenerate() }
         }
     }
 
@@ -504,6 +578,14 @@ struct DeliverableStudioView: View {
         }
     }
 
+    private var supportsWebPreview: Bool {
+        deliverable.kind == .html || deliverable.kind == .webpage
+    }
+
+    private var supportsSlidePreview: Bool {
+        deliverable.kind == .pptOutline || deliverable.kind == .pptx
+    }
+
     private var contentPreviewCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -517,24 +599,53 @@ struct DeliverableStudioView: View {
                     .truncationMode(.middle)
                     .padding(.leading, 4)
                 Spacer()
-                Text(deliverable.kind.displayName)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(studioWarm)
+                if let aiProviderLabel {
+                    Label("AI · \(aiProviderLabel)", systemImage: "sparkles")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(studioTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(studioTint.opacity(0.12), in: Capsule())
+                } else {
+                    Text("离线秒级草稿")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Picker("", selection: $previewMode) {
+                    Text(renderedTabTitle).tag(PreviewMode.rendered)
+                    Text("源码").tag(PreviewMode.source)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 168)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .background(Color.platformControlBackground.opacity(0.42))
 
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
 
-            Text(deliverable.content)
-                .font(.system(.callout, design: .monospaced))
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(18)
+            if previewMode == .rendered && supportsWebPreview {
+                ArtifactWebView(html: DeliverableStudioService.publishableHTML(for: deliverable))
+                    .frame(minHeight: 500)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(10)
+            } else if previewMode == .rendered && supportsSlidePreview {
+                slideDeckPreview
+                    .padding(16)
+            } else if previewMode == .rendered {
+                formattedDocumentPreview
+                    .padding(18)
+            } else {
+                Text(deliverable.content)
+                    .font(.system(.callout, design: .monospaced))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+            }
         }
         .background(Color.platformTextBackground.opacity(0.78), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
@@ -542,6 +653,244 @@ struct DeliverableStudioView: View {
                 .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
         }
         .shadow(color: Color.black.opacity(0.04), radius: 18, x: 0, y: 10)
+    }
+
+    private var renderedTabTitle: String {
+        if supportsWebPreview { return "渲染预览" }
+        if supportsSlidePreview { return "幻灯片预览" }
+        return "排版预览"
+    }
+
+    @ViewBuilder
+    private var slideDeckPreview: some View {
+        let slides = DeliverableStudioService.parseSlides(from: deliverable)
+        if slides.isEmpty {
+            Text(deliverable.content)
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let safeIndex = min(max(0, selectedSlideIndex), slides.count - 1)
+            let slide = slides[safeIndex]
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("第 \(safeIndex + 1) / \(slides.count) 页 · \(slide.layout.displayName)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(studioTint)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Button {
+                            selectedSlideIndex = max(0, safeIndex - 1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .frame(width: 28, height: 24)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(safeIndex == 0)
+
+                        Button {
+                            selectedSlideIndex = min(slides.count - 1, safeIndex + 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .frame(width: 28, height: 24)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(safeIndex >= slides.count - 1)
+                    }
+                }
+
+                slideStageCard(slide, total: slides.count)
+
+                if let notes = slide.notes, !notes.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "quote.bubble.fill")
+                            .foregroundStyle(studioWarm)
+                            .font(.caption)
+                        Text("讲稿备注：\(notes)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(studioWarm.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Array(slides.enumerated()), id: \.element.id) { idx, item in
+                            Button {
+                                selectedSlideIndex = idx
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("\(idx + 1)")
+                                            .font(.caption2.weight(.black))
+                                            .foregroundStyle(idx == safeIndex ? .white : studioTint)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(idx == safeIndex ? studioTint : studioTint.opacity(0.14), in: Capsule())
+                                        Text(item.layout.displayName)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(item.title)
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(2)
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(9)
+                                .frame(width: 148, height: 76, alignment: .topLeading)
+                                .background(
+                                    Color.platformControlBackground.opacity(idx == safeIndex ? 0.95 : 0.55),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(idx == safeIndex ? studioTint : Color.primary.opacity(0.08), lineWidth: idx == safeIndex ? 2 : 1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func slideStageCard(_ slide: DeliverableStudioService.SlideCard, total: Int) -> some View {
+        let isDarkSlide = slide.layout == .cover || slide.layout == .closing
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(slide.layout.displayName.uppercased())
+                    .font(.caption2.weight(.black))
+                    .tracking(1.0)
+                    .foregroundStyle(isDarkSlide ? studioWarm : studioTint)
+                Spacer()
+                Text("\(slide.index) / \(total)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(isDarkSlide ? Color.white.opacity(0.65) : .secondary)
+            }
+
+            Text(slide.title)
+                .font(slide.layout == .cover ? .title.weight(.black) : .title3.weight(.bold))
+                .foregroundStyle(isDarkSlide ? .white : .primary)
+
+            if let subtitle = slide.subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.callout)
+                    .foregroundStyle(isDarkSlide ? Color.white.opacity(0.82) : .secondary)
+            }
+
+            if slide.layout == .twoColumn && !slide.rightColumnBullets.isEmpty {
+                HStack(alignment: .top, spacing: 14) {
+                    slideBulletList(slide.bullets, isDark: isDarkSlide)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(studioTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    slideBulletList(slide.rightColumnBullets, isDark: isDarkSlide)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(studioWarm.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            } else if slide.layout == .metrics && !slide.bullets.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                    ForEach(Array(slide.bullets.enumerated()), id: \.offset) { idx, item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("0\(idx + 1)")
+                                .font(.caption.weight(.black))
+                                .foregroundStyle(studioWarm)
+                            Text(item)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+                        .background(studioTint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+            } else if !slide.bullets.isEmpty {
+                slideBulletList(slide.bullets, isDark: isDarkSlide)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, minHeight: 290, alignment: .topLeading)
+        .background {
+            if isDarkSlide {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.06, green: 0.11, blue: 0.19), Color(red: 0.09, green: 0.22, blue: 0.24)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.platformWindowBackground)
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(isDarkSlide ? Color.white.opacity(0.18) : studioTint.opacity(0.20), lineWidth: 1)
+        }
+    }
+
+    private func slideBulletList(_ items: [String], isDark: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, bullet in
+                HStack(alignment: .top, spacing: 8) {
+                    Circle()
+                        .fill(isDark ? studioWarm : studioTint)
+                        .frame(width: 6, height: 6)
+                        .padding(.top, 6)
+                    Text(bullet)
+                        .font(.callout)
+                        .foregroundStyle(isDark ? Color.white.opacity(0.90) : .primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var formattedDocumentPreview: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(deliverable.content.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 4)
+                } else if trimmed.hasPrefix("# ") {
+                    Text(String(trimmed.dropFirst(2)))
+                        .font(.title2.weight(.bold))
+                        .padding(.top, 4)
+                } else if trimmed.hasPrefix("## ") {
+                    Text(String(trimmed.dropFirst(3)))
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(studioTint)
+                        .padding(.top, 8)
+                } else if trimmed.hasPrefix("### ") {
+                    Text(String(trimmed.dropFirst(4)))
+                        .font(.subheadline.weight(.bold))
+                        .padding(.top, 4)
+                } else if trimmed.hasPrefix("> ") {
+                    Text(String(trimmed.dropFirst(2)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(studioTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: 7) {
+                        Text("•").foregroundStyle(studioWarm).fontWeight(.bold)
+                        Text(String(trimmed.dropFirst(2))).font(.callout)
+                    }
+                } else {
+                    Text(trimmed).font(.callout)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func sectionCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
@@ -608,7 +957,7 @@ struct DeliverableStudioView: View {
     }
 
     private func statusBanner(_ text: String) -> some View {
-        let isError = text.hasPrefix("导出失败")
+        let isError = text.hasPrefix("导出失败") || text.hasPrefix("AI 生成失败")
         let tint = isError ? Color.orange : Color.green
         return Label(text, systemImage: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
             .font(.caption.weight(.bold))
@@ -643,7 +992,64 @@ struct DeliverableStudioView: View {
     }
 
     private func regenerate() {
+        generationTask?.cancel()
+        isGeneratingLLM = false
+        aiProviderLabel = nil
+        selectedSlideIndex = 0
         deliverable = DeliverableStudioService.generate(request)
+    }
+
+    private func stopLLMGeneration() {
+        generationTask?.cancel()
+        generationTask = nil
+        isGeneratingLLM = false
+    }
+
+    private func startLLMGeneration(rewriteAudience: String?, rewriteCurrent: Bool = false) {
+        generationTask?.cancel()
+        isGeneratingLLM = true
+        exportStatus = nil
+        selectedSlideIndex = 0
+
+        let snapshotRequest = request
+        let existing = rewriteCurrent ? deliverable.content : nil
+
+        generationTask = Task { @MainActor in
+            defer {
+                isGeneratingLLM = false
+                generationTask = nil
+            }
+            let stream = DeliverableStudioService.generateWithLLMStream(
+                snapshotRequest,
+                rewriteAudience: rewriteAudience,
+                existingContent: existing
+            )
+            do {
+                for try await progress in stream {
+                    aiProviderLabel = progress.providerName
+                    if let done = progress.deliverable, progress.isComplete {
+                        deliverable = done
+                        exportStatus = rewriteAudience != nil
+                            ? "已按「\(rewriteAudience!)」口吻完成 AI 改写（\(progress.providerName ?? "LLM")）"
+                            : "已完成 AI 深度生成（\(progress.providerName ?? "LLM")）"
+                    } else if !progress.partialContent.isEmpty {
+                        deliverable = Deliverable(
+                            id: deliverable.id,
+                            title: deliverable.title,
+                            kind: snapshotRequest.targetKind,
+                            sourceKind: snapshotRequest.sourceKind,
+                            content: progress.partialContent,
+                            summary: deliverable.summary,
+                            createdAt: deliverable.createdAt
+                        )
+                    }
+                }
+            } catch is CancellationError {
+                exportStatus = "已停止 AI 流式生成"
+            } catch {
+                exportStatus = "AI 生成失败: \(error.localizedDescription)"
+            }
+        }
     }
 
     private func copy(_ text: String) {

@@ -254,6 +254,7 @@ final class AgentRunStore {
         detail: String = "",
         status: AgentRun.StepStatus = .running,
         approvalStatus: AgentRun.ApprovalStatus = .notRequired,
+        checkpointJSON: String? = nil,
         metadata: [String: String] = [:],
         at date: Date = Date()
     ) -> AgentRun.Step? {
@@ -262,6 +263,7 @@ final class AgentRunStore {
             detail: detail,
             status: status,
             approvalStatus: approvalStatus,
+            checkpointJSON: checkpointJSON,
             metadata: metadata
         )
         return appendStep(to: runID, step, at: date)
@@ -276,6 +278,7 @@ final class AgentRunStore {
         resultSummary: String? = nil,
         errorMessage: String? = nil,
         approvalStatus: AgentRun.ApprovalStatus? = nil,
+        checkpointJSON: String? = nil,
         at date: Date = Date()
     ) -> Bool {
         guard let runIndex = runs.firstIndex(where: { $0.id == runID }),
@@ -293,6 +296,7 @@ final class AgentRunStore {
         if let resultSummary { runs[runIndex].steps[stepIndex].resultSummary = resultSummary }
         if let errorMessage { runs[runIndex].steps[stepIndex].errorMessage = errorMessage }
         if let approvalStatus { runs[runIndex].steps[stepIndex].approvalStatus = approvalStatus }
+        if let checkpointJSON { runs[runIndex].steps[stepIndex].checkpointJSON = checkpointJSON }
         runs[runIndex].updatedAt = date
         sortRuns()
         persist()
@@ -469,7 +473,12 @@ final class AgentRunStore {
     }
 
     @discardableResult
-    func forkFromStep(runID: UUID, stepID: UUID, at date: Date = Date()) -> AgentRun? {
+    func forkFromStep(
+        runID: UUID,
+        stepID: UUID,
+        updatedPrompt: String? = nil,
+        at date: Date = Date()
+    ) -> AgentRun? {
         guard let original = run(id: runID),
               let stepIndex = original.steps.firstIndex(where: { $0.id == stepID }) else { return nil }
         let keptSteps = original.steps.prefix(stepIndex + 1).map { step -> AgentRun.Step in
@@ -478,11 +487,34 @@ final class AgentRunStore {
             return copy
         }
         let forkPoint = original.steps[stepIndex]
+        // 寻找最接近分叉点的有效 checkpointJSON（优先当前步骤，其次向前追溯）。
+        let checkpoint = keptSteps.reversed().compactMap { step -> String? in
+            guard let cp = step.checkpointJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cp.isEmpty else { return nil }
+            return cp
+        }.first
+
+        let trimmedPrompt = updatedPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt! : original.prompt
+
+        var extraMeta: [String: String] = [
+            "forkOf": original.id.uuidString,
+            "forkFromStep": forkPoint.id.uuidString,
+            "forkFromStepTitle": forkPoint.title,
+            "forkCreatedAt": ISO8601DateFormatter().string(from: date)
+        ]
+        if let checkpoint {
+            extraMeta["forkCheckpointJSON"] = checkpoint
+        }
+        if let trimmedPrompt, !trimmedPrompt.isEmpty, trimmedPrompt != original.prompt {
+            extraMeta["forkModifiedPrompt"] = "true"
+        }
+
         var fork = AgentRun(
             kind: original.kind,
             title: "\(original.title.isEmpty ? original.kind.displayName : original.title) · 分叉",
-            prompt: original.prompt,
-            summary: "从步骤「\(forkPoint.title)」分叉,可修改输入后重新排队执行。",
+            prompt: effectivePrompt,
+            summary: "从步骤「\(forkPoint.title)」分叉，可基于检查点继续执行。",
             status: .queued,
             approvalStatus: original.approvalStatus == .pending ? .pending : .notRequired,
             createdAt: date,
@@ -490,23 +522,33 @@ final class AgentRunStore {
             sourceID: original.sourceID,
             retryOf: original.id,
             tags: Array(Set(original.tags + ["分叉"])),
-            metadata: original.metadata.merging([
-                "forkOf": original.id.uuidString,
-                "forkFromStep": forkPoint.id.uuidString,
-                "forkFromStepTitle": forkPoint.title,
-                "forkCreatedAt": ISO8601DateFormatter().string(from: date)
-            ]) { current, _ in current }
+            metadata: original.metadata.merging(extraMeta) { _, new in new }
         )
         fork.steps = Array(keptSteps)
         fork.steps.append(AgentRun.Step(
             title: "分叉待执行",
-            detail: "已复用前 \(stepIndex + 1) 个步骤的上下文,下一次可从这里继续。",
+            detail: checkpoint != nil
+                ? "已恢复步骤检查点并复用前 \(stepIndex + 1) 个步骤的上下文，准备续跑。"
+                : "已复用前 \(stepIndex + 1) 个步骤的上下文,下一次可从这里继续。",
             status: .queued,
             resultSummary: forkPoint.resultSummary ?? forkPoint.errorMessage,
+            checkpointJSON: checkpoint,
             metadata: ["forkFromStep": forkPoint.id.uuidString]
         ))
         upsert(fork)
         return fork
+    }
+
+    func updatePrompt(_ id: UUID, prompt: String, at date: Date = Date()) {
+        guard let index = runs.firstIndex(where: { $0.id == id }) else { return }
+        runs[index].prompt = prompt
+        runs[index].updatedAt = date
+        sortRuns()
+        persist()
+    }
+
+    func queuedRuns() -> [AgentRun] {
+        runs.filter { $0.status == .queued }
     }
 
     nonisolated static func replayMarkdown(for run: AgentRun) -> String {

@@ -1,8 +1,114 @@
 import Foundation
 
-/// Deterministic, offline-first generator for Deliverable Studio MVP.
-/// It wraps existing answers/research/meeting notes into editable text outputs.
+/// Offline-first + Real LLM Streaming generator for Deliverable Studio.
+/// Offline `generate(...)` provides instant draft previews; `generateWithLLMStream(...)`
+/// streams rich, audience-tailored deliverables from the user's configured LLM.
 enum DeliverableStudioService {
+    /// 预设受众，用于「按受众改写」一键切换口吻与详略。
+    enum AudiencePreset: String, CaseIterable, Identifiable, Sendable {
+        case executive
+        case client
+        case engineering
+        case investor
+        case general
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .executive: return "管理层 / 决策者"
+            case .client: return "客户 / 外部合作方"
+            case .engineering: return "研发 / 技术团队"
+            case .investor: return "投资人 / 董事会"
+            case .general: return "通用读者"
+            }
+        }
+
+        var toneGuidance: String {
+            switch self {
+            case .executive: return "结论先行、突出 ROI、关键风险与需要拍板的决策，控制篇幅精炼。"
+            case .client: return "专业克制、突出客户价值、交付里程碑与合作保障，避免内部黑话。"
+            case .engineering: return "保留技术架构、接口约束、权衡取舍与具体验收标准，逻辑严谨。"
+            case .investor: return "强调市场机会、核心壁垒、关键指标增长路径与清晰路线图。"
+            case .general: return "结构清晰、语言平实易读、重点分明。"
+            }
+        }
+    }
+
+    /// 流式生成进度事件。
+    struct StreamProgress: Sendable {
+        let partialContent: String
+        let isComplete: Bool
+        let usedLLM: Bool
+        let providerName: String?
+        let deliverable: Deliverable?
+    }
+
+    /// 幻灯片结构化模型：供 `DeliverableStudioView` 分卡预览与 `DeliverableFileExporter` 多版式 PPTX 导出共用。
+    struct SlideCard: Identifiable, Equatable, Sendable {
+        enum Layout: String, Codable, CaseIterable, Sendable {
+            case cover
+            case sectionHeader
+            case bullets
+            case twoColumn
+            case metrics
+            case closing
+
+            var displayName: String {
+                switch self {
+                case .cover: return "封面"
+                case .sectionHeader: return "章节页"
+                case .bullets: return "要点页"
+                case .twoColumn: return "双栏对比"
+                case .metrics: return "指标卡"
+                case .closing: return "行动收尾"
+                }
+            }
+        }
+
+        let id: UUID
+        let index: Int
+        let title: String
+        let subtitle: String?
+        let layout: Layout
+        let bullets: [String]
+        let rightColumnBullets: [String]
+        let notes: String?
+
+        init(
+            id: UUID = UUID(),
+            index: Int,
+            title: String,
+            subtitle: String? = nil,
+            layout: Layout = .bullets,
+            bullets: [String] = [],
+            rightColumnBullets: [String] = [],
+            notes: String? = nil
+        ) {
+            self.id = id
+            self.index = index
+            self.title = title
+            self.subtitle = subtitle
+            self.layout = layout
+            self.bullets = bullets
+            self.rightColumnBullets = rightColumnBullets
+            self.notes = notes
+        }
+    }
+
+    enum GenerationError: Error, LocalizedError {
+        case noProvider
+        case emptySource
+        case emptyOutput
+
+        var errorDescription: String? {
+            switch self {
+            case .noProvider: return "没有可用的云端模型，请先在设置中启用并配置一个 Provider（CLI 除外）。"
+            case .emptySource: return "请先在左侧输入原始素材，再触发 AI 深度生成。"
+            case .emptyOutput: return "模型未返回有效内容，请稍后重试。"
+            }
+        }
+    }
     static func generate(
         title: String,
         sourceKind: DeliverableSourceKind = .answer,
@@ -78,6 +184,329 @@ enum DeliverableStudioService {
             return publishedTextPage(deliverable)
         }
     }
+
+    // MARK: - 真实大模型流式深度生成与按受众改写
+
+    /// 解析当前可用于交付物生成的 Provider 与 API Key（优先主席模型，其次首个启用的非 CLI 模型）。
+    @MainActor
+    static func resolveLLMProvider(
+        preferred: ProviderConfig? = nil,
+        explicitAPIKey: String? = nil
+    ) -> (config: ProviderConfig, apiKey: String)? {
+        let providers = ProviderConfigStore.load()
+        let chosen: ProviderConfig?
+        if let preferred, !preferred.kind.isCLI {
+            chosen = preferred
+        } else {
+            chosen = providers.first { $0.isChair && $0.enabled && !$0.kind.isCLI }
+                ?? providers.first { $0.enabled && !$0.kind.isCLI }
+        }
+        guard let cfg = chosen else { return nil }
+        let key = explicitAPIKey ?? ((try? KeychainStore.load(id: cfg.id)) ?? "")
+        let isLocal = cfg.vendor == "ollama"
+            || cfg.baseURL.lowercased().contains("localhost")
+            || cfg.baseURL.lowercased().contains("127.0.0.1")
+            || cfg.kind == .appleFM
+        if key.isEmpty && !isLocal { return nil }
+        return (cfg, key)
+    }
+
+    /// 根据目标格式与受众构造高质量交付物 Prompt（消灭泛泛占位句）。
+    static func buildGenerationPrompt(
+        for request: DeliverableRequest,
+        rewriteAudience: String? = nil,
+        existingContent: String? = nil
+    ) -> (system: String, user: String) {
+        let title = normalizedTitle(request.title, sourceKind: request.sourceKind)
+        let audience = cleaned(rewriteAudience ?? request.audience)
+        let goal = cleaned(request.goal)
+        let source = cleaned(request.sourceText)
+
+        let presetGuidance = AudiencePreset.allCases
+            .first { $0.displayName == audience || $0.rawValue == audience }
+            .map(\.toneGuidance)
+
+        let formatInstruction: String
+        switch request.targetKind {
+        case .html, .webpage:
+            formatInstruction = """
+            请直接输出一个**完整、自包含、响应式、现代杂志编辑级视觉设计**的 HTML5 文档（必须以 `<!DOCTYPE html>` 开头，`</html>` 结尾）。
+            要求：
+            - 内联 `<style>`，支持浅色/深色主题，采用清晰的中文无衬线/衬线排版、Hero 头部、关键指标/结论卡片、分节正文与行动建议。
+            - **绝对不要**用 ```html 围栏包裹，也不要输出 HTML 之外的任何解释文字。
+            - 严禁使用任何占位假句（如“待补充”“从原始素材中补入”），全部基于真实素材深度提炼。
+            """
+        case .pptOutline, .pptx:
+            formatInstruction = """
+            请输出一份**可直接导出为多版式 PPTX 的结构化逐页幻灯片大纲**（Markdown 格式），共 6-10 页。
+            每一页必须严格以 `## 第 N 页｜页标题` 开头，下一行用 `[版式: 封面]` / `[版式: 章节页]` / `[版式: 要点页]` / `[版式: 双栏对比]` / `[版式: 指标卡]` / `[版式: 行动收尾]` 标注版式，随后列出 3-5 条精炼要点（`- ` 开头；双栏对比页可用 `左栏：` / `右栏：` 分组），必要时附 `> 讲稿备注：...`。
+            严禁出现任何占位假句，所有论据必须来源于给定素材。
+            """
+        case .pdfOutline:
+            formatInstruction = """
+            请输出一份正式报告级 PDF 排版大纲（Markdown 格式）：包含封面定位、执行摘要、逐章核心论点与数据支撑、风险与对策、行动路线图与具体版式建议。严禁空泛占位句。
+            """
+        case .markdown, .docx, .pdf:
+            formatInstruction = """
+            请输出一份可直接交付阅读的正式 Markdown 文档：包含标题、执行摘要、核心洞察/结论、结构化正文章节（善用小标题、列表或对比表格）与可执行下一步行动计划。严禁占位假句。
+            """
+        }
+
+        let system = """
+        你是 Kown 交付物工作台的首席内容与视觉编辑。
+        你的职责是把零散的回答、研究资料或会议记录，转化为结构严密、信息密度高、可直接对外发送或展示的中文正式交付物。
+        严格基于给定素材忠实提炼与重组，绝不编造不存在的数据，也绝不输出“请补充”“待填入”类空洞占位句。
+        """
+
+        var userParts: [String] = [
+            "【交付物标题】\(title)",
+            "【来源类型】\(request.sourceKind.displayName)",
+            "【目标形态】\(request.targetKind.displayName)"
+        ]
+        if !audience.isEmpty {
+            var line = "【目标受众】\(audience)"
+            if let g = presetGuidance { line += "（写作风格：\(g)）" }
+            userParts.append(line)
+        }
+        if !goal.isEmpty {
+            userParts.append("【交付目标】\(goal)")
+        }
+        userParts.append("【输出规范】\n\(formatInstruction)")
+        if let existing = existingContent?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            userParts.append("【当前待改写版本】\n\(String(existing.prefix(14_000)))")
+        }
+        userParts.append("【原始素材】\n\(String(source.prefix(16_000)))")
+
+        return (system, userParts.joined(separator: "\n\n"))
+    }
+
+    /// 真实 LLM 流式深度生成交付物（支持传入 `customStream` 用于单元测试）。
+    static func generateWithLLMStream(
+        _ request: DeliverableRequest,
+        provider: ProviderConfig? = nil,
+        apiKey: String? = nil,
+        rewriteAudience: String? = nil,
+        existingContent: String? = nil,
+        customStream: (@Sendable (String, String) -> AsyncThrowingStream<String, Error>)? = nil
+    ) -> AsyncThrowingStream<StreamProgress, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let source = cleaned(request.sourceText)
+                guard !source.isEmpty else {
+                    continuation.finish(throwing: GenerationError.emptySource)
+                    return
+                }
+
+                let (system, userPrompt) = buildGenerationPrompt(
+                    for: request,
+                    rewriteAudience: rewriteAudience,
+                    existingContent: existingContent
+                )
+
+                var collected = ""
+                let providerLabel: String
+
+                do {
+                    if let customStream {
+                        providerLabel = provider?.displayName ?? "Custom LLM"
+                        for try await delta in customStream(userPrompt, system) {
+                            collected += delta
+                            continuation.yield(StreamProgress(
+                                partialContent: collected,
+                                isComplete: false,
+                                usedLLM: true,
+                                providerName: providerLabel,
+                                deliverable: nil
+                            ))
+                        }
+                    } else {
+                        guard let resolved = await MainActor.run(body: {
+                            resolveLLMProvider(preferred: provider, explicitAPIKey: apiKey)
+                        }) else {
+                            continuation.finish(throwing: GenerationError.noProvider)
+                            return
+                        }
+                        providerLabel = resolved.config.displayName
+                        let client = ProviderRegistry.client(for: resolved.config.kind)
+                        let options = ChatOptions(
+                            systemPrompt: system,
+                            temperature: 0.35,
+                            maxTokens: max(resolved.config.maxTokens ?? 4096, 3200)
+                        )
+                        for try await chunk in client.stream(
+                            prompt: userPrompt,
+                            options: options,
+                            config: resolved.config,
+                            apiKey: resolved.apiKey
+                        ) {
+                            if case .text(let delta) = chunk {
+                                collected += delta
+                                continuation.yield(StreamProgress(
+                                    partialContent: collected,
+                                    isComplete: false,
+                                    usedLLM: true,
+                                    providerName: providerLabel,
+                                    deliverable: nil
+                                ))
+                            }
+                        }
+                    }
+
+                    let finalContent = normalizeGeneratedContent(collected, kind: request.targetKind)
+                    guard !finalContent.isEmpty else {
+                        continuation.finish(throwing: GenerationError.emptyOutput)
+                        return
+                    }
+
+                    let title = normalizedTitle(request.title, sourceKind: request.sourceKind)
+                    let finalSummary = summary(
+                        from: request.targetKind == .html || request.targetKind == .webpage ? source : finalContent,
+                        fallbackTitle: title
+                    )
+                    let deliverable = Deliverable(
+                        title: title,
+                        kind: request.targetKind,
+                        sourceKind: request.sourceKind,
+                        content: finalContent,
+                        summary: finalSummary,
+                        createdAt: Date()
+                    )
+                    continuation.yield(StreamProgress(
+                        partialContent: finalContent,
+                        isComplete: true,
+                        usedLLM: true,
+                        providerName: providerLabel,
+                        deliverable: deliverable
+                    ))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    /// 按指定受众流式改写当前交付物。
+    static func rewriteForAudience(
+        _ deliverable: Deliverable,
+        request: DeliverableRequest,
+        audience: String,
+        provider: ProviderConfig? = nil,
+        apiKey: String? = nil,
+        customStream: (@Sendable (String, String) -> AsyncThrowingStream<String, Error>)? = nil
+    ) -> AsyncThrowingStream<StreamProgress, Error> {
+        var updatedRequest = request
+        updatedRequest.audience = audience
+        return generateWithLLMStream(
+            updatedRequest,
+            provider: provider,
+            apiKey: apiKey,
+            rewriteAudience: audience,
+            existingContent: deliverable.content,
+            customStream: customStream
+        )
+    }
+
+    // MARK: - 结构化幻灯片解析（供分卡预览与多版式 PPTX 导出共用）
+
+    static func parseSlides(from deliverable: Deliverable) -> [SlideCard] {
+        let rawLines = deliverable.content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+
+        var slides: [SlideCard] = []
+
+        // 策略 1：识别 `## 第 N 页｜标题` 或 `## Slide N ...` 区块。
+        struct RawBlock {
+            var title: String
+            var lines: [String]
+        }
+        var headingBlocks: [RawBlock] = []
+        var activeBlock: RawBlock?
+
+        for line in rawLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("## ") {
+                let heading = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                if heading.contains("页") || heading.contains("｜") || heading.contains("|")
+                    || heading.lowercased().hasPrefix("slide") {
+                    if let current = activeBlock { headingBlocks.append(current) }
+                    activeBlock = RawBlock(title: heading, lines: [])
+                    continue
+                }
+            }
+            if activeBlock != nil {
+                activeBlock?.lines.append(line)
+            }
+        }
+        if let current = activeBlock { headingBlocks.append(current) }
+
+        if !headingBlocks.isEmpty {
+            for (idx, block) in headingBlocks.enumerated() {
+                slides.append(buildSlideCard(index: idx + 1, total: headingBlocks.count, rawTitle: block.title, bodyLines: block.lines))
+            }
+            return slides
+        }
+
+        // 策略 2：识别编号大纲 `1. 封面｜...` + 缩进子要点。
+        var numberedBlocks: [RawBlock] = []
+        var currentNumbered: RawBlock?
+        for line in rawLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) != nil {
+                if let current = currentNumbered { numberedBlocks.append(current) }
+                let cleanedTitle = trimmed.replacingOccurrences(of: #"^\d+\.\s+"#, with: "", options: .regularExpression)
+                currentNumbered = RawBlock(title: cleanedTitle, lines: [])
+            } else if currentNumbered != nil, !trimmed.isEmpty, !trimmed.hasPrefix("#") {
+                currentNumbered?.lines.append(trimmed)
+            }
+        }
+        if let current = currentNumbered { numberedBlocks.append(current) }
+
+        if !numberedBlocks.isEmpty {
+            for (idx, block) in numberedBlocks.enumerated() {
+                slides.append(buildSlideCard(index: idx + 1, total: numberedBlocks.count, rawTitle: block.title, bodyLines: block.lines))
+            }
+            return slides
+        }
+
+        // 策略 3：从任意 Markdown/文本内容构造结构化多版式幻灯片组。
+        let parsedSections = sections(from: deliverable.content, fallbackTitle: deliverable.title)
+        slides.append(SlideCard(
+            index: 1,
+            title: deliverable.title,
+            subtitle: deliverable.summary,
+            layout: .cover,
+            bullets: [deliverable.sourceKind.displayName + " · 交付演示"]
+        ))
+        for (idx, sec) in parsedSections.prefix(8).enumerated() {
+            let points = meaningfulLines(sec.body).prefix(5).map { oneLine($0, limit: 110) }
+            let layout: SlideCard.Layout = points.count >= 4 ? .twoColumn : .bullets
+            let left: [String]
+            let right: [String]
+            if layout == .twoColumn {
+                let mid = (points.count + 1) / 2
+                left = Array(points.prefix(mid))
+                right = Array(points.dropFirst(mid))
+            } else {
+                left = Array(points)
+                right = []
+            }
+            slides.append(SlideCard(
+                index: idx + 2,
+                title: sec.title,
+                subtitle: nil,
+                layout: layout,
+                bullets: left,
+                rightColumnBullets: right
+            ))
+        }
+        return slides
+    }
 }
 
 private extension DeliverableStudioService {
@@ -115,7 +544,13 @@ private extension DeliverableStudioService {
         for section in context.sections {
             lines.append(contentsOf: ["", "### \(section.title)", section.body])
         }
-        lines.append(contentsOf: ["", "## 下一步", "- 补充事实、数据或引用来源。", "- 确认受众、交付格式和截止时间。", "- 根据反馈迭代为最终版本。"])
+        if !context.sourceText.isEmpty {
+            let derivedActions = context.bullets.suffix(2).map { "跟进落实：\($0)" }
+            lines.append(contentsOf: ["", "## 下一步"])
+            lines.append(contentsOf: derivedActions.map { "- \($0)" })
+        } else {
+            lines.append(contentsOf: ["", "## 下一步", "- 补充原始素材后即可生成完整内容。", "- 可点击「AI 深度生成」一键扩写为正式交付稿。"])
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -195,29 +630,47 @@ private extension DeliverableStudioService {
             metadataLine(context),
             "",
             "## 演示目标",
-            context.goal.isEmpty ? "让听众快速理解背景、结论和下一步。" : context.goal,
+            context.goal.isEmpty ? "围绕「\(context.title)」清晰呈现核心结论与执行路径。" : context.goal,
             "",
-            "## 幻灯片结构",
-            "1. 封面｜\(context.title)",
-            "   - 副标题：\(context.sourceKind.displayName)转交付物",
-            "   - 讲述重点：为什么现在要看这份材料",
-            "2. 摘要｜一句话结论",
-            "   - \(context.summary)"
+            "## 第 1 页｜\(context.title)",
+            "[版式: 封面]",
+            "- 副标题：\(context.sourceKind.displayName)深度提炼" + (context.audience.isEmpty ? "" : " · 面向\(context.audience)"),
+            "- 核心结论：\(context.summary)",
+            "",
+            "## 第 2 页｜执行摘要",
+            "[版式: 指标卡]"
         ]
-
-        for (index, bullet) in context.bullets.enumerated() {
-            lines.append("\(index + 3). 要点 \(index + 1)｜\(bullet)")
-            lines.append("   - 证据/展开：从原始素材中补入数据、例子或引用")
-            lines.append("   - 视觉建议：使用图标、流程图或对比卡片")
+        for bullet in context.bullets.prefix(3) {
+            lines.append("- \(bullet)")
         }
 
-        lines.append(contentsOf: [
-            "\(context.bullets.count + 3). 行动页｜下一步",
-            "   - 确认决策、负责人和截止时间",
-            "   - 收集反馈并迭代最终版本",
-            "\(context.bullets.count + 4). 附录｜原始素材",
-            "   - 保留关键摘录,便于现场追问时回溯"
-        ])
+        if !context.sections.isEmpty && !context.sourceText.isEmpty {
+            for (idx, section) in context.sections.prefix(5).enumerated() {
+                let pageNum = idx + 3
+                let sectionPoints = meaningfulLines(section.body).prefix(4)
+                let layoutTag = sectionPoints.count >= 4 ? "[版式: 双栏对比]" : "[版式: 要点页]"
+                lines.append("")
+                lines.append("## 第 \(pageNum) 页｜\(section.title)")
+                lines.append(layoutTag)
+                for pt in sectionPoints {
+                    lines.append("- \(oneLine(pt, limit: 110))")
+                }
+            }
+            let closingNum = min(context.sections.count, 5) + 3
+            lines.append("")
+            lines.append("## 第 \(closingNum) 页｜行动计划与下一步")
+            lines.append("[版式: 行动收尾]")
+            for bullet in context.bullets.suffix(3) {
+                lines.append("- 推进要点：\(bullet)")
+            }
+        } else {
+            for (index, bullet) in context.bullets.enumerated() {
+                lines.append("")
+                lines.append("## 第 \(index + 3) 页｜核心议题 \(index + 1)")
+                lines.append("[版式: 要点页]")
+                lines.append("- \(bullet)")
+            }
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -449,6 +902,122 @@ private extension DeliverableStudioService {
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    static func normalizeGeneratedContent(_ raw: String, kind: DeliverableKind) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 如果模型不小心给 HTML/Markdown 包了外层代码围栏，剥离掉。
+        if text.hasPrefix("```") {
+            if let nl = text.firstIndex(of: "\n") {
+                let firstLine = String(text[..<nl]).lowercased()
+                if firstLine.contains("html") || firstLine.contains("markdown") || firstLine == "```" {
+                    text = String(text[text.index(after: nl)...])
+                    if let endFence = text.range(of: "```", options: .backwards) {
+                        text = String(text[..<endFence.lowerBound])
+                    }
+                    text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return text
+    }
+
+    static func buildSlideCard(
+        index: Int,
+        total: Int,
+        rawTitle: String,
+        bodyLines: [String]
+    ) -> SlideCard {
+        // 清理「第 N 页｜」前缀得到干净标题。
+        var cleanTitle = rawTitle
+            .replacingOccurrences(of: #"^第\s*\d+\s*页\s*[｜|：:\-]\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^Slide\s*\d+\s*[｜|：:\-]\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanTitle.isEmpty { cleanTitle = rawTitle }
+
+        var explicitLayout: SlideCard.Layout?
+        var subtitle: String?
+        var leftBullets: [String] = []
+        var rightBullets: [String] = []
+        var notes: [String] = []
+        var inRightColumn = false
+
+        for line in bodyLines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            if trimmed.hasPrefix("[版式") || trimmed.hasPrefix("【版式") {
+                let lower = trimmed.lowercased()
+                if lower.contains("封面") || lower.contains("cover") { explicitLayout = .cover }
+                else if lower.contains("章节") || lower.contains("section") { explicitLayout = .sectionHeader }
+                else if lower.contains("双栏") || lower.contains("对比") || lower.contains("two") { explicitLayout = .twoColumn }
+                else if lower.contains("指标") || lower.contains("数据") || lower.contains("metric") { explicitLayout = .metrics }
+                else if lower.contains("收尾") || lower.contains("行动") || lower.contains("总结") || lower.contains("closing") { explicitLayout = .closing }
+                else { explicitLayout = .bullets }
+                continue
+            }
+
+            if trimmed.hasPrefix(">") {
+                let note = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                    .replacingOccurrences(of: "讲稿备注：", with: "")
+                    .replacingOccurrences(of: "备注：", with: "")
+                if !note.isEmpty { notes.append(note) }
+                continue
+            }
+
+            let cleanedItem = stripMarkdownPrefix(trimmed)
+            if cleanedItem.hasPrefix("副标题：") || cleanedItem.hasPrefix("副标题:") {
+                subtitle = cleanedItem.replacingOccurrences(of: #"^副标题[：:]\s*"#, with: "", options: .regularExpression)
+                continue
+            }
+            if cleanedItem.hasPrefix("右栏：") || cleanedItem.hasPrefix("右栏:") {
+                inRightColumn = true
+                let val = cleanedItem.replacingOccurrences(of: #"^右栏[：:]\s*"#, with: "", options: .regularExpression)
+                if !val.isEmpty { rightBullets.append(val) }
+                continue
+            }
+            if cleanedItem.hasPrefix("左栏：") || cleanedItem.hasPrefix("左栏:") {
+                inRightColumn = false
+                let val = cleanedItem.replacingOccurrences(of: #"^左栏[：:]\s*"#, with: "", options: .regularExpression)
+                if !val.isEmpty { leftBullets.append(val) }
+                continue
+            }
+
+            if inRightColumn {
+                rightBullets.append(cleanedItem)
+            } else {
+                leftBullets.append(cleanedItem)
+            }
+        }
+
+        let layout: SlideCard.Layout
+        if let explicitLayout {
+            layout = explicitLayout
+        } else if index == 1 || cleanTitle.contains("封面") {
+            layout = .cover
+        } else if index == total && (cleanTitle.contains("行动") || cleanTitle.contains("下一步") || cleanTitle.contains("总结") || cleanTitle.contains("附录")) {
+            layout = .closing
+        } else if !rightBullets.isEmpty {
+            layout = .twoColumn
+        } else {
+            layout = .bullets
+        }
+
+        if layout == .twoColumn && rightBullets.isEmpty && leftBullets.count >= 2 {
+            let mid = (leftBullets.count + 1) / 2
+            rightBullets = Array(leftBullets.dropFirst(mid))
+            leftBullets = Array(leftBullets.prefix(mid))
+        }
+
+        return SlideCard(
+            index: index,
+            title: cleanTitle,
+            subtitle: subtitle,
+            layout: layout,
+            bullets: leftBullets,
+            rightColumnBullets: rightBullets,
+            notes: notes.isEmpty ? nil : notes.joined(separator: " ")
+        )
     }
 
     static let baseCSS = """
