@@ -168,12 +168,95 @@ struct FooterSourcesChipSlot: View {
     }
 }
 
-/// 回答操作栏:Sources 小药丸 + 朗读 / 图片(复制) / 复制。独立 View 自带 @State,
+/// 回答卡片隐式偏好信号采集与 SafeShare 快捷辅助。
+/// 当用户在日常聊天中点击「复制」「收藏」「保存交付物」或「换模型重答」时，
+/// 自动向 `PreferenceProfileStore` 沉淀对应正向/负向隐式信号，驱动跨厂商自学习路由持续进化。
+enum AnswerImplicitFeedback {
+    /// 当调用方未显式传入 `ProviderKind`（例如 `AnswerFooterBar` 旧签名）时，根据模型名与厂商显示名启发式推断。
+    static func inferProviderKind(
+        explicit: ProviderKind?,
+        providerName: String,
+        model: String
+    ) -> ProviderKind {
+        if let explicit { return explicit }
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let p = providerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m.contains("claude") || p.contains("anthropic") || p.contains("claude") {
+            return .anthropic
+        }
+        if m.contains("gemini") || m.contains("imagen") || p.contains("gemini") || p.contains("google") {
+            return .gemini
+        }
+        if m.contains("apple-on-device") || p.contains("apple") || p.contains("端侧") {
+            return .appleFM
+        }
+        if m.contains("cli") && p.contains("cli") {
+            return .cliCommand
+        }
+        return .openAICompatible
+    }
+
+    /// 按提示词 / 交付标题 / 回答前段文本归类任务维度，用于分场景沉淀偏好。
+    static func classifyCategory(
+        prompt: String? = nil,
+        deliverableTitle: String? = nil,
+        answerText: String
+    ) -> TaskCategory {
+        if let prompt {
+            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return TaskCategory.classify(trimmed) }
+        }
+        if let deliverableTitle {
+            let trimmed = deliverableTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return TaskCategory.classify(trimmed) }
+        }
+        return TaskCategory.classify(String(answerText.prefix(600)))
+    }
+
+    /// 记录一次回答交互隐式偏好信号至指定 `PreferenceProfileStore`（默认 `.shared`）。
+    @MainActor
+    @discardableResult
+    static func record(
+        signal: ImplicitFeedbackSignal,
+        providerKind: ProviderKind? = nil,
+        providerName: String,
+        model: String,
+        prompt: String? = nil,
+        deliverableTitle: String? = nil,
+        answerText: String,
+        store: PreferenceProfileStore = .shared,
+        at date: Date = Date()
+    ) -> (modelKey: String, category: TaskCategory)? {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel = trimmedModel.isEmpty
+            ? providerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmedModel
+        guard !resolvedModel.isEmpty else { return nil }
+
+        let kind = inferProviderKind(explicit: providerKind, providerName: providerName, model: resolvedModel)
+        let category = classifyCategory(prompt: prompt, deliverableTitle: deliverableTitle, answerText: answerText)
+        let key = PreferenceProfileStore.key(providerKind: kind, model: resolvedModel)
+        store.recordImplicitSignal(signal, modelKey: key, category: category, at: date)
+        return (key, category)
+    }
+
+    /// SafeShare 快捷脱敏文本（供答卡一键安全分享/脱敏复制复用）。
+    static func safeShareCopyText(
+        _ text: String,
+        options: ExportSanitizationOptions = .safeDefault
+    ) -> ExportSanitizationResult {
+        ExportSanitizer.sanitize(text, options: options)
+    }
+}
+
+/// 回答操作栏:Sources 小药丸 + 朗读 / 图片(复制) / 复制 / 收藏 / 保存 / 交付。独立 View 自带 @State,
 /// 供没有自带 footer 的卡片(如 Direct 气泡)复用。
 struct AnswerFooterBar: View {
     let text: String
     let providerName: String
     let model: String
+    var providerKind: ProviderKind? = nil
+    var promptContext: String? = nil
     var deliverableTitle: String? = nil
     var deliverableSourceKind: DeliverableSourceKind = .answer
     var sources: [SourceRef] = []
@@ -182,9 +265,12 @@ struct AnswerFooterBar: View {
     var regenerateProviders: [ProviderConfig] = []
     /// 选了某个 provider 换答(传入新 provider id)。
     var onRegenerate: ((UUID) -> Void)? = nil
+    /// 隐式偏好写入目标（默认全局 `.shared`，单测可注入隔离内存实例）。
+    var preferenceStore: PreferenceProfileStore = .shared
 
     @State private var copied = false
     @State private var imageCopied = false
+    @State private var showDeliverableStudio = false
     @ObservedObject private var speech = SpeechService.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -240,6 +326,86 @@ struct AnswerFooterBar: View {
                 }
             }
         }
+        .sheet(isPresented: $showDeliverableStudio) {
+            DeliverableStudioView(
+                request: DeliverableRequest(
+                    title: deliverableTitle ?? "\(providerName) 回答",
+                    sourceKind: deliverableSourceKind,
+                    targetKind: deliverableSourceKind == .research ? .webpage : .markdown,
+                    sourceText: text
+                ),
+                showsCloseButton: true
+            )
+        }
+    }
+
+    /// 供按钮动作与单测共用的隐式偏好上报入口：复制回答（正向）。
+    @MainActor
+    @discardableResult
+    func recordCopySignal(at date: Date = Date()) -> (modelKey: String, category: TaskCategory)? {
+        AnswerImplicitFeedback.record(
+            signal: .copyAnswer,
+            providerKind: providerKind,
+            providerName: providerName,
+            model: model,
+            prompt: promptContext,
+            deliverableTitle: deliverableTitle,
+            answerText: text,
+            store: preferenceStore,
+            at: date
+        )
+    }
+
+    /// 供按钮动作与单测共用的隐式偏好上报入口：收藏回答（仅新增收藏时记录正向，取消收藏不计）。
+    @MainActor
+    @discardableResult
+    func recordFavoriteSignal(addingToFavorites: Bool, at date: Date = Date()) -> (modelKey: String, category: TaskCategory)? {
+        guard addingToFavorites else { return nil }
+        return AnswerImplicitFeedback.record(
+            signal: .favoriteAnswer,
+            providerKind: providerKind,
+            providerName: providerName,
+            model: model,
+            prompt: promptContext,
+            deliverableTitle: deliverableTitle,
+            answerText: text,
+            store: preferenceStore,
+            at: date
+        )
+    }
+
+    /// 供按钮动作与单测共用的隐式偏好上报入口：保存交付物（强正向）。
+    @MainActor
+    @discardableResult
+    func recordDeliverableSignal(at date: Date = Date()) -> (modelKey: String, category: TaskCategory)? {
+        AnswerImplicitFeedback.record(
+            signal: .createDeliverable,
+            providerKind: providerKind,
+            providerName: providerName,
+            model: model,
+            prompt: promptContext,
+            deliverableTitle: deliverableTitle,
+            answerText: text,
+            store: preferenceStore,
+            at: date
+        )
+    }
+
+    /// 供按钮动作与单测共用的隐式偏好上报入口：换模型重答（对原模型记录负向）。
+    @MainActor
+    @discardableResult
+    func recordRegenerateSignal(at date: Date = Date()) -> (modelKey: String, category: TaskCategory)? {
+        AnswerImplicitFeedback.record(
+            signal: .retryWithOtherModel,
+            providerKind: providerKind,
+            providerName: providerName,
+            model: model,
+            prompt: promptContext,
+            deliverableTitle: deliverableTitle,
+            answerText: text,
+            store: preferenceStore,
+            at: date
+        )
     }
 
     @ViewBuilder
@@ -247,7 +413,10 @@ struct AnswerFooterBar: View {
         if let onRegenerate, !regenerateProviders.isEmpty {
             Menu {
                 ForEach(regenerateProviders) { p in
-                    Button("\(p.displayName) · \(p.model)") { onRegenerate(p.id) }
+                    Button("\(p.displayName) · \(p.model)") {
+                        recordRegenerateSignal()
+                        onRegenerate(p.id)
+                    }
                 }
             } label: {
                 FooterActionChip(
@@ -278,9 +447,11 @@ struct AnswerFooterBar: View {
         .buttonStyle(FooterChipButtonStyle())
         let faved = favorites.contains(text)
         Button {
+            let adding = !faved
             withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
                 favorites.toggle(text: text, providerName: providerName, model: model)
             }
+            recordFavoriteSignal(addingToFavorites: adding)
         } label: {
             FooterActionChip(
                 title: faved ? "已收藏" : "收藏",
@@ -293,6 +464,7 @@ struct AnswerFooterBar: View {
         .buttonStyle(FooterChipButtonStyle())
         Button {
             if AnswerImageExporter.copyToClipboard(providerName: providerName, model: model, text: text) {
+                recordCopySignal()
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageCopied = true }
                 Task { @MainActor in
                     try? await Task.sleep(for: .seconds(1.4))
@@ -311,6 +483,7 @@ struct AnswerFooterBar: View {
         .buttonStyle(FooterChipButtonStyle())
         Button {
             Platform.copyText(text)
+            recordCopySignal()
             withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.4))
@@ -327,33 +500,67 @@ struct AnswerFooterBar: View {
         }
         .buttonStyle(FooterChipButtonStyle())
         if !text.isEmpty { QuoteReplyMenu(text: text) }
-        if !text.isEmpty { SaveToDeviceMenu(text: text) }
         if !text.isEmpty {
-            DeliverableStudioSheetButton(
-                title: deliverableTitle ?? "\(providerName) 回答",
-                sourceKind: deliverableSourceKind,
-                sourceText: text,
-                targetKind: deliverableSourceKind == .research ? .webpage : .markdown,
-                label: "交付",
-                systemImage: "shippingbox.and.arrow.backward",
-                tint: tint
+            SaveToDeviceMenu(
+                text: text,
+                onSaved: { recordDeliverableSignal() },
+                onSafeShareCopied: { _ in recordCopySignal() }
             )
+        }
+        if !text.isEmpty {
+            Button {
+                recordDeliverableSignal()
+                showDeliverableStudio = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "shippingbox.and.arrow.backward")
+                        .font(.caption.weight(.black))
+                    Text("交付")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(
+                    LinearGradient(
+                        colors: [tint.opacity(0.16), tint.opacity(0.07)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: Capsule(style: .continuous)
+                )
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                }
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help("整理为交付物并发布/导出")
         }
     }
 }
 
-/// 把一段回答手动「存为提醒 / 存为备忘」。直接调系统服务,不经模型。各答卡 footer 复用。
+/// 把一段回答手动「存为提醒 / 存为备忘 / SafeShare 脱敏复制 / 打开播客简报台」。各答卡 footer 复用。
 struct SaveToDeviceMenu: View {
     let text: String
     var compact: Bool = false
+    var onSaved: (() -> Void)? = nil
+    var onSafeShareCopied: ((ExportSanitizationReport) -> Void)? = nil
 
     @State private var status: String?
     @State private var showAlert = false
+    @State private var showPodcastSheet = false
 
     var body: some View {
         Menu {
             Button { saveReminder() } label: { Label("存为提醒", systemImage: "checklist") }
             Button { saveNote() } label: { Label("存为备忘", systemImage: "note.text") }
+            Divider()
+            Button { safeShareCopy() } label: { Label("SafeShare 脱敏复制", systemImage: "shield.checkered") }
+            Button { showPodcastSheet = true } label: { Label("打开播客简报台", systemImage: "headphones") }
         } label: {
             let base = Label("保存", systemImage: "tray.and.arrow.down")
                 .font(.caption2.weight(.semibold)).lineLimit(1)
@@ -381,10 +588,13 @@ struct SaveToDeviceMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        .alert("设备", isPresented: $showAlert) {
+        .alert("设备与安全分享", isPresented: $showAlert) {
             Button("好") {}
         } message: {
             Text(status ?? "")
+        }
+        .sheet(isPresented: $showPodcastSheet) {
+            PodcastStudioSheet(controller: PodcastPlayerController.shared)
         }
     }
 
@@ -399,9 +609,14 @@ struct SaveToDeviceMenu: View {
         Task {
             do {
                 _ = try await EventKitService.shared.createReminder(title: deviceTitle(), notes: text, due: nil)
-                report("已存入「提醒事项」。")
+                await MainActor.run {
+                    onSaved?()
+                    report("已存入「提醒事项」。")
+                }
             } catch {
-                report(error.localizedDescription)
+                await MainActor.run {
+                    report(error.localizedDescription)
+                }
             }
         }
         #else
@@ -413,11 +628,20 @@ struct SaveToDeviceMenu: View {
         Task { @MainActor in
             do {
                 let r = try NotesService.createNote(title: deviceTitle(), body: text)
+                onSaved?()
                 report(r.pastedFallback ? "已复制内容并打开备忘录,请粘贴保存。" : "已存入「备忘录」。")
             } catch {
                 report(error.localizedDescription)
             }
         }
+    }
+
+    private func safeShareCopy() {
+        let opts = ExportSanitizer.defaultOptions
+        let result = AnswerImplicitFeedback.safeShareCopyText(text, options: opts)
+        Platform.copyText(result.text)
+        onSafeShareCopied?(result.report)
+        report("已脱敏复制到剪贴板 · \(result.report.summaryText)")
     }
 
     @MainActor private func report(_ msg: String) {
@@ -760,6 +984,7 @@ struct HistoricalResponseCard: View {
     @State private var imageCopied = false
     @State private var expanded = false
     @State private var bodyCollapsed = false
+    @State private var showDeliverableStudio = false
     @ObservedObject private var speech = SpeechService.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -847,6 +1072,28 @@ struct HistoricalResponseCard: View {
                 .strokeBorder(accentColor.opacity(error == nil ? 0.20 : 0.42), lineWidth: 1)
         }
         .shadow(color: accentColor.opacity(0.06), radius: 18, x: 0, y: 10)
+        .sheet(isPresented: $showDeliverableStudio) {
+            DeliverableStudioView(
+                request: DeliverableRequest(
+                    title: "\(config.displayName) 回答",
+                    sourceKind: .answer,
+                    targetKind: .markdown,
+                    sourceText: text
+                ),
+                showsCloseButton: true
+            )
+        }
+    }
+
+    @MainActor
+    private func recordCardImplicit(_ signal: ImplicitFeedbackSignal) {
+        AnswerImplicitFeedback.record(
+            signal: signal,
+            providerKind: config.kind,
+            providerName: config.displayName,
+            model: config.model,
+            answerText: text
+        )
     }
 
     private var header: some View {
@@ -1095,7 +1342,10 @@ struct HistoricalResponseCard: View {
         if let onRegenerate, !regenerateProviders.isEmpty {
             Menu {
                 ForEach(regenerateProviders) { p in
-                    Button("\(p.displayName) · \(p.model)") { onRegenerate(p.id) }
+                    Button("\(p.displayName) · \(p.model)") {
+                        recordCardImplicit(.retryWithOtherModel)
+                        onRegenerate(p.id)
+                    }
                 }
             } label: {
                 chipLabel(
@@ -1111,6 +1361,7 @@ struct HistoricalResponseCard: View {
         if !text.isEmpty {
             Button {
                 if AnswerImageExporter.copyToClipboard(providerName: config.displayName, model: config.model, text: text) {
+                    recordCardImplicit(.copyAnswer)
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageCopied = true }
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(1.4))
@@ -1140,9 +1391,11 @@ struct HistoricalResponseCard: View {
         if !text.isEmpty {
             let faved = favorites.contains(text)
             Button {
+                let adding = !faved
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
                     favorites.toggle(text: text, providerName: config.displayName, model: config.model)
                 }
+                if adding { recordCardImplicit(.favoriteAnswer) }
             } label: {
                 chipLabel(faved ? "已收藏" : "收藏", systemImage: faved ? "star.fill" : "star",
                           tint: faved ? .yellow : .secondary,
@@ -1152,6 +1405,7 @@ struct HistoricalResponseCard: View {
         }
         Button {
             Platform.copyText(text)
+            recordCardImplicit(.copyAnswer)
             withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.4))
@@ -1166,19 +1420,46 @@ struct HistoricalResponseCard: View {
         .buttonStyle(FooterChipButtonStyle())
         .disabled(text.isEmpty)
         if !text.isEmpty { QuoteReplyMenu(text: text, compact: compactFooter) }
-        if !text.isEmpty { SaveToDeviceMenu(text: text, compact: compactFooter) }
         if !text.isEmpty {
-            DeliverableStudioSheetButton(
-                title: "\(config.displayName) 回答",
-                sourceKind: .answer,
-                sourceText: text,
-                targetKind: .markdown,
-                label: "交付",
-                systemImage: "shippingbox.and.arrow.backward",
-                tint: accentColor,
-                // 窄卡片里其它操作只留图标。交付经常单独换到下一行，保留文字才认得出这颗按钮。
-                compact: false
+            SaveToDeviceMenu(
+                text: text,
+                compact: compactFooter,
+                onSaved: { recordCardImplicit(.createDeliverable) },
+                onSafeShareCopied: { _ in recordCardImplicit(.copyAnswer) }
             )
+        }
+        if !text.isEmpty {
+            Button {
+                recordCardImplicit(.createDeliverable)
+                showDeliverableStudio = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "shippingbox.and.arrow.backward")
+                        .font(.caption.weight(.black))
+                    Text("交付")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(
+                    LinearGradient(
+                        colors: [accentColor.opacity(0.16), accentColor.opacity(0.07)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: Capsule(style: .continuous)
+                )
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(accentColor.opacity(0.22), lineWidth: 1)
+                }
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help("整理为交付物并发布/导出")
         }
     }
 

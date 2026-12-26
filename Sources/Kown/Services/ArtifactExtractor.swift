@@ -190,4 +190,158 @@ enum ArtifactExtractor {
             .lowercased() ?? ""
         return lang == "kowntool" || lang == "generative-ui" || lang == "generativeui" || lang == "kown-tool"
     }
+
+    // MARK: - 交互图表与 CSV/TSV 数据产物自动识别（Wave 2 原生数据画布，加性无破坏）
+
+    /// 从 Markdown / 沙箱输出中自动抽取的结构化数据产物（交互图表 / CSV 数据表）。
+    /// 复用 `ExtendedArtifactKind`（`.chartJSON` / `.csvTable`），绝不破坏既有 `ArtifactKind` 三态枚举。
+    struct DataArtifactBlock: Identifiable, Equatable, Hashable, Sendable {
+        let id: Int
+        let kind: ExtendedArtifactKind
+        let languageHint: String
+        let source: String
+        let isClosed: Bool
+        let chartSpec: InteractiveChartSpec?
+        let csvTable: InteractiveCSVTableModel?
+    }
+
+    /// 一次扫描抽取文本中的全部交互图表（```chart / ```echarts / ```chart-json / 合规 ```json）
+    /// 与数据表（```csv / ```tsv / ```csvtable）产物，兼容流式未闭合围栏。
+    static func extractDataArtifacts(_ text: String) -> [DataArtifactBlock] {
+        guard text.contains("```") || text.contains("~~~") else { return [] }
+        var blocks: [DataArtifactBlock] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 3
+        var currentHint = ""
+        var buffer: [Substring] = []
+        var nextID = 0
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if !inFence {
+                if let opener = parseFenceOpener(trimmed) {
+                    inFence = true
+                    fenceChar = opener.char
+                    fenceLen = opener.length
+                    currentHint = opener.info
+                    buffer = []
+                }
+            } else {
+                if isFenceCloser(trimmed, char: fenceChar, minLen: fenceLen) {
+                    let src = buffer.map(String.init).joined(separator: "\n").trimmingCharacters(in: .newlines)
+                    if let parsed = classifyDataBlock(id: nextID, hint: currentHint, source: src, isClosed: true) {
+                        blocks.append(parsed)
+                        nextID += 1
+                    }
+                    inFence = false
+                    currentHint = ""
+                    buffer = []
+                } else {
+                    buffer.append(rawLine)
+                }
+            }
+        }
+
+        if inFence {
+            let src = buffer.map(String.init).joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if let parsed = classifyDataBlock(id: nextID, hint: currentHint, source: src, isClosed: false) {
+                blocks.append(parsed)
+            }
+        }
+
+        return blocks
+    }
+
+    /// 便捷入口：提取文本中所有可渲染的 `InteractiveChartSpec`。
+    static func extractCharts(_ text: String) -> [InteractiveChartSpec] {
+        extractDataArtifacts(text).compactMap(\.chartSpec)
+    }
+
+    /// 便捷入口：提取文本中所有可交互的 `InteractiveCSVTableModel`。
+    static func extractCSVTables(_ text: String) -> [InteractiveCSVTableModel] {
+        extractDataArtifacts(text).compactMap(\.csvTable)
+    }
+
+    /// 统一抽取视图：同时返回传统 Web 预览块（HTML/SVG/Mermaid）与原生数据画布块（Chart/CSV）。
+    static func extractAllArtifacts(_ text: String) -> (renderable: [ArtifactBlock], data: [DataArtifactBlock]) {
+        (extract(text), extractDataArtifacts(text))
+    }
+
+    private static func classifyDataBlock(
+        id: Int,
+        hint: String,
+        source: String,
+        isClosed: Bool
+    ) -> DataArtifactBlock? {
+        guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let lang = hint
+            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," })
+            .first
+            .map { String($0).lowercased() } ?? ""
+
+        switch lang {
+        case "csv", "csvtable", "table-csv":
+            guard let table = InteractiveCSVTableModel.parse(source) else { return nil }
+            return DataArtifactBlock(
+                id: id,
+                kind: .csvTable,
+                languageHint: lang,
+                source: source,
+                isClosed: isClosed,
+                chartSpec: nil,
+                csvTable: table
+            )
+        case "tsv", "table-tsv":
+            guard let table = InteractiveCSVTableModel.parse(source, forcedDelimiter: "\t") else { return nil }
+            return DataArtifactBlock(
+                id: id,
+                kind: .csvTable,
+                languageHint: lang,
+                source: source,
+                isClosed: isClosed,
+                chartSpec: nil,
+                csvTable: table
+            )
+        case "chart", "echarts", "chartjson", "chart-json", "chartjs", "chart.js", "vega", "vega-lite":
+            guard let spec = InteractiveChartSpec.parse(source) else { return nil }
+            return DataArtifactBlock(
+                id: id,
+                kind: .chartJSON,
+                languageHint: lang,
+                source: source,
+                isClosed: isClosed,
+                chartSpec: spec,
+                csvTable: nil
+            )
+        case "json":
+            guard InteractiveChartSpec.looksLikeChartJSON(source),
+                  let spec = InteractiveChartSpec.parse(source) else { return nil }
+            return DataArtifactBlock(
+                id: id,
+                kind: .chartJSON,
+                languageHint: lang,
+                source: source,
+                isClosed: isClosed,
+                chartSpec: spec,
+                csvTable: nil
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func parseFenceOpener(_ trimmed: String) -> (char: Character, length: Int, info: String)? {
+        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+        let count = trimmed.prefix(while: { $0 == first }).count
+        guard count >= 3 else { return nil }
+        let info = String(trimmed.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+        return (first, count, info)
+    }
+
+    private static func isFenceCloser(_ trimmed: String, char: Character, minLen: Int) -> Bool {
+        let count = trimmed.prefix(while: { $0 == char }).count
+        guard count >= minLen else { return false }
+        return trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty
+    }
 }

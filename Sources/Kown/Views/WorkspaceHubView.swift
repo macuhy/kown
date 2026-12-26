@@ -144,8 +144,8 @@ enum WorkspaceHubSection: String, CaseIterable, Identifiable, Hashable, Sendable
 
     var subtitle: String {
         switch self {
-        case .inboxAndAutonomous:     return "项目启动台、AI 待办、Agent 运行审批与连接器"
-        case .meetingAndDeliverables: return "透传当前会话上下文的会议闭环、交付物与 SafeShare 对战分享"
+        case .inboxAndAutonomous:     return "项目启动台、AI 待办、Agent 运行审批、连接器与跨设备配对"
+        case .meetingAndDeliverables: return "会议闭环、交付物、SafeShare、画廊盲测、双人播客与面对面同传"
         case .modelInsightsAndEval:   return "模型体检、胜率榜、回归评测、用量与成本预算"
         case .skillsAndAutomation:    return "技能库、技能包市场、流程模板、自动化与定时任务"
         }
@@ -172,13 +172,81 @@ enum WorkspaceHubSection: String, CaseIterable, Identifiable, Hashable, Sendable
     var tools: [WorkspaceHubTool] {
         switch self {
         case .inboxAndAutonomous:
-            return [.projectLaunchpad, .taskInbox, .agentRuns, .connectorHub]
+            return [.projectLaunchpad, .taskInbox, .agentRuns, .connectorHub, .devicePairing]
         case .meetingAndDeliverables:
-            return [.meetingWorkflow, .deliverables, .safeShareStudio]
+            return [.meetingWorkflow, .deliverables, .safeShareStudio, .imageArena, .podcastStudio, .duoInterpreter]
         case .modelInsightsAndEval:
             return [.modelDoctor, .leaderboard, .eval, .usageDashboard, .costBudget, .evidenceCoverage]
         case .skillsAndAutomation:
             return [.skillsLibrary, .skillPackages, .workflowTemplates, .automationTemplates, .scheduler, .chains]
+        }
+    }
+}
+
+/// Workspace Hub 顶部四大旗舰新功能一键直达入口（点击直接弹出对应工作台 Sheet）。
+enum WorkspaceHubFlagshipLauncher: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case imageArena
+    case podcastStudio
+    case duoInterpreter
+    case devicePairing
+
+    var id: String { rawValue }
+
+    var tool: WorkspaceHubTool {
+        switch self {
+        case .imageArena:     return .imageArena
+        case .podcastStudio:  return .podcastStudio
+        case .duoInterpreter: return .duoInterpreter
+        case .devicePairing:  return .devicePairing
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .imageArena:     return "多模型画廊盲测工坊"
+        case .podcastStudio:  return "双人播客音频简报"
+        case .duoInterpreter: return "面对面双屏实时同传"
+        case .devicePairing:  return "跨设备扫码加密配对"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .imageArena:     return "画廊盲测"
+        case .podcastStudio:  return "双人播客"
+        case .duoInterpreter: return "双屏同传"
+        case .devicePairing:  return "扫码配对"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .imageArena:     return "多厂商并发出图 · 参考图微调 · 盲测投票"
+        case .podcastStudio:  return "会话/知识库一键转双主播 .m4a 试听导出"
+        case .duoInterpreter: return "180° 面对面分屏 · 自动切语种实时语音翻译"
+        case .devicePairing:  return "60 秒 AES-256-GCM 离线二维码同步密钥"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .imageArena:     return "Image Arena"
+        case .podcastStudio:  return "Podcast Studio"
+        case .duoInterpreter: return "Duo 180°"
+        case .devicePairing:  return "E2E 密钥"
+        }
+    }
+
+    var symbol: String {
+        tool.symbol
+    }
+
+    var tint: Color {
+        switch self {
+        case .imageArena:     return Color(red: 0.86, green: 0.42, blue: 0.22)
+        case .podcastStudio:  return Color(red: 0.56, green: 0.36, blue: 0.88)
+        case .duoInterpreter: return Color(red: 0.16, green: 0.50, blue: 0.88)
+        case .devicePairing:  return Color(red: 0.08, green: 0.62, blue: 0.56)
         }
     }
 }
@@ -190,10 +258,14 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
     case taskInbox
     case agentRuns
     case connectorHub
+    case devicePairing
     // 2. 会议与交付创作
     case meetingWorkflow
     case deliverables
     case safeShareStudio
+    case imageArena
+    case podcastStudio
+    case duoInterpreter
     // 3. 模型洞察与评测
     case modelDoctor
     case leaderboard
@@ -217,9 +289,13 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .taskInbox:           return "AI 待办收件箱"
         case .agentRuns:           return "Agent 运行中心"
         case .connectorHub:        return "连接器总览"
+        case .devicePairing:       return "跨设备扫码加密配对"
         case .meetingWorkflow:     return "会议闭环工作台"
         case .deliverables:        return "交付物工作室"
         case .safeShareStudio:     return "SafeShare 对战分享 & 表格导出"
+        case .imageArena:          return "多模型画廊盲测工坊"
+        case .podcastStudio:       return "双人播客音频简报"
+        case .duoInterpreter:      return "面对面双屏实时同传"
         case .modelDoctor:         return "模型体检"
         case .leaderboard:         return "模型胜率榜"
         case .eval:                return "回归评测台"
@@ -241,9 +317,13 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .taskInbox:           return "tray.full.fill"
         case .agentRuns:           return "list.bullet.rectangle.portrait"
         case .connectorHub:        return "point.3.connected.trianglepath.dotted"
+        case .devicePairing:       return "qrcode.viewfinder"
         case .meetingWorkflow:     return "person.2.wave.2"
         case .deliverables:        return "shippingbox.and.arrow.backward.fill"
         case .safeShareStudio:     return "shield.checkered"
+        case .imageArena:          return "photo.stack.fill"
+        case .podcastStudio:       return "headphones.circle.fill"
+        case .duoInterpreter:      return "character.bubble.fill"
         case .modelDoctor:         return "stethoscope"
         case .leaderboard:         return "trophy.fill"
         case .eval:                return "checklist"
@@ -261,9 +341,9 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
 
     var section: WorkspaceHubSection {
         switch self {
-        case .projectLaunchpad, .taskInbox, .agentRuns, .connectorHub:
+        case .projectLaunchpad, .taskInbox, .agentRuns, .connectorHub, .devicePairing:
             return .inboxAndAutonomous
-        case .meetingWorkflow, .deliverables, .safeShareStudio:
+        case .meetingWorkflow, .deliverables, .safeShareStudio, .imageArena, .podcastStudio, .duoInterpreter:
             return .meetingAndDeliverables
         case .modelDoctor, .leaderboard, .eval, .usageDashboard, .costBudget, .evidenceCoverage:
             return .modelInsightsAndEval
@@ -285,9 +365,11 @@ struct WorkspaceHubView: View {
     @State private var selectedSection: WorkspaceHubSection
     @State private var selectedTool: WorkspaceHubTool
     @State private var showOnboarding = false
+    @State private var activeFlagshipSheet: WorkspaceHubFlagshipLauncher?
     @State private var safeShareStatus: String?
     @State private var safeShareSanitizeEnabled: Bool = ExportSanitizer.isDefaultEnabled
     @State private var battleBlindDefault: Bool = true
+    @ObservedObject private var podcastController = PodcastPlayerController.shared
 
     init(
         viewModel: AppViewModel,
@@ -333,6 +415,28 @@ struct WorkspaceHubView: View {
         }
         .sheet(isPresented: $showOnboarding) {
             OnboardingWizardView(viewModel: viewModel, onOpenSettings: onOpenSettings)
+        }
+        .sheet(item: $activeFlagshipSheet) { launcher in
+            flagshipSheetView(for: launcher)
+        }
+    }
+
+    @ViewBuilder
+    private func flagshipSheetView(for launcher: WorkspaceHubFlagshipLauncher) -> some View {
+        switch launcher {
+        case .imageArena:
+            ImageArenaStudioSheetView(viewModel: viewModel)
+        case .podcastStudio:
+            PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
+        case .duoInterpreter:
+            DuoInterpreterView(viewModel: viewModel, onClose: {
+                activeFlagshipSheet = nil
+            })
+            #if os(macOS)
+            .frame(minWidth: 560, minHeight: 680)
+            #endif
+        case .devicePairing:
+            DevicePairingSheetView(viewModel: viewModel)
         }
     }
 
@@ -441,6 +545,11 @@ struct WorkspaceHubView: View {
                 .padding(.vertical, 12)
                 .background(.thinMaterial)
 
+                flagshipQuickLaunchStrip
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
+                    .background(.thinMaterial)
+
                 Divider()
 
                 toolContent
@@ -458,6 +567,7 @@ struct WorkspaceHubView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 contextBanner
+                flagshipQuickLaunchStrip
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -516,6 +626,58 @@ struct WorkspaceHubView: View {
     }
     #endif
 
+    // MARK: - 四大旗舰新功能直达卡片条
+
+    private var flagshipQuickLaunchStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(WorkspaceHubFlagshipLauncher.allCases) { launcher in
+                    Button {
+                        selectedSection = launcher.tool.section
+                        selectedTool = launcher.tool
+                        activeFlagshipSheet = launcher
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: launcher.symbol)
+                                .font(.callout.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(launcher.tint.gradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(launcher.shortTitle)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(launcher.badge)
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(launcher.tint)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(launcher.tint.opacity(0.12), in: Capsule())
+                                }
+                                Text(launcher.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .strokeBorder(launcher.tint.opacity(0.24), lineWidth: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开\(launcher.title)")
+                }
+            }
+        }
+    }
+
     // MARK: - Active Conversation Context Banner
 
     private var contextBanner: some View {
@@ -567,6 +729,8 @@ struct WorkspaceHubView: View {
             AgentRunCenterView(embeddedInSettings: true)
         case .connectorHub:
             ConnectorHubView()
+        case .devicePairing:
+            devicePairingHubView
         case .meetingWorkflow:
             MeetingWorkflowView(
                 title: ctx.isLiveContext ? ctx.title : MeetingWorkflowExampleCopy.title,
@@ -587,6 +751,30 @@ struct WorkspaceHubView: View {
             .id("hub-deliverable-\(ctx.conversationID?.uuidString ?? "example")-\(ctx.turnCount)")
         case .safeShareStudio:
             safeShareStudioView
+        case .imageArena:
+            VStack(spacing: 0) {
+                HStack {
+                    Label("内嵌画廊盲测工坊", systemImage: "photo.stack.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        activeFlagshipSheet = .imageArena
+                    } label: {
+                        Label("独立弹窗打开", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                ImageArenaStudioSheetView(viewModel: viewModel, embedded: true)
+            }
+        case .podcastStudio:
+            podcastStudioHubView
+        case .duoInterpreter:
+            duoInterpreterHubView
         case .modelDoctor:
             ModelDoctorView(viewModel: viewModel)
         case .leaderboard:
@@ -730,6 +918,223 @@ struct WorkspaceHubView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.green)
                 }
+            }
+            .padding(20)
+            .frame(maxWidth: 880, alignment: .leading)
+        }
+    }
+
+    // MARK: - 双人播客音频简报工作台（Podcast Studio）
+
+    private var podcastStudioHubView: some View {
+        let tint = WorkspaceHubFlagshipLauncher.podcastStudio.tint
+        let activeConv = viewModel.selectedConversation
+        let hasLiveTurns = !(activeConv?.turns.isEmpty ?? true)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "headphones.circle.fill")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(tint.gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("双人播客音频简报（Podcast Studio）")
+                                .font(.headline.weight(.bold))
+                            Text("一键将当前对话或任意知识库资料夹改编为一捧一逗双主播对谈脚本，双音色并发合成并无损拼接导出 .m4a。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Button {
+                            activeFlagshipSheet = .podcastStudio
+                        } label: {
+                            Label("打开文稿工作台", systemImage: "text.alignleft")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            if let conv = activeConv, !conv.turns.isEmpty {
+                                podcastController.generate(from: conv, using: viewModel)
+                            }
+                        } label: {
+                            Label(
+                                podcastController.isGenerating ? "正在制作播客…" : "从当前会话生成 .m4a",
+                                systemImage: "sparkles"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(tint)
+                        .disabled(!hasLiveTurns || podcastController.isGenerating)
+
+                        if !viewModel.knowledgeFolders.isEmpty {
+                            Menu {
+                                ForEach(viewModel.knowledgeFolders) { folder in
+                                    Button("\(folder.name)（\(folder.docs.count) 份文档）") {
+                                        podcastController.generate(from: folder, using: viewModel)
+                                    }
+                                    .disabled(folder.docs.isEmpty)
+                                }
+                            } label: {
+                                Label("选择知识库资料夹生成", systemImage: "books.vertical")
+                            }
+                            .disabled(podcastController.isGenerating)
+                        }
+                    }
+
+                    if let err = podcastController.errorMessage {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                if podcastController.isGenerating || podcastController.currentEpisode != nil {
+                    PodcastPlayerBarView(controller: podcastController) {
+                        activeFlagshipSheet = .podcastStudio
+                    }
+                }
+
+                if !podcastController.episodes.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("已生成播客库（\(podcastController.episodes.count) 期）", systemImage: "waveform")
+                            .font(.subheadline.weight(.bold))
+                        ForEach(podcastController.episodes) { ep in
+                            HStack(spacing: 10) {
+                                Button {
+                                    podcastController.loadEpisode(ep, autoPlay: true)
+                                } label: {
+                                    Image(systemName: podcastController.currentEpisode?.id == ep.id && podcastController.isPlaying
+                                          ? "pause.circle.fill" : "play.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(tint)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ep.title)
+                                        .font(.callout.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text("\(ep.chapters.count) 章节 · \(Int(ep.duration.rounded()))s · \(ep.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                Button {
+                                    Platform.revealInExplorer(PodcastStudioService.audioURL(for: ep))
+                                } label: {
+                                    Label("导出 .m4a", systemImage: "folder")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(10)
+                            .background(Color.platformControlBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 880, alignment: .leading)
+        }
+    }
+
+    // MARK: - 面对面双屏实时同传台（Duo Interpreter）
+
+    private var duoInterpreterHubView: some View {
+        let tint = WorkspaceHubFlagshipLauncher.duoInterpreter.tint
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "character.bubble.fill")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(tint.gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("面对面双屏实时同传（Duo Interpreter）")
+                                .font(.headline.weight(.bold))
+                            Text("以中央 24pt 折痕安全槽分界：上半屏 180° 倒置面向对方，下半屏正向面向自己，按下麦克风自动切换对应语种 Locale 并实时双屏流式翻译与语音播报。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(InterpreterLanguage.presets) { lang in
+                            Text("\(lang.flag) \(lang.displayName)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(tint.opacity(0.10), in: Capsule())
+                        }
+                    }
+
+                    Button {
+                        activeFlagshipSheet = .duoInterpreter
+                    } label: {
+                        Label("启动 180° 面对面双屏同传台", systemImage: "mic.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint)
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .padding(20)
+            .frame(maxWidth: 880, alignment: .leading)
+        }
+    }
+
+    // MARK: - 跨设备扫码加密配对密钥（Device Pairing）
+
+    private var devicePairingHubView: some View {
+        let tint = WorkspaceHubFlagshipLauncher.devicePairing.tint
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(tint.gradient, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("跨设备扫码加密配对密钥")
+                                .font(.headline.weight(.bold))
+                            Text("使用 AES-256-GCM 与一次性 256-bit 随机密钥生成 60 秒有效离线二维码 / 配对串，可选叠加 6 位 HKDF-SHA256 口令，零明文上云完成 Mac ↔ iPhone 密钥同步。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Button {
+                        activeFlagshipSheet = .devicePairing
+                    } label: {
+                        Label("打开跨设备加密配对弹窗", systemImage: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint)
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .padding(20)
             .frame(maxWidth: 880, alignment: .leading)

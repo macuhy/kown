@@ -20,6 +20,10 @@ struct DebateTurnsView: View {
     var onShareTurn: ((UUID) -> Void)? = nil
 
     @State private var collapsedTurns: Set<UUID> = []
+    @State private var steeringDrafts: [UUID: String] = [:]
+    @State private var expandedSteeringTurns: Set<UUID> = []
+    @State private var liveSteeringDraft: String = ""
+    @State private var showLiveSteeringComposer: Bool = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
@@ -56,12 +60,26 @@ struct DebateTurnsView: View {
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
+        .onChange(of: conversation.turns.count) { _, _ in
+            viewModel.consumePendingLiveDebateActionIfNeeded(for: conversation.id)
+        }
+        .onChange(of: isRunning) { _, runningNow in
+            if !runningNow {
+                viewModel.consumePendingLiveDebateActionIfNeeded(for: conversation.id)
+            }
+        }
     }
 
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let rounds = (turn.debateRounds ?? []).sorted { $0.index < $1.index }
         let roundCount = max(rounds.count, 1)
+        let convergenceReports = DebateConvergenceAnalyzer.analyze(rounds: rounds)
+        let convergenceByRound = Dictionary(uniqueKeysWithValues: convergenceReports.map { ($0.currentRoundIndex, $0) })
+        let latestConvergence = convergenceReports.last
+        let summaryBadge = (latestConvergence?.isHighlyConverged == true)
+            ? "\(roundCount) 轮 · 已高度收敛"
+            : "\(roundCount) 轮交锋"
         return ModeTurnCard(
             title: ConversationMode.debate.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "\(roundCount) 轮立论 / 反驳 / 修正",
@@ -71,7 +89,7 @@ struct DebateTurnsView: View {
             summaryMeta: TurnFold.summaryMeta(
                 panelCount: turn.orderedPanelConfigs.count,
                 imageCount: turn.images?.count ?? 0,
-                badge: "\(roundCount) 轮交锋"
+                badge: summaryBadge
             ),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
@@ -108,9 +126,15 @@ struct DebateTurnsView: View {
                     if offset > 0 {
                         phaseConnector(nextLabel: "进入第 \(round.index) 轮 · \(round.title)", tint: phaseTint(for: round.index))
                     }
-                    historicalRound(round, turn: turn)
+                    historicalRound(round, turn: turn, convergence: convergenceByRound[round.index])
                 }
             }
+
+            if let report = latestConvergence, report.isHighlyConverged {
+                convergenceBanner(report: report, isLive: false)
+            }
+
+            historicalSteeringPanel(for: turn)
 
             if let moderator = turn.chairConfig {
                 FullWidthConvergenceDivider(
@@ -148,11 +172,21 @@ struct DebateTurnsView: View {
         }
     }
 
-    private func historicalRound(_ round: DebateRound, turn: Turn) -> some View {
+    private func historicalRound(
+        _ round: DebateRound,
+        turn: Turn,
+        convergence: DebateConvergenceAnalyzer.RoundConvergenceReport?
+    ) -> some View {
         let cfgs = configs(for: round, snapshot: turn.providerSnapshot, fallbackOrder: turn.panelOrder)
         let tint = phaseTint(for: round.index)
         return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
-            roundHeader(index: round.index, title: round.title, participantCount: cfgs.count, live: false)
+            roundHeader(
+                index: round.index,
+                title: round.title,
+                participantCount: cfgs.count,
+                live: false,
+                convergence: convergence
+            )
             panelStack(count: cfgs.count) {
                 ForEach(cfgs) { cfg in
                     let key = cfg.id.uuidString
@@ -179,6 +213,9 @@ struct DebateTurnsView: View {
 
     private func liveTurn(prompt: String) -> some View {
         let completed = liveDebateRounds.sorted { $0.index < $1.index }
+        let convergenceReports = DebateConvergenceAnalyzer.analyze(rounds: completed)
+        let convergenceByRound = Dictionary(uniqueKeysWithValues: convergenceReports.map { ($0.currentRoundIndex, $0) })
+        let latestConvergence = convergenceReports.last
         return ModeTurnCard(
             title: ConversationMode.debate.turnCardTitle,
             subtitle: completed.isEmpty ? "模型正在立论" : "模型正在阅读彼此观点并修正",
@@ -192,7 +229,15 @@ struct DebateTurnsView: View {
                 if offset > 0 {
                     phaseConnector(nextLabel: "进入第 \(round.index) 轮 · \(round.title)", tint: phaseTint(for: round.index))
                 }
-                liveCompletedRound(round)
+                liveCompletedRound(round, convergence: convergenceByRound[round.index])
+            }
+
+            if let latestConvergence, latestConvergence.isHighlyConverged {
+                convergenceBanner(report: latestConvergence, isLive: isRunning)
+            }
+
+            if isRunning {
+                liveSteeringBar(completedCount: completed.count)
             }
 
             if !liveStates.isEmpty {
@@ -207,7 +252,8 @@ struct DebateTurnsView: View {
                         index: nextIndex,
                         title: nextTitle,
                         participantCount: livePanel.count,
-                        live: isRunning
+                        live: isRunning,
+                        convergence: nil
                     )
                     panelStack(count: livePanel.count) {
                         ForEach(livePanel) { cfg in
@@ -245,11 +291,20 @@ struct DebateTurnsView: View {
         }
     }
 
-    private func liveCompletedRound(_ round: DebateRound) -> some View {
+    private func liveCompletedRound(
+        _ round: DebateRound,
+        convergence: DebateConvergenceAnalyzer.RoundConvergenceReport?
+    ) -> some View {
         let cfgs = configs(for: round, snapshot: liveSnapshot, fallbackOrder: livePanel.map { $0.id.uuidString })
         let tint = phaseTint(for: round.index)
         return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
-            roundHeader(index: round.index, title: round.title, participantCount: cfgs.count, live: false)
+            roundHeader(
+                index: round.index,
+                title: round.title,
+                participantCount: cfgs.count,
+                live: false,
+                convergence: convergence
+            )
             panelStack(count: cfgs.count) {
                 ForEach(cfgs) { cfg in
                     let key = cfg.id.uuidString
@@ -295,7 +350,13 @@ struct DebateTurnsView: View {
         }
     }
 
-    private func roundHeader(index: Int, title: String, participantCount: Int, live: Bool) -> some View {
+    private func roundHeader(
+        index: Int,
+        title: String,
+        participantCount: Int,
+        live: Bool,
+        convergence: DebateConvergenceAnalyzer.RoundConvergenceReport?
+    ) -> some View {
         let tint = phaseTint(for: index)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
@@ -304,6 +365,9 @@ struct DebateTurnsView: View {
                     .font(.system(.subheadline, design: .rounded).weight(.bold))
                     .lineLimit(1)
                 phaseStageBadge(index: index, tint: tint)
+                if let convergence {
+                    convergencePill(report: convergence)
+                }
                 Spacer(minLength: 6)
                 roundTrailingMeta(participantCount: participantCount, live: live, tint: tint)
             }
@@ -318,15 +382,440 @@ struct DebateTurnsView: View {
                         livePill(tint: tint)
                     }
                 }
-                HStack(spacing: 6) {
+                WrappingHStack(horizontalSpacing: 6, verticalSpacing: 5) {
                     phaseStageBadge(index: index, tint: tint)
+                    if let convergence {
+                        convergencePill(report: convergence)
+                    }
                     if participantCount > 0 {
                         participantPill(count: participantCount)
                     }
-                    Spacer(minLength: 0)
                 }
             }
         }
+    }
+
+    // MARK: - 立场收敛徽章 & 主持人插话引导面板
+
+    private var convergenceGreen: Color {
+        Color(red: 0.10, green: 0.64, blue: 0.44)
+    }
+
+    private func convergencePill(report: DebateConvergenceAnalyzer.RoundConvergenceReport) -> some View {
+        let accent: Color = report.isHighlyConverged ? convergenceGreen : .secondary
+        return HStack(spacing: 4) {
+            Image(systemName: report.isHighlyConverged ? "checkmark.seal.fill" : "chart.line.uptrend.xyaxis")
+                .font(.system(size: 10, weight: .bold))
+            Text(report.isHighlyConverged
+                 ? "\(report.badgeText) · \(report.overlapPercentage)%"
+                 : "收敛度 \(report.overlapPercentage)%")
+                .font(.caption2.weight(.bold))
+        }
+        .foregroundStyle(accent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(accent.opacity(report.isHighlyConverged ? 0.14 : 0.10), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(accent.opacity(report.isHighlyConverged ? 0.30 : 0.16), lineWidth: 1)
+        }
+        .fixedSize()
+    }
+
+    private func convergenceBanner(
+        report: DebateConvergenceAnalyzer.RoundConvergenceReport,
+        isLive: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    convergenceBannerSummary(report: report)
+                    Spacer(minLength: 8)
+                    if isLive && report.shouldRecommendEarlyStop {
+                        earlyStopButton
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    convergenceBannerSummary(report: report)
+                    if isLive && report.shouldRecommendEarlyStop {
+                        earlyStopButton
+                    }
+                }
+            }
+
+            if !report.sharedKeywords.isEmpty {
+                WrappingHStack(horizontalSpacing: 6, verticalSpacing: 4) {
+                    Text("共识焦点")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(report.sharedKeywords, id: \.self) { kw in
+                        Text(kw)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(convergenceGreen)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(convergenceGreen.opacity(0.11), in: Capsule())
+                    }
+                }
+            }
+        }
+        .padding(stacksVertically ? 10 : 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(convergenceGreen.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(convergenceGreen.opacity(0.28), lineWidth: 1)
+        }
+    }
+
+    private func convergenceBannerSummary(report: DebateConvergenceAnalyzer.RoundConvergenceReport) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.callout.weight(.bold))
+                .foregroundStyle(convergenceGreen)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("观点已高度收敛 · 核心论点重合度 \(report.overlapPercentage)%")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text("第 \(report.previousRoundIndex) → \(report.currentRoundIndex) 轮论点已趋同，可直接采纳结论或切入新焦点追问。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var earlyStopButton: some View {
+        Button {
+            viewModel.requestDebateEarlyStop(for: conversation.id)
+        } label: {
+            Label("提前收敛并总结", systemImage: "flag.checkered")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(convergenceGreen, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private func historicalSteeringPanel(for turn: Turn) -> some View {
+        let isSteering = viewModel.isSteeringDebate(turnID: turn.id)
+        let statusText = viewModel.debateSteeringStatus(for: turn.id)
+        let errorText = viewModel.debateSteeringError(for: turn.id)
+        let history = viewModel.debateSteeringDirectives(for: turn.id)
+        let isExpanded = expandedSteeringTurns.contains(turn.id) || isSteering || errorText != nil
+        let draftBinding = Binding<String>(
+            get: { steeringDrafts[turn.id] ?? "" },
+            set: { steeringDrafts[turn.id] = $0 }
+        )
+        let trimmedDraft = (steeringDrafts[turn.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                        if expandedSteeringTurns.contains(turn.id) {
+                            expandedSteeringTurns.remove(turn.id)
+                        } else {
+                            expandedSteeringTurns.insert(turn.id)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "megaphone.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(debateTint)
+                        Text("主持人追问 / 焦点引导（Steer Next Round）")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(debateTint.opacity(0.10), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if !history.isEmpty {
+                    Text("已引导 \(history.count) 次")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.10), in: Capsule())
+                }
+                Spacer(minLength: 0)
+            }
+
+            if !history.isEmpty {
+                WrappingHStack(horizontalSpacing: 6, verticalSpacing: 5) {
+                    ForEach(Array(history.enumerated()), id: \.offset) { idx, item in
+                        Label("焦点 #\(idx + 1)：\(PromptBuilders.shorten(item, max: 28))", systemImage: "scope")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(debateTint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(debateTint.opacity(0.08), in: Capsule())
+                    }
+                }
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("输入新焦点指令（例如：请聚焦成本与容灾边界再交锋一轮）", text: draftBinding, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color.platformTextBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
+                        }
+                        .disabled(isSteering)
+
+                    WrappingHStack(horizontalSpacing: 6, verticalSpacing: 5) {
+                        ForEach(DebateSteeringPlanner.quickDirectives, id: \.self) { preset in
+                            Button {
+                                steeringDrafts[turn.id] = preset
+                            } label: {
+                                Text(preset)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(Color.secondary.opacity(0.20), lineWidth: 1)
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSteering)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            let directive = trimmedDraft
+                            guard !directive.isEmpty else { return }
+                            steeringDrafts[turn.id] = ""
+                            viewModel.steerDebateRound(turnID: turn.id, directive: directive)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isSteering {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                        .font(.caption.weight(.bold))
+                                }
+                                Text(isSteering ? "正在推进引导轮…" : "追加引导轮并更新总结")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                (trimmedDraft.isEmpty || isSteering) ? Color.secondary.opacity(0.45) : debateTint,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(trimmedDraft.isEmpty || isSteering)
+
+                        if let statusText {
+                            Text(statusText)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    if let errorText {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(11)
+                .background(Color.platformControlBackground.opacity(0.36), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(debateTint.opacity(0.20), lineWidth: 1)
+                }
+            }
+        }
+    }
+
+    private func liveSteeringBar(completedCount: Int) -> some View {
+        let queued = viewModel.queuedLiveDebateDirective(for: conversation.id)
+        let trimmed = liveSteeringDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if let queued {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        queuedDirectiveLabel(queued)
+                        Spacer(minLength: 6)
+                        queuedDirectiveActions(queued: queued, completedCount: completedCount)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        queuedDirectiveLabel(queued)
+                        queuedDirectiveActions(queued: queued, completedCount: completedCount)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.30), lineWidth: 1)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                            showLiveSteeringComposer.toggle()
+                        }
+                    } label: {
+                        Label("中途插话 / 引导下一轮", systemImage: "hand.raised.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(debateTint)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(debateTint.opacity(0.10), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+
+                if showLiveSteeringComposer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("输入中途引导焦点，将在本轮结束后自动切入定向交锋…", text: $liveSteeringDraft, axis: .vertical)
+                            .lineLimit(1...3)
+                            .textFieldStyle(.plain)
+                            .font(.callout)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color.platformTextBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
+                            }
+
+                        WrappingHStack(horizontalSpacing: 6, verticalSpacing: 5) {
+                            ForEach(DebateSteeringPlanner.quickDirectives, id: \.self) { preset in
+                                Button {
+                                    liveSteeringDraft = preset
+                                } label: {
+                                    Text(preset)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
+                            Button {
+                                guard !trimmed.isEmpty else { return }
+                                viewModel.queueLiveDebateSteering(trimmed, for: conversation.id)
+                                liveSteeringDraft = ""
+                                showLiveSteeringComposer = false
+                            } label: {
+                                Label("排队注入下一轮", systemImage: "text.badge.plus")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(trimmed.isEmpty ? Color.secondary.opacity(0.45) : debateTint, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(trimmed.isEmpty)
+
+                            if completedCount >= 1 {
+                                Button {
+                                    guard !trimmed.isEmpty else { return }
+                                    viewModel.interruptAndSteerLiveDebate(trimmed, for: conversation.id)
+                                    liveSteeringDraft = ""
+                                    showLiveSteeringComposer = false
+                                } label: {
+                                    Label("立即切入此焦点", systemImage: "bolt.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(debateTint)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(debateTint.opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(trimmed.isEmpty)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.platformControlBackground.opacity(0.36), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(debateTint.opacity(0.20), lineWidth: 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func queuedDirectiveLabel(_ directive: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock.badge.checkmark.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.orange)
+            Text("已排队主持人引导：「\(PromptBuilders.shorten(directive, max: 40))」")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+        }
+    }
+
+    private func queuedDirectiveActions(queued: String, completedCount: Int) -> some View {
+        HStack(spacing: 8) {
+            if completedCount >= 1 {
+                Button {
+                    viewModel.interruptAndSteerLiveDebate(queued, for: conversation.id)
+                } label: {
+                    Text("立即切入")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.orange, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                viewModel.clearQueuedLiveDebateSteering(for: conversation.id)
+            } label: {
+                Text("取消")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .fixedSize()
     }
 
     private func roundIndexBadge(index: Int, tint: Color) -> some View {

@@ -54,7 +54,11 @@ targets:
         # AI 键盘截图回复:读最近一张截图、识别其中文字生成回复。授权在主 app 完成,键盘扩展才读得到。
         NSPhotoLibraryUsageDescription: "Kown 需要完整照片权限来读取你最近的截图,识别其中文字,在 AI 键盘里帮你生成回复。"
         UIBackgroundModes:
-          - audio   # 流式期间播放无声音频,保持后台网络连接
+          - audio      # 流式期间播放无声音频,保持后台网络连接
+          - fetch      # BGAppRefreshTask 后台定时简报/任务刷新
+          - processing # 后台长耗时简报整理兼容
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.xiaobo.kown.scheduler.refresh
         UILaunchScreen:
           UIColorName: LaunchBackground
           UIImageName: LaunchLogo

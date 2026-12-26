@@ -163,8 +163,70 @@ struct ArtifactPreviewPanel: View {
         let isRunning: Bool
     }
 
-    @State private var blocks: [ArtifactBlock] = []
-    @State private var selectedID: Int?
+    private enum CanvasItemID: Hashable, Equatable {
+        case web(Int)
+        case data(Int)
+    }
+
+    private struct CanvasItem: Identifiable, Equatable {
+        enum Payload: Equatable {
+            case web(ArtifactBlock)
+            case data(ArtifactExtractor.DataArtifactBlock)
+        }
+
+        let id: CanvasItemID
+        let ordinal: Int
+        let payload: Payload
+
+        var displayName: String {
+            switch payload {
+            case .web(let block): return block.kind.displayName
+            case .data(let block): return block.kind.displayName
+            }
+        }
+
+        var symbol: String {
+            switch payload {
+            case .web(let block): return block.kind.symbol
+            case .data(let block): return block.kind.symbol
+            }
+        }
+
+        var source: String {
+            switch payload {
+            case .web(let block): return block.source
+            case .data(let block): return block.source
+            }
+        }
+
+        var isClosed: Bool {
+            switch payload {
+            case .web(let block): return block.isClosed
+            case .data(let block): return block.isClosed
+            }
+        }
+
+        var webBlock: ArtifactBlock? {
+            if case .web(let block) = payload { return block }
+            return nil
+        }
+
+        var dataBlock: ArtifactExtractor.DataArtifactBlock? {
+            if case .data(let block) = payload { return block }
+            return nil
+        }
+
+        /// 为持久化版本存储生成互不冲突的块编号（传统 Web 块保持原 ID，数据画布块从 10_000 起始）。
+        var versionBlockID: Int {
+            switch payload {
+            case .web(let block): return block.id
+            case .data(let block): return 10_000 + block.id
+            }
+        }
+    }
+
+    @State private var items: [CanvasItem] = []
+    @State private var selectedItemID: CanvasItemID?
     @State private var renderedHTML: String = ""
     @State private var lastSourceHash: Int = 0
 
@@ -191,17 +253,19 @@ struct ArtifactPreviewPanel: View {
         VStack(spacing: 0) {
             if !embeddedInWorkbench {
                 header
-            } else if !blocks.isEmpty {
+            } else if !items.isEmpty {
                 embeddedBlockHeader
             }
-            if !blocks.isEmpty {
+            if !items.isEmpty {
                 canvasToolbar
             }
             Divider()
-            if blocks.isEmpty {
+            if items.isEmpty {
                 emptyState
             } else if viewMode == .code {
                 sourceEditor
+            } else if let dataBlock = currentDataBlock {
+                nativeDataPreview(for: dataBlock)
             } else {
                 ArtifactWebView(html: renderedHTML)
                     .id(webViewKey)
@@ -233,19 +297,19 @@ struct ArtifactPreviewPanel: View {
             Text("Canvas")
                 .font(.headline)
             Spacer()
-            if blocks.count > 1 {
+            if items.count > 1 {
                 Picker("", selection: Binding(
-                    get: { selectedID ?? blocks.last?.id ?? 0 },
-                    set: { selectedID = $0; syncArtifactState(); rebuildHTML() }
+                    get: { selectedItemID ?? items.last?.id ?? .web(0) },
+                    set: { selectedItemID = $0; syncArtifactState(); rebuildHTML() }
                 )) {
-                    ForEach(blocks) { b in
-                        Text("\(b.kind.displayName) #\(b.id + 1)").tag(b.id)
+                    ForEach(items) { item in
+                        Text("\(item.displayName) #\(item.ordinal + 1)").tag(item.id)
                     }
                 }
                 .pickerStyle(.menu)
                 .fixedSize()
-            } else if let only = blocks.first {
-                Text(only.kind.displayName)
+            } else if let only = items.first {
+                Text(only.displayName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
@@ -268,19 +332,19 @@ struct ArtifactPreviewPanel: View {
     /// 嵌入 `DuoWorkbenchHostView` 时只保留紧凑的 artifact 切换条，避免与工作台顶栏重复。
     private var embeddedBlockHeader: some View {
         HStack(spacing: 8) {
-            if blocks.count > 1 {
+            if items.count > 1 {
                 Picker("", selection: Binding(
-                    get: { selectedID ?? blocks.last?.id ?? 0 },
-                    set: { selectedID = $0; syncArtifactState(); rebuildHTML() }
+                    get: { selectedItemID ?? items.last?.id ?? .web(0) },
+                    set: { selectedItemID = $0; syncArtifactState(); rebuildHTML() }
                 )) {
-                    ForEach(blocks) { b in
-                        Text("\(b.kind.displayName) #\(b.id + 1)").tag(b.id)
+                    ForEach(items) { item in
+                        Text("\(item.displayName) #\(item.ordinal + 1)").tag(item.id)
                     }
                 }
                 .pickerStyle(.menu)
                 .fixedSize()
-            } else if let only = blocks.first {
-                Label(only.kind.displayName, systemImage: "sparkles.rectangle.stack")
+            } else if let only = items.first {
+                Label(only.displayName, systemImage: only.symbol)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
@@ -484,6 +548,54 @@ struct ArtifactPreviewPanel: View {
         .padding(.vertical, 8)
     }
 
+    @ViewBuilder
+    private func nativeDataPreview(for dataBlock: ArtifactExtractor.DataArtifactBlock) -> some View {
+        let effectiveSource = draftDirty ? draft : (baseSource ?? dataBlock.source)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                switch dataBlock.kind {
+                case .chartJSON:
+                    if let spec = InteractiveChartSpec.parse(effectiveSource) ?? dataBlock.chartSpec {
+                        InteractiveChartArtifactView(spec: spec)
+                    } else {
+                        dataParseFallbackView(
+                            title: "图表 JSON 暂无法解析",
+                            hint: "请切换到「源码」检查 JSON 结构或等待流式输出完成。"
+                        )
+                    }
+                case .csvTable:
+                    let forcedDelimiter: Character? = dataBlock.languageHint.contains("tsv") ? "\t" : nil
+                    if let model = InteractiveCSVTableModel.parse(effectiveSource, forcedDelimiter: forcedDelimiter) ?? dataBlock.csvTable {
+                        InteractiveCSVTableView(model: model)
+                    } else {
+                        dataParseFallbackView(
+                            title: "表格数据暂无法解析",
+                            hint: "请切换到「源码」检查 CSV/TSV 格式或等待流式输出完成。"
+                        )
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .background(Color.platformControlBackground)
+    }
+
+    private func dataParseFallbackView(title: String, hint: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.title2)
+                .foregroundStyle(.orange)
+            Text(title)
+                .font(.callout.weight(.semibold))
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(24)
+    }
+
     private var emptyState: some View {
         VStack(spacing: 10) {
             Image(systemName: "rectangle.dashed")
@@ -492,7 +604,7 @@ struct ArtifactPreviewPanel: View {
             Text("当前回答里没有可预览的内容")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Text("当模型输出 ```html / ```svg / ```mermaid 代码块时,这里会实时渲染。")
+            Text("当模型输出 ```html / ```svg / ```mermaid / ```chart / ```echarts / ```csv / ```tsv 代码块时,这里会实时渲染。")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
@@ -504,9 +616,17 @@ struct ArtifactPreviewPanel: View {
 
     // MARK: - 当前 artifact / 版本解析
 
+    private var currentItem: CanvasItem? {
+        guard let id = selectedItemID ?? items.last?.id else { return nil }
+        return items.first(where: { $0.id == id })
+    }
+
     private var currentBlock: ArtifactBlock? {
-        guard let id = selectedID ?? blocks.last?.id else { return nil }
-        return blocks.first(where: { $0.id == id })
+        currentItem?.webBlock
+    }
+
+    private var currentDataBlock: ArtifactExtractor.DataArtifactBlock? {
+        currentItem?.dataBlock
     }
 
     /// 当前 artifact 的持久化键。要求:有会话、有最近一轮(回答已落盘)、围栏闭合。
@@ -515,8 +635,8 @@ struct ArtifactPreviewPanel: View {
         guard !viewModel.isRunning,
               let conv = viewModel.selectedConversation,
               let turn = conv.turns.last,
-              let block = currentBlock, block.isClosed else { return nil }
-        return ArtifactVersionStore.key(turnID: turn.id, blockID: block.id)
+              let item = currentItem, item.isClosed else { return nil }
+        return ArtifactVersionStore.key(turnID: turn.id, blockID: item.versionBlockID)
     }
 
     private var canEdit: Bool { persistenceKey != nil }
@@ -529,7 +649,7 @@ struct ArtifactPreviewPanel: View {
 
     /// 展示 / 编辑的基准源码:有版本历史用版本,否则用消息原文。
     private var baseSource: String? {
-        effectiveVersion?.source ?? currentBlock?.source
+        effectiveVersion?.source ?? currentItem?.source
     }
 
     /// WebView 身份键:换会话 / 换 artifact / 换版本 / 流式结束(isClosed 翻转)/ 新一轮回答时,
@@ -539,8 +659,8 @@ struct ArtifactPreviewPanel: View {
     private var webViewKey: String {
         let convID = viewModel.selectedConversationID?.uuidString ?? "-"
         let turnCount = viewModel.selectedConversation?.turns.count ?? 0
-        let sel = selectedID ?? blocks.last?.id ?? -1
-        let closed = blocks.first(where: { $0.id == sel })?.isClosed ?? false
+        let sel = currentItem.map { String($0.versionBlockID) } ?? "-1"
+        let closed = currentItem?.isClosed ?? false
         let ver = selectedVersionID?.uuidString ?? "latest\(versions.count)"
         return "\(convID)|\(turnCount)|\(sel)|\(closed)|\(ver)"
     }
@@ -590,12 +710,20 @@ struct ArtifactPreviewPanel: View {
             return
         }
         lastSourceHash = hash
-        let newBlocks = ArtifactExtractor.extract(text)
-        if newBlocks != blocks {
-            blocks = newBlocks
+        let extracted = ArtifactExtractor.extractAllArtifacts(text)
+        var newItems: [CanvasItem] = []
+        newItems.reserveCapacity(extracted.renderable.count + extracted.data.count)
+        for block in extracted.renderable {
+            newItems.append(CanvasItem(id: .web(block.id), ordinal: newItems.count, payload: .web(block)))
+        }
+        for dataBlock in extracted.data {
+            newItems.append(CanvasItem(id: .data(dataBlock.id), ordinal: newItems.count, payload: .data(dataBlock)))
+        }
+        if newItems != items {
+            items = newItems
             // 选中项失效时默认选最后一个(最新的 artifact)。
-            if selectedID == nil || !newBlocks.contains(where: { $0.id == selectedID }) {
-                selectedID = newBlocks.last?.id
+            if selectedItemID == nil || !newItems.contains(where: { $0.id == selectedItemID }) {
+                selectedItemID = newItems.last?.id
             }
         }
         syncArtifactState()
@@ -680,10 +808,10 @@ struct ArtifactPreviewPanel: View {
         guard draftDirty,
               let key = persistenceKey,
               let convID = viewModel.selectedConversationID,
-              let block = currentBlock else { return }
+              let item = currentItem else { return }
         ArtifactVersionStore.append(
             ArtifactVersion(origin: .manual, source: draft),
-            conversationID: convID, key: key, originalSource: block.source
+            conversationID: convID, key: key, originalSource: item.source
         )
         versions = ArtifactVersionStore.versions(conversationID: convID, key: key)
         selectedVersionID = nil
