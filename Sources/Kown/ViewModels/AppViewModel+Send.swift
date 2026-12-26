@@ -76,11 +76,11 @@ extension AppViewModel {
         let personaFx = personaEffectsForSend()
         panel = personaFx.applyingModelOverride(to: panel, mode: currentMode)
 
-        // Direct 模式路由层(优先级:个人偏好 > 学习型成本/难度自动)。
+        // Direct 模式路由层(优先级:个人偏好 > 跨厂商自学习路由 > 单厂商学习型成本/难度自动)。
         // routeNoteForSend 落进 Turn.routeNote,在答卡上以角标展示「为什么选了这个模型」。
         var routeNoteForSend: String? = nil
         // ① 个人偏好路由:按本人盲测画像(PreferenceProfileStore)+ 任务类别选模型。
-        //    开启且样本足够 → 优先生效(显式「用我的偏好」),并跳过下面的难度/成本自动路由。
+        //    开启且样本足够 → 优先生效(显式「用我的偏好」),并跳过下面的自动路由。
         var preferenceRouted = false
         if preferenceRouteEnabled, currentMode == .direct, let first = panel.first, !first.kind.isCLI {
             let routed = PreferenceRouter.route(first, prompt: trimmed)
@@ -90,9 +90,17 @@ extension AppViewModel {
                 preferenceRouted = true
             }
         }
-        // ② 按难度自动选模型(便宜↔旗舰);本地胜率榜样本足够时叠加学习型成本路由(同档位选「胜率相当且更便宜」)。
-        //    样本不足时 CostRouter 内部回退静态规则。仅当个人偏好未生效时才跑,避免两层互相覆盖。
-        if !preferenceRouted, autoRouteEnabled, currentMode == .direct, let first = panel.first {
+        // ② 跨厂商自学习路由(opt-in,默认关):综合质量/个人偏好/成本/速度/节点健康度在全部启用厂商中择优。
+        var crossVendorRouted = false
+        if !preferenceRouted, crossVendorRoutingEnabled, currentMode == .direct,
+           let decision = smartRouteDirectProvider(for: trimmed) {
+            panel[0] = decision.selected
+            routeNoteForSend = decision.reason
+            crossVendorRouted = true
+        }
+        // ③ 按难度自动选模型(便宜↔旗舰);本地胜率榜样本足够时叠加学习型成本路由(同档位选「胜率相当且更便宜」)。
+        //    样本不足时 CostRouter 内部回退静态规则。仅当上层路由未生效时才跑,避免互相覆盖。
+        if !preferenceRouted, !crossVendorRouted, autoRouteEnabled, currentMode == .direct, let first = panel.first {
             let routed = CostRouter.route(first, prompt: trimmed)
             if routed.changed { panel[0] = routed.config }
             routeNoteForSend = routed.reason
@@ -156,6 +164,7 @@ extension AppViewModel {
             if case .image(let i) = att { return i }
             return nil
         }
+        let nativeDocumentPayloads = Self.nativeDocuments(from: attachments)
         let composedPrompt: String
         if fileBlocks.isEmpty {
             composedPrompt = trimmed
@@ -286,6 +295,7 @@ extension AppViewModel {
             convID: convID, panel: panel, chair: chair, summary: summarySnapshot,
             promptText: promptSnapshot, systemPromptText: baseSystemPrompt, mode: modeSnapshot,
             turnImages: turnImages, imagePayloads: imageSnapshot,
+            nativeDocuments: nativeDocumentPayloads,
             contextSummary: contextSummarySnapshot, priorTurns: priorTurnsSnapshot,
             toolContext: toolContextSnapshot, tools: toolsSnapshot,
             debateRoundsCount: debateRoundsSnapshot, workspaceURL: workspaceURLForSend,
@@ -361,7 +371,7 @@ extension AppViewModel {
         if let q = memoryQuery, let mem = MemoryStore.relevanceBlock(items: memoryItems, query: q) {
             parts.append(mem)
         }
-        if let rq = recallQuery, !recallCorpus.isEmpty,
+        if let rq = recallQuery, (!recallCorpus.isEmpty || !isRunningUnderXCTest),
            let recall = ConversationRecall.recallBlock(
                corpus: recallCorpus, query: rq, excluding: recallExcludeID) {
             parts.append(recall)
@@ -384,6 +394,7 @@ extension AppViewModel {
         mode: ConversationMode,
         turnImages: [TurnImage],
         imagePayloads: [Attachment.ImagePayload],
+        nativeDocuments: [NativeDocumentPayload] = [],
         contextSummary: String?,
         priorTurns: [PriorTurn],
         toolContext: ToolContext?,
@@ -420,6 +431,7 @@ extension AppViewModel {
         let promptSnapshot = promptText
         let modeSnapshot = mode
         let imageSnapshot = imagePayloads
+        let nativeDocumentsSnapshot = nativeDocuments
         let contextSummarySnapshot = contextSummary
         let priorTurnsSnapshot = priorTurns
         let toolsSnapshot = tools
@@ -599,6 +611,7 @@ extension AppViewModel {
                         roundDate: roundDate,
                         roundID: "\(roundID)-debate-r\(roundIndex)",
                         images: imageSnapshot,
+                        nativeDocuments: nativeDocumentsSnapshot,
                         contextSummary: contextSummarySnapshot,
                         priorTurns: priorTurnsSnapshot,
                         tools: effectiveTools,
@@ -878,6 +891,9 @@ extension AppViewModel {
                                 }
                             }
                             councilVotes = PromptBuilders.parseCouncilVote(from: collected, panel: panel)
+                            if let vote = councilVotes, !isRunningUnderXCTest {
+                                _ = self.recordCouncilVoteToLeaderboard(vote, panel: panel, prompt: promptSnapshot)
+                            }
                         } catch {
                             // 投票失败不影响主回答,静默降级
                         }
@@ -1798,6 +1814,7 @@ extension AppViewModel {
         roundDate: Date,
         roundID: String,
         images: [Attachment.ImagePayload],
+        nativeDocuments: [NativeDocumentPayload] = [],
         contextSummary: String?,
         priorTurns: [PriorTurn],
         tools: [LLMTool],
@@ -1819,6 +1836,7 @@ extension AppViewModel {
                 let cfg = panel[index]
                 let promptForProvider = prompts[cfg.id] ?? defaultPrompt
                 let imagesForProvider = cfg.kind == .openAICompatible ? images : []
+                let docsForProvider = Self.supportsNativePDF(cfg) ? nativeDocuments : []
                 group.addTask { [weak self] in
                     guard let self else { return (index, cfg.id, "", "释放") }
                     let result = await self.runOne(
@@ -1829,6 +1847,7 @@ extension AppViewModel {
                         roundID: roundID,
                         target: .panel,
                         images: imagesForProvider,
+                        nativeDocuments: docsForProvider,
                         contextSummary: contextSummary,
                         priorTurns: priorTurns,
                         tools: tools,
@@ -2136,6 +2155,11 @@ extension AppViewModel {
                     if let verdict = PromptBuilders.parseTournamentVerdict(from: collected) {
                         winnerKey = verdict.winnerIsA ? aKey : bKey
                         rationale = verdict.rationale
+                        if !isRunningUnderXCTest,
+                           let winCfg = snapshot[winnerKey],
+                           let loseCfg = snapshot[verdict.winnerIsA ? bKey : aKey] {
+                            self.recordTournamentMatchToLeaderboard(winner: winCfg, loser: loseCfg, prompt: promptSnapshot)
+                        }
                     } else {
                         // 解析失败 → 降级取 A(并把裁判原文作理由,便于排查)。
                         winnerKey = aKey
@@ -2176,6 +2200,7 @@ extension AppViewModel {
         systemPrompt: String, roundDate: Date, roundID: String,
         target: RunTarget,
         images: [Attachment.ImagePayload],
+        nativeDocuments: [NativeDocumentPayload] = [],
         contextSummary: String?,
         priorTurns: [PriorTurn],
         tools: [LLMTool],
@@ -2203,6 +2228,7 @@ extension AppViewModel {
             let client = ProviderRegistry.client(for: config.kind)
             var options = optionsFor(config: config, systemPromptOverride: systemPrompt)
             options.images = images
+            options.nativeDocuments = nativeDocuments
             options.contextSummary = contextSummary
             options.priorTurns = priorTurns
             options.tools = tools
@@ -2300,6 +2326,16 @@ extension AppViewModel {
             }
         }
 
+        if !isRunningUnderXCTest, failure != "已取消" {
+            let latencyMS = state.elapsedSeconds.map { $0 * 1000.0 }
+            recordProviderExecutionHealth(
+                provider: config,
+                succeeded: failure == nil,
+                latencyMS: latencyMS,
+                error: failure
+            )
+        }
+
         let entry = ResponseLogger.Entry(
             roundID: roundID,
             timestamp: roundDate,
@@ -2358,7 +2394,31 @@ extension AppViewModel {
     }
     // MARK: - [PII] end
 
-    private func optionsFor(config: ProviderConfig, systemPromptOverride: String) -> ChatOptions {
+    /// 从输入附件中提取带原始字节的 PDF，映射为 `NativeDocumentPayload` 供多模态模型直传。
+    nonisolated static func nativeDocuments(from attachments: [Attachment]) -> [NativeDocumentPayload] {
+        attachments.compactMap { att in
+            guard case .pdf(let pdf) = att, let raw = pdf.rawPDFData, !raw.isEmpty else { return nil }
+            return NativeDocumentPayload(fileName: pdf.name, mimeType: "application/pdf", data: raw)
+        }
+    }
+
+    /// 判定目标 Provider 是否支持原生 PDF 文档块直传（Anthropic / Gemini / OpenAI / OpenRouter）。
+    nonisolated static func supportsNativePDF(_ config: ProviderConfig) -> Bool {
+        switch config.kind {
+        case .anthropic, .gemini:
+            return true
+        case .openAICompatible:
+            if let vendor = config.vendor?.lowercased() {
+                return vendor == "openai" || vendor == "openrouter"
+            }
+            let lowerURL = config.baseURL.lowercased()
+            return lowerURL.contains("openai.com") || lowerURL.contains("openrouter.ai")
+        case .cliCommand, .appleFM:
+            return false
+        }
+    }
+
+    func optionsFor(config: ProviderConfig, systemPromptOverride: String) -> ChatOptions {
         let sys = systemPromptOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         // 会话级生成参数覆盖优先(设置入口:会话参数面板);未设则回退 provider 配置。
         let conv = selectedConversation
@@ -2366,7 +2426,8 @@ extension AppViewModel {
             systemPrompt: sys.isEmpty ? nil : sys,
             temperature: conv?.conversationTemperature ?? config.temperature,
             topP: conv?.conversationTopP,
-            maxTokens: conv?.conversationMaxTokens ?? config.maxTokens
+            maxTokens: conv?.conversationMaxTokens ?? config.maxTokens,
+            thinkingLevel: config.thinkingLevel
         )
     }
 }

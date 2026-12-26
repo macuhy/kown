@@ -32,6 +32,9 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.xiaobo.kown
             CFBundleURLSchemes: [kown]
+        # Apple Handoff 会话跨设备接力类型声明
+        NSUserActivityTypes:
+          - com.xiaobo.kown.conversation
         LSMinimumSystemVersion: "15.0"
         LSApplicationCategoryType: public.app-category.productivity
         NSHumanReadableCopyright: "© 2026 bo xiao"

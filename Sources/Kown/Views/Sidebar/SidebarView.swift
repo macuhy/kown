@@ -93,15 +93,28 @@ struct SidebarView: View {
     /// 搜索命中(会话 id → 片段)缓存。每次按键只在 onChange 里算一次,避免
     /// 每个可见行(conversationRow)各自再 search 一遍整段索引(O(可见行数 × 全文))。
     @State private var cachedHitsByID: [UUID: ConversationSearchHit] = [:]
+    /// SQLite FTS5 命中的尚未加载进内存的历史会话列表。
+    @State private var cachedDiskOnlyHits: [ConversationSearchHit] = []
+    /// 是否正在分页加载更多历史会话。
+    @State private var isLoadingMoreHistory = false
 
     /// 跑一次索引搜索得到命中表。无 query 时为空。仅由 searchText 的 onChange 调用。
-    private func computeHitsByID() -> [UUID: ConversationSearchHit] {
-        guard isSearching else { return [:] }
+    private func refreshSearchHits() {
+        guard isSearching else {
+            cachedHitsByID = [:]
+            cachedDiskOnlyHits = []
+            return
+        }
         var map: [UUID: ConversationSearchHit] = [:]
+        var diskOnly: [ConversationSearchHit] = []
         for hit in searchIndex.search(searchText) {
             map[hit.id] = hit
+            if hit.isOnDiskOnly {
+                diskOnly.append(hit)
+            }
         }
-        return map
+        cachedHitsByID = map
+        cachedDiskOnlyHits = diskOnly
     }
 
     /// 过滤后展示的会话:标签过滤 + 搜索命中过滤,然后置顶优先(其余维持数组序)。
@@ -175,10 +188,10 @@ struct SidebarView: View {
             if old.isEmpty && !new.isEmpty {
                 Task {
                     await searchIndex.rebuild(viewModel.conversations)
-                    cachedHitsByID = computeHitsByID()
+                    refreshSearchHits()
                 }
             } else {
-                cachedHitsByID = computeHitsByID()
+                refreshSearchHits()
             }
         }
         .sheet(item: $promptEditTarget) { target in
@@ -742,7 +755,7 @@ struct SidebarView: View {
             }
             .padding(16)
             .frame(maxHeight: .infinity)
-        } else if isSearching && displayed.isEmpty {
+        } else if isSearching && displayed.isEmpty && cachedDiskOnlyHits.isEmpty {
             // 搜索无结果
             VStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -805,6 +818,73 @@ struct SidebarView: View {
                         ForEach(sections.ungrouped) { conv in
                             conversationRow(conv, branchRelatives: branchRelativesByID[conv.id] ?? [])
                         }
+                    }
+                    if isSearching && !cachedDiskOnlyHits.isEmpty {
+                        groupHeaderLabel(
+                            icon: "internaldrive",
+                            collapsed: nil,
+                            name: "历史归档命中",
+                            count: cachedDiskOnlyHits.count,
+                            tint: .secondary,
+                            hasStreamingActivity: false
+                        )
+                        ForEach(cachedDiskOnlyHits) { hit in
+                            Button {
+                                if viewModel.openConversationByID(hit.id, scrollToTurnID: hit.turnID) {
+                                    onSelectConversation()
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Text((hit.conversationTitle?.isEmpty == false) ? hit.conversationTitle! : "历史会话")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                    }
+                                    if !hit.snippet.isEmpty {
+                                        Text(hit.snippet)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if !isViewingTrash && !isSearching && viewModel.hasMoreStoredConversations {
+                        Button {
+                            guard !isLoadingMoreHistory else { return }
+                            isLoadingMoreHistory = true
+                            Task {
+                                _ = await viewModel.loadNextPage()
+                                isLoadingMoreHistory = false
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isLoadingMoreHistory {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.down.circle")
+                                }
+                                Text(isLoadingMoreHistory ? "正在加载历史会话…" : "加载更多历史会话（共 \(viewModel.totalStoredConversationCount) 条）")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLoadingMoreHistory)
                     }
                 }
                 #if os(iOS)

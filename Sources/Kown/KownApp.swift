@@ -107,6 +107,9 @@ struct KownApp: App {
                 #endif
             }
             .onOpenURL { url in viewModel.handleDeepLink(url) }
+            .onKownConversationHandoff { payload in
+                _ = viewModel.handleHandoff(payload)
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             // app 进入后台 / 失焦时强制刷掉 conversation save 缓冲,

@@ -250,22 +250,15 @@ enum OpenAIRealtimeProtocol {
     }
 
     private static func serializeTool(_ tool: LLMTool) -> [String: Any] {
-        var props: [String: Any] = [:]
-        for (name, schema) in tool.parameters.properties {
-            props[name] = [
-                "type": schema.type,
-                "description": schema.description
-            ]
+        var schema = tool.parameters.effectiveJSONSchemaObject()
+        if schema["type"] == nil {
+            schema["type"] = "object"
         }
         return [
             "type": "function",
             "name": tool.name,
             "description": tool.description,
-            "parameters": [
-                "type": "object",
-                "properties": props,
-                "required": tool.parameters.required
-            ]
+            "parameters": schema
         ]
     }
 

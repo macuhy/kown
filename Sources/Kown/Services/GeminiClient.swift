@@ -394,22 +394,50 @@ struct GeminiClient: ResilientGatewayUnwrappable {
         return result
     }
 
-    private static func serializeTool(_ tool: LLMTool) -> [String: Any] {
-        var properties: [String: Any] = [:]
-        for (name, schema) in tool.parameters.properties {
-            properties[name] = [
-                "type": schema.type,
-                "description": schema.description
-            ]
+    private static let unsupportedSchemaKeys: Set<String> = [
+        "$schema", "additionalProperties", "$id"
+    ]
+
+    /// 递归清理 Gemini FunctionDeclaration 不支持的 JSON Schema 元字段（如 `$schema` / `additionalProperties`），
+    /// 同时保留 `properties` 中真实属性名以及完整嵌套对象/数组/枚举定义。
+    static func sanitizeSchemaForGemini(_ schema: [String: Any], isRoot: Bool = false) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (key, value) in schema {
+            if unsupportedSchemaKeys.contains(key) {
+                continue
+            }
+            if key == "properties", let props = value as? [String: Any] {
+                var cleanProps: [String: Any] = [:]
+                for (propName, propVal) in props {
+                    if let propDict = propVal as? [String: Any] {
+                        cleanProps[propName] = sanitizeSchemaForGemini(propDict, isRoot: false)
+                    } else {
+                        cleanProps[propName] = propVal
+                    }
+                }
+                out[key] = cleanProps
+            } else if key == "items", let itemDict = value as? [String: Any] {
+                out[key] = sanitizeSchemaForGemini(itemDict, isRoot: false)
+            } else if (key == "anyOf" || key == "oneOf" || key == "allOf"),
+                      let list = value as? [[String: Any]] {
+                out[key] = list.map { sanitizeSchemaForGemini($0, isRoot: false) }
+            } else {
+                out[key] = value
+            }
         }
+        if isRoot && out["type"] == nil {
+            out["type"] = "object"
+        }
+        return out
+    }
+
+    static func serializeTool(_ tool: LLMTool) -> [String: Any] {
+        let rawSchema = tool.parameters.effectiveJSONSchemaObject()
+        let sanitized = sanitizeSchemaForGemini(rawSchema, isRoot: true)
         return [
             "name": tool.name,
             "description": tool.description,
-            "parameters": [
-                "type": "object",
-                "properties": properties,
-                "required": tool.parameters.required
-            ]
+            "parameters": sanitized
         ]
     }
 

@@ -344,6 +344,10 @@ struct MainContentView: View {
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: viewModel.showFind)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: duoWorkbench.escalationCandidate?.id)
+        .kownConversationHandoff(
+            conversation: viewModel.selectedConversation,
+            draftPrompt: viewModel.prompt
+        )
     }
 
     /// 外屏速查展开到 7.6" 内屏时的非侵入式「一键升舱」顶部胶囊横幅。

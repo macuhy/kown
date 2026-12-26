@@ -205,3 +205,24 @@ extension View {
         modifier(KownConversationHandoffReceiveModifier(onReceive: action))
     }
 }
+
+// MARK: - AppViewModel 会话接力响应
+
+extension AppViewModel {
+    /// 响应来自另一台 Apple 设备的 Handoff 会话接力载荷：
+    /// 优先按需打开目标会话（兼容内存前 100 条与磁盘 SQLite/JSON 历史），必要时刷新 iCloud，并按需恢复草稿。
+    @discardableResult
+    func handleHandoff(_ payload: KownHandoff.ConversationPayload) -> Bool {
+        let opened = openConversationByID(payload.conversationID, scrollToTurnID: payload.lastTurnID)
+        if !opened, iCloudSync.isEnabled, iCloudSync.isAvailable, !iCloudMigrationInFlight {
+            refreshFromICloud()
+        }
+        if let draft = payload.draftPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !draft.isEmpty,
+           prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            prompt = draft
+            focusInputRequest &+= 1
+        }
+        return opened
+    }
+}

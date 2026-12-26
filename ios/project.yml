@@ -35,6 +35,9 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.xiaobo.kown
             CFBundleURLSchemes: [kown]
+        # Apple Handoff 会话跨设备接力类型声明
+        NSUserActivityTypes:
+          - com.xiaobo.kown.conversation
         LSRequiresIPhoneOS: true
         # 深入模式进度上灵动岛 / 锁屏(Live Activity)。
         NSSupportsLiveActivities: true

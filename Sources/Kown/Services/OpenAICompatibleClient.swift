@@ -366,24 +366,17 @@ struct OpenAICompatibleClient: ResilientGatewayUnwrappable {
         return result
     }
 
-    private static func serializeTool(_ tool: LLMTool) -> [String: Any] {
-        var properties: [String: Any] = [:]
-        for (name, schema) in tool.parameters.properties {
-            properties[name] = [
-                "type": schema.type,
-                "description": schema.description
-            ]
+    static func serializeTool(_ tool: LLMTool) -> [String: Any] {
+        var schema = tool.parameters.effectiveJSONSchemaObject()
+        if schema["type"] == nil {
+            schema["type"] = "object"
         }
         return [
             "type": "function",
             "function": [
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": [
-                    "type": "object",
-                    "properties": properties,
-                    "required": tool.parameters.required
-                ]
+                "parameters": schema
             ]
         ]
     }
