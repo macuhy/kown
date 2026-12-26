@@ -82,6 +82,7 @@ struct SocialHotTopicRadarView: View {
     }
 
     let service: SocialHotTopicRadarService
+    let bookmarkStore: SocialTopicBookmarkStore
     let providers: [ProviderConfig]
     let webSearchConfig: WebSearchConfig
     /// 一键将选定选题与四维大纲送入主对话多模型议会深聊的回调。
@@ -106,29 +107,35 @@ struct SocialHotTopicRadarView: View {
     @State private var showingCompactDetail: Bool = false
     @State private var toastMessage: String?
 
+    @MainActor
     init(
         service: SocialHotTopicRadarService = .shared,
+        bookmarkStore: SocialTopicBookmarkStore = .shared,
         providers: [ProviderConfig] = [],
         webSearchConfig: WebSearchConfig = .defaultConfig,
         initialTopics: [SocialTopicBrief] = [],
         onLaunchInCouncil: ((String) -> Void)? = nil
     ) {
         self.service = service
+        self.bookmarkStore = bookmarkStore
         self.providers = providers
         self.webSearchConfig = webSearchConfig
         self.onLaunchInCouncil = onLaunchInCouncil
         _radarTopics = State(initialValue: initialTopics)
-        _selectedTopicID = State(initialValue: initialTopics.first?.id)
+        _bookmarkedTopics = State(initialValue: bookmarkStore.items)
+        _selectedTopicID = State(initialValue: initialTopics.first?.id ?? bookmarkStore.items.first?.id)
     }
 
     @MainActor
     init(
         viewModel: AppViewModel,
         service: SocialHotTopicRadarService = .shared,
+        bookmarkStore: SocialTopicBookmarkStore = .shared,
         onLaunchInCouncil: ((String) -> Void)? = nil
     ) {
         self.init(
             service: service,
+            bookmarkStore: bookmarkStore,
             providers: viewModel.providers,
             webSearchConfig: viewModel.webSearchConfig,
             onLaunchInCouncil: onLaunchInCouncil
@@ -534,13 +541,27 @@ struct SocialHotTopicRadarView: View {
     }
 
     private var bookmarksHeaderBanner: AnyView {
-        HStack(spacing: 8) {
+        let exportAllBtn = Button {
+            exportAllBookmarksBrief()
+        } label: {
+            Label("导出简报", systemImage: "square.and.arrow.up")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(activeTint)
+                .padding(EdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9))
+                .background(activeTint.opacity(0.12), in: Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(bookmarkedTopics.isEmpty)
+        .kownEraseToAnyView()
+
+        return HStack(spacing: 8) {
             Image(systemName: "bookmark.fill")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Color(red: 0.90, green: 0.56, blue: 0.14))
-            Text("选题灵感收藏夹（共 \(bookmarkedTopics.count) 条高潜选题）")
+            Text("选题灵感库（\(bookmarkedTopics.count) 条已落盘）")
                 .font(.caption.weight(.bold))
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            exportAllBtn
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -1084,11 +1105,10 @@ struct SocialHotTopicRadarView: View {
         .buttonStyle(.plain)
         .kownEraseToAnyView()
 
-        let copyBtn = Button {
-            Platform.copyText(prompt)
-            showToast("已复制选题与提纲 Prompt")
+        let exportBriefBtn = Button {
+            exportSingleTopicBrief(topic, activeAngle: activeAngle)
         } label: {
-            Label("复制提纲", systemImage: "doc.on.doc")
+            Label("导出简报", systemImage: "doc.text")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 12)
@@ -1099,7 +1119,7 @@ struct SocialHotTopicRadarView: View {
         .kownEraseToAnyView()
 
         return HStack(spacing: 8) {
-            copyBtn
+            exportBriefBtn
             launchBtn
         }
         .padding(10)
@@ -1206,18 +1226,38 @@ struct SocialHotTopicRadarView: View {
     }
 
     private func isTopicBookmarked(_ topic: SocialTopicBrief) -> Bool {
-        bookmarkedTopics.contains { $0.id == topic.id || $0.title == topic.title }
+        bookmarkStore.contains(topic)
     }
 
     private func toggleBookmark(_ topic: SocialTopicBrief) {
-        if let idx = bookmarkedTopics.firstIndex(where: { $0.id == topic.id || $0.title == topic.title }) {
-            bookmarkedTopics.remove(at: idx)
-            showToast("已从选题收藏夹移除")
+        let saved = bookmarkStore.toggle(topic)
+        bookmarkedTopics = bookmarkStore.items
+        radarTopics = radarTopics.map { item in
+            var copy = item
+            copy.isBookmarked = bookmarkStore.contains(copy)
+            return copy
+        }
+        showToast(saved ? "已收藏到本地选题灵感库（JSON）" : "已从选题灵感库移除")
+    }
+
+    private func exportSingleTopicBrief(_ topic: SocialTopicBrief, activeAngle: SocialTopicAngle?) {
+        let markdown = SocialTopicBriefExporter.renderMarkdownBrief(for: topic, selectedAngle: activeAngle)
+        Platform.copyText(markdown)
+        if let fileURL = try? SocialTopicBriefExporter.exportMarkdownFile(for: topic, selectedAngle: activeAngle) {
+            showToast("已复制简报并导出 \(fileURL.lastPathComponent)")
         } else {
-            var copy = topic
-            copy.isBookmarked = true
-            bookmarkedTopics.insert(copy, at: 0)
-            showToast("已收藏到选题灵感库")
+            showToast("已复制 Markdown 选题简报到剪贴板")
+        }
+    }
+
+    private func exportAllBookmarksBrief() {
+        guard !bookmarkedTopics.isEmpty else { return }
+        let markdown = SocialTopicBriefExporter.renderMarkdownCollection(bookmarkedTopics)
+        Platform.copyText(markdown)
+        if let fileURL = try? SocialTopicBriefExporter.exportMarkdownCollectionFile(bookmarkedTopics) {
+            showToast("已导出 \(bookmarkedTopics.count) 条选题至 \(fileURL.lastPathComponent)")
+        } else {
+            showToast("已复制 \(bookmarkedTopics.count) 条选题汇总简报")
         }
     }
 

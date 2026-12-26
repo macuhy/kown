@@ -435,7 +435,13 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         let union = lhsTokens.union(rhsTokens).count
         guard union > 0 else { return false }
         let jaccard = Double(intersection) / Double(union)
-        return jaccard >= 0.40
+        if jaccard >= 0.34 { return true }
+        let minCount = min(lhsTokens.count, rhsTokens.count)
+        if minCount >= 4 {
+            let overlap = Double(intersection) / Double(minCount)
+            if overlap >= 0.52 { return true }
+        }
+        return false
     }
 
     // MARK: - 争议指数与情绪极性启发式估算
@@ -1441,4 +1447,282 @@ enum SocialHeadlineABCompetitor {
         return cnNumberHooks.contains { text.contains($0) }
     }
 }
+
+// MARK: - 选题灵感库本地 JSON 持久化存储
+
+/// 高潜社媒选题本地 JSON 灵感收藏库（默认写入 `Platform.syncedDataDir/social_topic_bookmarks.json`，支持注入自定义 URL 供隔离单测）。
+@MainActor
+final class SocialTopicBookmarkStore {
+    static let shared = SocialTopicBookmarkStore()
+
+    private let fileURL: URL
+    private(set) var items: [SocialTopicBrief] = []
+
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? Platform.syncedDataDir.appendingPathComponent("social_topic_bookmarks.json")
+        reload()
+    }
+
+    /// 当前持久化文件绝对路径。
+    var storageURL: URL { fileURL }
+
+    /// 从本地 JSON 文件重新加载已收藏选题。
+    func reload() {
+        guard let data = try? Data(contentsOf: fileURL) else {
+            items = []
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let decoded = try? decoder.decode([SocialTopicBrief].self, from: data) {
+            items = decoded.map { item in
+                var copy = item
+                copy.isBookmarked = true
+                return copy
+            }
+        } else {
+            items = []
+        }
+    }
+
+    /// 原子写入本地 JSON 文件。
+    @discardableResult
+    func persist() -> Bool {
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(items)
+            try data.write(to: fileURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func contains(_ topic: SocialTopicBrief) -> Bool {
+        let normalizedTitle = Self.normalizeTitle(topic.title)
+        return items.contains { $0.id == topic.id || Self.normalizeTitle($0.title) == normalizedTitle }
+    }
+
+    /// 收藏或更新选题并落盘。
+    func bookmark(_ topic: SocialTopicBrief) {
+        var copy = topic
+        copy.isBookmarked = true
+        let normalizedTitle = Self.normalizeTitle(copy.title)
+        items.removeAll { $0.id == copy.id || Self.normalizeTitle($0.title) == normalizedTitle }
+        items.insert(copy, at: 0)
+        persist()
+    }
+
+    /// 切换收藏状态，返回切换后是否处于已收藏状态。
+    @discardableResult
+    func toggle(_ topic: SocialTopicBrief) -> Bool {
+        let normalizedTitle = Self.normalizeTitle(topic.title)
+        if let idx = items.firstIndex(where: { $0.id == topic.id || Self.normalizeTitle($0.title) == normalizedTitle }) {
+            items.remove(at: idx)
+            persist()
+            return false
+        } else {
+            bookmark(topic)
+            return true
+        }
+    }
+
+    func remove(id: UUID) {
+        items.removeAll { $0.id == id }
+        persist()
+    }
+
+    func clear() {
+        items.removeAll()
+        persist()
+    }
+
+    private static func normalizeTitle(_ title: String) -> String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
+
+// MARK: - 社媒选题 Markdown 简报一键导出器
+
+/// 将单条热点选题或整组收藏灵感库导出为结构化 Markdown 简报（支持剪贴板直贴与 `.md` 文件落盘）。
+enum SocialTopicBriefExporter {
+
+    /// 生成单条选题的完整 Markdown 简报文本。
+    static func renderMarkdownBrief(
+        for topic: SocialTopicBrief,
+        selectedAngle: SocialTopicAngle? = nil
+    ) -> String {
+        var lines: [String] = []
+        lines.append("# \(topic.title)")
+        lines.append("")
+        lines.append("> **赛道**：\(topic.track.displayName)\(topic.customKeyword.map { "（关键词：\($0)）" } ?? "") ｜ **来源模式**：\(topic.origin.badgeLabel) ｜ **捕获时间**：\(formattedTimestamp(topic.capturedAt))")
+        lines.append("")
+
+        lines.append("## 一、爆款潜力与舆论画像")
+        lines.append("")
+        lines.append("| 评估维度 | 得分 / 指标 | 说明 |")
+        lines.append("| :--- | :---: | :--- |")
+        lines.append("| 综合爆款潜力 | **\(topic.potential.overallScore) / 100** | \(topic.potential.tier.label) |")
+        lines.append("| 争议指数 | \(topic.controversyIndex) / 100 | 决定评论区站队与互动裂变 |")
+        lines.append("| 时效热度 | \(topic.potential.timelinessScore) / 100 | 热点冷启动与自然推荐窗口 |")
+        lines.append("| 情绪张力 | \(topic.potential.emotionalTensionScore) / 100 | 极化指数 \(topic.sentiment.polarizationScore)（\(topic.sentiment.dominantTone.displayName)） |")
+        lines.append("| 实操收藏价值 | \(topic.potential.actionabilityScore) / 100 | 长尾收藏率与关注转化潜力 |")
+        lines.append("")
+        lines.append("- **情绪极性分布**：\(topic.sentiment.summaryLine)")
+        if !topic.tags.isEmpty {
+            lines.append("- **核心标签**：\(topic.tags.map { "`#\($0)`" }.joined(separator: " "))")
+        }
+        lines.append("")
+        lines.append("### 话题核心摘要")
+        lines.append(topic.summary)
+        lines.append("")
+
+        lines.append("## 二、四维爆款切入风暴与标题 A/B 竞技")
+        lines.append("")
+        let anglesToRender = topic.angles.isEmpty
+            ? SocialHotTopicRadarService.buildDeterministicFourDimensionAngles(
+                topicTitle: topic.title,
+                summary: topic.summary,
+                track: topic.track,
+                customKeyword: topic.customKeyword,
+                controversyIndex: topic.controversyIndex
+            )
+            : topic.angles
+
+        for (idx, angle) in anglesToRender.enumerated() {
+            let preferredMark = (selectedAngle?.id == angle.id) ? " ⭐（当前首选）" : ""
+            lines.append("### \(idx + 1). \(angle.archetype.displayName)\(preferredMark)")
+            lines.append("- **核心立意**：\(angle.thesis)")
+            lines.append("- **预计互动分**：\(angle.estimatedEngagementScore) / 100 ｜ **推荐平台**：\(angle.targetPlatforms.joined(separator: "、"))")
+            lines.append("- **创作提纲**：")
+            for (step, point) in angle.outlinePoints.enumerated() {
+                lines.append("  \(step + 1). \(point)")
+            }
+            let a = angle.titlePair.variantA
+            let b = angle.titlePair.variantB
+            lines.append("- **标题 A/B CTR 竞技（\(angle.titlePair.winnerVariant) 版胜出，领先 +\(angle.titlePair.scoreDelta) 分）**：")
+            lines.append("  - **方案 A**（CTR \(a.ctrScore)\(a.isRecommendedWinner ? " · 胜出" : "")）：\(a.headline)")
+            lines.append("  - **方案 B**（CTR \(b.ctrScore)\(b.isRecommendedWinner ? " · 胜出" : "")）：\(b.headline)")
+            lines.append("")
+        }
+
+        if !topic.sources.isEmpty {
+            lines.append("## 三、实时聚合参考来源")
+            lines.append("")
+            for (idx, src) in topic.sources.enumerated() {
+                lines.append("\(idx + 1). [\(src.title)](\(src.url))（\(src.engineName)）")
+            }
+            lines.append("")
+        }
+
+        lines.append("## 附：多模型议会深聊指令")
+        lines.append("")
+        lines.append("```text")
+        lines.append(topic.buildCouncilLaunchPrompt(selectedAngle: selectedAngle))
+        lines.append("```")
+        return lines.joined(separator: "\n")
+    }
+
+    /// 将多条已收藏选题汇总导出为一份完整 Markdown 选题池简报。
+    static func renderMarkdownCollection(
+        _ topics: [SocialTopicBrief],
+        title: String = "Kown 社媒热点选题灵感简报"
+    ) -> String {
+        var lines: [String] = []
+        lines.append("# \(title)")
+        lines.append("")
+        lines.append("> 共收录 **\(topics.count)** 条高潜选题 ｜ 生成时间：\(formattedTimestamp(Date()))")
+        lines.append("")
+
+        if topics.isEmpty {
+            lines.append("_当前尚未收藏任何选题。_")
+            return lines.joined(separator: "\n")
+        }
+
+        lines.append("## 选题总览榜单")
+        lines.append("")
+        lines.append("| # | 选题 | 赛道 | 潜力评级 | 争议 | 最佳 CTR 标题 |")
+        lines.append("| :-: | :--- | :--- | :---: | :---: | :--- |")
+        for (idx, topic) in topics.enumerated() {
+            let safeTitle = topic.title.replacingOccurrences(of: "|", with: "｜")
+            let safeHeadline = topic.bestHeadline.replacingOccurrences(of: "|", with: "｜")
+            lines.append("| \(idx + 1) | \(safeTitle) | \(topic.track.shortName) | \(topic.potential.tier.shortBadge) (\(topic.potential.overallScore)) | \(topic.controversyIndex) | \(safeHeadline) |")
+        }
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+
+        for topic in topics {
+            lines.append(renderMarkdownBrief(for: topic))
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 将单条选题 Markdown 简报落盘到本地 `.md` 文件并返回文件路径。
+    @discardableResult
+    static func exportMarkdownFile(
+        for topic: SocialTopicBrief,
+        selectedAngle: SocialTopicAngle? = nil,
+        to directory: URL? = nil
+    ) throws -> URL {
+        let targetDir = directory ?? Platform.userDocumentsDir
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let slug = sanitizedFilenameSlug(topic.title, fallback: "social-topic-brief")
+        let fileURL = targetDir.appendingPathComponent("\(slug).md")
+        let content = renderMarkdownBrief(for: topic, selectedAngle: selectedAngle)
+        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
+    }
+
+    /// 将整组选题灵感库导出为单个 `.md` 文件并返回文件路径。
+    @discardableResult
+    static func exportMarkdownCollectionFile(
+        _ topics: [SocialTopicBrief],
+        title: String = "Kown 社媒热点选题灵感简报",
+        to directory: URL? = nil
+    ) throws -> URL {
+        let targetDir = directory ?? Platform.userDocumentsDir
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let stamp = filenameTimestamp(Date())
+        let fileURL = targetDir.appendingPathComponent("kown-social-radar-\(stamp).md")
+        let content = renderMarkdownCollection(topics, title: title)
+        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
+    }
+
+    private static func sanitizedFilenameSlug(_ raw: String, fallback: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let stripped = raw
+            .components(separatedBy: forbidden)
+            .joined(separator: "-")
+            .replacingOccurrences(of: " ", with: "-")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_. "))
+        let prefix = String(stripped.prefix(36))
+        return prefix.isEmpty ? fallback : prefix
+    }
+
+    private static func formattedTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private static func filenameTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: date)
+    }
+}
+
 
