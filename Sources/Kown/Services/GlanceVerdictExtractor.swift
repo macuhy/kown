@@ -1609,19 +1609,19 @@ final class GlanceVerdictStore {
         }
         Self.pendingFlushByURL[canonicalURL] = (token: token, flush: flushClosure)
 
-        persistTask = Task.detached(priority: .utility) { [weak self] in
+        persistTask = Task { @MainActor [weak self] in
             if debounce > 0 {
                 try? await Task.sleep(nanoseconds: debounce)
             }
             guard !Task.isCancelled else { return }
-            Self.writeSnapshotSync(entries: entries, to: targetURL)
-            await MainActor.run {
-                if Self.pendingFlushByURL[canonicalURL]?.token == token {
-                    Self.pendingFlushByURL.removeValue(forKey: canonicalURL)
-                }
-                if let self, self.persistGeneration == generation {
-                    self.persistTask = nil
-                }
+            await Task.detached(priority: .utility) {
+                Self.writeSnapshotSync(entries: entries, to: targetURL)
+            }.value
+            if Self.pendingFlushByURL[canonicalURL]?.token == token {
+                Self.pendingFlushByURL.removeValue(forKey: canonicalURL)
+            }
+            if let self, self.persistGeneration == generation {
+                self.persistTask = nil
             }
         }
     }
