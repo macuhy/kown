@@ -8,6 +8,214 @@ import PhotosUI
 import UIKit
 #endif
 
+/// iPhone Duo 内外屏与桌面端的输入坞布局形态。只按 size class / 紧凑壳判断，不绑定具体机型名。
+enum DuoDockSurfaceMode: Equatable, Sendable {
+    /// Duo 5.4" 外屏竖屏 / 标准紧凑手机单手握持：紧凑外边距，最大化输入宽度。
+    case outerCompact
+    /// Duo 5.4" 外屏横屏等矮窗口：压缩垂直留白与输入高度，给上方内容与示例提问让路。
+    case outerShortLandscape
+    /// Duo 7.6" 内屏展开 / 分栏宽窗：舒适阅读最大宽度与圆润悬浮坞层次。
+    case innerExpanded
+    /// macOS 桌面端输入坞。
+    case desktop
+}
+
+/// iPhone Duo 输入坞尺寸与边距策略（纯值计算，便于跨平台单元测试覆盖）。
+enum DuoComposerDockMetrics {
+    /// 内屏 / 宽屏下的舒适输入最大宽度（7.6" 内屏分栏列约 570–630pt 全宽贴合，超宽屏居中不拉伸过长）。
+    static let innerExpandedMaxWidth: CGFloat = 760
+
+    /// 按平台、紧凑手机壳和矮横屏标志确定当前输入坞形态。
+    static func surfaceMode(
+        isIOS: Bool,
+        usesCompactPhoneChrome: Bool,
+        compactChrome: Bool
+    ) -> DuoDockSurfaceMode {
+        guard isIOS else { return .desktop }
+        if usesCompactPhoneChrome {
+            return compactChrome ? .outerShortLandscape : .outerCompact
+        }
+        return .innerExpanded
+    }
+
+    /// 输入坞外层左右边距，保证与模式栏、示例提问及上方模型快捷条严格同线。
+    static func outerHorizontalInset(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerCompact, .outerShortLandscape:
+            return AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: true)
+        case .innerExpanded:
+            return AdaptiveLayoutPolicy.phoneContentHorizontalInset(compactChrome: false)
+        case .desktop:
+            return 16
+        }
+    }
+
+    /// 悬浮输入坞内容区最大宽度；外屏与桌面不限宽以最大化输入空间，内屏宽窗给舒适阅读上限。
+    static func contentMaxWidth(for mode: DuoDockSurfaceMode) -> CGFloat? {
+        switch mode {
+        case .innerExpanded:
+            return innerExpandedMaxWidth
+        case .outerCompact, .outerShortLandscape, .desktop:
+            return nil
+        }
+    }
+
+    /// 悬浮输入坞外卡圆角半径。
+    static func dockCornerRadius(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 16 : 18
+        case .outerCompact:
+            return isKeyboardCompact ? 18 : 20
+        case .innerExpanded:
+            return isKeyboardCompact ? 20 : 22
+        case .desktop:
+            return 18
+        }
+    }
+
+    /// 悬浮输入坞外卡内边距（水平 / 垂直）。
+    static func dockInnerPadding(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> (horizontal: CGFloat, vertical: CGFloat) {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? (7, 5) : (8, 5)
+        case .outerCompact:
+            return isKeyboardCompact ? (8, 6) : (9, 7)
+        case .innerExpanded:
+            return isKeyboardCompact ? (10, 7) : (12, 9)
+        case .desktop:
+            return (12, 10)
+        }
+    }
+
+    /// 整个输入栏外层垂直留白。
+    static func shellVerticalPadding(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 3 : 4
+        case .outerCompact:
+            return isKeyboardCompact ? 4 : 6
+        case .innerExpanded:
+            return isKeyboardCompact ? 5 : 8
+        case .desktop:
+            return 10
+        }
+    }
+
+    /// 输入坞内部各元素（附件条、提示条、编辑区）的竖直间距。
+    static func shellSpacing(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return 4
+        case .outerCompact:
+            return isKeyboardCompact ? 4 : 6
+        case .innerExpanded:
+            return isKeyboardCompact ? 5 : 8
+        case .desktop:
+            return 10
+        }
+    }
+
+    /// 常规 TextField 的输入区内边距。
+    static func promptPadding(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> (horizontal: CGFloat, vertical: CGFloat) {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? (10, 6) : (11, 7)
+        case .outerCompact:
+            return isKeyboardCompact ? (11, 7) : (13, 9)
+        case .innerExpanded:
+            return isKeyboardCompact ? (13, 8) : (15, 10)
+        case .desktop:
+            return (15, 11)
+        }
+    }
+
+    /// 大文本 TextEditor 自带底层容器内缩（UITextView / NSTextView），补偿内边距使切换时文字首行位置保持一致。
+    static func editorContentPadding(
+        for mode: DuoDockSurfaceMode,
+        isKeyboardCompact: Bool,
+        isLargeEditor: Bool
+    ) -> (horizontal: CGFloat, vertical: CGFloat) {
+        let base = promptPadding(for: mode, isKeyboardCompact: isKeyboardCompact)
+        guard isLargeEditor else { return base }
+        let horizontalCompensation: CGFloat = mode == .desktop ? 3 : 4
+        let verticalCompensation: CGFloat = mode == .desktop ? 4 : 6
+        return (
+            horizontal: max(5, base.horizontal - horizontalCompensation),
+            vertical: max(3, base.vertical - verticalCompensation)
+        )
+    }
+
+    /// 输入框最小高度。
+    static func promptMinHeight(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 36 : 38
+        case .outerCompact:
+            return isKeyboardCompact ? 40 : 44
+        case .innerExpanded:
+            return isKeyboardCompact ? 42 : 46
+        case .desktop:
+            return 46
+        }
+    }
+
+    /// 常规多行 TextField 的最大行数。
+    static func promptMaxLines(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> Int {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 2 : 3
+        case .outerCompact:
+            return isKeyboardCompact ? 3 : 5
+        case .innerExpanded:
+            return isKeyboardCompact ? 4 : 6
+        case .desktop:
+            return 5
+        }
+    }
+
+    /// 大文本 TextEditor 的内部滚动最大高度。
+    static func largePromptMaxHeight(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 82 : 104
+        case .outerCompact:
+            return isKeyboardCompact ? 110 : 176
+        case .innerExpanded:
+            return isKeyboardCompact ? 132 : 208
+        case .desktop:
+            return 220
+        }
+    }
+
+    /// 输入框内层圆角半径（与外层悬浮坞同心协调）。
+    static func promptCornerRadius(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return 14
+        case .outerCompact:
+            return isKeyboardCompact ? 16 : 15
+        case .innerExpanded:
+            return 16
+        case .desktop:
+            return 14
+        }
+    }
+
+    /// 根据外框实测宽度计算工具行可用宽度；未测到(<= 0)时返回 0。
+    static func toolRowAvailableWidth(
+        shellWidth: CGFloat,
+        mode: DuoDockSurfaceMode,
+        isKeyboardCompact: Bool
+    ) -> CGFloat {
+        guard shellWidth.isFinite, shellWidth > 0 else { return 0 }
+        let afterOuter = max(0, shellWidth - outerHorizontalInset(for: mode) * 2)
+        let clamped = contentMaxWidth(for: mode).map { min(afterOuter, $0) } ?? afterOuter
+        let dockInset = dockInnerPadding(for: mode, isKeyboardCompact: isKeyboardCompact).horizontal
+        return max(0, clamped - dockInset * 2)
+    }
+}
+
 /// 输入栏纯辅助:附件类型、发送禁用原因、workspace 展示名。不碰 UI,方便单测。
 enum ComposerSupport {
     /// Mac / iOS 文件选择器共用的可附加类型,与原先 Mac `fileImporter` 列表一致。
@@ -87,8 +295,8 @@ struct InputBarView: View {
     @State private var ocrRunning = false
     /// iOS 文件夹选择器:选定本会话 workspace。
     @State private var showWorkspaceImporter = false
-    /// 工具行可用宽度。跟输入栏外框走，旋转后窗口变窄时也要更新，不能停在上一次的横屏宽度。
-    @State private var toolRowWidth: CGFloat = 0
+    /// 输入栏外框实测宽度。旋转或展开时实时更新，驱动工具行自适应收折。
+    @State private var measuredShellWidth: CGFloat = 0
     #endif
 
     /// 语音听写(STT)。录音中把识别文本接在 dictationBase 后面写入 prompt。
@@ -96,6 +304,18 @@ struct InputBarView: View {
     @State private var dictationBase = ""
 
     var body: some View {
+        let dockMode = currentDockMode
+        let dockRadius = DuoComposerDockMetrics.dockCornerRadius(
+            for: dockMode,
+            isKeyboardCompact: isKeyboardCompactLayout
+        )
+        let dockInset = DuoComposerDockMetrics.dockInnerPadding(
+            for: dockMode,
+            isKeyboardCompact: isKeyboardCompactLayout
+        )
+        let modeTint = viewModel.currentMode.kownTint
+        let modeSecondaryTint = viewModel.currentMode.kownSecondaryTint
+
         VStack(spacing: shellSpacing) {
             if showSystemPromptDrawer {
                 systemPromptEditor
@@ -150,36 +370,82 @@ struct InputBarView: View {
             promptImprovePreview
             barRow
         }
+        .padding(.horizontal, dockInset.horizontal)
+        .padding(.vertical, dockInset.vertical)
+        .background {
+            // 悬浮输入坞卡片：外屏紧凑轻盈，内屏圆润更有层次；聚焦时透出轻柔主题色氛围光。
+            ZStack {
+                RoundedRectangle(cornerRadius: dockRadius, style: .continuous)
+                    .fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: dockRadius, style: .continuous)
+                    .fill(Color.platformTextBackground.opacity(dockMode == .innerExpanded ? 0.42 : 0.34))
+                RoundedRectangle(cornerRadius: dockRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                modeTint.opacity(inputFocused ? 0.11 : 0.06),
+                                modeSecondaryTint.opacity(inputFocused ? 0.05 : 0.025),
+                                Color.clear
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: dockRadius, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            inputFocused ? modeTint.opacity(0.36) : Color.white.opacity(0.24),
+                            inputFocused ? modeSecondaryTint.opacity(0.22) : Color.primary.opacity(0.09)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        }
+        .shadow(
+            color: inputFocused
+                ? modeTint.opacity(dockMode == .innerExpanded ? 0.16 : 0.12)
+                : Color.black.opacity(dockMode == .innerExpanded ? 0.09 : 0.06),
+            radius: dockMode == .innerExpanded ? (inputFocused ? 18 : 14) : (inputFocused ? 12 : 8),
+            x: 0,
+            y: dockMode == .innerExpanded ? 7 : 4
+        )
+        .animation(.easeOut(duration: 0.2), value: inputFocused)
+        .frame(maxWidth: DuoComposerDockMetrics.contentMaxWidth(for: dockMode) ?? .infinity)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, shellHorizontalPadding)
         .padding(.vertical, shellVerticalPadding)
         #if os(iOS)
-        // 外框接受窗口给的宽度。工具行用扣掉左右内边距后的宽度，旋转后才会从横屏宽度收回来。
-        .frame(maxWidth: .infinity)
+        // 外框接受窗口给的宽度，实时记录外框宽度，旋转或折叠时工具行立即跟着收窄。
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            toolRowWidth = max(0, width - shellHorizontalPadding * 2)
+            measuredShellWidth = width
         }
         #endif
         .background {
-            // 底色收进和输入框相同的左右边距。铺满整列时，输入坞会比上面的卡片宽出一截。
+            // 底部安全区过渡衬底：左右仍收进和卡片相同的边距，避免铺出卡片外侧或底部横条露白。
             ZStack(alignment: .top) {
-                Rectangle().fill(.thinMaterial)
+                Rectangle().fill(.ultraThinMaterial)
                 LinearGradient(
-                    colors: [viewModel.currentMode.kownTint.opacity(0.08), viewModel.currentMode.kownSecondaryTint.opacity(0.035), Color.clear],
+                    colors: [modeTint.opacity(0.05), modeSecondaryTint.opacity(0.02), Color.clear],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
             }
             .padding(.horizontal, shellHorizontalPadding)
             #if os(iOS)
-            // 底色铺到窗口下边缘。停在安全区时，底部横条那一段会露出一块白底。
             .ignoresSafeArea(.container, edges: .bottom)
             #endif
         }
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.primary.opacity(0.08))
+                .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
                 .padding(.horizontal, shellHorizontalPadding)
         }
@@ -512,10 +778,12 @@ struct InputBarView: View {
                 decoratedPromptEditor(
                     TextEditor(text: $viewModel.prompt)
                         .font(.body)
+                        .lineSpacing(2)
                         .scrollContentBackground(.hidden)
                         .frame(maxHeight: largePromptMaxHeight)   // 超过就内部滚动,不再无限长高
                         // 标识只挂在真正的输入控件上，避免占位文字也继承同一个标识。
-                        .accessibilityIdentifier("kown.prompt")
+                        .accessibilityIdentifier("kown.prompt"),
+                    isLargeEditor: true
                 )
             } else {
                 decoratedPromptEditor(
@@ -526,9 +794,11 @@ struct InputBarView: View {
                     TextField("", text: $viewModel.prompt, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.body)
+                        .lineSpacing(2)
                         .lineLimit(1...promptMaxLines)
                         // 标识只挂在真正的输入控件上，避免占位文字也继承同一个标识。
-                        .accessibilityIdentifier("kown.prompt")
+                        .accessibilityIdentifier("kown.prompt"),
+                    isLargeEditor: false
                 )
                 .submitLabel(.send)
                 .onSubmit { sendIfCan() }
@@ -574,33 +844,61 @@ struct InputBarView: View {
         #endif
     }
 
-    /// 输入框外观装饰(占位 / 内边距 / 背景 / 边框 / 阴影),compact(TextField)与 large(TextEditor)共用。
-    private func decoratedPromptEditor<Editor: View>(_ editor: Editor) -> some View {
+    /// 输入框外观装饰(占位 / 内边距补偿 / 高对比背景 / 聚焦微光描边),compact(TextField)与 large(TextEditor)共用。
+    private func decoratedPromptEditor<Editor: View>(_ editor: Editor, isLargeEditor: Bool) -> some View {
         let tint = viewModel.currentMode.kownTint
+        let secondaryTint = viewModel.currentMode.kownSecondaryTint
+        let contentPadding = DuoComposerDockMetrics.editorContentPadding(
+            for: currentDockMode,
+            isKeyboardCompact: isKeyboardCompactLayout,
+            isLargeEditor: isLargeEditor
+        )
+        let cornerRadius = promptCornerRadius
         return editor
             .overlay(alignment: .topLeading) {
                 if viewModel.prompt.isEmpty {   // large 模式不会为空,占位只对 compact 生效
                     Text(placeholder)
-                        .foregroundStyle(.secondary)
+                        .font(.body)
+                        .foregroundStyle(.secondary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .allowsHitTesting(false)
                 }
             }
-            .padding(.horizontal, promptHorizontalPadding)
-            .padding(.vertical, promptVerticalPadding)
-            .frame(minHeight: promptMinHeight)
+            .padding(.horizontal, contentPadding.horizontal)
+            .padding(.vertical, contentPadding.vertical)
+            .frame(minHeight: promptMinHeight, alignment: .topLeading)
             // idealWidth 关键:macOS 把 promptField 包在 ViewThatFits(in:.horizontal) 里,
             // ViewThatFits 会用「无限宽度」探测候选理想尺寸 → 文本编辑器把全文按一行铺开算宽度 → 大文本卡死。
             // 给一个有限 idealWidth,探测时返回有限尺寸,真正布局仍可撑满(maxWidth:.infinity)。
-            .frame(idealWidth: 360, maxWidth: .infinity)
+            .frame(idealWidth: 360, maxWidth: .infinity, alignment: .topLeading)
+            .overlay(alignment: .bottomTrailing) {
+                if isLargeEditor {
+                    Text("\(viewModel.prompt.count) 字")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 0.75)
+                        }
+                        .padding(.trailing, 8)
+                        .padding(.bottom, 6)
+                        .allowsHitTesting(false)
+                }
+            }
             .background {
                 ZStack {
-                    RoundedRectangle(cornerRadius: promptCornerRadius, style: .continuous)
-                        .fill(Color.platformTextBackground.opacity(0.78))
-                    RoundedRectangle(cornerRadius: promptCornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color.platformTextBackground.opacity(inputFocused ? 0.96 : 0.86))
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [
-                                    inputFocused ? tint.opacity(0.11) : Color.white.opacity(0.035),
+                                    inputFocused ? tint.opacity(0.09) : Color.white.opacity(0.05),
+                                    inputFocused ? secondaryTint.opacity(0.03) : Color.clear,
                                     Color.clear
                                 ],
                                 startPoint: .topLeading,
@@ -610,14 +908,33 @@ struct InputBarView: View {
                 }
             }
             .overlay {
-                RoundedRectangle(cornerRadius: promptCornerRadius, style: .continuous)
-                    .strokeBorder(
-                        inputFocused ? tint.opacity(0.48) : Color.primary.opacity(0.10),
-                        lineWidth: inputFocused ? 1.5 : 1
-                    )
+                ZStack {
+                    // 聚焦态柔和外环微光，提升单手输入时的焦点辨识度。
+                    if inputFocused {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(tint.opacity(0.16), lineWidth: 3.5)
+                    }
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            inputFocused
+                                ? LinearGradient(
+                                    colors: [tint.opacity(0.76), secondaryTint.opacity(0.52), tint.opacity(0.36)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                : LinearGradient(
+                                    colors: [Color.primary.opacity(0.13), Color.primary.opacity(0.08)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                            lineWidth: inputFocused ? 1.5 : 1
+                        )
+                }
             }
-            .shadow(color: inputFocused ? tint.opacity(0.13) : Color.clear, radius: 16, x: 0, y: 8)
-            .contentShape(RoundedRectangle(cornerRadius: promptCornerRadius, style: .continuous))
+            .shadow(color: inputFocused ? tint.opacity(0.16) : Color.black.opacity(0.04), radius: inputFocused ? 14 : 5, x: 0, y: inputFocused ? 6 : 2)
+            .shadow(color: inputFocused ? tint.opacity(0.08) : Color.clear, radius: 3, x: 0, y: 1)
+            .animation(.easeOut(duration: 0.2), value: inputFocused)
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
     /// 是否允许 ↑ 进入历史回溯:输入框为空(光标必在首行)或已经在浏览中。
@@ -1988,84 +2305,61 @@ struct InputBarView: View {
         return components.url?.absoluteString
     }
 
-    private var shellSpacing: CGFloat {
+    private var currentDockMode: DuoDockSurfaceMode {
         #if os(iOS)
-        return iOSKeyboardCompact ? 4 : 6
+        let usesCompactPhone = AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+            horizontal: horizontalSizeClass,
+            vertical: verticalSizeClass
+        )
+        return DuoComposerDockMetrics.surfaceMode(
+            isIOS: true,
+            usesCompactPhoneChrome: usesCompactPhone,
+            compactChrome: compactChrome
+        )
         #else
-        return 10
+        return DuoComposerDockMetrics.surfaceMode(
+            isIOS: false,
+            usesCompactPhoneChrome: false,
+            compactChrome: compactChrome
+        )
         #endif
+    }
+
+    private var isKeyboardCompactLayout: Bool {
+        #if os(iOS)
+        return iOSKeyboardCompact
+        #else
+        return false
+        #endif
+    }
+
+    private var shellSpacing: CGFloat {
+        DuoComposerDockMetrics.shellSpacing(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
     }
 
     private var shellHorizontalPadding: CGFloat {
-        #if os(iOS)
-        // 键盘升起时也保持同一左右边距，输入框右边缘继续和发送按钮、新建会话对齐。
-        return AdaptiveLayoutPolicy.phoneContentHorizontalInset(
-            compactChrome: AdaptiveLayoutPolicy.usesCompactPhoneChrome(
-                horizontal: horizontalSizeClass,
-                vertical: verticalSizeClass
-            )
-        )
-        #else
-        return 16
-        #endif
+        // 键盘升起时也保持同一左右边距，输入框左右边线继续和模型快捷条、上方卡片对齐。
+        DuoComposerDockMetrics.outerHorizontalInset(for: currentDockMode)
     }
 
     private var shellVerticalPadding: CGFloat {
-        #if os(iOS)
-        if iOSKeyboardCompact { return 5 }
-        // 矮窗口输入栏少留上下边距，给示例提问多留一行。
-        return compactChrome ? 5 : 8
-        #else
-        return 12
-        #endif
-    }
-
-    private var promptHorizontalPadding: CGFloat {
-        #if os(iOS)
-        return iOSKeyboardCompact ? 11 : 13
-        #else
-        return 16
-        #endif
-    }
-
-    private var promptVerticalPadding: CGFloat {
-        #if os(iOS)
-        return iOSKeyboardCompact ? 7 : 9
-        #else
-        return 12
-        #endif
+        DuoComposerDockMetrics.shellVerticalPadding(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
     }
 
     private var promptMinHeight: CGFloat {
-        #if os(iOS)
-        return iOSKeyboardCompact ? 40 : 44
-        #else
-        return 48
-        #endif
+        DuoComposerDockMetrics.promptMinHeight(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
     }
 
     private var promptMaxLines: Int {
-        #if os(iOS)
-        return iOSKeyboardCompact ? 3 : 5
-        #else
-        return 5
-        #endif
+        DuoComposerDockMetrics.promptMaxLines(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
     }
 
     private var largePromptMaxHeight: CGFloat {
-        #if os(iOS)
-        return iOSKeyboardCompact ? 110 : 180
-        #else
-        return 220
-        #endif
+        DuoComposerDockMetrics.largePromptMaxHeight(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
     }
 
     private var promptCornerRadius: CGFloat {
-        #if os(iOS)
-        return iOSKeyboardCompact ? 20 : 16
-        #else
-        return 16
-        #endif
+        DuoComposerDockMetrics.promptCornerRadius(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
     }
 
     private var toolButtonSize: CGFloat {
@@ -2170,6 +2464,15 @@ struct InputBarView: View {
     }
 
     #if os(iOS)
+    /// 工具行当前可用宽度（扣除输入栏外边距与悬浮坞内边距，并遵循内屏舒适最大宽度）。
+    private var toolRowWidth: CGFloat {
+        DuoComposerDockMetrics.toolRowAvailableWidth(
+            shellWidth: measuredShellWidth,
+            mode: currentDockMode,
+            isKeyboardCompact: isKeyboardCompactLayout
+        )
+    }
+
     /// 工具横滑区宽度。首帧还没测到时先不限制，测到后扣掉发送按钮和间距。
     private var toolScrollWidth: CGFloat? {
         ComposerToolRowLayout.scrollWidth(rowWidth: toolRowWidth, sendButtonSize: sendButtonSize)
