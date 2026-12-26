@@ -123,12 +123,154 @@ enum ResponseCardMetrics {
         let sub = String(msg[range])
         return sub.components(separatedBy: " ").compactMap(Int.init).first
     }
+
+    /// 思考抽屉顶部字数/状态摘要。
+    static func reasoningSummary(charCount: Int, isThinkingActive: Bool) -> String {
+        let safe = max(0, charCount)
+        if isThinkingActive {
+            return safe > 0 ? "推理中 · \(formattedCharCount(safe))" : "推理中"
+        }
+        return formattedCharCount(safe)
+    }
+
+    /// 思考抽屉收起态的单行预览摘录（取首条非空行并裁剪过长内容）。
+    static func reasoningPreviewLine(_ reasoning: String, maxChars: Int = 72) -> String? {
+        for rawLine in reasoning.split(whereSeparator: \.isNewline) {
+            let collapsed = rawLine
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !collapsed.isEmpty else { continue }
+            if collapsed.count > maxChars {
+                return String(collapsed.prefix(maxChars)) + "…"
+            }
+            return collapsed
+        }
+        return nil
+    }
+
+    struct ErrorDiagnosis: Equatable, Sendable {
+        let title: String
+        let suggestion: String
+        let symbol: String
+        let httpStatus: Int?
+        let isWarningLevel: Bool
+    }
+
+    /// 将原始请求错误归类为面向用户的友好诊断信息与排查建议。
+    static func diagnoseError(_ message: String) -> ErrorDiagnosis {
+        let status = extractHTTPStatus(message)
+        if let status {
+            switch status {
+            case 401, 403:
+                return ErrorDiagnosis(
+                    title: "鉴权或权限不足",
+                    suggestion: "请检查 API Key 是否有效、未过期，或当前账号是否具备该模型访问权限。",
+                    symbol: "key.slash.fill",
+                    httpStatus: status,
+                    isWarningLevel: false
+                )
+            case 404:
+                return ErrorDiagnosis(
+                    title: "模型或接口地址不可用",
+                    suggestion: "请核对模型 ID 拼写是否正确，以及 Base URL 路径配置是否匹配服务商要求。",
+                    symbol: "questionmark.app.dashed",
+                    httpStatus: status,
+                    isWarningLevel: true
+                )
+            case 429:
+                return ErrorDiagnosis(
+                    title: "触发速率或额度限制",
+                    suggestion: "当前请求频率过高或账户额度不足，建议稍后重试或切换其他模型。",
+                    symbol: "gauge.with.dots.needle.100percent",
+                    httpStatus: status,
+                    isWarningLevel: true
+                )
+            case 400, 422:
+                return ErrorDiagnosis(
+                    title: "请求参数被服务商拒绝",
+                    suggestion: "可能是输入超出上下文限制，或该模型暂不支持当前附加参数与附件类型。",
+                    symbol: "exclamationmark.circle.fill",
+                    httpStatus: status,
+                    isWarningLevel: true
+                )
+            case 500...599:
+                return ErrorDiagnosis(
+                    title: "上游服务暂时异常",
+                    suggestion: "模型服务商返回了服务端错误，通常等待片刻后重新发送即可恢复。",
+                    symbol: "server.rack",
+                    httpStatus: status,
+                    isWarningLevel: false
+                )
+            default:
+                break
+            }
+        }
+
+        let lower = message.lowercased()
+        if lower.contains("timed out") || lower.contains("timeout") || message.contains("超时") {
+            return ErrorDiagnosis(
+                title: "请求响应超时",
+                suggestion: "网络连接较慢或模型排队时间过长，可检查代理配置后重试。",
+                symbol: "clock.badge.exclamationmark",
+                httpStatus: status,
+                isWarningLevel: true
+            )
+        }
+        if lower.contains("offline")
+            || lower.contains("network")
+            || lower.contains("cannot connect")
+            || lower.contains("connection")
+            || lower.contains("dns")
+            || message.contains("网络")
+        {
+            return ErrorDiagnosis(
+                title: "网络连接异常",
+                suggestion: "无法连接到目标接口，请检查本机网络、代理或防火墙设置。",
+                symbol: "wifi.exclamationmark",
+                httpStatus: status,
+                isWarningLevel: true
+            )
+        }
+        if lower.contains("context")
+            || lower.contains("too long")
+            || lower.contains("max_tokens")
+            || message.contains("上下文")
+            || message.contains("过长")
+        {
+            return ErrorDiagnosis(
+                title: "上下文长度超出限制",
+                suggestion: "本轮输入或历史消息超过模型窗口上限，建议精简内容或开启新会话。",
+                symbol: "doc.text.magnifyingglass",
+                httpStatus: status,
+                isWarningLevel: true
+            )
+        }
+        if lower.contains("cancel") || message.contains("取消") {
+            return ErrorDiagnosis(
+                title: "生成已中止",
+                suggestion: "本次请求已被提前停止，可随时再次发送。",
+                symbol: "stop.circle.fill",
+                httpStatus: status,
+                isWarningLevel: true
+            )
+        }
+
+        return ErrorDiagnosis(
+            title: "请求未能完成",
+            suggestion: "可查看下方接口返回详情排查配置，或切换到其他模型继续对话。",
+            symbol: "exclamationmark.triangle.fill",
+            httpStatus: status,
+            isWarningLevel: false
+        )
+    }
 }
 
 struct ResponseColumnView: View {
     let config: ProviderConfig
     @Bindable var state: ResponseState
     @State private var copied = false
+    @State private var copiedError = false
     // 折叠/展开:超长「已完成」回答默认折叠,点按展开。
     // 仅作用于 finished 阶段的纯展示;streaming 期间不折叠,保证自动滚动正常。
     @State private var expanded = false
@@ -554,7 +696,13 @@ struct ResponseColumnView: View {
             VStack(alignment: .leading, spacing: 10) {
                 toolEventsBlock
                 if !state.reasoning.isEmpty {
-                    ReasoningDisclosure(reasoning: state.reasoning, streaming: isStreamingPhase, tint: accentColor)
+                    ResponseReasoningDrawer(
+                        reasoning: state.reasoning,
+                        streaming: isStreamingPhase,
+                        hasAnswerStarted: !state.text.isEmpty,
+                        tint: accentColor,
+                        isNarrow: isNarrow
+                    )
                 }
                 bodyContent
                 if isStreamingPhase {
@@ -740,22 +888,108 @@ struct ResponseColumnView: View {
     }
 
     private func failedContent(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("请求失败", systemImage: "exclamationmark.triangle.fill")
-                .font(.headline)
-                .foregroundStyle(.red)
-            Text(message)
-                .font(.body)
-                .foregroundStyle(.red)
-                .textSelection(.enabled)
+        let diagnosis = ResponseCardMetrics.diagnoseError(message)
+        let tone: Color = diagnosis.isWarningLevel ? .orange : .red
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(tone.opacity(isDark ? 0.22 : 0.14))
+                    Image(systemName: diagnosis.symbol)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(tone)
+                }
+                .frame(width: 34, height: 34)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(diagnosis.title)
+                            .font(.system(.subheadline, design: .rounded).weight(.bold))
+                            .foregroundStyle(tone)
+                            .lineLimit(2)
+                        if let status = diagnosis.httpStatus {
+                            Text("HTTP \(status)")
+                                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(tone)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(tone.opacity(isDark ? 0.20 : 0.12), in: Capsule())
+                        }
+                    }
+                    Text(config.displayName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "lightbulb.min")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tone.opacity(0.9))
+                    .padding(.top, 1)
+                Text(diagnosis.suggestion)
+                    .font(.caption)
+                    .foregroundStyle(.primary.opacity(isDark ? 0.86 : 0.78))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tone.opacity(isDark ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("原始错误详情")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button {
+                        Platform.copyText(message)
+                        withAnimation(.easeInOut(duration: 0.15)) { copiedError = true }
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            withAnimation(.easeInOut(duration: 0.15)) { copiedError = false }
+                        }
+                    } label: {
+                        Label(copiedError ? "已复制" : "复制详情", systemImage: copiedError ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(copiedError ? .green : tone)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .frame(minHeight: TapTarget.chipHeight ?? 26)
+                            .background((copiedError ? Color.green : tone).opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                Text(message)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.primary.opacity(isDark ? 0.80 : 0.74))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(
+                        Color.platformTextBackground.opacity(isDark ? 0.36 : 0.65),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(tone.opacity(isDark ? 0.22 : 0.14), lineWidth: 1)
+                    }
+            }
         }
-        .padding(14)
-        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(isNarrow ? 12 : 14)
+        .background(tone.opacity(isDark ? 0.10 : 0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.red.opacity(0.18), lineWidth: 1)
+                .strokeBorder(tone.opacity(isDark ? 0.28 : 0.18), lineWidth: 1)
         }
-        .frame(maxWidth: .infinity, minHeight: 230, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -766,13 +1000,15 @@ struct ResponseColumnView: View {
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 // 回答列已有复制/导出入口;这里关闭 textSelection,避开 TextLayout
                 // 选择层与 ScrollViewReader 锚点互相触发布局。
                 MarkdownText(text: state.text, streaming: isStreamingPhase, selectable: false)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    // 折叠态:限制行数 + 底部渐隐,提示「下面还有内容」。
+                    // 折叠态:同时限制行数与最大视觉高度 + 多段底部渐隐,避免多段落长文在折叠态依然过长。
                     .lineLimit(isCollapsed ? collapsedLineLimit : nil)
+                    .frame(maxHeight: isCollapsed ? collapsedMaxHeight : nil, alignment: .top)
+                    .clipped()
                     .mask(isCollapsed ? AnyView(collapseMask) : AnyView(Rectangle()))
 
                 if canCollapse {
@@ -780,6 +1016,10 @@ struct ResponseColumnView: View {
                 }
             }
         }
+    }
+
+    private var collapsedMaxHeight: CGFloat {
+        isNarrow ? 300 : 360
     }
 
     /// 是否具备折叠能力:已完成且文本超过阈值(streaming 期间不折叠,避免影响自动滚动)。
@@ -793,10 +1033,16 @@ struct ResponseColumnView: View {
         canCollapse && !expanded
     }
 
-    /// 折叠态底部渐隐遮罩。
+    /// 折叠态多段底部渐隐遮罩：前 62% 完全清晰，后 38% 平滑消融，自然引导点击展开。
     private var collapseMask: some View {
         LinearGradient(
-            colors: [.black, .black, .black.opacity(0.08)],
+            stops: [
+                .init(color: .black, location: 0.0),
+                .init(color: .black, location: 0.62),
+                .init(color: .black.opacity(0.84), location: 0.76),
+                .init(color: .black.opacity(0.24), location: 0.91),
+                .init(color: .clear, location: 1.0)
+            ],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -804,25 +1050,42 @@ struct ResponseColumnView: View {
 
     private var expandToggle: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                expanded.toggle()
+            }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 10, weight: .bold))
-                Text(expanded ? "收起" : "展开全部 (\(state.charCount) 字)")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .bold))
+                Text(
+                    expanded
+                        ? "收起长文"
+                        : "展开全文 · \(ResponseCardMetrics.formattedCharCount(state.charCount))"
+                )
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
             }
             .foregroundStyle(accentColor)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(accentColor.opacity(0.10), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(accentColor.opacity(0.22), lineWidth: 1)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: TapTarget.chipHeight ?? 32)
+            .background {
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    Capsule().fill(accentColor.opacity(isDark ? 0.18 : 0.10))
+                }
             }
+            .overlay {
+                Capsule()
+                    .strokeBorder(accentColor.opacity(isDark ? 0.38 : 0.25), lineWidth: 1)
+            }
+            .shadow(color: accentColor.opacity(isDark ? 0.18 : 0.10), radius: 8, x: 0, y: 3)
+            .contentShape(Capsule())
         }
         .buttonStyle(.borderless)
         .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.top, 2)
+        .padding(.top, isCollapsed ? -14 : 2)
+        .accessibilityLabel(expanded ? "收起长文" : "展开全文")
     }
 
     private var isStreamingPhase: Bool {
@@ -968,5 +1231,255 @@ struct ResponseColumnView: View {
         Rectangle()
             .fill(isDark ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
             .frame(height: 1)
+    }
+}
+
+// MARK: - 深度思考折叠抽屉（ResponseColumnView 专用升级版）
+
+/// 面向 Duo 双屏窄列与桌面宽列的深度思考（Reasoning）折叠抽屉：
+/// - 流式思考中通过已输出字数驱动轻量动态微光扫掠（零额外定时器，避免多列并发空转 CPU）；
+/// - 展示实时字数摘要与收起态单行摘录；
+/// - 展开后带左侧渐变引导竖线、柔和衬底与一键复制思考过程。
+private struct ResponseReasoningDrawer: View {
+    let reasoning: String
+    let streaming: Bool
+    let hasAnswerStarted: Bool
+    let tint: Color
+    let isNarrow: Bool
+
+    @State private var expanded = false
+    @State private var userOverrode = false
+    @State private var copied = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let liveVisibleReasoningChars = 8_000
+
+    private var isDark: Bool { colorScheme == .dark }
+    private var isThinkingActive: Bool { streaming && !hasAnswerStarted }
+    private var charCount: Int { reasoning.utf16.count }
+
+    /// 根据实时流入字数计算的轻量微光位置（0.0...1.0），无额外动画计时器开销。
+    private var shimmerOffset: CGFloat {
+        guard isThinkingActive else { return 0 }
+        let bucket = (charCount / 24) % 10
+        return CGFloat(bucket) / 9.0
+    }
+
+    private var displayReasoning: String {
+        if streaming, Self.isLonger(reasoning, than: Self.liveVisibleReasoningChars) {
+            return "…\n" + String(reasoning.suffix(Self.liveVisibleReasoningChars))
+        }
+        if Self.isLonger(reasoning, than: ResponseState.maxReasoningChars) {
+            return String(reasoning.prefix(ResponseState.maxReasoningChars)) + "…"
+        }
+        return reasoning
+    }
+
+    private var previewLine: String? {
+        guard !expanded, !isThinkingActive else { return nil }
+        return ResponseCardMetrics.reasoningPreviewLine(reasoning, maxChars: isNarrow ? 44 : 72)
+    }
+
+    var body: some View {
+        if !reasoning.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                drawerHeader
+                if expanded {
+                    drawerBody
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .background(
+                tint.opacity(isDark ? (expanded ? 0.085 : 0.065) : (expanded ? 0.048 : 0.038)),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(
+                        tint.opacity(isThinkingActive ? (isDark ? 0.36 : 0.26) : (isDark ? 0.20 : 0.14)),
+                        lineWidth: 1
+                    )
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onAppear {
+                expanded = isThinkingActive
+            }
+            .onChange(of: isThinkingActive) { _, active in
+                guard !userOverrode else { return }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    expanded = active
+                }
+            }
+            .onChange(of: streaming) { _, nowStreaming in
+                if !nowStreaming, !userOverrode {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        expanded = false
+                    }
+                }
+            }
+        }
+    }
+
+    private var drawerHeader: some View {
+        Button {
+            userOverrode = true
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                expanded.toggle()
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(tint.opacity(isDark ? 0.24 : 0.14))
+                        if isThinkingActive {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(tint)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "brain")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(tint)
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+
+                    Text(isThinkingActive ? "深度思考中" : "深度思考")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+
+                    Text(ResponseCardMetrics.reasoningSummary(charCount: charCount, isThinkingActive: isThinkingActive))
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(isThinkingActive ? tint.opacity(0.92) : Color.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            (isThinkingActive ? tint : Color.secondary).opacity(isDark ? 0.18 : 0.10),
+                            in: Capsule()
+                        )
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 3) {
+                        if !isNarrow {
+                            Text(expanded ? "收起" : "展开")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tint.opacity(0.84))
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(tint)
+                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                    }
+                }
+
+                if let snippet = previewLine {
+                    Text(snippet)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary.opacity(0.86))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.leading, 32)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight ?? 36, alignment: .leading)
+            .background {
+                if isThinkingActive {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: max(0, shimmerOffset - 0.25)),
+                            .init(color: tint.opacity(isDark ? 0.20 : 0.13), location: shimmerOffset),
+                            .init(color: .clear, location: min(1, shimmerOffset + 0.25))
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .animation(.easeInOut(duration: 0.22), value: shimmerOffset)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "收起深度思考" : "展开深度思考")
+    }
+
+    private var drawerBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(tint.opacity(isDark ? 0.18 : 0.12))
+                .frame(height: 1)
+
+            HStack(alignment: .top, spacing: 10) {
+                // 左侧渐变引导竖线
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                tint.opacity(isThinkingActive ? 0.88 : 0.62),
+                                tint.opacity(0.16)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 3)
+                    .padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    ScrollView {
+                        Text(displayReasoning)
+                            .font(.system(.caption, design: .default))
+                            .lineSpacing(4)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 2)
+                    }
+                    .frame(maxHeight: isNarrow ? 210 : 260)
+
+                    if !streaming {
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button {
+                                Platform.copyText(reasoning)
+                                withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(1.4))
+                                    withAnimation(.easeInOut(duration: 0.15)) { copied = false }
+                                }
+                            } label: {
+                                Label(copied ? "已复制思考" : "复制思考", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(copied ? .green : .secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(
+                                        (copied ? Color.green : Color.secondary).opacity(isDark ? 0.16 : 0.09),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(Color.platformTextBackground.opacity(isDark ? 0.18 : 0.34))
+        }
+    }
+
+    private static func isLonger(_ text: String, than limit: Int) -> Bool {
+        guard let idx = text.index(text.startIndex, offsetBy: limit, limitedBy: text.endIndex) else {
+            return false
+        }
+        return idx < text.endIndex
     }
 }
