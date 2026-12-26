@@ -1,17 +1,16 @@
 import SwiftUI
 import WidgetKit
 
-/// 晨间简报小组件:显示最近一份晨报的标题 + 前几条要点。
-/// 数据来自 App Group 容器里的 JSON 快照(主 app 的 WidgetBridge 在晨报生成后写入)。
+/// 晨间简报小组件：显示最近一份晨报的标题、核心要点与快捷深链入口。
+/// 数据来自 App Group 容器里的 JSON 快照（主 app 的 WidgetBridge 在晨报生成后写入）。
 struct BriefingWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "KownBriefing", provider: BriefingProvider()) { entry in
             BriefingView(entry: entry)
-                .containerBackground(.fill.tertiary, for: .widget)
         }
         .configurationDisplayName("晨间简报")
-        .description("最近一份晨报的要点,一眼看完今天的重点。")
-        .supportedFamilies([.systemMedium, .systemLarge])
+        .description("最近一份晨报的核心要点，并支持一键进入工作台或议会深入追问。")
+        .supportedFamilies([.systemMedium, .systemLarge, .accessoryRectangular])
     }
 }
 
@@ -23,8 +22,14 @@ struct BriefingEntry: TimelineEntry {
 struct BriefingProvider: TimelineProvider {
     func placeholder(in context: Context) -> BriefingEntry {
         BriefingEntry(date: .now, snapshot: WidgetBridge.BriefingSnapshot(
-            title: "今日晨报", points: ["09:30 产品周会,提前备好进度页", "订阅话题:Swift 6.2 发布要点"],
-            generatedAt: .now))
+            title: "今日晨报",
+            points: [
+                "09:30 产品周会，提前备好进度页",
+                "订阅话题：Swift 6.2 发布要点",
+                "AI 动态：多模型并发评估基准更新"
+            ],
+            generatedAt: .now
+        ))
     }
 
     func getSnapshot(in context: Context, completion: @escaping (BriefingEntry) -> Void) {
@@ -38,59 +43,158 @@ struct BriefingProvider: TimelineProvider {
     }
 }
 
+private enum BriefingLinks {
+    static let workspace = URL(string: "kown://workspace")!
+    static let newCouncil = URL(string: "kown://new?mode=council")!
+    static let voice = URL(string: "kown://voice")!
+}
+
 private struct BriefingView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
     let entry: BriefingEntry
 
-    private var maxPoints: Int { family == .systemLarge ? 6 : 3 }
+    private var isDark: Bool { colorScheme == .dark }
+    private var maxPoints: Int { family == .systemLarge ? 5 : 3 }
+
+    private var primaryText: Color {
+        isDark ? .white : Color(red: 0.10, green: 0.12, blue: 0.18)
+    }
+
+    private var secondaryText: Color {
+        isDark ? Color.white.opacity(0.75) : Color(red: 0.34, green: 0.39, blue: 0.48)
+    }
+
+    private var pillBackground: Color {
+        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.06)
+    }
 
     var body: some View {
-        if let snap = entry.snapshot {
-            content(snap)
-        } else {
-            empty
+        Group {
+            if family == .accessoryRectangular {
+                accessoryView
+            } else if let snap = entry.snapshot {
+                content(snap)
+            } else {
+                empty
+            }
         }
+        .containerBackground(for: .widget) {
+            if family == .accessoryRectangular {
+                Color.clear
+            } else {
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(red: 0.10, green: 0.11, blue: 0.16), Color(red: 0.13, green: 0.12, blue: 0.18)]
+                        : [Color(red: 0.99, green: 0.97, blue: 0.94), Color(red: 0.96, green: 0.97, blue: 1.00)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+        .widgetURL(BriefingLinks.workspace)
     }
 
     private func content(_ snap: WidgetBridge.BriefingSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let accent = isDark ? Color(red: 1.0, green: 0.72, blue: 0.30) : Color(red: 0.88, green: 0.48, blue: 0.06)
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "sun.max.fill")
-                    .foregroundStyle(.orange)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
                 Text(snap.title)
-                    .font(.headline)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(primaryText)
                     .lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Text(snap.generatedAt, style: .date)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
-            Divider()
-            ForEach(Array(snap.points.prefix(maxPoints).enumerated()), id: \.offset) { _, point in
-                HStack(alignment: .top, spacing: 5) {
-                    Text("•")
-                        .foregroundStyle(.tint)
-                    Text(point)
-                        .font(.caption)
-                        .lineLimit(family == .systemLarge ? 2 : 1)
+
+            Rectangle()
+                .fill(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
+                .frame(height: 0.75)
+
+            VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
+                ForEach(Array(snap.points.prefix(maxPoints).enumerated()), id: \.offset) { _, point in
+                    HStack(alignment: .top, spacing: 6) {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 4.5, height: 4.5)
+                            .padding(.top, 5)
+                        Text(point)
+                            .font(.caption)
+                            .foregroundStyle(primaryText.opacity(0.94))
+                            .lineLimit(family == .systemLarge ? 2 : 1)
+                    }
                 }
             }
-            Spacer(minLength: 0)
+
+            Spacer(minLength: 2)
+
+            HStack(spacing: 6) {
+                footerLink(url: BriefingLinks.workspace, icon: "square.grid.2x2.fill", title: "打开工作台")
+                footerLink(url: BriefingLinks.newCouncil, icon: "person.3.fill", title: "议会追问")
+                if family == .systemLarge {
+                    footerLink(url: BriefingLinks.voice, icon: "waveform", title: "语音速问")
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func footerLink(url: URL, icon: String, title: String) -> some View {
+        Link(destination: url) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .bold))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(primaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(pillBackground, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var empty: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "sun.haze")
+        VStack(spacing: 8) {
+            Image(systemName: "sun.haze.fill")
                 .font(.title2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(isDark ? Color(red: 1.0, green: 0.72, blue: 0.30) : .orange)
             Text("还没有晨间简报")
-                .font(.subheadline)
-            Text("在 App 的「定时任务」里设置一份晨报")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(primaryText)
+            Text("前往工作台开启每日定时晨报")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondaryText)
+            HStack(spacing: 8) {
+                footerLink(url: BriefingLinks.workspace, icon: "square.grid.2x2.fill", title: "打开工作台")
+                footerLink(url: BriefingLinks.newCouncil, icon: "person.3.fill", title: "新建议会")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var accessoryView: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: "sun.max.fill")
+                    .font(.caption2.weight(.bold))
+                Text(entry.snapshot?.title ?? "Kown 晨间简报")
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+            }
+            Text(entry.snapshot?.points.first ?? "轻点打开工作台配置每日晨报")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
