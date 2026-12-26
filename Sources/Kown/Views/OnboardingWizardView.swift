@@ -271,6 +271,108 @@ enum APIKeySmartDetector {
     }
 }
 
+/// 60 秒快配向导的跨视图状态同步与模型合并策略（纯逻辑 + 落盘封装，便于单元测试）。
+enum OnboardingProviderSupport {
+    /// 快配成功保存模型后发送的全局通知，供空状态页与模型快捷条及时刷新。
+    static let providersDidQuickConfigureNotification = Notification.Name("kown.providersDidQuickConfigure")
+
+    /// 多模型议会推荐凑齐的阶梯目标数（0 → 1 → 4）。
+    static let recommendedCouncilTargetCount = 4
+
+    /// 将快配模型合并进模型列表：
+    /// - 同 `kind` 且 (`vendor` 相同或 `baseURL` 相同) 时原地更新并置 `enabled = true`；
+    /// - 否则追加新配置并置 `enabled = true`；
+    /// - 若列表中尚无任何 `isChair` 模型，自动将本次配置设为 `isChair = true`。
+    @discardableResult
+    static func merge(config: ProviderConfig, into list: inout [ProviderConfig]) -> ProviderConfig {
+        if let idx = list.firstIndex(where: {
+            $0.kind == config.kind && ($0.vendor == config.vendor || $0.baseURL == config.baseURL)
+        }) {
+            list[idx].displayName = config.displayName
+            list[idx].baseURL = config.baseURL
+            list[idx].model = config.model
+            list[idx].vendor = config.vendor
+            list[idx].enabled = true
+            if !list.contains(where: \.isChair) {
+                list[idx].isChair = true
+            }
+            return list[idx]
+        } else {
+            var added = config
+            added.enabled = true
+            if !list.contains(where: \.isChair) {
+                added.isChair = true
+            }
+            list.append(added)
+            return added
+        }
+    }
+
+    /// 无 `viewModel` 时的落盘分支：合并配置、自动补齐 `isChair`、持久化并广播通知。
+    @MainActor
+    @discardableResult
+    static func upsertIntoStore(
+        config: ProviderConfig,
+        load: () -> [ProviderConfig] = { ProviderConfigStore.load() },
+        save: ([ProviderConfig]) -> Void = { ProviderConfigStore.save($0) },
+        postNotification: (Notification.Name) -> Void = { NotificationCenter.default.post(name: $0, object: nil) }
+    ) -> ProviderConfig {
+        var stored = load()
+        let saved = merge(config: config, into: &stored)
+        save(stored)
+        postNotification(providersDidQuickConfigureNotification)
+        return saved
+    }
+
+    /// 0 → 1 → 4 阶梯进度标签（例如 `1/4 已就绪`）。
+    static func readinessProgressText(
+        enabledCount: Int,
+        target: Int = recommendedCouncilTargetCount
+    ) -> String {
+        let clampedTarget = max(1, target)
+        let clampedCount = max(0, min(enabledCount, clampedTarget))
+        return "\(clampedCount)/\(clampedTarget) 已就绪"
+    }
+
+    /// 按当前已启用模型数返回阶梯引导提示文案。
+    static func readinessMilestoneHint(enabledCount: Int) -> String {
+        switch enabledCount {
+        case ...0:
+            return "粘贴第 1 把 Key 即可立即单聊；凑齐 2~4 家可解锁多模型议会与辩论"
+        case 1:
+            return "已可立即单聊！再添加 1~3 家即可解锁多模型议会、对比与辩论"
+        case 2...3:
+            return "已解锁多模型对比与议会！可继续补齐至 4 家获得完整四模型视角"
+        default:
+            return "4 家多模型阵容已就绪，可直接开启完整四模型协同决策"
+        }
+    }
+}
+
+/// iOS Sheet 跨弹窗安全衔接调度器：先关闭当前 Sheet，待转场动画完成后再执行后续弹窗跳转，防止冲突被系统吞掉。
+@MainActor
+enum SheetTransitionCoordinator {
+    static let dismissFollowUpDelay: TimeInterval = 0.35
+
+    /// 仅在 MainActor 上存取待执行回调，避免非 Sendable 的 SwiftUI 回调跨并发域传递。
+    private static var pendingFollowUps: [UUID: () -> Void] = [:]
+
+    static func dismissThenRun(
+        delay: TimeInterval = dismissFollowUpDelay,
+        dismiss: () -> Void,
+        followUp: @escaping () -> Void
+    ) {
+        dismiss()
+        let token = UUID()
+        pendingFollowUps[token] = followUp
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) {
+            MainActor.assumeIsolated {
+                pendingFollowUps.removeValue(forKey: token)?()
+            }
+        }
+    }
+}
+
 /// 60 秒智能粘贴 Key 冷启动向导：
 /// 粘贴一把 API Key 自动识别厂商、预填 Base URL、保存密钥、测试连通并启用模型；
 /// 若本机支持 Apple 端侧模型，还提供一键零密钥启用选项。
@@ -290,6 +392,7 @@ struct OnboardingWizardView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var completedSuccessfully = false
+    @State private var configuredEnabledCount: Int = 0
     @State private var showStorePreviewStage = false
     @State private var openStageInStoreMode = false
 
@@ -350,8 +453,10 @@ struct OnboardingWizardView: View {
                 if let onOpenSettings {
                     ToolbarItem(placement: .automatic) {
                         Button("完整设置") {
-                            dismiss()
-                            onOpenSettings()
+                            SheetTransitionCoordinator.dismissThenRun(
+                                dismiss: { dismiss() },
+                                followUp: onOpenSettings
+                            )
                         }
                     }
                 }
@@ -360,6 +465,9 @@ struct OnboardingWizardView: View {
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 560)
         #endif
+        .onAppear {
+            refreshEnabledProvidersCount()
+        }
         .onChange(of: apiKeyInput) { _, newValue in
             if let result = APIKeySmartDetector.detect(apiKey: newValue) {
                 applyCandidate(result.matched)
@@ -376,24 +484,61 @@ struct OnboardingWizardView: View {
     }
 
     private var heroBanner: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(LinearGradient(colors: [tint, Color.blue.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                Image(systemName: "bolt.shield.fill")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 50, height: 50)
+        let targetCount = OnboardingProviderSupport.recommendedCouncilTargetCount
+        let progressText = OnboardingProviderSupport.readinessProgressText(
+            enabledCount: configuredEnabledCount,
+            target: targetCount
+        )
+        let milestoneHint = OnboardingProviderSupport.readinessMilestoneHint(
+            enabledCount: configuredEnabledCount
+        )
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("粘贴一把 API Key，自动完成配置")
-                    .font(.headline.weight(.bold))
-                Text("自动识别 Anthropic、Gemini、OpenRouter、OpenAI、DeepSeek、智谱 GLM、Kimi、通义等厂商，一键保存密钥、连通测试并启用。")
-                    .font(.caption)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(LinearGradient(colors: [tint, Color.blue.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "bolt.shield.fill")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 50, height: 50)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("粘贴一把 API Key，自动完成配置")
+                        .font(.headline.weight(.bold))
+                    Text("自动识别 Anthropic、Gemini、OpenRouter、OpenAI、DeepSeek、智谱 GLM、Kimi、通义等厂商，一键保存密钥、连通测试并启用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // 0 → 1 → 4 模型阶梯进度条
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Label(progressText, systemImage: configuredEnabledCount >= 2 ? "checkmark.seal.fill" : "sparkles")
+                        .font(.caption.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(configuredEnabledCount >= 2 ? .green : tint)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 4) {
+                        ForEach(0..<targetCount, id: \.self) { index in
+                            Capsule(style: .continuous)
+                                .fill(index < configuredEnabledCount ? (configuredEnabledCount >= 2 ? Color.green : tint) : Color.primary.opacity(0.12))
+                                .frame(width: 22, height: 5)
+                        }
+                    }
+                    .accessibilityHidden(true)
+                }
+                Text(milestoneHint)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -593,18 +738,50 @@ struct OnboardingWizardView: View {
     }
 
     private var actionFooter: some View {
-        HStack(spacing: 12) {
+        VStack(spacing: 10) {
             if completedSuccessfully {
+                let progressText = OnboardingProviderSupport.readinessProgressText(enabledCount: configuredEnabledCount)
+                let addMoreTitle = configuredEnabledCount < OnboardingProviderSupport.recommendedCouncilTargetCount
+                    ? "+ 继续添加下一家模型（凑齐 2~4 家解锁多模型议会）"
+                    : "+ 继续添加下一家模型"
+
                 Button {
                     onCompleted?()
                     dismiss()
                 } label: {
-                    Label("立即开始对话", systemImage: "arrow.right.circle.fill")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                    HStack(spacing: 8) {
+                        Label("立即开始对话", systemImage: "arrow.right.circle.fill")
+                        Text(progressText)
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+
+                Button {
+                    prepareForNextProvider()
+                } label: {
+                    Label(addMoreTitle, systemImage: "plus.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
+                }
+                .buttonStyle(.bordered)
+                .tint(tint)
+                .accessibilityIdentifier("kown.onboarding.addAnotherProvider")
             } else {
                 Button {
                     saveTestAndEnable()
@@ -620,6 +797,9 @@ struct OnboardingWizardView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(tint)
@@ -663,51 +843,34 @@ struct OnboardingWizardView: View {
         #endif
     }
 
+    private func refreshEnabledProvidersCount() {
+        let list = viewModel?.providers ?? ProviderConfigStore.load()
+        configuredEnabledCount = list.filter(\.enabled).count
+    }
+
+    private func prepareForNextProvider() {
+        apiKeyInput = ""
+        errorMessage = nil
+        statusMessage = nil
+        completedSuccessfully = false
+        applyCandidate(APIKeySmartDetector.openAICandidate)
+        refreshEnabledProvidersCount()
+    }
+
     private func upsertProvider(config: ProviderConfig) -> ProviderConfig {
+        let saved: ProviderConfig
         if let vm = viewModel {
-            if let idx = vm.providers.firstIndex(where: {
-                $0.kind == config.kind && ($0.vendor == config.vendor || $0.baseURL == config.baseURL)
-            }) {
-                vm.providers[idx].displayName = config.displayName
-                vm.providers[idx].baseURL = config.baseURL
-                vm.providers[idx].model = config.model
-                vm.providers[idx].vendor = config.vendor
-                vm.providers[idx].enabled = true
-                if !vm.providers.contains(where: \.isChair) {
-                    vm.providers[idx].isChair = true
-                }
-                vm.saveProviders()
-                return vm.providers[idx]
-            } else {
-                var added = config
-                added.enabled = true
-                if !vm.providers.contains(where: \.isChair) {
-                    added.isChair = true
-                }
-                vm.providers.append(added)
-                vm.saveProviders()
-                return added
-            }
+            saved = OnboardingProviderSupport.merge(config: config, into: &vm.providers)
+            vm.saveProviders()
+            NotificationCenter.default.post(
+                name: OnboardingProviderSupport.providersDidQuickConfigureNotification,
+                object: nil
+            )
         } else {
-            var stored = ProviderConfigStore.load()
-            if let idx = stored.firstIndex(where: {
-                $0.kind == config.kind && ($0.vendor == config.vendor || $0.baseURL == config.baseURL)
-            }) {
-                stored[idx].displayName = config.displayName
-                stored[idx].baseURL = config.baseURL
-                stored[idx].model = config.model
-                stored[idx].vendor = config.vendor
-                stored[idx].enabled = true
-                ProviderConfigStore.save(stored)
-                return stored[idx]
-            } else {
-                var added = config
-                added.enabled = true
-                stored.append(added)
-                ProviderConfigStore.save(stored)
-                return added
-            }
+            saved = OnboardingProviderSupport.upsertIntoStore(config: config)
         }
+        refreshEnabledProvidersCount()
+        return saved
     }
 
     private func saveTestAndEnable() {

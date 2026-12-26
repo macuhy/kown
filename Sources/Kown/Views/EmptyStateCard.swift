@@ -16,6 +16,28 @@ enum EmptyStatePromptGridLayout {
     }
 }
 
+/// iOS / Duo 空会话页「60 秒粘贴 Key 快速配置」快捷入口形态决策（确保 0 模型时矮屏/横屏也不会丢失入口）。
+enum EmptyStateQuickOnboardingStyle: Equatable, Sendable {
+    case hidden
+    case compactStrip
+    case prominentCard
+}
+
+enum EmptyStateQuickOnboardingPolicy {
+    static func style(
+        enabledProvidersCount: Int,
+        isCompactLayout: Bool,
+        isDenseLayout: Bool,
+        hidesHero: Bool
+    ) -> EmptyStateQuickOnboardingStyle {
+        guard enabledProvidersCount <= 0 else { return .hidden }
+        if isCompactLayout || isDenseLayout || hidesHero {
+            return .compactStrip
+        }
+        return .prominentCard
+    }
+}
+
 /// 示例提问与场景芯片的触控按压反馈样式:轻缩放 + 微亮反馈,让空状态首屏交互更跟手。
 private struct EmptyStateCardPressStyle: ButtonStyle {
     let tint: Color
@@ -64,10 +86,13 @@ struct EmptyStateCard: View {
     var availableHeight: CGFloat = 0
     /// 可选外部传入的 Persona 列表（缺省自动读取本地 PersonaStore）。
     var personas: [Persona]? = nil
+    /// 可选透传 AppViewModel 给「60 秒粘贴 Key 向导」，缺省为 nil 以保持所有既有调用点零改动。
+    var viewModel: AppViewModel? = nil
     @State private var showOnboardingWizard = false
     @State private var showStorePreviewStage = false
     @State private var formLaunchBot: Persona? = nil
     @State private var localPersonaStore = PersonaStore()
+    @State private var localRefreshedProviders: [ProviderConfig]? = nil
     #if os(iOS)
     /// 和模式栏、输入坞用同一套左右边距，卡片外沿才不会一边宽一边窄。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -75,7 +100,13 @@ struct EmptyStateCard: View {
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     #endif
 
-    private var enabledProviders: [ProviderConfig] { providers.filter(\.enabled) }
+    private var effectiveProviders: [ProviderConfig] {
+        if let viewModel {
+            return viewModel.providers
+        }
+        return localRefreshedProviders ?? providers
+    }
+    private var enabledProviders: [ProviderConfig] { effectiveProviders.filter(\.enabled) }
     private var modeTint: Color { mode.kownTint }
     private var miniAppBots: [Persona] {
         (personas ?? localPersonaStore.personas).filter { $0.hasMiniAppForm || $0.pinnedToSidebar }
@@ -174,8 +205,22 @@ struct EmptyStateCard: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             #endif
         }
-        .sheet(isPresented: $showOnboardingWizard) {
-            OnboardingWizardView(onOpenSettings: onOpenSettings)
+        .sheet(isPresented: $showOnboardingWizard, onDismiss: {
+            refreshLocalProviders()
+        }) {
+            OnboardingWizardView(
+                viewModel: viewModel,
+                onOpenSettings: onOpenSettings,
+                onCompleted: {
+                    refreshLocalProviders()
+                }
+            )
+        }
+        .onChange(of: providers) { _, _ in
+            localRefreshedProviders = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OnboardingProviderSupport.providersDidQuickConfigureNotification)) { _ in
+            refreshLocalProviders()
         }
         .sheet(item: $formLaunchBot) { bot in
             MiniAppFormLauncherView(persona: bot) { assembled in
@@ -188,6 +233,18 @@ struct EmptyStateCard: View {
                     onUseSamplePrompt(question)
                 }
             )
+        }
+    }
+
+    private func refreshLocalProviders() {
+        let latest = ProviderConfigStore.load()
+        if let viewModel {
+            if viewModel.providers != latest {
+                viewModel.providers = latest
+            }
+            localRefreshedProviders = nil
+        } else {
+            localRefreshedProviders = latest
         }
     }
 
@@ -381,12 +438,22 @@ struct EmptyStateCard: View {
     private var mobileBody: some View {
         let compact = usesShortWindowLayout
         let dense = usesDenseShortWindow
+        let onboardingStyle = EmptyStateQuickOnboardingPolicy.style(
+            enabledProvidersCount: enabledProviders.count,
+            isCompactLayout: compact,
+            isDenseLayout: dense,
+            hidesHero: hidesHero
+        )
         // 直接模式会抬高输入坞。矮窗口区块间距再收 2 点，横屏第二排场景芯片才不会被模型条切开。
         return VStack(spacing: dense ? 4 : (compact ? 4 : 10)) {
             // 滚动区太矮时先不画介绍卡。翻译模式的模型条会把外屏横屏压到只剩标题，示例提问会整段看不见。
             if !hidesHero {
                 // 分栏窄列用收紧后的介绍卡，场景芯片才能整排停在输入坞上方。
                 mobileHeroCard(compact: compact, dense: usesShortHero)
+            }
+            // 0 模型时保留显眼的「60 秒粘贴 Key 快速配置」入口（矮屏/横屏切换紧凑条，不丢入口且不破坏 hero 顶边对齐）。
+            if onboardingStyle != .hidden {
+                mobileQuickOnboardingEntry(style: onboardingStyle)
             }
             // 矮窗口先给可点的示例提问，场景模板仍保留，只是排到后面。
             if compact {
@@ -506,6 +573,103 @@ struct EmptyStateCard: View {
         .accessibilityElement(children: .contain)
         // 分栏时用这张介绍卡的顶边，对照侧栏第一条会话卡片。
         .accessibilityIdentifier("kown.emptyState.hero")
+    }
+
+    /// 0 模型时 iOS / Duo 专属「60 秒粘贴 Key 快速配置」快捷入口（高窗突出卡片，矮屏/横屏收敛为单行紧凑条）。
+    @ViewBuilder
+    private func mobileQuickOnboardingEntry(style: EmptyStateQuickOnboardingStyle) -> some View {
+        switch style {
+        case .hidden:
+            EmptyView()
+        case .compactStrip:
+            Button {
+                showOnboardingWizard = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.shield.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            LinearGradient(colors: [modeTint, Color.orange], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                    Text("60 秒粘贴 Key 快速配置")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("立即配置")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(modeTint, in: Capsule())
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .background(cardBackground(tint: .orange, cornerRadius: 15))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            }
+            .buttonStyle(EmptyStateCardPressStyle(tint: modeTint))
+            .accessibilityLabel("60 秒粘贴 Key 快速配置")
+            .accessibilityIdentifier("kown.emptyState.quickOnboarding")
+        case .prominentCard:
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt.shield.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            LinearGradient(colors: [modeTint, Color.orange], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("60 秒粘贴 Key 快速配置")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("自动识别主流厂商密钥，或零密钥一键启用 Apple 端侧模型")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                Button {
+                    showOnboardingWizard = true
+                } label: {
+                    Label("粘贴 API Key 快速配置", systemImage: "wand.and.stars")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(
+                            LinearGradient(
+                                colors: [modeTint, mode.kownSecondaryTint],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(EmptyStateCardPressStyle(tint: modeTint))
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(cardBackground(tint: .orange, cornerRadius: 20))
+            .overlay {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.26), lineWidth: 1)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("kown.emptyState.quickOnboarding")
+        }
     }
 
     /// 空会话介绍卡上的模型入口。很矮的窗口把它放进标题行，普通矮窗口仍放在说明下面。

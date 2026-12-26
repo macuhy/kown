@@ -732,29 +732,49 @@ struct SidebarView: View {
             .padding(22)
             .frame(maxHeight: .infinity)
         } else if !isViewingTrash && activeConversations.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: 32, weight: .semibold))
-                    .foregroundStyle(currentModeTint)
-                    .frame(width: 66, height: 66)
-                    .background(currentModeTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                Text("还没有会话")
-                    .font(.headline.weight(.bold))
-                // 新建已经不在窗口右上角，侧栏和模式栏里都有新建入口。
-                Text("点新建按钮,或直接在底部输入一条问题。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
+            ScrollView {
+                VStack(spacing: isDrawerPresentation ? 11 : 9) {
+                    if SidebarTouchMetrics.showsWorkspaceHubQuickEntry(isViewingTrash: isViewingTrash, isSearching: isSearching) {
+                        workspaceHubQuickEntryCard
+                        if !pinnedBots.isEmpty {
+                            pinnedBotsSection
+                        }
+                    }
+                    VStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 32, weight: .semibold))
+                            .foregroundStyle(currentModeTint)
+                            .frame(width: 66, height: 66)
+                            .background(currentModeTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        Text("还没有会话")
+                            .font(.headline.weight(.bold))
+                        // 新建已经不在窗口右上角，侧栏和模式栏里都有新建入口。
+                        Text("点新建按钮,或直接在底部输入一条问题。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                    }
+                    .padding(22)
+                    .frame(maxWidth: .infinity)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    }
+                }
+                #if os(iOS)
+                .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
+                .padding(.top, AdaptiveLayoutPolicy.splitSidebarContentTopInset)
+                .padding(.bottom, isDrawerPresentation ? 26 : 20)
+                #else
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                #endif
             }
-            .padding(22)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            }
-            .padding(16)
-            .frame(maxHeight: .infinity)
+            #if os(iOS)
+            .contentMargins(.top, 0, for: .scrollContent)
+            #endif
         } else if isSearching && displayed.isEmpty && cachedDiskOnlyHits.isEmpty {
             // 搜索无结果
             VStack(spacing: 8) {
@@ -1043,7 +1063,7 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -1096,6 +1116,10 @@ struct SidebarView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(botTint)
                         .frame(width: 26, height: 26)
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -1157,6 +1181,11 @@ struct SidebarView: View {
             .buttonStyle(.plain)
 
             if bot.hasMiniAppForm {
+                #if os(iOS)
+                let hitSize = SidebarTouchMetrics.pinnedBotFormButtonHitTarget(isIOS: true)
+                #else
+                let hitSize = SidebarTouchMetrics.pinnedBotFormButtonHitTarget(isIOS: false)
+                #endif
                 Button {
                     formLaunchBot = bot
                 } label: {
@@ -1165,9 +1194,12 @@ struct SidebarView: View {
                         .foregroundStyle(tint)
                         .frame(width: 28, height: 28)
                         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .frame(minWidth: hitSize, minHeight: hitSize)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("打开小程序填空表单")
+                .accessibilityLabel("打开 \(bot.name) 小程序表单")
             }
         }
         .padding(.horizontal, 8)
@@ -1501,6 +1533,19 @@ struct SidebarView: View {
         return Text(pre)
             + Text(match).foregroundColor(.accentColor).fontWeight(.semibold)
             + Text(post)
+    }
+}
+
+/// 侧栏触控热区与工作台常驻入口策略（纯值逻辑，便于单元测试验证）。
+enum SidebarTouchMetrics {
+    /// 置顶小程序助手右侧表单按钮等效点击热区：iOS 满足 Apple HIG >= 44×44pt，macOS 保持 28×28pt。
+    static func pinnedBotFormButtonHitTarget(isIOS: Bool) -> CGFloat {
+        isIOS ? 44 : 28
+    }
+
+    /// 非回收站、非搜索态下即使会话列表为空也保留工作台中心快捷入口，便于冷启动直达 180° 同传与工作台。
+    static func showsWorkspaceHubQuickEntry(isViewingTrash: Bool, isSearching: Bool) -> Bool {
+        !isViewingTrash && !isSearching
     }
 }
 

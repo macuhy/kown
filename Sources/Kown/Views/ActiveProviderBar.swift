@@ -81,8 +81,98 @@ enum ActiveProviderBarLayout {
     }
 }
 
+/// 多模型模式（Council / Debate / Compare / Tournament）在可用模型数 < 2 时的前置准备度状态。
+enum MultiModelReadinessState: Equatable, Sendable {
+    /// 已就绪（单模型模式，或当前多模型模式已具备 >= 2 个模型）。
+    case ready
+    /// 尚未启用任何可用模型（0 个）。
+    case needsFirstProvider(mode: ConversationMode)
+    /// 仅有 1 个模型：引导再添 1 家；Compare 模式若当前唯一厂商目录含 >=2 款模型，附带可一键加入的第二款模型名。
+    case singleProvider(mode: ConversationMode, sameVendorSecondModel: String?)
+}
+
+/// 多模型准备度评估纯逻辑（无 UI 依赖，方便单元测试覆盖）。
+enum MultiModelReadinessPolicy {
+    static func isMultiModelMode(_ mode: ConversationMode) -> Bool {
+        switch mode {
+        case .council, .debate, .compare, .tournament:
+            return true
+        case .direct, .structured, .translate:
+            return false
+        }
+    }
+
+    static func evaluate(
+        mode: ConversationMode,
+        panelProviders: [ProviderConfig],
+        enabledProviders: [ProviderConfig],
+        catalogModelsForProvider: (ProviderConfig) -> [String] = { ProviderModelCatalog.knownModels(for: $0) }
+    ) -> MultiModelReadinessState {
+        guard isMultiModelMode(mode) else { return .ready }
+
+        if panelProviders.isEmpty {
+            return .needsFirstProvider(mode: mode)
+        }
+        if panelProviders.count == 1 {
+            var secondModel: String? = nil
+            if mode == .compare,
+               enabledProviders.count == 1,
+               let sole = enabledProviders.first {
+                let currentModel = panelProviders.first?.model ?? sole.model
+                let candidates = catalogModelsForProvider(sole)
+                secondModel = candidates.first(where: { !$0.isEmpty && $0 != currentModel })
+            }
+            return .singleProvider(mode: mode, sameVendorSecondModel: secondModel)
+        }
+        return .ready
+    }
+
+    /// Council / Debate 在模型数 < 2 时不再返回 EmptyView，而是展示准备度引导条；>= 2 时继续保持隐藏。
+    static func shouldShowBar(
+        mode: ConversationMode,
+        panelProviders: [ProviderConfig],
+        enabledProviders: [ProviderConfig],
+        catalogModelsForProvider: (ProviderConfig) -> [String] = { ProviderModelCatalog.knownModels(for: $0) }
+    ) -> Bool {
+        if mode == .council || mode == .debate {
+            return evaluate(
+                mode: mode,
+                panelProviders: panelProviders,
+                enabledProviders: enabledProviders,
+                catalogModelsForProvider: catalogModelsForProvider
+            ) != .ready
+        }
+        return true
+    }
+
+    static func message(for state: MultiModelReadinessState) -> String? {
+        switch state {
+        case .ready:
+            return nil
+        case .needsFirstProvider(let mode):
+            return "尚未启用模型，60 秒粘贴 Key 即可开启\(modeDisplayAction(for: mode))"
+        case .singleProvider(let mode, let sameVendorSecondModel):
+            if mode == .compare, let second = sameVendorSecondModel {
+                let slug = ActiveProviderBarLayout.compactModelSlug(second, maxCharacters: 20)
+                return "当前仅 1 个模型，可一键加入 \(slug) 开启双模型对比，或再添 1 家厂商"
+            }
+            return "当前仅 1 个模型，再添 1 家即可开启多模型\(modeDisplayAction(for: mode))"
+        }
+    }
+
+    private static func modeDisplayAction(for mode: ConversationMode) -> String {
+        switch mode {
+        case .council:    return "议会"
+        case .debate:     return "辩论"
+        case .compare:    return "对比"
+        case .tournament: return "擂台赛"
+        default:          return mode.localizedDisplayName
+        }
+    }
+}
+
 /// Direct / Compare 显示当前选中的 provider,点击可改;Structured / Tournament 只读展示参赛池。
-/// Council / Debate 隐藏(用各自的模式内配置,不需要在输入栏上方再选)。
+/// Council / Debate 在模型数 >= 2 时隐藏；模型数 < 2 时展示 Duo 自适应准备度引导条。
 struct ActiveProviderBar: View {
     @Bindable var viewModel: AppViewModel
     var onOpenSettings: (() -> Void)?
@@ -96,41 +186,88 @@ struct ActiveProviderBar: View {
     #endif
     /// 切换模型后短暂高亮新选中的胶囊，提供清晰视觉反馈。
     @State private var lastSwitchedProviderID: UUID?
+    /// 60 秒粘贴 Key 快速配置向导弹窗。
+    @State private var showQuickOnboarding = false
 
     var body: some View {
         let mode = viewModel.currentMode
         let dockMode = currentDockMode
-        if mode == .council || mode == .debate {
-            EmptyView()
-        } else {
-            content(mode: mode, dockMode: dockMode)
-                .frame(maxWidth: ActiveProviderBarLayout.contentMaxWidth(for: dockMode) ?? .infinity)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, outerHorizontalPadding)
-                // 与下方 InputBarView 共享 MainContentView 统一底托，去掉重复矩形底纹与双横线，保持紧凑 6–8pt 呼吸间距。
-                .padding(.top, compactChrome ? 3 : outerVerticalPadding)
-                .padding(.bottom, 0)
+        let panel = chipProviders()
+        let enabled = viewModel.providers.filter(\.enabled)
+        let readiness = MultiModelReadinessPolicy.evaluate(
+            mode: mode,
+            panelProviders: panel,
+            enabledProviders: enabled
+        )
+
+        Group {
+            if mode == .council || mode == .debate {
+                if readiness == .ready {
+                    EmptyView()
+                } else {
+                    multiModelReadinessBar(mode: mode, readiness: readiness, dockMode: dockMode)
+                        .frame(maxWidth: ActiveProviderBarLayout.contentMaxWidth(for: dockMode) ?? .infinity)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, outerHorizontalPadding)
+                        .padding(.top, compactChrome ? 3 : outerVerticalPadding)
+                        .padding(.bottom, 0)
+                }
+            } else {
+                content(mode: mode, dockMode: dockMode, readiness: readiness)
+                    .frame(maxWidth: ActiveProviderBarLayout.contentMaxWidth(for: dockMode) ?? .infinity)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, outerHorizontalPadding)
+                    // 与下方 InputBarView 共享 MainContentView 统一底托，去掉重复矩形底纹与双横线，保持紧凑 6–8pt 呼吸间距。
+                    .padding(.top, compactChrome ? 3 : outerVerticalPadding)
+                    .padding(.bottom, 0)
+            }
+        }
+        .sheet(isPresented: $showQuickOnboarding) {
+            OnboardingWizardView(
+                viewModel: viewModel,
+                onOpenSettings: onOpenSettings
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OnboardingProviderSupport.providersDidQuickConfigureNotification)) { _ in
+            let latest = ProviderConfigStore.load()
+            if viewModel.providers != latest {
+                viewModel.providers = latest
+            }
         }
     }
 
     @ViewBuilder
-    private func content(mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
+    private func content(
+        mode: ConversationMode,
+        dockMode: DuoDockSurfaceMode,
+        readiness: MultiModelReadinessState
+    ) -> some View {
         let cardRadius = ActiveProviderBarLayout.cardCornerRadius(for: dockMode)
         let chipsKey = chipProviders().map { "\($0.id.uuidString):\($0.model)" }.joined(separator: ",")
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 10) {
-                label(mode, dockMode: dockMode)
-                Spacer(minLength: 8)
-                chips(mode, dockMode: dockMode)
-                trailingAction(mode, dockMode: dockMode)
-            }
-            VStack(alignment: .leading, spacing: compactStackSpacing) {
-                HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: compactChrome ? 5 : 7) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 10) {
                     label(mode, dockMode: dockMode)
                     Spacer(minLength: 8)
+                    chips(mode, dockMode: dockMode)
                     trailingAction(mode, dockMode: dockMode)
                 }
-                chips(mode, dockMode: dockMode)
+                VStack(alignment: .leading, spacing: compactStackSpacing) {
+                    HStack(alignment: .center, spacing: 8) {
+                        label(mode, dockMode: dockMode)
+                        Spacer(minLength: 8)
+                        trailingAction(mode, dockMode: dockMode)
+                    }
+                    chips(mode, dockMode: dockMode)
+                }
+            }
+            if case .singleProvider(_, let sameVendorSecondModel) = readiness {
+                inlineSingleProviderReadinessStrip(
+                    mode: mode,
+                    readiness: readiness,
+                    sameVendorSecondModel: sameVendorSecondModel,
+                    dockMode: dockMode
+                )
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: chipsKey)
@@ -257,11 +394,298 @@ struct ActiveProviderBar: View {
 
     @ViewBuilder
     private func trailingAction(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
-        if chipProviders().isEmpty, let onOpenSettings {
-            configureModelButton(mode: mode, dockMode: dockMode, action: onOpenSettings)
+        if chipProviders().isEmpty {
+            HStack(spacing: 6) {
+                quickConfigureButton(mode: mode, dockMode: dockMode, title: "60 秒快配")
+                if let onOpenSettings {
+                    configureModelButton(mode: mode, dockMode: dockMode, action: onOpenSettings)
+                }
+            }
         } else {
             picker(mode, dockMode: dockMode)
         }
+    }
+
+    /// Council / Debate 在可用模型数 < 2 时展示的 Duo 自适应准备度引导条。
+    private func multiModelReadinessBar(
+        mode: ConversationMode,
+        readiness: MultiModelReadinessState,
+        dockMode: DuoDockSurfaceMode
+    ) -> some View {
+        let cardRadius = ActiveProviderBarLayout.cardCornerRadius(for: dockMode)
+        let isZero = (readiness == .needsFirstProvider(mode: mode))
+        let accent: Color = isZero ? .orange : mode.kownTint
+        let guidanceText = MultiModelReadinessPolicy.message(for: readiness) ?? ""
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                readinessHeaderRow(
+                    icon: isZero ? "exclamationmark.triangle.fill" : "person.2.badge.plus",
+                    accent: accent,
+                    text: guidanceText
+                )
+                Spacer(minLength: 6)
+                readinessActionButtons(mode: mode, isZero: isZero, dockMode: dockMode)
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                readinessHeaderRow(
+                    icon: isZero ? "exclamationmark.triangle.fill" : "person.2.badge.plus",
+                    accent: accent,
+                    text: guidanceText
+                )
+                readinessActionButtons(mode: mode, isZero: isZero, dockMode: dockMode)
+            }
+        }
+        .padding(.horizontal, contentHorizontalPadding)
+        .padding(.vertical, compactChrome ? 5 : contentVerticalPadding)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                    .fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [accent.opacity(0.12), mode.kownSecondaryTint.opacity(0.04), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                .strokeBorder(accent.opacity(0.30), lineWidth: 1)
+        }
+        .shadow(
+            color: accent.opacity(dockMode == .innerExpanded ? 0.08 : 0.05),
+            radius: dockMode == .innerExpanded ? 9 : 6,
+            x: 0,
+            y: 3
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.activeProviderBar.readinessGuidance")
+    }
+
+    private func readinessHeaderRow(icon: String, accent: Color, text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: compactChrome ? 11 : 12, weight: .bold))
+                .foregroundStyle(accent)
+                .frame(width: compactChrome ? 22 : 26, height: compactChrome ? 22 : 26)
+                .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(text)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func readinessActionButtons(
+        mode: ConversationMode,
+        isZero: Bool,
+        dockMode: DuoDockSurfaceMode
+    ) -> some View {
+        HStack(spacing: 6) {
+            quickConfigureButton(
+                mode: mode,
+                dockMode: dockMode,
+                title: isZero ? "60 秒快配" : "+ 添一家模型"
+            )
+            if isZero, let onOpenSettings {
+                Button(action: onOpenSettings) {
+                    Text("设置")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(mode.kownTint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, compactChrome ? 5 : 7)
+                        .background(mode.kownTint.opacity(0.12), in: Capsule())
+                        .overlay(Capsule().strokeBorder(mode.kownTint.opacity(0.24), lineWidth: 1))
+                        .frame(minHeight: ActiveProviderBarLayout.actionHitTargetHeight(for: dockMode))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ProviderBarPressStyle())
+                .fixedSize()
+                .accessibilityLabel("打开设置")
+            }
+        }
+    }
+
+    /// Compare / Tournament 在仅 1 个可用模型时展示的内联准备度提示条（含 Compare 同厂商一键双模型快捷操作）。
+    private func inlineSingleProviderReadinessStrip(
+        mode: ConversationMode,
+        readiness: MultiModelReadinessState,
+        sameVendorSecondModel: String?,
+        dockMode: DuoDockSurfaceMode
+    ) -> some View {
+        let hint = MultiModelReadinessPolicy.message(for: readiness) ?? ""
+        let hitHeight = ActiveProviderBarLayout.actionHitTargetHeight(for: dockMode)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(mode.kownTint)
+                Text(hint)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                singleProviderInlineActions(
+                    mode: mode,
+                    sameVendorSecondModel: sameVendorSecondModel,
+                    dockMode: dockMode,
+                    hitHeight: hitHeight
+                )
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(mode.kownTint)
+                    Text(hint)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                singleProviderInlineActions(
+                    mode: mode,
+                    sameVendorSecondModel: sameVendorSecondModel,
+                    dockMode: dockMode,
+                    hitHeight: hitHeight
+                )
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, compactChrome ? 4 : 6)
+        .background(mode.kownTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(mode.kownTint.opacity(0.18), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.activeProviderBar.singleModelHint")
+    }
+
+    @ViewBuilder
+    private func singleProviderInlineActions(
+        mode: ConversationMode,
+        sameVendorSecondModel: String?,
+        dockMode: DuoDockSurfaceMode,
+        hitHeight: CGFloat
+    ) -> some View {
+        HStack(spacing: 6) {
+            if mode == .compare, let secondModel = sameVendorSecondModel {
+                let slug = ActiveProviderBarLayout.compactModelSlug(secondModel, maxCharacters: 16)
+                Button {
+                    enableSameVendorSecondCompareModel(secondModel)
+                } label: {
+                    Label("对比 \(slug)", systemImage: "plus.rectangle.on.rectangle")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            LinearGradient(
+                                colors: [mode.kownTint, mode.kownSecondaryTint],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule()
+                        )
+                        .frame(minHeight: hitHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ProviderBarPressStyle())
+                .fixedSize()
+                .accessibilityLabel("一键加入同厂商第二款模型 \(secondModel) 开启双模型对比")
+                .accessibilityIdentifier("kown.activeProviderBar.addSameVendorCompareModel")
+            }
+
+            Button {
+                #if os(iOS)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                #endif
+                showQuickOnboarding = true
+            } label: {
+                Label("添一家", systemImage: "plus.circle.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(mode.kownTint)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(mode.kownTint.opacity(0.13), in: Capsule())
+                    .overlay(Capsule().strokeBorder(mode.kownTint.opacity(0.26), lineWidth: 1))
+                    .frame(minHeight: hitHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(ProviderBarPressStyle())
+            .fixedSize()
+            .accessibilityLabel("60 秒粘贴 Key 添加下一家模型")
+        }
+    }
+
+    private func quickConfigureButton(
+        mode: ConversationMode,
+        dockMode: DuoDockSurfaceMode,
+        title: String
+    ) -> some View {
+        let hitHeight = ActiveProviderBarLayout.actionHitTargetHeight(for: dockMode)
+        return Button {
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            showQuickOnboarding = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "bolt.shield.fill")
+                    .font(.system(size: 11, weight: .bold))
+                Text(title)
+                    .font(.caption.weight(.bold))
+            }
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, compactChrome ? 5 : 7)
+            .background(
+                LinearGradient(
+                    colors: [mode.kownTint, mode.kownSecondaryTint],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+            }
+            .shadow(color: mode.kownTint.opacity(0.22), radius: 6, x: 0, y: 2)
+            .frame(minHeight: hitHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ProviderBarPressStyle())
+        .fixedSize()
+        .help("打开 60 秒粘贴 Key 快速配置向导")
+        .accessibilityLabel(title)
+    }
+
+    /// Compare 模式仅启用 1 家厂商时，一键将当前默认模型与该厂商第二款模型组成双模型对比面板。
+    private func enableSameVendorSecondCompareModel(_ secondModel: String) {
+        guard let sole = viewModel.providers.first(where: \.enabled) else { return }
+        #if os(iOS)
+        UISelectionFeedbackGenerator().selectionChanged()
+        #endif
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            let existing = viewModel.activeModelChoicesForCurrent
+            if existing.isEmpty {
+                viewModel.toggleCompareChoice(providerID: sole.id, model: sole.model)
+                viewModel.toggleCompareChoice(providerID: sole.id, model: secondModel)
+            } else if existing.count == 1 {
+                let secondChoice = ProviderModelChoice(providerID: sole.id, model: secondModel)
+                if existing[0] != secondChoice {
+                    viewModel.toggleCompareChoice(providerID: sole.id, model: secondModel)
+                }
+            }
+        }
+        triggerSwitchFeedback(for: sole.id)
     }
 
     /// 无可用模型时的醒目引导胶囊，与右侧「配置模型」主按钮形成清晰的视觉动线。
