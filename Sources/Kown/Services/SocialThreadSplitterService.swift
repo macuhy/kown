@@ -945,4 +945,594 @@ enum SocialThreadSplitterService {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.numberOfMatches(in: text, options: [], range: range)
     }
+
+    // MARK: - Round 3: 多模型议会 / 对比「4 个 AI 吵起来了」病毒式串推模板
+
+    /// LLM 润色精简模式。
+    enum SocialThreadPolishMode: String, CaseIterable, Identifiable, Sendable {
+        /// 精简瘦身至平台安全字数内，保留核心论点与 URL。
+        case condense
+        /// 强化首推 Hook 悬念、数字对比与反常识张力。
+        case sharpenHook
+        /// 提炼犀利金句与社交媒体口语节奏。
+        case punchyVoice
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .condense: return "AI 一键瘦身"
+            case .sharpenHook: return "AI 强化 Hook"
+            case .punchyVoice: return "AI 犀利润色"
+            }
+        }
+    }
+
+    /// 单个 AI 的立场分类（用于识别议会共识 vs 分歧阵营）。
+    private enum ModelPolarity: String, Sendable {
+        case positive
+        case negative
+        case conditional
+
+        var shortBadge: String {
+            switch self {
+            case .positive: return "赞成派"
+            case .negative: return "反对派"
+            case .conditional: return "审慎派"
+            }
+        }
+    }
+
+    private struct ExtractedModelStance {
+        let modelName: String
+        let rawResponse: String
+        let polarity: ModelPolarity
+        let crispTake: String
+    }
+
+    /// 将多模型回答（`[模型名: 回答]` + 可选主席结论）一键编排为「4 个 AI 吵起来了」高传播串推结构：
+    /// - 1 楼（Hook）：亮明议题与分歧结论（含数字对比 + 悬念引导）；
+    /// - 2 ~ (N+1) 楼（AI 观点）：各 AI 核心犀利观点，逐一压缩在目标平台权重预算内；
+    /// - 尾楼（TL;DR 互动）：主席裁决/核心结论 + 投票提问 CTA。
+    static func buildMultiModelDebateThread(
+        prompt: String,
+        responses: [String: String],
+        chairSummary: String? = nil,
+        modelOrder: [String]? = nil,
+        platform: SocialThreadPlatform = .x,
+        numberingStyle: SocialThreadNumberingStyle? = nil,
+        authorName: String = "Kown AI 议会",
+        authorHandle: String = "@kown_ai"
+    ) -> SocialThreadDraft {
+        let effectiveNumbering = numberingStyle ?? platform.recommendedNumberingStyle
+        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topic = cleanPrompt.isEmpty ? "这个争议话题" : cleanPrompt
+
+        // 确定模型出场顺序（尊重显式 modelOrder，否则按名称稳定排序，过滤空回答）
+        let orderedKeys: [String] = {
+            if let explicit = modelOrder, !explicit.isEmpty {
+                let explicitFiltered = explicit.filter { key in
+                    guard let val = responses[key] else { return false }
+                    return !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                let remaining = responses.keys
+                    .filter { !explicitFiltered.contains($0) }
+                    .filter { !(responses[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                    .sorted()
+                return explicitFiltered + remaining
+            }
+            return responses.keys
+                .filter { !(responses[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                .sorted()
+        }()
+
+        guard !orderedKeys.isEmpty else {
+            return split(
+                text: chairSummary ?? topic,
+                title: topic,
+                topic: topic,
+                platform: platform,
+                numberingStyle: effectiveNumbering,
+                includeClosingCTA: true,
+                authorName: authorName,
+                authorHandle: authorHandle
+            )
+        }
+
+        let stances: [ExtractedModelStance] = orderedKeys.map { name in
+            let raw = responses[name] ?? ""
+            return ExtractedModelStance(
+                modelName: name,
+                rawResponse: raw,
+                polarity: classifyModelPolarity(raw),
+                crispTake: extractSharpArgument(from: raw)
+            )
+        }
+
+        // 总楼层数 = 1（首推 Hook） + N（各 AI 观点） + 1（尾楼主席总结与投票）
+        let totalPosts = stances.count + 2
+        let suffixBudget = maxSuffixBudget(
+            estimatedTotal: totalPosts,
+            platform: platform,
+            numbering: effectiveNumbering
+        )
+        let bodyBudget = max(48, platform.maxCharacterLimit - suffixBudget)
+
+        // 统计分歧情况
+        let positiveList = stances.filter { $0.polarity == .positive }
+        let negativeList = stances.filter { $0.polarity == .negative }
+        let conditionalList = stances.filter { $0.polarity == .conditional }
+        let distinctCamps = [positiveList.count, negativeList.count, conditionalList.count].filter { $0 > 0 }.count
+        let hasDisagreement = distinctCamps >= 2
+
+        let splitSummary = buildCampSplitSummary(
+            positive: positiveList,
+            negative: negativeList,
+            conditional: conditionalList,
+            total: stances.count
+        )
+
+        // 1 楼：首推亮分歧结论 Hook
+        let shortTopic = truncatePreservingURLs(
+            topic.trimmingCharacters(in: CharacterSet(charactersIn: "「」\"\"''")),
+            maxWeight: min(76, bodyBudget / 2),
+            platform: platform,
+            ellipsis: "…"
+        )
+        let rawHook: String
+        if hasDisagreement {
+            rawHook = "🔥 \(stances.count) 个 AI 吵起来了！关于「\(shortTopic)」，居然直接分成 \(distinctCamps) 派（\(splitSummary)）！\n\n反常识的是每家都言之凿凿，下面逐楼亮出各 AI 最犀利的核心观点👇"
+        } else {
+            rawHook = "🤯 罕见！把「\(shortTopic)」同时丢给 \(stances.count) 个 AI，结果竟然全票一致（\(splitSummary)）！\n\n但各家给出的底层理由完全不同，逐楼拆给你看👇"
+        }
+        let hookBody = fitWithinBudget(rawHook, bodyBudget: bodyBudget, platform: platform)
+
+        var posts: [SocialThreadPost] = [
+            SocialThreadPost(
+                role: .hook,
+                speakerLabel: "\(stances.count) AI 议会",
+                body: hookBody
+            )
+        ]
+
+        // 2 ~ (N+1) 楼：各 AI 核心犀利观点
+        let slotBadges = ["🤖", "🧠", "💎", "⚡️", "🧭", "🔍"]
+        for (idx, stance) in stances.enumerated() {
+            let icon = slotBadges[idx % slotBadges.count]
+            let header = "\(icon) 【\(stance.modelName) · \(stance.polarity.shortBadge)】\n"
+            let headerWeight = measureWeight(header, platform: platform)
+            let takeBudget = max(24, bodyBudget - headerWeight)
+            let fittedTake = truncatePreservingURLs(
+                stance.crispTake,
+                maxWeight: takeBudget,
+                platform: platform,
+                ellipsis: "…"
+            )
+            let fullBody = fitWithinBudget(header + fittedTake, bodyBudget: bodyBudget, platform: platform)
+            posts.append(
+                SocialThreadPost(
+                    role: .aiStance,
+                    speakerLabel: stance.modelName,
+                    body: fullBody
+                )
+            )
+        }
+
+        // 尾楼：主席裁决 / 总结 + 互动投票提问
+        let closingBody = buildMultiModelClosingPost(
+            stances: stances,
+            chairSummary: chairSummary,
+            hasDisagreement: hasDisagreement,
+            bodyBudget: bodyBudget,
+            platform: platform
+        )
+        posts.append(
+            SocialThreadPost(
+                role: .closingCTA,
+                speakerLabel: chairSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? "主席裁决" : "议会总结",
+                body: closingBody
+            )
+        )
+
+        // 生成 3 套多模型议会专属备选 Hook
+        let hookCandidates = generateMultiModelHookCandidates(
+            shortTopic: shortTopic,
+            modelCount: stances.count,
+            splitSummary: splitSummary,
+            hasDisagreement: hasDisagreement,
+            bodyBudget: bodyBudget,
+            platform: platform
+        )
+
+        return SocialThreadDraft(
+            title: "\(stances.count) 个 AI 吵起来了：\(String(topic.prefix(24)))",
+            authorName: authorName,
+            authorHandle: authorHandle,
+            platform: platform,
+            numberingStyle: effectiveNumbering,
+            posts: posts,
+            hookAnalysis: evaluateHook(hookBody),
+            hookCandidates: hookCandidates
+        )
+    }
+
+    /// 直接从 Kown 会话 `Turn`（支持议会 / 对比 / 辩论模式）构建病毒式多模型串推草稿。
+    static func buildMultiModelDebateThread(
+        from turn: Turn,
+        platform: SocialThreadPlatform = .x,
+        numberingStyle: SocialThreadNumberingStyle? = nil
+    ) -> SocialThreadDraft {
+        let rawMap: [String: String] = {
+            if !turn.responses.isEmpty {
+                return turn.responses
+            }
+            if let lastDebate = turn.debateRounds?.last, !lastDebate.responses.isEmpty {
+                return lastDebate.responses
+            }
+            return [:]
+        }()
+
+        let orderedIDs: [String] = {
+            if !turn.panelOrder.isEmpty {
+                return turn.panelOrder
+            }
+            if let lastOrder = turn.debateRounds?.last?.panelOrder, !lastOrder.isEmpty {
+                return lastOrder
+            }
+            return rawMap.keys.sorted()
+        }()
+
+        var namedResponses: [String: String] = [:]
+        var orderedNames: [String] = []
+        var usedNames: Set<String> = []
+
+        for id in orderedIDs {
+            guard let text = rawMap[id],
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+            let rawName: String
+            if let cfg = turn.providerSnapshot[id] {
+                let modelShort = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                rawName = modelShort.isEmpty ? cfg.displayName : "\(cfg.displayName) (\(modelShort))"
+            } else {
+                rawName = id
+            }
+            var uniqueName = rawName
+            var suffix = 2
+            while usedNames.contains(uniqueName) {
+                uniqueName = "\(rawName) #\(suffix)"
+                suffix += 1
+            }
+            usedNames.insert(uniqueName)
+            namedResponses[uniqueName] = text
+            orderedNames.append(uniqueName)
+        }
+
+        let chair = [turn.chairSummary, turn.summaryText]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+
+        return buildMultiModelDebateThread(
+            prompt: turn.prompt,
+            responses: namedResponses,
+            chairSummary: chair,
+            modelOrder: orderedNames,
+            platform: platform,
+            numberingStyle: numberingStyle
+        )
+    }
+
+    // MARK: - 流式 LLM 润色与精简
+
+    /// 构造针对目标平台与剩余预算的 LLM 润色提示词（纯函数，便于测试与审计）。
+    static func buildPolishPrompt(
+        post: SocialThreadPost,
+        platform: SocialThreadPlatform,
+        numberingStyle: SocialThreadNumberingStyle,
+        index: Int,
+        total: Int,
+        mode: SocialThreadPolishMode
+    ) -> (system: String, user: String) {
+        let suffixBudget = numberingStyle.reservedWeight(index: index, total: total, platform: platform)
+        let targetBudget = max(24, platform.maxCharacterLimit - suffixBudget)
+        let countingNote = platform.usesXWeightedCounting
+            ? "X 加权规则：每个中文/全角/Emoji 占 2 权重，ASCII 占 1 权重，URL 固定占 23 权重；请将正文严格控制在 \(targetBudget) 权重以内（约 \(targetBudget / 2) 个汉字）。"
+            : "\(platform.displayName) 规则：正文严格控制在 \(targetBudget) 字以内。"
+
+        let modeInstruction: String
+        switch mode {
+        case .condense:
+            modeInstruction = "在不丢失核心论点、具体数字和所有 URL 的前提下，极致精简冗余措辞，使单楼自然落入字数限制内。"
+        case .sharpenHook:
+            modeInstruction = "强化开篇吸引力：加入清晰的数字对比、悬念留白或反常识张力，让读者一眼想点开看完整串推。"
+        case .punchyVoice:
+            modeInstruction = "改写为干脆利落的社交媒体口语节奏，删除 AI 腔与套话，保留犀利观点与可读性。"
+        }
+
+        let system = """
+        你是一位精通 X (Twitter)、Threads、微博与即刻传播节奏的社交媒体编辑。
+        \(countingNote)
+        规则：
+        1. 仅输出改写后的单楼正文纯文本，不要输出解释、前缀、引号或 Markdown 代码块；
+        2. 不要自行添加 \(index)/\(total) 或 🧵 等楼层编号后缀（系统会自动拼接）；
+        3. 原文如包含 URL 链接，必须原样完整保留，绝不可截断或篡改。
+        """
+
+        let roleHint = post.speakerLabel.map { "【角色/模型：\($0)】" } ?? "【楼层类型：\(post.role.badgeLabel)】"
+        let user = """
+        目标平台：\(platform.displayName)（第 \(index)/\(total) 楼）\(roleHint)
+        润色任务：\(modeInstruction)
+
+        原文：
+        \(post.body)
+        """
+        return (system, user)
+    }
+
+    /// 流式调用 LLM 润色/精简单个楼层，逐片吐出当前累积的洁净文本。
+    ///
+    /// 默认通过 `ProviderRegistry.client(for: config.kind)` 发起流式请求；测试时可注入自定义 `LLMClient`。
+    static func streamPolishPost(
+        _ post: SocialThreadPost,
+        platform: SocialThreadPlatform,
+        numberingStyle: SocialThreadNumberingStyle,
+        index: Int,
+        total: Int,
+        mode: SocialThreadPolishMode = .condense,
+        config: ProviderConfig,
+        apiKey: String,
+        client: (any LLMClient)? = nil
+    ) -> AsyncThrowingStream<String, Error> {
+        let promptPair = buildPolishPrompt(
+            post: post,
+            platform: platform,
+            numberingStyle: numberingStyle,
+            index: index,
+            total: total,
+            mode: mode
+        )
+        let activeClient = client ?? ProviderRegistry.client(for: config.kind)
+        var options = ChatOptions.default
+        options.systemPrompt = promptPair.system
+        options.temperature = mode == .condense ? 0.35 : 0.65
+
+        let upstream = activeClient.stream(
+            prompt: promptPair.user,
+            options: options,
+            config: config,
+            apiKey: apiKey
+        )
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var accumulated = ""
+                do {
+                    for try await chunk in upstream {
+                        if case .text(let delta) = chunk, !delta.isEmpty {
+                            accumulated += delta
+                            continuation.yield(cleanStreamedPolishText(accumulated))
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    /// 一次性异步润色单楼并在流结束后执行平台预算兜底校验（绝不返回超限文本）。
+    static func polishPost(
+        _ post: SocialThreadPost,
+        platform: SocialThreadPlatform,
+        numberingStyle: SocialThreadNumberingStyle,
+        index: Int,
+        total: Int,
+        mode: SocialThreadPolishMode = .condense,
+        config: ProviderConfig,
+        apiKey: String,
+        client: (any LLMClient)? = nil
+    ) async throws -> SocialThreadPost {
+        var latest = ""
+        for try await snapshot in streamPolishPost(
+            post,
+            platform: platform,
+            numberingStyle: numberingStyle,
+            index: index,
+            total: total,
+            mode: mode,
+            config: config,
+            apiKey: apiKey,
+            client: client
+        ) {
+            latest = snapshot
+        }
+
+        let cleaned = cleanStreamedPolishText(latest)
+        guard !cleaned.isEmpty else {
+            return condensePostLocally(
+                post,
+                platform: platform,
+                numberingStyle: numberingStyle,
+                index: index,
+                total: total
+            )
+        }
+
+        var updated = post
+        updated.body = cleaned
+        if updated.meter(platform: platform, index: index, total: total, numbering: numberingStyle).isOverLimit {
+            return condensePostLocally(
+                updated,
+                platform: platform,
+                numberingStyle: numberingStyle,
+                index: index,
+                total: total
+            )
+        }
+        return updated
+    }
+
+    /// 清理流式润色结果外层可能残留的引号或围栏。
+    private static func cleanStreamedPolishText(_ raw: String) -> String {
+        var s = normalizeLineEndings(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            let lines = s.components(separatedBy: "\n")
+            if lines.count >= 2 {
+                let droppedFirst = lines.dropFirst()
+                let trimmedLines = droppedFirst.last?.trimmingCharacters(in: .whitespaces) == "```"
+                    ? Array(droppedFirst.dropLast())
+                    : Array(droppedFirst)
+                s = trimmedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if s.count >= 2,
+           (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("“") && s.hasSuffix("”")) {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+
+    // MARK: - 多模型分歧提取内部辅助
+
+    private static func classifyModelPolarity(_ rawText: String) -> ModelPolarity {
+        let head = String(stripRedundantFillers(rawText).prefix(120)).lowercased()
+        let negativeSignals = [
+            "不能", "不建议", "不要", "反对", "不推荐", "别吃", "风险高", "不适合",
+            "倒掉", "避免", "不值得", "no,", "don't", "do not", "not recommended", "avoid"
+        ]
+        let conditionalSignals = [
+            "取决于", "看情况", "视情况", "分场景", "有条件", "谨慎", "一方面", "depends", "it depends"
+        ]
+        let positiveSignals = [
+            "可以", "建议", "推荐", "支持", "值得", "可行", "能吃", "能。", "能，",
+            "应该", "首选", "强烈推荐", "yes,", "recommend", "worth it"
+        ]
+
+        if negativeSignals.contains(where: { head.contains($0) }) {
+            return .negative
+        }
+        if conditionalSignals.contains(where: { head.contains($0) }) {
+            return .conditional
+        }
+        if positiveSignals.contains(where: { head.contains($0) }) {
+            return .positive
+        }
+        return .conditional
+    }
+
+    private static func extractSharpArgument(from rawText: String) -> String {
+        let cleaned = stripRedundantFillers(rawText)
+        let sentences = splitIntoSentences(cleaned)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !sentences.isEmpty else { return cleaned }
+
+        // 优先保留前 2 句核心论断与依据，保持观点犀利不拖沓
+        if sentences.count == 1 {
+            return sentences[0]
+        }
+        let first = sentences[0]
+        let second = sentences[1]
+        let sep = endsWithCJKPunctuation(first) ? "" : " "
+        return first + sep + second
+    }
+
+    private static func buildCampSplitSummary(
+        positive: [ExtractedModelStance],
+        negative: [ExtractedModelStance],
+        conditional: [ExtractedModelStance],
+        total: Int
+    ) -> String {
+        var parts: [String] = []
+        if !negative.isEmpty {
+            let names = negative.count == 1 ? negative[0].modelName : "\(negative.count) 家"
+            parts.append("\(names)明确反对")
+        }
+        if !positive.isEmpty {
+            let names = positive.count == 1 ? positive[0].modelName : "\(positive.count) 家"
+            parts.append("\(names)力挺可行")
+        }
+        if !conditional.isEmpty {
+            let names = conditional.count == 1 ? conditional[0].modelName : "\(conditional.count) 家"
+            parts.append("\(names)主张看场景")
+        }
+        if parts.isEmpty {
+            return "\(total) 家观点各有侧重"
+        }
+        return parts.joined(separator: " vs ")
+    }
+
+    private static func buildMultiModelClosingPost(
+        stances: [ExtractedModelStance],
+        chairSummary: String?,
+        hasDisagreement: Bool,
+        bodyBudget: Int,
+        platform: SocialThreadPlatform
+    ) -> String {
+        let votePrompt: String
+        if hasDisagreement {
+            let candidates = stances.prefix(4).enumerated().map { idx, s in
+                "\(idx + 1).\(s.modelName)"
+            }.joined(separator: " / ")
+            votePrompt = "\n\n🗳️ 投票：你站哪位 AI？（\(candidates)）评论区打编号👇"
+        } else {
+            votePrompt = "\n\n🗳️ 投票：你认同这次 \(stances.count) 个 AI 的一致结论吗？赞同扣 1，有反例评论区踢馆👇"
+        }
+
+        let cleanedChair = chairSummary.map { stripRedundantFillers($0) } ?? ""
+        let summaryPrefix = cleanedChair.isEmpty ? "📌 总结：" : "⚖️ 主席裁决："
+        let summarySource = cleanedChair.isEmpty
+            ? "多数派强调底线风控，少数派提供了不同视角的破局思路，结合自身约束做选择最稳。"
+            : extractSharpArgument(from: cleanedChair)
+
+        let fixedWeight = measureWeight(summaryPrefix + votePrompt, platform: platform)
+        let available = max(20, bodyBudget - fixedWeight)
+        let fittedSummary = truncatePreservingURLs(
+            summarySource,
+            maxWeight: available,
+            platform: platform,
+            ellipsis: "…"
+        )
+        return fitWithinBudget(summaryPrefix + fittedSummary + votePrompt, bodyBudget: bodyBudget, platform: platform)
+    }
+
+    private static func generateMultiModelHookCandidates(
+        shortTopic: String,
+        modelCount: Int,
+        splitSummary: String,
+        hasDisagreement: Bool,
+        bodyBudget: Int,
+        platform: SocialThreadPlatform
+    ) -> [SocialThreadHookCandidate] {
+        let raw: [(SocialThreadHookCandidate.Style, String)] = [
+            (
+                .suspense,
+                "我把「\(shortTopic)」同时抛给 \(modelCount) 个顶级 AI，结果评论区要炸了👇\n\n为什么只有 1 家敢唱反调？往下看各家原话："
+            ),
+            (
+                .numericContrast,
+                "实测 \(modelCount) 个 AI 同题交锋（\(splitSummary)）！关于「\(shortTopic)」，1 串看清到底谁在说人话、谁在打太极👇"
+            ),
+            (
+                .counterIntuitive,
+                hasDisagreement
+                    ? "反常识！以为 AI 答案都差不多？面对「\(shortTopic)」，\(modelCount) 个 AI 直接吵翻天，少数派的理由反而最戳心👇"
+                    : "反常识！平时爱互怼的 \(modelCount) 个 AI，面对「\(shortTopic)」居然罕见全票一致，但真正值钱的是它们各自不同的底牌👇"
+            )
+        ]
+
+        return raw.map { style, text in
+            let fitted = fitWithinBudget(text, bodyBudget: bodyBudget, platform: platform)
+            return SocialThreadHookCandidate(
+                style: style,
+                text: fitted,
+                analysis: evaluateHook(fitted)
+            )
+        }
+    }
 }
