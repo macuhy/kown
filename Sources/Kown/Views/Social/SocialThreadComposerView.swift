@@ -1,4 +1,6 @@
 import SwiftUI
+import ImageIO
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #else
@@ -24,6 +26,10 @@ struct SocialThreadComposerView: View {
     @State private var showHookDrawer = false
     @State private var polishingPostID: UUID?
     @State private var activePolishTask: Task<Void, Never>?
+    @State private var isRenderingImage = false
+    #if os(iOS)
+    @State private var shareActivityPayload: SocialThreadActivityPayload?
+    #endif
 
     /// 可选流式 LLM 润色配置（提供时解锁单楼「AI 润色瘦身」流式交互）。
     let polishConfig: ProviderConfig?
@@ -106,6 +112,11 @@ struct SocialThreadComposerView: View {
             activePolishTask?.cancel()
             activePolishTask = nil
         }
+        #if os(iOS)
+        .sheet(item: $shareActivityPayload) { payload in
+            SocialThreadActivitySheet(activityItems: payload.items)
+        }
+        #endif
         .kownEraseToAnyView()
     }
 
@@ -527,6 +538,16 @@ struct SocialThreadComposerView: View {
             }
             .buttonStyle(.borderless)
 
+            if draft.platform == .x {
+                Button {
+                    launchXIntent(forPostAt: index)
+                } label: {
+                    Label("发 X", systemImage: "arrow.up.right.square")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+            }
+
             SocialThreadMeterRingView(meter: meter, platform: draft.platform)
                 .kownEraseToAnyView()
         }
@@ -760,7 +781,18 @@ struct SocialThreadComposerView: View {
     // MARK: - 底部状态与导出动作条
 
     private var statusFooterBar: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
+            statusFeedbackLine.kownEraseToAnyView()
+            exportActionButtonsRow.kownEraseToAnyView()
+        }
+        .padding(.horizontal, duoLayout.contentHorizontalInset)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var statusFeedbackLine: some View {
+        HStack(spacing: 8) {
             if let message = feedbackMessage {
                 Label(message, systemImage: feedbackIsError ? "xmark.circle.fill" : "checkmark.circle.fill")
                     .font(.caption.weight(.medium))
@@ -772,21 +804,59 @@ struct SocialThreadComposerView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-
-            Spacer(minLength: 6)
-
-            Button {
-                copyEntireThread()
-            } label: {
-                Label("复制整串", systemImage: "doc.on.clipboard")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            Spacer(minLength: 4)
         }
-        .padding(.horizontal, duoLayout.contentHorizontalInset)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var exportActionButtonsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    copyEntireThread()
+                } label: {
+                    Label("复制整串", systemImage: "doc.on.clipboard")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    copyThreadLongImage()
+                } label: {
+                    Label("复制 3× 长图", systemImage: "photo.on.rectangle.angled")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRenderingImage || draft.posts.isEmpty)
+
+                Button {
+                    exportThreadLongImageFile()
+                } label: {
+                    #if os(macOS)
+                    Label("保存长图…", systemImage: "square.and.arrow.down")
+                        .font(.caption.weight(.semibold))
+                    #else
+                    Label("分享长图…", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                    #endif
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRenderingImage || draft.posts.isEmpty)
+
+                Button {
+                    launchXIntent(forPostAt: 0)
+                } label: {
+                    Label("首推一键发 X", systemImage: "paperplane.fill")
+                        .font(.caption.weight(.bold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(draft.posts.isEmpty)
+            }
+        }
         .kownEraseToAnyView()
     }
 
@@ -967,6 +1037,65 @@ struct SocialThreadComposerView: View {
         showFeedback("已复制整串 \(draft.posts.count) 楼带分隔符文本", isError: false)
     }
 
+    private func launchXIntent(forPostAt index: Int) {
+        guard let url = draft.xIntentTweetURL(forPostAt: index) else {
+            showFeedback("第 \(index + 1) 楼正文为空，无法唤起发推", isError: true)
+            return
+        }
+        Platform.open(url)
+        showFeedback("已通过 X Intent 唤起第 \(index + 1) 楼发推页面", isError: false)
+    }
+
+    private func copyThreadLongImage() {
+        isRenderingImage = true
+        let ok = SocialThreadImageRenderer.copyToClipboard(draft: draft)
+        isRenderingImage = false
+        if ok {
+            showFeedback("已复制整串 3× 高清长图 PNG 到剪贴板", isError: false)
+        } else {
+            showFeedback("长图渲染失败，请重试", isError: true)
+        }
+    }
+
+    private func exportThreadLongImageFile() {
+        #if os(macOS)
+        isRenderingImage = true
+        guard let output = SocialThreadImageRenderer.renderPNG(draft: draft) else {
+            isRenderingImage = false
+            showFeedback("长图渲染失败，无法保存", isError: true)
+            return
+        }
+        isRenderingImage = false
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = SocialThreadImageRenderer.suggestedFileName(for: draft)
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try output.pngData.write(to: url, options: .atomic)
+                showFeedback("已保存 3× 串推长图（\(output.pixelWidth)×\(output.pixelHeight)px）", isError: false)
+            } catch {
+                showFeedback("保存长图失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+        #else
+        isRenderingImage = true
+        defer { isRenderingImage = false }
+        guard let fileURL = SocialThreadImageRenderer.writeTemporaryPNG(draft: draft) else {
+            showFeedback("长图渲染失败，无法调用系统分享", isError: true)
+            return
+        }
+        var items: [Any] = [fileURL]
+        if let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) {
+            items = [image, fileURL]
+        }
+        shareActivityPayload = SocialThreadActivityPayload(items: items)
+        #endif
+    }
+
     private func showFeedback(_ message: String, isError: Bool) {
         withAnimation(.easeInOut(duration: 0.18)) {
             feedbackMessage = message
@@ -1041,3 +1170,304 @@ struct SocialThreadMeterRingView: View {
         .kownEraseToAnyView()
     }
 }
+
+// MARK: - 整串 Thread 3× 高清长图画布与渲染器
+
+/// 整串 Thread 导出用高清时间线长图画布（强制浅色高对比编辑纸张配色，避免深色模式渲染发白）。
+struct SocialThreadLongImageCanvasView: View {
+    let draft: SocialThreadDraft
+    let sanitizationReport: ExportSanitizationReport
+
+    private let canvasTop = Color(red: 0.948, green: 0.960, blue: 0.982)
+    private let canvasBottom = Color(red: 0.976, green: 0.978, blue: 0.990)
+    private let inkPrimary = Color(red: 0.09, green: 0.11, blue: 0.15)
+    private let inkSecondary = Color(red: 0.40, green: 0.44, blue: 0.51)
+
+    private var accent: Color {
+        switch draft.platform {
+        case .x: return Color(red: 0.11, green: 0.56, blue: 0.92)
+        case .threads: return Color(red: 0.16, green: 0.18, blue: 0.24)
+        case .weibo: return Color(red: 0.88, green: 0.24, blue: 0.18)
+        case .jike: return Color(red: 0.86, green: 0.64, blue: 0.05)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            topAccentStrip.kownEraseToAnyView()
+            cardInterior.kownEraseToAnyView()
+        }
+        .frame(width: SocialThreadImageRenderer.canvasWidth, alignment: .leading)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(22)
+        .background(LinearGradient(colors: [canvasTop, canvasBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+        .environment(\.colorScheme, .light)
+        .kownEraseToAnyView()
+    }
+
+    private var topAccentStrip: some View {
+        LinearGradient(
+            colors: [accent, accent.opacity(0.45)],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        .frame(height: 5)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22))
+        .kownEraseToAnyView()
+    }
+
+    private var cardInterior: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            canvasHeader.kownEraseToAnyView()
+            Divider()
+            canvasTimelinePosts.kownEraseToAnyView()
+            Divider()
+            canvasFooter.kownEraseToAnyView()
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 18)
+        .kownEraseToAnyView()
+    }
+
+    private var canvasHeader: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(accent.gradient)
+                Image(systemName: draft.platform.systemImage)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(draft.title.isEmpty ? "Kown 串推精选" : draft.title)
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(inkPrimary)
+                    .lineLimit(2)
+                Text("\(draft.authorName) \(draft.authorHandle) · \(draft.platform.shortLabel) · 共 \(draft.posts.count) 楼")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(inkSecondary)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var canvasTimelinePosts: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(draft.posts.enumerated()), id: \.element.id) { idx, post in
+                canvasPostRow(index: idx, post: post, isLast: idx == draft.posts.count - 1)
+                    .kownEraseToAnyView()
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func canvasPostRow(index: Int, post: SocialThreadPost, isLast: Bool) -> some View {
+        let rendered = draft.renderedPost(at: index)
+
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(spacing: 4) {
+                ZStack {
+                    Circle().fill(accent.opacity(index == 0 ? 1.0 : 0.80))
+                    Text("\(index + 1)")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 24, height: 24)
+
+                if !isLast {
+                    Rectangle()
+                        .fill(accent.opacity(0.24))
+                        .frame(width: 2)
+                        .frame(maxHeight: .infinity)
+                }
+            }
+            .frame(width: 26)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(post.speakerLabel ?? draft.authorName)
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(inkPrimary)
+                    Text(post.role.badgeLabel)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.10), in: Capsule())
+                        .kownEraseToAnyView()
+                }
+
+                Text(rendered)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(inkPrimary)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, isLast ? 2 : 14)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var canvasFooter: some View {
+        HStack(spacing: 8) {
+            Text("Kown · 裂变拆楼工坊")
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(inkPrimary)
+
+            Spacer(minLength: 4)
+
+            Text(sanitizationReport.hasSensitiveContent ? "SafeShare 已脱敏" : "3× 高清串推长图")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(inkSecondary)
+        }
+        .kownEraseToAnyView()
+    }
+}
+
+/// 整串 Thread 3× 高清 PNG 长图渲染与跨平台导出器。
+enum SocialThreadImageRenderer {
+    static let defaultExportScale: CGFloat = 3.0
+    static let canvasWidth: CGFloat = 460
+
+    struct RenderOutput: Sendable {
+        let pngData: Data
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let pointSize: CGSize
+        let appliedScale: CGFloat
+        let sanitizationReport: ExportSanitizationReport
+    }
+
+    /// 将整串 `SocialThreadDraft` 渲染为 3× 高清 PNG（自动应用 SafeShare 脱敏保护与 16,000px 位图安全上限）。
+    @MainActor
+    static func renderPNG(
+        draft: SocialThreadDraft,
+        exportScale: CGFloat = defaultExportScale,
+        sanitizationOptions: ExportSanitizationOptions? = nil
+    ) -> RenderOutput? {
+        guard !draft.posts.isEmpty else { return nil }
+        let resolved = draft.resolvedForExport(options: sanitizationOptions)
+        let canvas = SocialThreadLongImageCanvasView(
+            draft: resolved.draft,
+            sanitizationReport: resolved.report
+        )
+
+        let renderer = ImageRenderer(content: canvas)
+        var contentSize: CGSize = .zero
+        renderer.render { size, _ in contentSize = size }
+        guard contentSize.width > 1, contentSize.height > 1 else { return nil }
+
+        let targetScale = AnswerCardExportLayout.renderScale(
+            for: contentSize,
+            preferredScale: exportScale
+        )
+        renderer.scale = targetScale
+
+        guard let cgImage = renderer.cgImage,
+              let pngData = encodePNG(cgImage) else {
+            return nil
+        }
+        return RenderOutput(
+            pngData: pngData,
+            pixelWidth: cgImage.width,
+            pixelHeight: cgImage.height,
+            pointSize: contentSize,
+            appliedScale: targetScale,
+            sanitizationReport: resolved.report
+        )
+    }
+
+    /// 一键渲染 3× 长图并写入系统剪贴板。
+    @discardableResult
+    @MainActor
+    static func copyToClipboard(
+        draft: SocialThreadDraft,
+        exportScale: CGFloat = defaultExportScale
+    ) -> Bool {
+        guard let output = renderPNG(draft: draft, exportScale: exportScale) else { return false }
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(output.pngData, forType: .png)
+        if let nsImage = NSImage(data: output.pngData), let tiff = nsImage.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+        if pb.writeObjects([item]) {
+            return true
+        }
+        if let nsImage = NSImage(data: output.pngData) {
+            return pb.writeObjects([nsImage])
+        }
+        return false
+        #else
+        guard let uiImage = UIImage(data: output.pngData) else { return false }
+        UIPasteboard.general.image = uiImage
+        return true
+        #endif
+    }
+
+    /// 将 3× 高清长图写入临时目录并返回文件 URL（供 iOS 系统分享使用）。
+    @MainActor
+    static func writeTemporaryPNG(
+        draft: SocialThreadDraft,
+        exportScale: CGFloat = defaultExportScale
+    ) -> URL? {
+        guard let output = renderPNG(draft: draft, exportScale: exportScale) else { return nil }
+        let fileName = suggestedFileName(for: draft)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try output.pngData.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// 生成安全导出文件名（`.png`）。
+    static func suggestedFileName(for draft: SocialThreadDraft) -> String {
+        let cleaned = draft.title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleaned.isEmpty ? "Kown-串推长图" : String(cleaned.prefix(24))
+        return "\(base)-\(draft.platform.rawValue)-thread.png"
+    }
+
+    private static func encodePNG(_ cgImage: CGImage) -> Data? {
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return mutableData as Data
+    }
+}
+
+#if os(iOS)
+private struct SocialThreadActivityPayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
+private struct SocialThreadActivitySheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif

@@ -203,7 +203,7 @@ enum SocialThreadCharacterMeter {
     static let xFixedURLWeight: Int = 23
 
     /// URL 匹配正则：捕获 `https?://...` 与 `www.xxx.yy/...`，避开空白与常见中文/英文闭合括号。
-    private static let urlRegexPattern = #"(?:https?://|www\.)[^\s\u{3000}<>"'`）)】」』》]+"#
+    private static let urlRegexPattern = #"(?:https?://|www\.)[^\s\u3000<>"'`）)】」』》]+"#
 
     /// 末尾可能粘连在 URL 后的标点（不应被当作 URL 的一部分）。
     private static let trailingURLPunctuation: Set<Character> = [

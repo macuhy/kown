@@ -240,12 +240,12 @@ enum SocialThreadSplitterService {
             "secret", "surprising", "why", "here's why", "turns out", "wait until"
         ]
         let suspenseHits = suspenseKeywords.filter { lower.contains($0) }.count
-        suspense += min(20, suspenseHits * 8)
+        suspense += min(22, suspenseHits * 9)
         if trimmed.contains("？") || trimmed.contains("?") {
             suspense += 8
         }
         if trimmed.contains("👇") || trimmed.contains("🧵") || trimmed.contains("↓") || trimmed.contains("…") {
-            suspense += 7
+            suspense += 8
         }
         suspense = min(35, suspense)
         if suspense >= 18 {
@@ -361,7 +361,7 @@ enum SocialThreadSplitterService {
             ),
             (
                 .counterIntuitive,
-                "反常识暴击：关于「\(shortTopic)」，大多数人以为对的做法其实正好相反！\n\n别再踩坑了，一串拆透底层逻辑与可执行清单👇"
+                "反常识暴击：关于「\(shortTopic)」，90% 的人以为对的做法其实正好相反！\n\n别再踩坑了，\(countLabel) 条清单拆透底层真相👇"
             )
         ]
 
