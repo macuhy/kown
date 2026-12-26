@@ -116,6 +116,84 @@ struct SettingsView: View {
         return availableWidth <= 0 || availableWidth >= splitSettingsMinimumWidth
     }
 
+    /// Provider 卡片状态摘要(用于模型厂商卡片徽章渲染与单测验证)。
+    struct ProviderCardSummary: Equatable {
+        enum Readiness: Equatable {
+            case disabled
+            case ready
+            case missingKey
+            case incomplete
+
+            var label: String {
+                switch self {
+                case .disabled:   return "关闭"
+                case .ready:      return "就绪"
+                case .missingKey: return "缺 Key"
+                case .incomplete: return "待补全"
+                }
+            }
+
+            var tint: Color {
+                switch self {
+                case .disabled:   return .secondary
+                case .ready:      return Color(red: 0.14, green: 0.68, blue: 0.44)
+                case .missingKey: return Color(red: 0.92, green: 0.62, blue: 0.14)
+                case .incomplete: return Color(red: 0.92, green: 0.42, blue: 0.16)
+                }
+            }
+        }
+
+        let readiness: Readiness
+        let modelCountBadge: String
+        let roleBadges: [String]
+
+        static func make(config: ProviderConfig, hasStoredKey: Bool) -> ProviderCardSummary {
+            let knownCount = ProviderModelCatalog.knownModels(for: config).count
+            let modelCountBadge: String
+            if config.kind.isAppleFM {
+                modelCountBadge = "端侧"
+            } else if config.kind.isCLI {
+                modelCountBadge = "CLI"
+            } else if knownCount > 0 {
+                modelCountBadge = "\(knownCount) 模型"
+            } else {
+                modelCountBadge = "自定义"
+            }
+
+            let isEndpointComplete: Bool
+            if config.kind.isAppleFM {
+                isEndpointComplete = true
+            } else if config.kind.isCLI {
+                isEndpointComplete = !(config.cliCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } else {
+                isEndpointComplete = !config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+
+            let readiness: Readiness
+            if !config.enabled {
+                readiness = .disabled
+            } else if !isEndpointComplete {
+                readiness = .incomplete
+            } else if config.kind.needsAPIKey && !hasStoredKey {
+                readiness = .missingKey
+            } else {
+                readiness = .ready
+            }
+
+            var roles: [String] = []
+            if config.isChair { roles.append("主席") }
+            if config.isSummary { roles.append("总结") }
+            if config.isKeyboardModel { roles.append("键盘") }
+
+            return ProviderCardSummary(
+                readiness: readiness,
+                modelCountBadge: modelCountBadge,
+                roleBadges: roles
+            )
+        }
+    }
+
     enum Tab: String, CaseIterable, Identifiable, Hashable {
         case providers
         case modelDoctor
@@ -1321,56 +1399,58 @@ struct SettingsView: View {
 
     private var mobileProvidersList: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 14) {
                 mobileProviderHero
                 mobileProviderMetrics
 
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Provider 配置")
-                            .font(.headline)
-                        Text("点进卡片即可编辑连接、模型、API Key 和 Council 角色。")
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("模型厂商卡片")
+                            .font(.headline.weight(.bold))
+                        Text("右侧开关可一键启停，点卡片编辑模型、Key 与 Council 角色。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 12)
-                    Text("\(viewModel.providers.count) 家")
+                    Spacer(minLength: 8)
+                    Text("\(viewModel.providers.filter(\.enabled).count)/\(viewModel.providers.count) 启用")
                         .font(.caption.weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 9)
+                        .foregroundStyle(tab.tint)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color.secondary.opacity(0.10), in: Capsule(style: .continuous))
+                        .background(tab.tint.opacity(0.12), in: Capsule(style: .continuous))
                 }
 
                 if viewModel.providers.isEmpty {
                     mobileEmptyProvidersCard
                 } else {
-                    LazyVStack(spacing: 12) {
+                    let columns = [GridItem(.adaptive(minimum: 310), spacing: 12, alignment: .top)]
+                    LazyVGrid(columns: columns, spacing: 12) {
                         ForEach($viewModel.providers) { $cfg in
-                            NavigationLink {
-                                MobileProviderEditorView(
-                                    config: $cfg,
-                                    onDelete: {
-                                        viewModel.removeProvider(cfg.id)
-                                    },
-                                    onSave: {
-                                        viewModel.saveProviders()
-                                    },
-                                    onToggleChair: { newValue in
-                                        viewModel.setChair(cfg.id, isChair: newValue)
-                                    },
-                                    onToggleSummary: { newValue in
-                                        viewModel.setSummary(cfg.id, isSummary: newValue)
-                                    },
-                                    onToggleKeyboard: { newValue in
-                                        viewModel.setKeyboardModel(cfg.id, newValue)
-                                    }
-                                )
-                            } label: {
-                                MobileProviderSummaryRow(config: cfg)
-                            }
-                            .buttonStyle(.plain)
+                            MobileProviderCardTile(
+                                config: $cfg,
+                                onToggleEnabled: { viewModel.saveProviders() },
+                                destination: {
+                                    MobileProviderEditorView(
+                                        config: $cfg,
+                                        onDelete: {
+                                            viewModel.removeProvider(cfg.id)
+                                        },
+                                        onSave: {
+                                            viewModel.saveProviders()
+                                        },
+                                        onToggleChair: { newValue in
+                                            viewModel.setChair(cfg.id, isChair: newValue)
+                                        },
+                                        onToggleSummary: { newValue in
+                                            viewModel.setSummary(cfg.id, isSummary: newValue)
+                                        },
+                                        onToggleKeyboard: { newValue in
+                                            viewModel.setKeyboardModel(cfg.id, newValue)
+                                        }
+                                    )
+                                }
+                            )
                         }
                     }
                 }
@@ -1380,8 +1460,8 @@ struct SettingsView: View {
                 KeyboardBridgeSettingsCard { viewModel.setKeyboardBridgeEnabled($0) }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
         }
         .scrollIndicators(.hidden)
     }
@@ -1389,9 +1469,16 @@ struct SettingsView: View {
     @State private var watchSyncDone = false
     /// Apple Watch 独立表盘:把当前 OpenAI 兼容模型推送到表盘(共享 App Group)。
     private var watchSyncCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Apple Watch", systemImage: "applewatch")
-                .font(.headline)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "applewatch")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(tab.tint)
+                    .frame(width: 28, height: 28)
+                    .background(tab.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Text("Apple Watch 同步")
+                    .font(.headline)
+            }
             Text("把一个 OpenAI 兼容、已填 API Key 的模型同步给表盘,即可在手表上独立提问(语音输入 + 朗读回答)。改动模型会自动同步,也可手动推送。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1399,25 +1486,35 @@ struct SettingsView: View {
             Button {
                 watchSyncDone = viewModel.syncWatchProvider()
             } label: {
-                Label(watchSyncDone ? "已同步" : "同步到 Apple Watch",
+                Label(watchSyncDone ? "已同步到表盘" : "同步到 Apple Watch",
                       systemImage: watchSyncDone ? "checkmark.circle.fill" : "arrow.up.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 40)
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .tint(watchSyncDone ? .green : tab.tint)
         }
-        .padding(13)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(tab.tint.opacity(0.14), lineWidth: 1)
+        }
     }
 
     private var mobileProviderHero: some View {
         let total = viewModel.providers.count
         let enabled = viewModel.providers.filter(\.enabled).count
+        let readyCount = viewModel.providers.filter { cfg in
+            ProviderCardSummary.make(config: cfg, hasStoredKey: KeychainStore.hasKey(id: cfg.id)).readiness == .ready
+        }.count
         let tint = enabled == 0 ? Color.orange : tab.tint
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [tint.opacity(0.24), tint.opacity(0.08)],
@@ -1429,113 +1526,89 @@ struct SettingsView: View {
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(tint)
                 }
-                .frame(width: 42, height: 42)
+                .frame(width: 44, height: 44)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(tint.opacity(0.22), lineWidth: 1)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(enabled == 0 ? "先启用一个模型" : "模型已准备好")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(enabled == 0 ? "先启用一个模型" : "模型配置已就绪")
                         .font(.headline.weight(.bold))
-                    Text(enabled == 0 ? "添加或打开任意 Provider 后即可开始对话。" : "当前有 \(enabled) 家 Provider 可参与回答, 可继续调整默认角色。")
+                    Text(enabled == 0 ? "添加或打开任意 Provider 后即可开始对话。" : "\(readyCount) 家已就绪，共 \(enabled)/\(total) 家启用。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
 
                 addProviderMenu
                     .labelStyle(.iconOnly)
                     .font(.headline.weight(.bold))
-                    .frame(width: 38, height: 38)
-                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .frame(width: 44, height: 44)
+                    .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                    }
                     .foregroundStyle(tint)
             }
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
-                mobileHeroChip(title: "启用", value: "\(enabled)/\(total)", color: enabled == 0 ? .orange : .green)
-                mobileHeroChip(title: "总数", value: "\(total)", color: .secondary)
-                if let chair = viewModel.providers.first(where: \.isChair) {
-                    mobileHeroChip(title: "Chair", value: chair.displayName, color: .orange)
-                }
-            }
         }
-        .padding(11)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(tint.opacity(0.18), lineWidth: 1)
         }
         .shadow(color: tint.opacity(0.06), radius: 12, x: 0, y: 8)
     }
 
     private var mobileProviderMetrics: some View {
         let enabled = viewModel.providers.filter(\.enabled).count
+        let total = viewModel.providers.count
         let chair = viewModel.providers.first(where: \.isChair)?.displayName ?? "未设置"
         let summary = viewModel.providers.first(where: \.isSummary)?.displayName ?? "未设置"
-        let apiProviders = viewModel.providers.filter { !$0.kind.isCLI }.count
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                mobileMetricCard(title: "可用模型", value: "\(enabled)", icon: "bolt.fill", color: enabled == 0 ? .orange : .green)
-                mobileMetricCard(title: "Chair", value: chair, icon: "crown.fill", color: .orange)
-                mobileMetricCard(title: "Summary", value: summary, icon: "list.bullet.rectangle.fill", color: .teal)
-                mobileMetricCard(title: "API Provider", value: "\(apiProviders)", icon: "network", color: .blue)
-            }
-            .padding(.vertical, 1)
+        let totalKnownModels = viewModel.providers.reduce(0) { sum, cfg in
+            sum + max(1, ProviderModelCatalog.knownModels(for: cfg).count)
         }
-    }
-
-    private func mobileHeroChip(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(color)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .monospacedDigit()
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(color.opacity(0.13), lineWidth: 1)
+        return BalancedMetricLayout(minimumItemWidth: 148, spacing: 10) {
+            mobileMetricCard(title: "可用厂商", value: "\(enabled)/\(total)", icon: "bolt.fill", color: enabled == 0 ? .orange : .green)
+            mobileMetricCard(title: "Chair 主席", value: chair, icon: "crown.fill", color: .orange)
+            mobileMetricCard(title: "Summary", value: summary, icon: "list.bullet.rectangle.fill", color: .teal)
+            mobileMetricCard(title: "目录模型", value: "\(totalKnownModels) 个", icon: "cpu", color: .blue)
         }
     }
 
     private func mobileMetricCard(title: String, value: String, icon: String, color: Color) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(color)
-                .frame(width: 26, height: 26)
+                .frame(width: 30, height: 30)
                 .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(value)
-                    .font(.caption.weight(.bold))
+                    .font(.subheadline.weight(.bold))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.76)
+                    .monospacedDigit()
                 Text(title)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .frame(width: 132, alignment: .leading)
-        .background(Color.platformControlBackground.opacity(0.78), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+                .strokeBorder(color.opacity(0.14), lineWidth: 1)
         }
     }
 
@@ -2442,61 +2515,100 @@ private struct SettingsBackdrop: View {
 }
 
 #if os(iOS)
-private struct MobileProviderSummaryRow: View {
-    let config: ProviderConfig
+/// 卡片化模型厂商行:左侧点击进入编辑页,右侧独立启停开关与状态/模型数徽章。
+private struct MobileProviderCardTile<Destination: View>: View {
+    @Binding var config: ProviderConfig
+    let onToggleEnabled: () -> Void
+    @ViewBuilder let destination: () -> Destination
+
+    private var summary: SettingsView.ProviderCardSummary {
+        SettingsView.ProviderCardSummary.make(
+            config: config,
+            hasStoredKey: KeychainStore.hasKey(id: config.id)
+        )
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            providerMark
+            NavigationLink(destination: destination) {
+                HStack(spacing: 11) {
+                    providerMark
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(config.displayName)
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(config.displayName)
+                                .font(.system(.subheadline, design: .rounded).weight(.bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            statusBadge
+                                .fixedSize()
+                                .accessibilityIdentifier("kown.provider.status")
+                        }
+
+                        Text("\(config.kind.displayName) · \(config.model)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        HStack(spacing: 5) {
+                            modelCountChip
+                            ForEach(summary.roleBadges, id: \.self) { role in
+                                roleChip(role, color: role == "主席" ? .orange : (role == "总结" ? .teal : .indigo))
+                            }
+                        }
+                    }
+                    .layoutPriority(1)
+
                     Spacer(minLength: 4)
-                }
-                Text("\(config.kind.displayName) · \(config.model)")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
 
-                HStack(spacing: 6) {
-                    if config.isChair {
-                        roleChip("主席", color: .orange)
-                    }
-                    if config.isSummary {
-                        roleChip("总结", color: .teal)
-                    }
-                    if !config.kind.isCLI && !config.kind.isAppleFM && !isEndpointComplete {
-                        roleChip("待补全", color: .orange)
-                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
+                .contentShape(Rectangle())
             }
-            .layoutPriority(1)
+            .buttonStyle(.plain)
 
-            Spacer(minLength: 6)
+            Divider()
+                .frame(height: 36)
+                .opacity(0.45)
 
-            VStack(alignment: .trailing, spacing: 8) {
-                statusChip
-                    // 左侧文字优先占宽度。标签不锁住自己的宽度，会被压成一条没有字的灰条。
-                    .fixedSize()
-                    .accessibilityIdentifier("kown.provider.status")
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.tertiary)
+            Toggle("", isOn: Binding(
+                get: { config.enabled },
+                set: { newValue in
+                    config.enabled = newValue
+                    onToggleEnabled()
+                }
+            ))
+            .labelsHidden()
+            .tint(kindColor)
+            .frame(minWidth: 52, minHeight: 44)
+            .accessibilityLabel("启用 \(config.displayName)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [kindColor.opacity(config.enabled ? 0.08 : 0.02), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(kindColor.opacity(config.enabled ? 0.20 : 0.08), lineWidth: 1)
+                .strokeBorder(kindColor.opacity(config.enabled ? 0.24 : 0.09), lineWidth: 1)
         }
-        .shadow(color: kindColor.opacity(config.enabled ? 0.06 : 0.015), radius: 9, x: 0, y: 5)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .shadow(color: kindColor.opacity(config.enabled ? 0.07 : 0.015), radius: 10, x: 0, y: 5)
     }
 
     private var providerMark: some View {
@@ -2504,29 +2616,44 @@ private struct MobileProviderSummaryRow: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [kindColor.opacity(0.22), kindColor.opacity(0.08)],
+                        colors: [kindColor.opacity(config.enabled ? 0.24 : 0.12), kindColor.opacity(0.06)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
             Image(systemName: providerSymbol)
                 .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(kindColor)
+                .foregroundStyle(config.enabled ? kindColor : .secondary)
         }
-        .frame(width: 38, height: 38)
+        .frame(width: 40, height: 40)
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(kindColor.opacity(0.16), lineWidth: 1)
+                .strokeBorder(kindColor.opacity(config.enabled ? 0.20 : 0.10), lineWidth: 1)
         }
     }
 
-    private var statusChip: some View {
-        Text(config.enabled ? "启用" : "关闭")
-            .font(.caption.weight(.bold))
-            .foregroundStyle(config.enabled ? .green : .secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background((config.enabled ? Color.green : Color.secondary).opacity(0.12), in: Capsule(style: .continuous))
+    private var statusBadge: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(summary.readiness.tint)
+                .frame(width: 6, height: 6)
+            Text(summary.readiness.label)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(summary.readiness.tint)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(summary.readiness.tint.opacity(0.12), in: Capsule(style: .continuous))
+    }
+
+    private var modelCountChip: some View {
+        Text(summary.modelCountBadge)
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(kindColor)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(kindColor.opacity(0.10), in: Capsule(style: .continuous))
     }
 
     private func roleChip(_ text: String, color: Color) -> some View {
@@ -2536,11 +2663,6 @@ private struct MobileProviderSummaryRow: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
             .foregroundStyle(color)
-    }
-
-    private var isEndpointComplete: Bool {
-        !config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var kindColor: Color {
@@ -2863,31 +2985,59 @@ private struct MobileProviderEditorView: View {
 
     private var advancedSection: some View {
         Section("高级参数") {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Temperature")
+                        .font(.callout.weight(.semibold))
                     Spacer()
                     Text(String(format: "%.1f", config.temperature ?? 0.7))
-                        .foregroundStyle(.secondary)
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(kindColor)
                         .monospacedDigit()
                 }
                 Slider(value: Binding(
                     get: { config.temperature ?? 0.7 },
                     set: { config.temperature = $0; onSave() }
                 ), in: 0...2, step: 0.1)
-                Button("恢复默认 Temperature") {
-                    config.temperature = nil
-                    onSave()
+                .tint(kindColor)
+
+                HStack(spacing: 8) {
+                    temperaturePresetChip("精确 0.2", value: 0.2)
+                    temperaturePresetChip("均衡 0.7", value: 0.7)
+                    temperaturePresetChip("创意 1.2", value: 1.2)
+                    Spacer(minLength: 0)
+                    Button("默认") {
+                        config.temperature = nil
+                        onSave()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 36)
+                    .disabled(config.temperature == nil)
                 }
-                .font(.caption)
-                .disabled(config.temperature == nil)
             }
+            .padding(.vertical, 4)
             TextField("Max Tokens (留空使用默认)", value: Binding(
                 get: { config.maxTokens },
                 set: { config.maxTokens = $0; onSave() }
             ), format: .number)
             .keyboardType(.numberPad)
         }
+    }
+
+    private func temperaturePresetChip(_ title: String, value: Double) -> some View {
+        let active = abs((config.temperature ?? 0.7) - value) < 0.05
+        return Button {
+            config.temperature = value
+            onSave()
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(active ? .white : kindColor)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 36)
+                .background(active ? kindColor : kindColor.opacity(0.11), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
