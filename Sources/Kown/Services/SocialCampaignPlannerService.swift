@@ -1710,3 +1710,321 @@ enum SocialPrePublishAuditEngine {
         return true
     }
 }
+
+
+// MARK: - Round 5/5: 社媒宣发包 Markdown / JSON 批量归档导出
+
+/// 批量归档导出格式。
+enum SocialArchiveFormat: String, CaseIterable, Identifiable, Codable, Sendable {
+    case markdown
+    case json
+
+    var id: String { rawValue }
+
+    var fileExtension: String {
+        switch self {
+        case .markdown: return "md"
+        case .json:     return "json"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .markdown: return "Markdown 宣发手册 (.md)"
+        case .json:     return "JSON 结构化资产包 (.json)"
+        }
+    }
+}
+
+/// 归档包中的单篇草稿条目（附带导出时的自检快照摘要）。
+struct SocialCampaignArchiveEntry: Codable, Equatable, Sendable {
+    var draft: SocialPublishDraft
+    var auditScore: Int
+    var auditGrade: SocialAuditGrade
+    var sensitiveWordCount: Int
+    var isWithinGoldenWindow: Bool
+}
+
+/// 可跨设备导入/存档的社媒宣发 JSON 归档包结构。
+struct SocialCampaignArchivePackage: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
+
+    var schemaVersion: Int
+    var exportedAt: Date
+    var packageTitle: String
+    var campaign: SocialCampaignRecord?
+    var sanitizationSummary: String
+    var totalDrafts: Int
+    var entries: [SocialCampaignArchiveEntry]
+}
+
+/// 单次归档导出产出物（文本 + 原始字节 + 建议文件名 + SafeShare 脱敏统计）。
+struct SocialCampaignArchiveExportResult: Equatable, Sendable {
+    let format: SocialArchiveFormat
+    let suggestedFilename: String
+    let content: String
+    let data: Data
+    let sanitizationReport: ExportSanitizationReport
+    let draftCount: Int
+}
+
+/// 社媒宣发包 Markdown / JSON 批量归档导出器（默认联动 SafeShare 自动脱敏）。
+enum SocialCampaignArchiveExporter {
+
+    /// 将多篇草稿或整场 7 天战役导出为结构化 Markdown 宣发归档包。
+    static func exportMarkdown(
+        drafts: [SocialPublishDraft],
+        title: String = "Kown 社媒宣发归档包",
+        campaign: SocialCampaignRecord? = nil,
+        sanitization: ExportSanitizationOptions = .safeDefault,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> SocialCampaignArchiveExportResult {
+        let prepared = prepareEntries(
+            drafts: drafts,
+            sanitization: sanitization,
+            referenceDate: referenceDate,
+            calendar: calendar
+        )
+        let dateFormatter = makeArchiveDateFormatter()
+        let cleanTitle = sanitizeHeaderTitle(title, options: sanitization)
+
+        var lines: [String] = []
+        lines.append("# \(cleanTitle)")
+        lines.append("")
+        lines.append("- 导出时间：\(dateFormatter.string(from: referenceDate))")
+        lines.append("- 收录草稿：\(prepared.entries.count) 篇")
+        if let campaign {
+            lines.append("- 宣发战役：\(campaign.topic)（\(campaign.strategyName)）")
+        }
+        lines.append("- 隐私安全：\(prepared.sanitizationReport.summaryText)")
+        lines.append("")
+
+        if !prepared.entries.isEmpty {
+            lines.append("## 排期总览")
+            lines.append("")
+            lines.append("| 序号/波次 | 平台 | 状态 | 计划时间 | 自检评分 | 标题 |")
+            lines.append("| :--- | :--- | :--- | :--- | :---: | :--- |")
+            for (index, entry) in prepared.entries.enumerated() {
+                let d = entry.draft
+                let waveCol: String = {
+                    if let offset = d.campaignDayOffset {
+                        let role = d.campaignWaveRole.map { " · \($0)" } ?? ""
+                        return "Day \(offset + 1)\(role)"
+                    }
+                    return "#\(index + 1)"
+                }()
+                let scheduleCol = d.scheduledAt.map { dateFormatter.string(from: $0) } ?? "未排期"
+                let scoreCol = "\(entry.auditScore) (\(entry.auditGrade.rawValue))"
+                lines.append("| \(escapeTableCell(waveCol)) | \(d.platform.shortName) | \(d.status.displayName) | \(scheduleCol) | \(scoreCol) | \(escapeTableCell(d.title)) |")
+            }
+            lines.append("")
+        }
+
+        lines.append("## 正文与发前自检明细")
+        lines.append("")
+
+        for (index, entry) in prepared.entries.enumerated() {
+            let d = entry.draft
+            lines.append("### \(index + 1). [\(d.platform.displayName)] \(d.title)")
+            lines.append("")
+            lines.append("- 看板状态：\(d.status.displayName)")
+            if let scheduledAt = d.scheduledAt {
+                lines.append("- 计划发布：\(dateFormatter.string(from: scheduledAt))（\(entry.isWithinGoldenWindow ? "命中黄金时段" : "非黄金时段")）")
+            }
+            if !d.tags.isEmpty {
+                lines.append("- 话题标签：\(d.formattedHashtagLine)")
+            }
+            if let source = d.source {
+                lines.append("- 来源会话：\(source.conversationTitle)")
+            }
+            lines.append("- 发前自检：\(entry.auditScore)/100（\(entry.auditGrade.rawValue) 级，敏感词命中 \(entry.sensitiveWordCount) 处）")
+            lines.append("")
+
+            if !d.hookLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("> **首行钩子**：\(d.hookLine.trimmingCharacters(in: .whitespacesAndNewlines))")
+                lines.append("")
+            }
+            if !d.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append(d.body.trimmingCharacters(in: .whitespacesAndNewlines))
+                lines.append("")
+            }
+            if !d.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("**制作备注**：\(d.notes.trimmingCharacters(in: .whitespacesAndNewlines))")
+                lines.append("")
+            }
+            lines.append("---")
+            lines.append("")
+        }
+
+        let markdown = lines.joined(separator: "\n")
+        let data = Data(markdown.utf8)
+        let filename = makeFilename(base: cleanTitle, format: .markdown, date: referenceDate)
+        return SocialCampaignArchiveExportResult(
+            format: .markdown,
+            suggestedFilename: filename,
+            content: markdown,
+            data: data,
+            sanitizationReport: prepared.sanitizationReport,
+            draftCount: prepared.entries.count
+        )
+    }
+
+    /// 将多篇草稿或整场战役导出为可逆序列化 JSON 资产包。
+    static func exportJSON(
+        drafts: [SocialPublishDraft],
+        title: String = "Kown 社媒宣发归档包",
+        campaign: SocialCampaignRecord? = nil,
+        sanitization: ExportSanitizationOptions = .safeDefault,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) throws -> SocialCampaignArchiveExportResult {
+        let prepared = prepareEntries(
+            drafts: drafts,
+            sanitization: sanitization,
+            referenceDate: referenceDate,
+            calendar: calendar
+        )
+        let cleanTitle = sanitizeHeaderTitle(title, options: sanitization)
+        let package = SocialCampaignArchivePackage(
+            schemaVersion: SocialCampaignArchivePackage.currentSchemaVersion,
+            exportedAt: referenceDate,
+            packageTitle: cleanTitle,
+            campaign: campaign,
+            sanitizationSummary: prepared.sanitizationReport.summaryText,
+            totalDrafts: prepared.entries.count,
+            entries: prepared.entries
+        )
+
+        let encoder = SocialPublishDraftStore.makeJSONEncoder()
+        let data = try encoder.encode(package)
+        let content = String(data: data, encoding: .utf8) ?? "{}"
+        let filename = makeFilename(base: cleanTitle, format: .json, date: referenceDate)
+        return SocialCampaignArchiveExportResult(
+            format: .json,
+            suggestedFilename: filename,
+            content: content,
+            data: data,
+            sanitizationReport: prepared.sanitizationReport,
+            draftCount: prepared.entries.count
+        )
+    }
+
+    /// 解析 JSON 宣发归档包（用于跨设备迁移与单测往返校验）。
+    static func decodeJSONArchive(from data: Data) throws -> SocialCampaignArchivePackage {
+        let decoder = SocialPublishDraftStore.makeJSONDecoder()
+        return try decoder.decode(SocialCampaignArchivePackage.self, from: data)
+    }
+
+    /// 一键将 Markdown + JSON 双格式归档包原子写入指定目录。
+    static func writeBundle(
+        drafts: [SocialPublishDraft],
+        to directoryURL: URL,
+        title: String = "Kown 社媒宣发归档包",
+        campaign: SocialCampaignRecord? = nil,
+        sanitization: ExportSanitizationOptions = .safeDefault,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) throws -> (markdownURL: URL, jsonURL: URL, sanitizationReport: ExportSanitizationReport) {
+        let mdResult = exportMarkdown(
+            drafts: drafts,
+            title: title,
+            campaign: campaign,
+            sanitization: sanitization,
+            referenceDate: referenceDate,
+            calendar: calendar
+        )
+        let jsonResult = try exportJSON(
+            drafts: drafts,
+            title: title,
+            campaign: campaign,
+            sanitization: sanitization,
+            referenceDate: referenceDate,
+            calendar: calendar
+        )
+
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let mdURL = directoryURL.appendingPathComponent(mdResult.suggestedFilename)
+        let jsonURL = directoryURL.appendingPathComponent(jsonResult.suggestedFilename)
+        try mdResult.data.write(to: mdURL, options: .atomic)
+        try jsonResult.data.write(to: jsonURL, options: .atomic)
+        return (mdURL, jsonURL, mdResult.sanitizationReport)
+    }
+
+    // MARK: - 内部辅助
+
+    private static func prepareEntries(
+        drafts: [SocialPublishDraft],
+        sanitization: ExportSanitizationOptions,
+        referenceDate: Date,
+        calendar: Calendar
+    ) -> (entries: [SocialCampaignArchiveEntry], sanitizationReport: ExportSanitizationReport) {
+        let sorted = drafts.sorted { lhs, rhs in
+            let ld = lhs.campaignDayOffset ?? Int.max
+            let rd = rhs.campaignDayOffset ?? Int.max
+            if ld != rd { return ld < rd }
+            return (lhs.scheduledAt ?? lhs.createdAt) < (rhs.scheduledAt ?? rhs.createdAt)
+        }
+
+        var aggregate: ExportSanitizationReport = sanitization.enabled ? .clean : .bypassed
+        var entries: [SocialCampaignArchiveEntry] = []
+
+        for draft in sorted {
+            let finalDraft: SocialPublishDraft
+            if sanitization.enabled {
+                let sanitized = SocialPrePublishAuditEngine.sanitizeDraft(draft, options: sanitization)
+                finalDraft = sanitized.draft
+                aggregate.merge(sanitized.report)
+            } else {
+                finalDraft = draft
+            }
+            let report = SocialPrePublishAuditEngine.audit(
+                draft: finalDraft,
+                referenceDate: referenceDate,
+                calendar: calendar,
+                sanitizationOptions: sanitization
+            )
+            entries.append(
+                SocialCampaignArchiveEntry(
+                    draft: finalDraft,
+                    auditScore: report.viralPotentialScore,
+                    auditGrade: report.grade,
+                    sensitiveWordCount: report.sensitiveWordHits.count,
+                    isWithinGoldenWindow: report.goldenWindow.isWithinGoldenWindow
+                )
+            )
+        }
+
+        return (entries, aggregate)
+    }
+
+    private static func sanitizeHeaderTitle(_ title: String, options: ExportSanitizationOptions) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "Kown 社媒宣发归档包" : trimmed
+        guard options.enabled else { return base }
+        return ExportSanitizer.sanitize(base, options: options).text
+    }
+
+    private static func makeFilename(base: String, format: SocialArchiveFormat, date: Date) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = base
+            .components(separatedBy: invalid)
+            .joined(separator: "-")
+            .replacingOccurrences(of: " ", with: "-")
+        let prefix = cleaned.isEmpty ? "kown-social-pack" : String(cleaned.prefix(36))
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmm"
+        return "\(prefix)-\(df.string(from: date)).\(format.fileExtension)"
+    }
+
+    private static func makeArchiveDateFormatter() -> DateFormatter {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }
+
+    private static func escapeTableCell(_ text: String) -> String {
+        text.replacingOccurrences(of: "|", with: "\\|")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+}

@@ -336,6 +336,7 @@ struct SocialMediaHubView: View {
             HStack(spacing: 10) {
                 headerIdentity
                 Spacer(minLength: 8)
+                archiveExportMenu(buttonHeight: btnSide)
                 Button(action: createNewDraftAction) {
                     Label(duoContext.isOuterCompact ? "新建" : "新建草稿", systemImage: "plus")
                         .font(.caption.weight(.semibold))
@@ -362,6 +363,29 @@ struct SocialMediaHubView: View {
         .padding(.horizontal, inset)
         .padding(.vertical, 10)
         .background(Color.platformControlBackground.opacity(0.45))
+        .kownEraseToAnyView()
+    }
+
+    private func archiveExportMenu(buttonHeight: CGFloat) -> AnyView {
+        Menu {
+            Button("复制 Markdown 宣发手册") {
+                exportArchiveToClipboard(format: .markdown)
+            }
+            Button("复制 JSON 资产包") {
+                exportArchiveToClipboard(format: .json)
+            }
+            Divider()
+            Button("保存 Markdown + JSON 到文档目录") {
+                exportArchiveBundleToDisk()
+            }
+        } label: {
+            Label(duoContext.isOuterCompact ? "导出" : "归档导出", systemImage: "square.and.arrow.up")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8)
+                .frame(minHeight: buttonHeight)
+        }
+        .buttonStyle(.bordered)
+        .disabled(store.drafts.isEmpty)
         .kownEraseToAnyView()
     }
 
@@ -1397,6 +1421,54 @@ struct SocialMediaHubView: View {
                 isSyncingReminders = false
                 feedbackBanner = result.summaryText
             }
+        }
+    }
+
+    private func exportArchiveToClipboard(format: SocialArchiveFormat) {
+        let targetDrafts = store.filteredDrafts(using: filter)
+        let draftsToExport = targetDrafts.isEmpty ? store.drafts : targetDrafts
+        guard !draftsToExport.isEmpty else {
+            feedbackBanner = "暂无可导出的社媒草稿"
+            return
+        }
+        let packTitle = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Kown 社媒宣发归档包"
+            : "\(sourceTitle) · 宣发归档包"
+        do {
+            let result: SocialCampaignArchiveExportResult
+            switch format {
+            case .markdown:
+                result = SocialCampaignArchiveExporter.exportMarkdown(drafts: draftsToExport, title: packTitle)
+            case .json:
+                result = try SocialCampaignArchiveExporter.exportJSON(drafts: draftsToExport, title: packTitle)
+            }
+            Platform.copyText(result.content)
+            feedbackBanner = "已复制 \(result.draftCount) 篇草稿的 \(format.displayName)（\(result.sanitizationReport.summaryText)）"
+        } catch {
+            feedbackBanner = "归档导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportArchiveBundleToDisk() {
+        let targetDrafts = store.filteredDrafts(using: filter)
+        let draftsToExport = targetDrafts.isEmpty ? store.drafts : targetDrafts
+        guard !draftsToExport.isEmpty else {
+            feedbackBanner = "暂无可导出的社媒草稿"
+            return
+        }
+        let dir = Platform.userDocumentsDir.appendingPathComponent("KownSocialArchives", isDirectory: true)
+        let packTitle = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Kown 社媒宣发归档包"
+            : "\(sourceTitle) · 宣发归档包"
+        do {
+            let written = try SocialCampaignArchiveExporter.writeBundle(
+                drafts: draftsToExport,
+                to: dir,
+                title: packTitle
+            )
+            feedbackBanner = "已保存归档包至 \(written.markdownURL.lastPathComponent) 与 \(written.jsonURL.lastPathComponent)"
+        } catch {
+            feedbackBanner = "写入归档文件失败：\(error.localizedDescription)"
         }
     }
 
