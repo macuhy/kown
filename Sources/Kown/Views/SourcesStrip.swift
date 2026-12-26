@@ -34,9 +34,11 @@ struct SourcesStrip: View {
                         .padding(.vertical, 4)
                         .background(tint.opacity(0.11), in: Capsule())
                 }
+                .frame(minHeight: TapTarget.chipHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(expanded ? "收起" : "展开")引用来源，共 \(sources.count) 条")
             if expanded {
                 ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
                     SourceCard(source: source, index: index, tint: tint)
@@ -87,10 +89,13 @@ struct SourcesChip: View {
                 .foregroundStyle(tint)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background(tint.opacity(0.10), in: Capsule())
                 .overlay { Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 1) }
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("查看 \(sources.count) 条引用来源")
             .popover(isPresented: $showPopover) {
                 sourceList
                     .frame(idealWidth: 340)

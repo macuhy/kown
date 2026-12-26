@@ -2559,8 +2559,11 @@ struct InputBarView: View {
                 .overlay {
                     Circle().strokeBorder(isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
                 }
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(isOn ? "关闭设备工具" : "启用设备工具")
         .help(isOn ? "下一条消息可创建提醒/备忘录(再按关闭)" : "本次发送启用设备工具(提醒/备忘录)")
     }
 
@@ -2588,8 +2591,11 @@ struct InputBarView: View {
                     .overlay {
                         Circle().strokeBorder(isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
                     }
+                    .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isOn ? "关闭 MCP 工具" : "启用 MCP 工具")
             .help(isOn ? "本次发送已挂载 MCP 工具(再按关闭)" : "本次发送启用 MCP 工具(\(viewModel.mcpStore.enabledServers.count) 个 server)")
         }
     }
@@ -2618,8 +2624,11 @@ struct InputBarView: View {
                     .overlay {
                         Circle().strokeBorder(isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
                     }
+                    .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isOn ? "关闭深入模式" : "启用深入模式")
             .help(isOn ? "深入模式:多步规划+多轮工具+自检(再按关闭)" : "本次发送启用深入模式(配合工具效果最佳)")
         }
     }
@@ -2653,6 +2662,8 @@ struct InputBarView: View {
                     .overlay {
                         Circle().strokeBorder(isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
                     }
+                    .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canEnable)
@@ -2695,9 +2706,12 @@ struct InputBarView: View {
                                   : Color(red: 0.48, green: 0.36, blue: 0.90).opacity(0.16))
                 }
                 .overlay { Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1) }
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityLabel(bound == nil ? "选择技能，当前自动匹配" : "当前技能 \(bound!.name)")
         #if os(macOS)
         .menuStyle(.borderlessButton)
         .help(bound == nil ? "技能:自动匹配(点选可固定到本会话)" : "本会话技能:\(bound!.name)")
@@ -2929,8 +2943,12 @@ struct InputBarView: View {
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(tint.opacity(0.70))
+                    .foregroundStyle(tint.opacity(0.76))
+                    #if os(iOS)
+                    .frame(minWidth: 44, minHeight: 44)
+                    #else
                     .frame(width: 32, height: 34)
+                    #endif
                     .contentShape(Rectangle())
             }
             .buttonStyle(DuoComposerPressStyle())

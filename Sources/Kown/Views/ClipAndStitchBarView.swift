@@ -173,9 +173,12 @@ struct TurnDiffAndClipWorkspace: View {
                 .foregroundStyle(selected ? Color.white : color)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background(selected ? color : color.opacity(0.12), in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private func modelGroupCard(_ group: AnswerDiffEngine.ModelSegmentGroup) -> some View {
@@ -444,12 +447,15 @@ struct ClipAndStitchBarView: View {
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.caption2.weight(.bold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.secondary.opacity(0.10), in: Circle())
+                        .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.iconSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(index == 0)
                 .opacity(index == 0 ? 0.35 : 1)
+                .accessibilityLabel("上移摘录")
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
@@ -458,12 +464,15 @@ struct ClipAndStitchBarView: View {
                 } label: {
                     Image(systemName: "arrow.down")
                         .font(.caption2.weight(.bold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.secondary.opacity(0.10), in: Circle())
+                        .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.iconSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(index == total - 1)
                 .opacity(index == total - 1 ? 0.35 : 1)
+                .accessibilityLabel("下移摘录")
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
@@ -473,10 +482,13 @@ struct ClipAndStitchBarView: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.secondary.opacity(0.10), in: Circle())
+                        .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.iconSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("移除摘录")
             }
         }
         .padding(9)

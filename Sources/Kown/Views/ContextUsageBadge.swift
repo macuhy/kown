@@ -20,6 +20,7 @@ struct ContextUsageBadge: View {
             #if os(macOS)
             menu
                 .menuStyle(.borderlessButton)
+                .accessibilityLabel("上下文用量 \(usage.percent)%")
                 .help(helpText(usage))
             #else
             menu
@@ -55,7 +56,10 @@ struct ContextUsageBadge: View {
         }
         .foregroundStyle(usage.percent >= 70 ? color : .secondary)
         .padding(.horizontal, 9)
-        .frame(height: buttonSize)
+        .frame(
+            minWidth: TapTarget.chipHeight ?? buttonSize,
+            minHeight: max(buttonSize, TapTarget.chipHeight ?? buttonSize)
+        )
         .background(color.opacity(usage.percent >= 70 ? 0.13 : 0.0), in: Capsule())
         .overlay {
             Capsule().strokeBorder(
