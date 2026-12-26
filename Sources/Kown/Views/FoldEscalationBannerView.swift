@@ -11,8 +11,11 @@ struct FoldEscalationBannerView: View {
     var onEscalateCouncil: () -> Void
     var onDismiss: () -> Void
 
-    private var compareTint: Color { ConversationMode.compare.kownTint }
-    private var councilTint: Color { ConversationMode.council.kownTint }
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var compareTint: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
+    private var compareSolidFill: Color { KownSemanticContrast.compareSolidButtonFill(for: colorScheme) }
+    private var councilTint: Color { KownSemanticContrast.councilTealForeground(for: colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -101,6 +104,7 @@ struct FoldEscalationBannerView: View {
         .shadow(color: compareTint.opacity(0.10), radius: 12, x: 0, y: 5)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("kown.foldEscalationBanner")
+        .kownEraseToAnyView()
     }
 
     private var subtitleText: String {
@@ -137,7 +141,7 @@ struct FoldEscalationBannerView: View {
                 .frame(maxWidth: isStacked ? .infinity : nil, minHeight: minButtonHeight, alignment: .leading)
                 .background(
                     LinearGradient(
-                        colors: [compareTint, compareTint.opacity(0.84)],
+                        colors: [compareSolidFill, compareSolidFill.opacity(0.92)],
                         startPoint: .leading,
                         endPoint: .trailing
                     ),
@@ -147,6 +151,7 @@ struct FoldEscalationBannerView: View {
             }
             .buttonStyle(.plain)
             .disabled(isEscalatingCompare)
+            .accessibilityLabel("升舱双模型对比，补跑 \(secondary.displayName)")
             .accessibilityIdentifier("kown.foldEscalateCompare")
         }
 
@@ -179,6 +184,7 @@ struct FoldEscalationBannerView: View {
             }
             .buttonStyle(.plain)
             .disabled(isEscalatingCompare)
+            .accessibilityLabel("转议会多模型裁决")
             .accessibilityIdentifier("kown.foldEscalateCouncil")
         }
     }

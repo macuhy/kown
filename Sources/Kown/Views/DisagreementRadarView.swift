@@ -25,12 +25,13 @@ struct DisagreementRadarView: View {
     var onFollowUpPoint: (@MainActor (String) -> Void)? = nil
 
     @Environment(\.disagreementFollowUpHandler) private var envFollowUpHandler
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showAgreements = false
     @State private var copiedPointIndex: Int? = nil
     @State private var prefilledPointIndex: Int? = nil
 
-    private var tint: Color { Color(red: 0.86, green: 0.42, blue: 0.18) }
-    private var agreeColor: Color { Color(red: 0.16, green: 0.62, blue: 0.40) }
+    private var tint: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
+    private var agreeColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
 
     /// 结构化分歧点(本视图的核心);空数组时整体不渲染主体。
     private var points: [ConsensusDisagreement] {
@@ -275,9 +276,11 @@ struct DisagreementRadarView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .foregroundStyle(agreeColor)
+                .frame(minHeight: TapTarget.chipHeight, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(showAgreements ? "收起" : "展开")共识，共 \(analysis.agreements.count) 条")
 
             if showAgreements {
                 VStack(alignment: .leading, spacing: 5) {
@@ -303,7 +306,7 @@ struct DisagreementRadarView: View {
 
     private func scoreColor(_ score: Int) -> Color {
         if score >= 70 { return agreeColor }
-        if score >= 40 { return Color(red: 0.86, green: 0.60, blue: 0.16) }
-        return Color(red: 0.82, green: 0.30, blue: 0.26)
+        if score >= 40 { return KownSemanticContrast.amberForeground(for: colorScheme) }
+        return KownSemanticContrast.dangerRedForeground(for: colorScheme)
     }
 }

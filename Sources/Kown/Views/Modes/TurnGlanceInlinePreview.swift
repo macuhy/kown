@@ -1169,6 +1169,64 @@ enum InlineGlanceBuilder {
 
 // MARK: - 对话内 1:1「一眼看结论」速览预览卡视图
 
+/// 「一眼看结论」速览卡在窄屏（320–466pt）、Duo 双栏与大字号下的自适应布局策略（纯函数，便于单测验证）。
+enum InlineGlanceLayout {
+    /// 含「转社媒」三按钮时，底部问题坞保持单行所需的最小聊天列宽。
+    nonisolated static let bottomDockSingleRowMinWidthWithSocial: CGFloat = 440
+    /// 仅「海报 + 再问一次」两按钮时，底部问题坞保持单行所需的最小聊天列宽。
+    nonisolated static let bottomDockSingleRowMinWidth: CGFloat = 350
+    /// 顶部琥珀金横幅保持左右并排所需的最小聊天列宽。
+    nonisolated static let headerBannerSingleRowMinWidth: CGFloat = 340
+    /// 2×2 宫格保持 2 列并排所需的最小聊天列宽。
+    nonisolated static let twoColumnGridMinWidth: CGFloat = 290
+
+    /// 底部问题坞是否应将「原问题」与「再问一次 / 海报 / 转社媒」操作行上下堆叠，防止窄屏下原问题被挤压成竖排单字。
+    nonisolated static func stacksBottomDock(
+        columnWidth: CGFloat,
+        isCompact: Bool,
+        hasSocialButton: Bool,
+        dynamicTypeSize: DynamicTypeSize = .large
+    ) -> Bool {
+        if dynamicTypeSize >= .xxLarge { return true }
+        if columnWidth.isFinite, columnWidth > 0 {
+            let threshold = hasSocialButton ? bottomDockSingleRowMinWidthWithSocial : bottomDockSingleRowMinWidth
+            return columnWidth < threshold
+        }
+        return isCompact && hasSocialButton
+    }
+
+    /// 顶部琥珀金横幅是否应将结论标题与「A/B / 看对比」控件上下堆叠。
+    nonisolated static func stacksHeaderBanner(
+        columnWidth: CGFloat,
+        dynamicTypeSize: DynamicTypeSize = .large
+    ) -> Bool {
+        if dynamicTypeSize >= .accessibility1 { return true }
+        if columnWidth.isFinite, columnWidth > 0 {
+            return columnWidth < headerBannerSingleRowMinWidth
+        }
+        return false
+    }
+
+    /// 宫格列数：常规 2 列；单卡、极窄列（< 290pt）或特大辅助字号（>= .accessibility2）降级为 1 列防止文字截断。
+    nonisolated static func gridColumnCount(
+        cellCount: Int,
+        columnWidth: CGFloat,
+        dynamicTypeSize: DynamicTypeSize = .large
+    ) -> Int {
+        guard cellCount > 1 else { return 1 }
+        if dynamicTypeSize >= .accessibility2 { return 1 }
+        if columnWidth.isFinite, columnWidth > 0, columnWidth < twoColumnGridMinWidth {
+            return 1
+        }
+        return 2
+    }
+
+    /// 速览卡操作按钮的等效点击热区：iOS 严格 ≥ 44pt，macOS 保持紧凑视觉尺寸。
+    nonisolated static func actionMinimumHitSize(isIOS: Bool, desktopSize: CGFloat) -> CGFloat {
+        isIOS ? 44 : desktopSize
+    }
+}
+
 /// 1:1 还原参考图视觉体系的对话内速览预览卡：
 /// - 顶部琥珀金横幅（`#F7B519`）：多数/少数统计 + 核心分歧 + 右侧下划线 **`看对比`**
 /// - 中部 2×2 巨字结论宫格：多数派浅白底（`#F5F7FA`），少数异议派暖鹅黄底（`#FCE39C`）
@@ -1186,6 +1244,8 @@ struct InlineGlanceCardView: View {
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -1202,15 +1262,32 @@ struct InlineGlanceCardView: View {
     private var innerPadding: CGFloat { isCompact ? 10 : 12 }
     private var sectionSpacing: CGFloat { isCompact ? 10 : 12 }
 
+    private var gridColumnCount: Int {
+        InlineGlanceLayout.gridColumnCount(
+            cellCount: data.cells.count,
+            columnWidth: chatColumnWidth,
+            dynamicTypeSize: dynamicTypeSize
+        )
+    }
+
     private var gridColumns: [GridItem] {
-        [
-            GridItem(.flexible(), spacing: isCompact ? 9 : 11, alignment: .top),
-            GridItem(.flexible(), spacing: isCompact ? 9 : 11, alignment: .top)
-        ]
+        let colSpacing: CGFloat = isCompact ? 9 : 11
+        return Array(
+            repeating: GridItem(.flexible(), spacing: colSpacing, alignment: .top),
+            count: gridColumnCount
+        )
+    }
+
+    private var dockHitTarget: CGFloat {
+        #if os(iOS)
+        return InlineGlanceLayout.actionMinimumHitSize(isIOS: true, desktopSize: 36)
+        #else
+        return InlineGlanceLayout.actionMinimumHitSize(isIOS: false, desktopSize: isCompact ? 34 : 36)
+        #endif
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: sectionSpacing) {
+        let card = VStack(alignment: .leading, spacing: sectionSpacing) {
             amberHeaderBanner
             verdictBentoGrid
             bottomQuestionDock
@@ -1223,147 +1300,111 @@ struct InlineGlanceCardView: View {
         )
         .overlay {
             RoundedRectangle(cornerRadius: shellCorner, style: .continuous)
-                .strokeBorder(InlineGlancePalette.dockNavy.opacity(0.14), lineWidth: 1.25)
-        }
-        .shadow(color: InlineGlancePalette.dockNavy.opacity(0.11), radius: 18, x: 0, y: 8)
-        .contextMenu {
-            Button {
-                onExpandCompare()
-            } label: {
-                Label("看对比（展开全文）", systemImage: "rectangle.split.2x1")
-            }
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    useAnonymousNames.toggle()
-                }
-            } label: {
-                Label(
-                    useAnonymousNames ? "显示模型名称" : "切换匿名 AI A/B/C/D",
-                    systemImage: useAnonymousNames ? "tag" : "theatermasks"
+                .strokeBorder(
+                    colorScheme == .dark
+                        ? Color.white.opacity(0.18)
+                        : InlineGlancePalette.dockNavy.opacity(0.14),
+                    lineWidth: 1.25
                 )
-            }
-            Divider()
-            Button {
-                onAskAgain()
-            } label: {
-                Label("再问一次", systemImage: "arrow.clockwise")
-            }
-            .disabled(isAskAgainDisabled)
-            if let onEditTurn {
+        }
+        .shadow(
+            color: colorScheme == .dark
+                ? Color.black.opacity(0.38)
+                : InlineGlancePalette.dockNavy.opacity(0.11),
+            radius: 18,
+            x: 0,
+            y: 8
+        )
+        .kownEraseToAnyView()
+
+        card
+            .contextMenu {
                 Button {
-                    onEditTurn()
+                    onExpandCompare()
                 } label: {
-                    Label("编辑并重发", systemImage: "pencil")
+                    Label("看对比（展开全文）", systemImage: "rectangle.split.2x1")
                 }
-            }
-            Button {
-                onSharePoster()
-            } label: {
-                Label("生成 1:1 分享海报", systemImage: "square.and.arrow.up")
-            }
-            if let onOpenSocialStudio {
                 Button {
-                    onOpenSocialStudio()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        useAnonymousNames.toggle()
+                    }
                 } label: {
-                    Label("转社媒创作（小红书/公众号/串推/提词）", systemImage: "sparkles.rectangle.stack")
+                    Label(
+                        useAnonymousNames ? "显示模型名称" : "切换匿名 AI A/B/C/D",
+                        systemImage: useAnonymousNames ? "tag" : "theatermasks"
+                    )
                 }
-            }
-            if let onFoldTurn {
                 Divider()
                 Button {
-                    onFoldTurn()
+                    onAskAgain()
                 } label: {
-                    Label("折叠整轮", systemImage: "rectangle.compress.vertical")
+                    Label("再问一次", systemImage: "arrow.clockwise")
+                }
+                .disabled(isAskAgainDisabled)
+                if let onEditTurn {
+                    Button {
+                        onEditTurn()
+                    } label: {
+                        Label("编辑并重发", systemImage: "pencil")
+                    }
+                }
+                Button {
+                    onSharePoster()
+                } label: {
+                    Label("生成 1:1 分享海报", systemImage: "square.and.arrow.up")
+                }
+                if let onOpenSocialStudio {
+                    Button {
+                        onOpenSocialStudio()
+                    } label: {
+                        Label("转社媒创作（小红书/公众号/串推/提词）", systemImage: "sparkles.rectangle.stack")
+                    }
+                }
+                if let onFoldTurn {
+                    Divider()
+                    Button {
+                        onFoldTurn()
+                    } label: {
+                        Label("折叠整轮", systemImage: "rectangle.compress.vertical")
+                    }
                 }
             }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("kown.glance.card")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("kown.glance.card")
+            .kownEraseToAnyView()
     }
 
     // MARK: - 顶部琥珀金横幅（#F7B519）
 
     private var amberHeaderBanner: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(data.headline(anonymous: useAnonymousNames))
-                    .font(.system(size: isCompact ? 15.5 : 17.5, weight: .heavy, design: .rounded))
-                    .foregroundStyle(InlineGlancePalette.inkPrimary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("kown.glance.headline")
-
-                Text(data.divergenceTopic)
-                    .font(.system(size: isCompact ? 13 : 14.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(InlineGlancePalette.inkPrimary.opacity(0.86))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .accessibilityIdentifier("kown.glance.divergence")
-
-                if data.synthesisBadgeLabel != nil || data.failedPanelNotice != nil {
-                    HStack(spacing: 6) {
-                        if let synthesisLabel = data.synthesisBadgeLabel {
-                            Label(
-                                synthesisLabel,
-                                systemImage: synthesisLabel.contains("裁判") ? "scale.3d" : "crown.fill"
-                            )
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(InlineGlancePalette.inkPrimary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(InlineGlancePalette.inkPrimary.opacity(0.11), in: Capsule())
-                            .accessibilityIdentifier("kown.glance.synthesisBadge")
-                        }
-                        if let failedNotice = data.failedPanelNotice {
-                            Label(failedNotice, systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                                .foregroundStyle(InlineGlancePalette.inkPrimary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(InlineGlancePalette.inkPrimary.opacity(0.14), in: Capsule())
-                                .accessibilityIdentifier("kown.glance.failedNotice")
+        let forceStacked = InlineGlanceLayout.stacksHeaderBanner(
+            columnWidth: chatColumnWidth,
+            dynamicTypeSize: dynamicTypeSize
+        )
+        return Group {
+            if forceStacked {
+                VStack(alignment: .leading, spacing: 8) {
+                    bannerHeadlineBlock
+                    HStack {
+                        Spacer(minLength: 0)
+                        bannerControls
+                    }
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        bannerHeadlineBlock
+                        bannerControls
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        bannerHeadlineBlock
+                        HStack {
+                            Spacer(minLength: 0)
+                            bannerControls
                         }
                     }
-                    .padding(.top, 2)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: isCompact ? 6 : 8) {
-                Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
-                        useAnonymousNames.toggle()
-                    }
-                } label: {
-                    Text(useAnonymousNames ? "A/B" : "模型")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundStyle(InlineGlancePalette.inkPrimary.opacity(0.84))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(InlineGlancePalette.inkPrimary.opacity(0.11), in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(FooterChipButtonStyle())
-                .accessibilityLabel(useAnonymousNames ? "当前匿名视角，点击显示模型名" : "当前显示模型名，点击切换匿名 AI A/B/C/D")
-                .accessibilityIdentifier("kown.glance.anonymousToggle")
-
-                Button {
-                    onExpandCompare()
-                } label: {
-                    Text("看对比")
-                        .font(.system(size: isCompact ? 14 : 15, weight: .bold, design: .rounded))
-                        .underline(true, color: InlineGlancePalette.inkPrimary)
-                        .foregroundStyle(InlineGlancePalette.inkPrimary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
-                        .frame(minHeight: TapTarget.chipHeight ?? 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(FooterChipButtonStyle())
-                .accessibilityLabel("看对比，展开各模型完整回答")
-                .accessibilityIdentifier("kown.glance.expandCompare")
-            }
-            .fixedSize()
         }
         .padding(.horizontal, isCompact ? 13 : 16)
         .padding(.vertical, isCompact ? 11 : 13)
@@ -1371,6 +1412,92 @@ struct InlineGlanceCardView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(InlineGlancePalette.bannerAmber)
         )
+    }
+
+    private var bannerHeadlineBlock: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(data.headline(anonymous: useAnonymousNames))
+                .font(.system(size: isCompact ? 15.5 : 17.5, weight: .heavy, design: .rounded))
+                .foregroundStyle(InlineGlancePalette.inkPrimary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("kown.glance.headline")
+
+            Text(data.divergenceTopic)
+                .font(.system(size: isCompact ? 13 : 14.5, weight: .bold, design: .rounded))
+                .foregroundStyle(InlineGlancePalette.inkPrimary.opacity(0.86))
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("kown.glance.divergence")
+
+            if data.synthesisBadgeLabel != nil || data.failedPanelNotice != nil {
+                WrappingHStack(horizontalSpacing: 6, verticalSpacing: 4) {
+                    if let synthesisLabel = data.synthesisBadgeLabel {
+                        Label(
+                            synthesisLabel,
+                            systemImage: synthesisLabel.contains("裁判") ? "scale.3d" : "crown.fill"
+                        )
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(InlineGlancePalette.inkPrimary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(InlineGlancePalette.inkPrimary.opacity(0.11), in: Capsule())
+                        .accessibilityIdentifier("kown.glance.synthesisBadge")
+                    }
+                    if let failedNotice = data.failedPanelNotice {
+                        Label(failedNotice, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(InlineGlancePalette.inkPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(InlineGlancePalette.inkPrimary.opacity(0.14), in: Capsule())
+                            .accessibilityIdentifier("kown.glance.failedNotice")
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var bannerControls: some View {
+        HStack(spacing: isCompact ? 6 : 8) {
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                    useAnonymousNames.toggle()
+                }
+            } label: {
+                Text(useAnonymousNames ? "A/B" : "模型")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundStyle(InlineGlancePalette.inkPrimary.opacity(0.88))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(InlineGlancePalette.inkPrimary.opacity(0.12), in: Capsule())
+                    .frame(minWidth: TapTarget.chipHeight ?? 32, minHeight: TapTarget.chipHeight ?? 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .accessibilityLabel(useAnonymousNames ? "当前匿名视角，点击显示模型名" : "当前显示模型名，点击切换匿名 AI A/B/C/D")
+            .accessibilityIdentifier("kown.glance.anonymousToggle")
+
+            Button {
+                onExpandCompare()
+            } label: {
+                Text("看对比")
+                    .font(.system(size: isCompact ? 14 : 15, weight: .bold, design: .rounded))
+                    .underline(true, color: InlineGlancePalette.inkPrimary)
+                    .foregroundStyle(InlineGlancePalette.inkPrimary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
+                    .frame(minWidth: TapTarget.chipHeight ?? 44, minHeight: TapTarget.chipHeight ?? 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .accessibilityLabel("看对比，展开各模型完整回答")
+            .accessibilityIdentifier("kown.glance.expandCompare")
+        }
+        .fixedSize()
     }
 
     // MARK: - 中部 2×2 巨字结论宫格
@@ -1460,81 +1587,37 @@ struct InlineGlanceCardView: View {
     // MARK: - 底部深海军蓝问题坞（#0D1B36）
 
     private var bottomQuestionDock: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text(data.prompt)
-                .font(.system(size: isCompact ? 13.5 : 14.5, weight: .medium, design: .rounded))
-                .foregroundStyle(Color.white.opacity(0.95))
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 8) {
-                if let onOpenSocialStudio {
-                    Button {
-                        onOpenSocialStudio()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "sparkles.rectangle.stack")
-                                .font(.system(size: 12, weight: .bold))
-                            if !isCompact {
-                                Text("转社媒")
-                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                            }
-                        }
-                        .foregroundStyle(InlineGlancePalette.bannerAmber)
-                        .padding(.horizontal, isCompact ? 9 : 11)
-                        .frame(minWidth: isCompact ? 34 : nil, minHeight: isCompact ? 34 : 36)
-                        .background(InlineGlancePalette.bannerAmber.opacity(0.16), in: Capsule(style: .continuous))
-                        .overlay {
-                            Capsule(style: .continuous)
-                                .strokeBorder(InlineGlancePalette.bannerAmber.opacity(0.38), lineWidth: 0.75)
-                        }
-                        .contentShape(Capsule())
+        let shouldStack = InlineGlanceLayout.stacksBottomDock(
+            columnWidth: chatColumnWidth,
+            isCompact: isCompact,
+            hasSocialButton: onOpenSocialStudio != nil,
+            dynamicTypeSize: dynamicTypeSize
+        )
+        return Group {
+            if shouldStack {
+                VStack(alignment: .leading, spacing: 9) {
+                    dockPromptText
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        dockActionButtons(showSocialLabel: true)
                     }
-                    .buttonStyle(FooterChipButtonStyle())
-                    .help("一键将本轮多模型回答转入社媒创作中心")
-                    .accessibilityLabel("转社媒")
-                    .accessibilityIdentifier("kown.glance.turnToSocial")
                 }
-
-                Button {
-                    onSharePoster()
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .frame(width: isCompact ? 34 : 36, height: isCompact ? 34 : 36)
-                        .background(Color.white.opacity(0.14), in: Circle())
-                        .overlay {
-                            Circle().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        dockPromptText
+                        dockActionButtons(showSocialLabel: !isCompact)
+                            .fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 9) {
+                        dockPromptText
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            dockActionButtons(showSocialLabel: true)
                         }
-                        .contentShape(Circle())
+                    }
                 }
-                .buttonStyle(FooterChipButtonStyle())
-                .help("生成 1:1 分享海报预览")
-                .accessibilityLabel("生成 1:1 分享海报")
-                .accessibilityIdentifier("kown.glance.sharePoster")
-
-                Button {
-                    onAskAgain()
-                } label: {
-                    Text("再问一次")
-                        .font(.system(size: isCompact ? 13 : 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(InlineGlancePalette.dockNavy)
-                        .padding(.horizontal, isCompact ? 13 : 16)
-                        .padding(.vertical, isCompact ? 8 : 9)
-                        .frame(minHeight: TapTarget.chipHeight ?? 34)
-                        .background(Color.white, in: Capsule(style: .continuous))
-                        .shadow(color: Color.black.opacity(0.14), radius: 4, x: 0, y: 2)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(FooterChipButtonStyle())
-                .disabled(isAskAgainDisabled)
-                .opacity(isAskAgainDisabled ? 0.55 : 1.0)
-                .accessibilityLabel("再问一次")
-                .accessibilityIdentifier("kown.glance.askAgain")
             }
-            .fixedSize()
         }
         .padding(.horizontal, isCompact ? 13 : 16)
         .padding(.vertical, isCompact ? 10 : 12)
@@ -1542,6 +1625,88 @@ struct InlineGlanceCardView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(InlineGlancePalette.dockNavy)
         )
+    }
+
+    private var dockPromptText: some View {
+        Text(data.prompt)
+            .font(.system(size: isCompact ? 13.5 : 14.5, weight: .medium, design: .rounded))
+            .foregroundStyle(Color.white.opacity(0.95))
+            .lineLimit(2)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func dockActionButtons(showSocialLabel: Bool) -> some View {
+        let hit = dockHitTarget
+        return HStack(spacing: 8) {
+            if let onOpenSocialStudio {
+                Button {
+                    onOpenSocialStudio()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.system(size: 12, weight: .bold))
+                        if showSocialLabel {
+                            Text("转社媒")
+                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                .lineLimit(1)
+                        }
+                    }
+                    .foregroundStyle(InlineGlancePalette.bannerAmber)
+                    .padding(.horizontal, showSocialLabel ? 11 : 10)
+                    .frame(minWidth: hit, minHeight: hit)
+                    .background(InlineGlancePalette.bannerAmber.opacity(0.16), in: Capsule(style: .continuous))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(InlineGlancePalette.bannerAmber.opacity(0.42), lineWidth: 0.75)
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(FooterChipButtonStyle())
+                .help("一键将本轮多模型回答转入社媒创作中心")
+                .accessibilityLabel("转社媒创作")
+                .accessibilityIdentifier("kown.glance.turnToSocial")
+            }
+
+            Button {
+                onSharePoster()
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .frame(width: isCompact ? 36 : 36, height: isCompact ? 36 : 36)
+                    .background(Color.white.opacity(0.14), in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+                    }
+                    .frame(minWidth: hit, minHeight: hit)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .help("生成 1:1 分享海报预览")
+            .accessibilityLabel("生成 1:1 分享海报")
+            .accessibilityIdentifier("kown.glance.sharePoster")
+
+            Button {
+                onAskAgain()
+            } label: {
+                Text("再问一次")
+                    .font(.system(size: isCompact ? 13 : 14, weight: .bold, design: .rounded))
+                    .foregroundStyle(InlineGlancePalette.dockNavy)
+                    .lineLimit(1)
+                    .padding(.horizontal, isCompact ? 13 : 16)
+                    .padding(.vertical, isCompact ? 8 : 9)
+                    .frame(minHeight: hit)
+                    .background(Color.white, in: Capsule(style: .continuous))
+                    .shadow(color: Color.black.opacity(0.14), radius: 4, x: 0, y: 2)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .disabled(isAskAgainDisabled)
+            .opacity(isAskAgainDisabled ? 0.55 : 1.0)
+            .accessibilityLabel("再问一次")
+            .accessibilityIdentifier("kown.glance.askAgain")
+        }
     }
 }
 

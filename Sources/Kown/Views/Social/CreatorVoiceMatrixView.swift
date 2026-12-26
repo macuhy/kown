@@ -342,19 +342,24 @@ private enum SocialVoiceColorPalette {
 /// - 自适应 `iPhoneDuoLayoutContext`：外屏 5.4" 单列分段切换、内屏 7.6" 避开中央 24pt 折痕双栏对照、桌面宽屏 2 列矩阵画布。
 struct CreatorVoiceMatrixView: View {
     @Environment(\.duoLayoutContext) private var duoLayout
+    @Environment(\.dismiss) private var dismiss
     @State private var vm: CreatorVoiceMatrixViewModel
+    @State private var containerWidth: CGFloat = 0
 
     let currentConversation: Conversation?
     let availableProviders: [ProviderConfig]
+    let onClose: (() -> Void)?
 
     init(
         currentConversation: Conversation? = nil,
         availableProviders: [ProviderConfig] = [],
         initialSourceText: String = "",
-        store: CreatorVoiceProfileStore = CreatorVoiceProfileStore()
+        store: CreatorVoiceProfileStore = CreatorVoiceProfileStore(),
+        onClose: (() -> Void)? = nil
     ) {
         self.currentConversation = currentConversation
         self.availableProviders = availableProviders
+        self.onClose = onClose
         let seedText: String
         if !initialSourceText.isEmpty {
             seedText = initialSourceText
@@ -367,13 +372,30 @@ struct CreatorVoiceMatrixView: View {
         ))
     }
 
+    private var isCompactHeader: Bool {
+        SocialStudioSheetChromeSpec.usesCompactHeader(
+            posture: duoLayout.posture,
+            containerWidth: containerWidth
+        )
+    }
+
+    private func closeWorkshop() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let content = VStack(spacing: 0) {
             CreatorVoiceHeaderBar(
                 vm: vm,
                 hasConversation: currentConversation != nil,
+                compactHeader: isCompactHeader,
                 onLoadConversation: { vm.loadFromConversation(currentConversation) },
-                onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) }
+                onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) },
+                onClose: closeWorkshop
             )
             .kownEraseToAnyView()
 
@@ -383,15 +405,40 @@ struct CreatorVoiceMatrixView: View {
             adaptiveWorkspaceBody
         }
         .background(Color.platformWindowBackground)
-        .sheet(isPresented: $vm.showCustomTrainer) {
-            VoiceSampleTrainerSheet(vm: vm)
-                .kownEraseToAnyView()
-        }
-        .sheet(isPresented: $vm.showImportVoiceSheet) {
-            KownVoiceImportSheet(vm: vm)
-                .kownEraseToAnyView()
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 120, abs(containerWidth - width) > 2 {
+                containerWidth = width
+            }
         }
         .kownEraseToAnyView()
+
+        let sized: AnyView = {
+            #if os(macOS)
+            return content
+                .frame(
+                    minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                    idealWidth: SocialStudioSheetChromeSpec.macWorkshopIdealSize.width,
+                    minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                    idealHeight: SocialStudioSheetChromeSpec.macWorkshopIdealSize.height
+                )
+                .kownEraseToAnyView()
+            #else
+            return content
+            #endif
+        }()
+
+        return sized
+            .sheet(isPresented: $vm.showCustomTrainer) {
+                VoiceSampleTrainerSheet(vm: vm)
+                    .kownEraseToAnyView()
+            }
+            .sheet(isPresented: $vm.showImportVoiceSheet) {
+                KownVoiceImportSheet(vm: vm)
+                    .kownEraseToAnyView()
+            }
+            .kownEraseToAnyView()
     }
 
     private var statusBannerStrip: AnyView {
@@ -416,14 +463,56 @@ struct CreatorVoiceMatrixView: View {
     }
 
     private var adaptiveWorkspaceBody: AnyView {
+        guard SocialStudioSheetChromeSpec.usesDualPane(
+            posture: duoLayout.posture,
+            containerWidth: containerWidth
+        ) else {
+            return outerCompactLayout
+        }
         switch duoLayout.posture {
         case .outerCompact:
             return outerCompactLayout
         case .innerUnfolded:
-            return duoSplitLayout(gutter: iPhoneDuoSpec.innerHingeSafeGutter, matrixColumns: 1)
+            return duoInnerCreaseSafeSplitLayout
         case .desktopWide:
             return duoSplitLayout(gutter: 18, matrixColumns: 2)
         }
+    }
+
+    /// 7.6" 内屏展开态：严格对称 50/50 分栏，中央 24pt 折痕安全槽精准落于物理铰链之上。
+    private var duoInnerCreaseSafeSplitLayout: AnyView {
+        let gutter = iPhoneDuoSpec.innerHingeSafeGutter
+        let inset = duoLayout.contentHorizontalInset
+        let effectiveWidth = containerWidth > 0 ? containerWidth : duoLayout.containerSize.width
+        let innerUsable = max(560, effectiveWidth - inset * 2)
+        let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+            totalWidth: innerUsable,
+            hingeGutter: gutter
+        )
+
+        return HStack(alignment: .top, spacing: gutter) {
+            VoiceLabLeftPane(
+                vm: vm,
+                hasConversation: currentConversation != nil,
+                onLoadConversation: { vm.loadFromConversation(currentConversation) },
+                onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) }
+            )
+            .frame(width: max(250, panes.chatWidth))
+            .kownEraseToAnyView()
+
+            SixPlatformMatrixRightPane(
+                vm: vm,
+                columnsCount: 1,
+                onRegenerate: { platform in
+                    vm.regenerateSinglePlatform(platform, providers: availableProviders)
+                }
+            )
+            .frame(width: max(250, panes.workbenchWidth))
+            .kownEraseToAnyView()
+        }
+        .padding(.horizontal, inset)
+        .padding(.vertical, 12)
+        .kownEraseToAnyView()
     }
 
     /// 5.4" 外屏紧凑单列：顶部两段式切换「语感训练营」与「六平台矩阵」。
@@ -493,19 +582,41 @@ struct CreatorVoiceMatrixView: View {
 private struct CreatorVoiceHeaderBar: View {
     @Bindable var vm: CreatorVoiceMatrixViewModel
     let hasConversation: Bool
+    let compactHeader: Bool
     let onLoadConversation: () -> Void
     let onGenerateAll: () -> Void
+    let onClose: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            titleBlock
-            Spacer(minLength: 8)
-            actionButtons
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color.platformControlBackground.opacity(0.6))
-        .kownEraseToAnyView()
+        let layout: AnyView = {
+            if compactHeader {
+                return VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        titleBlock
+                        Spacer(minLength: 6)
+                        closeButton
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        actionButtons
+                    }
+                }
+                .kownEraseToAnyView()
+            } else {
+                return HStack(spacing: 10) {
+                    titleBlock
+                    Spacer(minLength: 8)
+                    actionButtons
+                    closeButton
+                }
+                .kownEraseToAnyView()
+            }
+        }()
+
+        return layout
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.platformControlBackground.opacity(0.6))
+            .kownEraseToAnyView()
     }
 
     private var titleBlock: AnyView {
@@ -513,15 +624,30 @@ private struct CreatorVoiceHeaderBar: View {
             Text(vm.selectedProfile.icon)
                 .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
-                Text("个人 IP 语感与一稿六改矩阵")
+                Text(compactHeader ? "IP 语感与一稿六改" : "个人 IP 语感与一稿六改矩阵")
                     .font(.headline)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
                 Text("当前语感：\(vm.selectedProfile.name)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
         }
+        .kownEraseToAnyView()
+    }
+
+    private var closeButton: AnyView {
+        Button(action: onClose) {
+            Text("完成")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 6)
+                .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("完成并关闭人设声线改写工坊")
         .kownEraseToAnyView()
     }
 
@@ -582,7 +708,7 @@ private struct VoiceLabLeftPane: View {
             }
             .padding(.bottom, 16)
         }
-        .kownEraseToAnyView()
+        .kownSocialScrollKeyboardDismiss()
     }
 }
 
@@ -800,6 +926,7 @@ private struct SourceAndDeAICard: View {
             .frame(minHeight: 132, maxHeight: 200)
             .padding(6)
             .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .kownSocialTextEditorKeyboardAccessory()
             .onChange(of: vm.sourceText) { _, _ in
                 vm.refreshSourceDiagnosis()
             }
@@ -899,7 +1026,7 @@ private struct SixPlatformMatrixRightPane: View {
             }
             .padding(.bottom, 16)
         }
-        .kownEraseToAnyView()
+        .kownSocialScrollKeyboardDismiss()
     }
 }
 
@@ -1062,10 +1189,12 @@ private struct VoiceSampleTrainerSheet: View {
                 }
                 .padding(16)
             }
+            .kownSocialScrollKeyboardDismiss()
             .navigationTitle("语感指纹克隆训练营")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存语感档案") {
@@ -1076,7 +1205,9 @@ private struct VoiceSampleTrainerSheet: View {
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 460)
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 540, minHeight: 460, idealHeight: 540)
+        #endif
         .kownEraseToAnyView()
     }
 
@@ -1121,6 +1252,7 @@ private struct VoiceSampleTrainerSheet: View {
                         .frame(minHeight: 74, maxHeight: 110)
                         .padding(4)
                         .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .kownSocialTextEditorKeyboardAccessory()
                 }
                 .kownEraseToAnyView()
             }
@@ -1163,7 +1295,7 @@ private struct KownVoiceImportSheet: View {
                     .frame(minHeight: 200)
                     .padding(6)
                     .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .kownEraseToAnyView()
+                    .kownSocialTextEditorKeyboardAccessory()
 
                 if let error = vm.importVoiceError {
                     Text(error)
@@ -1178,6 +1310,7 @@ private struct KownVoiceImportSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("导入语感包") {
@@ -1188,7 +1321,9 @@ private struct KownVoiceImportSheet: View {
                 }
             }
         }
-        .frame(minWidth: 400, minHeight: 340)
+        #if os(macOS)
+        .frame(minWidth: 440, idealWidth: 500, minHeight: 360, idealHeight: 420)
+        #endif
         .kownEraseToAnyView()
     }
 }

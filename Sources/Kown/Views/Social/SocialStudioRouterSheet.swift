@@ -5,6 +5,88 @@ import AppKit
 import UIKit
 #endif
 
+// MARK: - 社媒工坊跨平台 Sheet 尺寸、键盘收起与 Duo 统一规范
+
+/// 0.39.0 全部 9 大社媒工坊与总控台统一的跨平台尺寸、窄屏断点与关闭/键盘交互规范（纯值类型，便于单测）。
+enum SocialStudioSheetChromeSpec {
+    /// macOS 社媒总控台 Sheet 最小与默认理想尺寸（兼容 13" MacBook 且舒展不局促）。
+    static let macHubMinSize = CGSize(width: 780, height: 620)
+    static let macHubIdealSize = CGSize(width: 1000, height: 740)
+
+    /// macOS 9 大专项社媒工坊 Sheet 最小与默认理想尺寸。
+    static let macWorkshopMinSize = CGSize(width: 760, height: 620)
+    static let macWorkshopIdealSize = CGSize(width: 960, height: 740)
+
+    /// 紧凑顶栏切换阈值：低于此宽度时自动双行折行，防止 375–466pt 窄屏顶栏按钮溢出或标题挤成竖排单字。
+    static let compactHeaderBreakpoint: CGFloat = 480
+
+    /// 双栏工作区最小容器宽度：低于此宽度即使在展开/桌面态也平滑退化为单列。
+    static let minimumDualPaneWidth: CGFloat = 600
+
+    /// 给定容器宽度与 Duo 形态，判断是否启用紧凑顶栏布局。
+    static func usesCompactHeader(posture: DuoDisplayPosture, containerWidth: CGFloat) -> Bool {
+        if posture == .outerCompact { return true }
+        if containerWidth.isFinite, containerWidth > 0, containerWidth < compactHeaderBreakpoint {
+            return true
+        }
+        return false
+    }
+
+    /// 给定容器宽度与 Duo 形态，判断是否可安全启用双栏布局（避免窄窗挤压）。
+    static func usesDualPane(posture: DuoDisplayPosture, containerWidth: CGFloat) -> Bool {
+        guard posture != .outerCompact else { return false }
+        if containerWidth.isFinite, containerWidth > 0 {
+            return containerWidth >= minimumDualPaneWidth
+        }
+        return true
+    }
+
+    /// 在 iOS 端主动收起当前第一响应者键盘。
+    @MainActor
+    static func dismissKeyboard() {
+        #if os(iOS)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        #endif
+    }
+}
+
+extension View {
+    /// 为社媒工坊长文本 `TextEditor` / 表单滚动容器补齐 iOS 交互式下滑收起键盘能力（单层类型擦除，不增加泛型栈深）。
+    func kownSocialScrollKeyboardDismiss() -> AnyView {
+        #if os(iOS)
+        return self
+            .scrollDismissesKeyboard(.interactively)
+            .kownEraseToAnyView()
+        #else
+        return self.kownEraseToAnyView()
+        #endif
+    }
+
+    /// 在 iOS 端为 `TextEditor` 附加标准键盘顶部「收起键盘」按钮，防止长文本编辑遮挡底部操作栏。
+    func kownSocialTextEditorKeyboardAccessory() -> AnyView {
+        #if os(iOS)
+        return self
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") {
+                        SocialStudioSheetChromeSpec.dismissKeyboard()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                }
+            }
+            .kownEraseToAnyView()
+        #else
+        return self.kownEraseToAnyView()
+        #endif
+    }
+}
+
 // MARK: - 顶层「转社媒」透传请求与 Environment Action
 
 /// 从任意聊天轮次、单模型回答卡片或工作台入口拉起「社媒创作中心」的标准化载荷。
@@ -293,7 +375,12 @@ struct SocialStudioRouterSheet: View {
                     }
                 )
                 #if os(macOS)
-                .frame(minWidth: 880, minHeight: 620)
+                .frame(
+                    minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                    idealWidth: SocialStudioSheetChromeSpec.macWorkshopIdealSize.width,
+                    minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                    idealHeight: SocialStudioSheetChromeSpec.macWorkshopIdealSize.height
+                )
                 #else
                 .presentationDetents([.large])
                 .presentationSizing(.page)
@@ -303,6 +390,11 @@ struct SocialStudioRouterSheet: View {
                 #endif
                 .kownEraseToAnyView()
             }
+            #if os(macOS)
+            .onExitCommand {
+                if !embedded { dismiss() }
+            }
+            #endif
             .kownEraseToAnyView()
     }
 
@@ -323,7 +415,12 @@ struct SocialStudioRouterSheet: View {
         #if os(macOS)
         if !embedded {
             return hub
-                .frame(minWidth: 960, minHeight: 660)
+                .frame(
+                    minWidth: SocialStudioSheetChromeSpec.macHubMinSize.width,
+                    idealWidth: SocialStudioSheetChromeSpec.macHubIdealSize.width,
+                    minHeight: SocialStudioSheetChromeSpec.macHubMinSize.height,
+                    idealHeight: SocialStudioSheetChromeSpec.macHubIdealSize.height
+                )
                 .kownEraseToAnyView()
         }
         #endif
@@ -520,7 +617,8 @@ struct SocialStudioWorkshopContainer: View {
         SocialHotTopicRadarView(
             providers: context.providers,
             webSearchConfig: context.webSearchConfig,
-            onLaunchInCouncil: onLaunchInCouncil
+            onLaunchInCouncil: onLaunchInCouncil,
+            onClose: onDismiss
         )
     }
 
@@ -528,7 +626,8 @@ struct SocialStudioWorkshopContainer: View {
         CreatorVoiceMatrixView(
             currentConversation: context.conversation,
             availableProviders: context.providers,
-            initialSourceText: context.sourceText
+            initialSourceText: context.sourceText,
+            onClose: onDismiss
         )
     }
 
@@ -572,6 +671,7 @@ struct SocialBattleLandingExportSheet: View {
     @State private var enableScorecard = true
     @State private var customPageURL = "https://kown.ai/battle"
     @State private var statusBanner: String?
+    @State private var statusIsError = false
 
     private let accent = SocialWorkshopSlot.battleLandingOG.tint
 
@@ -598,7 +698,7 @@ struct SocialBattleLandingExportSheet: View {
     var body: some View {
         let result = previewResult
         let meta = shareMetadata
-        return VStack(spacing: 0) {
+        let content = VStack(spacing: 0) {
             headerBar(result: result)
             Divider()
             ScrollView {
@@ -610,9 +710,23 @@ struct SocialBattleLandingExportSheet: View {
                 }
                 .padding(16)
             }
+            .kownSocialScrollKeyboardDismiss()
         }
         .background(Color.platformWindowBackground)
         .kownEraseToAnyView()
+
+        #if os(macOS)
+        return content
+            .frame(
+                minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                idealWidth: 900,
+                minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                idealHeight: 720
+            )
+            .kownEraseToAnyView()
+        #else
+        return content
+        #endif
     }
 
     private func headerBar(result: InteractiveBattleExportResult) -> AnyView {
@@ -625,19 +739,30 @@ struct SocialBattleLandingExportSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("4 模型盲测互动落地页 2.0")
                     .font(.headline.weight(.bold))
-                Text("\(result.modelCount) 家模型 · \(result.turnCount) 轮对话 · 内置 Canvas 评审战绩卡与 OG 预览")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+                Text("\(result.modelCount) 家模型 · \(result.turnCount) 轮对话 · 内置战绩卡与 OG 预览")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Button("完成") {
+            Button {
                 if let onClose { onClose() } else { dismiss() }
+            } label: {
+                Text("完成")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
             }
             .buttonStyle(.borderedProminent)
             .tint(accent)
+            .fixedSize()
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("完成并关闭盲测落地页工坊")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(Color.platformControlBackground.opacity(0.45))
         .kownEraseToAnyView()
     }
@@ -696,29 +821,46 @@ struct SocialBattleLandingExportSheet: View {
     }
 
     private func actionsCard(result: InteractiveBattleExportResult) -> AnyView {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Button {
-                    Platform.copyText(result.html)
-                    statusBanner = "已复制完整单文件互动盲测 HTML（\(result.html.utf8.count / 1024) KB）"
-                } label: {
-                    Label("一键复制单文件 HTML", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
+        let copyBtn = Button {
+            Platform.copyText(result.html)
+            statusIsError = false
+            statusBanner = "已复制完整单文件互动盲测 HTML（\(result.html.utf8.count / 1024) KB）"
+        } label: {
+            Label("一键复制单文件 HTML", systemImage: "doc.on.doc")
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(accent)
+        .kownEraseToAnyView()
 
-                Button {
-                    saveHTMLToDisk(result.html)
-                } label: {
-                    Label("保存 .html 落地页", systemImage: "square.and.arrow.down")
+        let saveBtn = Button {
+            saveHTMLToDisk(result.html)
+        } label: {
+            Label("保存 .html 落地页", systemImage: "square.and.arrow.down")
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+        }
+        .buttonStyle(.bordered)
+        .kownEraseToAnyView()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    copyBtn
+                    saveBtn
                 }
-                .buttonStyle(.bordered)
+                VStack(alignment: .leading, spacing: 8) {
+                    copyBtn
+                    saveBtn
+                }
             }
 
             if let statusBanner {
-                Label(statusBanner, systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
+                Label(
+                    statusBanner,
+                    systemImage: statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(statusIsError ? .orange : .green)
             }
         }
         .padding(14)
@@ -755,6 +897,7 @@ struct SocialBattleLandingExportSheet: View {
                     Spacer(minLength: 6)
                     Button("复制") {
                         Platform.copyText(copy.body)
+                        statusIsError = false
                         statusBanner = "已复制「\(copy.platform.displayName)」推广短文案"
                     }
                     .font(.caption2.weight(.semibold))
@@ -781,8 +924,10 @@ struct SocialBattleLandingExportSheet: View {
             guard response == .OK, let url = panel.url else { return }
             do {
                 try html.data(using: .utf8)?.write(to: url, options: .atomic)
+                statusIsError = false
                 statusBanner = "已保存至 \(url.lastPathComponent)"
             } catch {
+                statusIsError = true
                 statusBanner = "保存失败：\(error.localizedDescription)"
             }
         }
@@ -792,8 +937,10 @@ struct SocialBattleLandingExportSheet: View {
         let url = dir.appendingPathComponent(fileName)
         do {
             try html.data(using: .utf8)?.write(to: url, options: .atomic)
+            statusIsError = false
             statusBanner = "已保存至文档目录：\(fileName)"
         } catch {
+            statusIsError = true
             statusBanner = "保存失败：\(error.localizedDescription)"
         }
         #endif

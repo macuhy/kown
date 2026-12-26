@@ -155,6 +155,7 @@ struct QuickAskView: View {
                         .buttonStyle(.bordered)
                         .tint(.red)
                         .controlSize(.mini)
+                        .accessibilityLabel("拒绝审批 \(item.runTitle)")
 
                         Button {
                             _ = agentExecutor.approve(item.runID)
@@ -165,6 +166,7 @@ struct QuickAskView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
                         .controlSize(.mini)
+                        .accessibilityLabel("批准审批 \(item.runTitle)")
                     }
                 }
                 .padding(8)
@@ -228,6 +230,7 @@ struct QuickAskView: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(quickRunner.toolEnhancedEnabled ? "关闭工具增强，切换纯聊模式" : "开启工具增强智能体模式")
             .help("开启后菜单栏快问自动装配联网搜索、网页精读、日程提醒与已连接 MCP 工具")
         }
     }
@@ -263,6 +266,7 @@ struct QuickAskView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .accessibilityLabel("转入主窗口多模型议会深挖")
             .help("在主窗口开启多模型议会，围绕当前问题与快答初稿交叉深挖")
 
             Spacer()
@@ -277,12 +281,14 @@ struct QuickAskView: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
+                .accessibilityLabel("停止快速提问生成")
             } else {
                 Button("快答", action: runQuickAsk)
                     .buttonStyle(.borderedProminent)
                     .tint(mode.kownTint)
                     .controlSize(.small)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("发送快速提问")
             }
         }
     }
@@ -317,6 +323,7 @@ struct QuickAskView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清空快答结果")
                 .help("清空快答结果")
             }
 

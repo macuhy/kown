@@ -236,11 +236,13 @@ struct ImageArenaStudioSheetView: View {
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button("完成") { dismiss() }
+                                    .keyboardShortcut(.cancelAction)
+                                    .accessibilityLabel("完成并关闭多模型画廊盲测工坊")
                             }
                         }
                 }
                 #if os(macOS)
-                .frame(minWidth: 820, minHeight: 620)
+                .frame(minWidth: 780, idealWidth: 920, minHeight: 620, idealHeight: 720)
                 #endif
             }
         }
@@ -264,6 +266,7 @@ struct ImageArenaStudioSheetView: View {
             .padding(embedded ? 20 : 18)
             .frame(maxWidth: 960, alignment: .leading)
         }
+        .kownSocialScrollKeyboardDismiss()
         .background(Color.platformWindowBackground)
     }
 
@@ -454,6 +457,7 @@ struct ImageArenaStudioSheetView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .accessibilityLabel(arena.referenceImage == nil ? "上传参考图" : "更换参考图")
 
                 if arena.referenceImage != nil {
                     Button(role: .destructive) {
@@ -465,6 +469,7 @@ struct ImageArenaStudioSheetView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .accessibilityLabel("清除已上传的参考图")
                 }
             }
 
@@ -525,10 +530,12 @@ struct ImageArenaStudioSheetView: View {
                 .frame(minHeight: 74, maxHeight: 120)
                 .padding(8)
                 .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .kownEraseToAnyView()
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
                 }
+                .kownSocialTextEditorKeyboardAccessory()
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {

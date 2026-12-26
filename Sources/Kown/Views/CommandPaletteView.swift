@@ -30,7 +30,8 @@ struct CommandPaletteView: View {
         }
         #if os(macOS)
         // 桌面窗口保留命令面板的最小尺寸,方便键盘操作和结果阅读。
-        .frame(minWidth: 460, minHeight: 360)
+        .frame(minWidth: 460, idealWidth: 540, minHeight: 360, idealHeight: 420)
+        .onExitCommand { dismiss() }
         #else
         // iPhone Duo 外屏窄于 460pt,去掉桌面最小宽度,让 sheet 吃满可用宽度。
         // 仍保留合理最小高度,结果列表继续可滚动。
@@ -55,6 +56,7 @@ struct CommandPaletteView: View {
                 .textFieldStyle(.plain)
                 .font(.title3)
                 .focused($fieldFocused)
+                .accessibilityLabel("命令面板搜索框")
                 #if os(iOS)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -62,9 +64,25 @@ struct CommandPaletteView: View {
                 .onSubmit { runSelected() }
                 .onKeyPress(.downArrow) { move(1); return .handled }
                 .onKeyPress(.upArrow) { move(-1); return .handled }
+                .onKeyPress(.escape) { dismiss(); return .handled }
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(
+                        width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                        height: iPhoneDuoChromeMetrics.findControlButtonSide
+                    )
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("关闭命令面板")
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.vertical, 14)
     }
 
     // MARK: - 结果列表

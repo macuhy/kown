@@ -6,10 +6,11 @@ struct ConsensusPanel: View {
     let analysis: ConsensusAnalysis
 
     @State private var collapsed = false
+    @Environment(\.colorScheme) private var colorScheme
 
     private var tint: Color { Color(red: 0.45, green: 0.4, blue: 0.85) }
-    private var agreeColor: Color { Color(red: 0.16, green: 0.62, blue: 0.40) }
-    private var disagreeColor: Color { Color(red: 0.86, green: 0.45, blue: 0.16) }
+    private var agreeColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
+    private var disagreeColor: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -85,15 +86,18 @@ struct ConsensusPanel: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
             }
+            .frame(minHeight: TapTarget.chipHeight)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(collapsed ? "展开共识与分歧面板" : "折叠共识与分歧面板")
     }
 
-    /// 一致度分档配色:高(绿)/ 中(橙)/ 低(红)。
+    /// 一致度分档配色:高(绿)/ 中(暖琥珀)/ 低(红)，全部满足深浅色 WCAG AA。
     private func scoreColor(_ score: Int) -> Color {
         if score >= 70 { return agreeColor }
-        if score >= 40 { return Color(red: 0.86, green: 0.60, blue: 0.16) }
-        return Color(red: 0.82, green: 0.30, blue: 0.26)
+        if score >= 40 { return KownSemanticContrast.amberForeground(for: colorScheme) }
+        return KownSemanticContrast.dangerRedForeground(for: colorScheme)
     }
 
     private func scoreLabel(_ score: Int) -> String {
@@ -303,11 +307,13 @@ struct ConsensusSection: View {
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(selected ? Color.white : .secondary)
                 .padding(.horizontal, 11).padding(.vertical, 5)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background {
                     if selected { Capsule().fill(tint) }
                 }
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 }

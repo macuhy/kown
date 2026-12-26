@@ -383,6 +383,41 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
             return .skillsAndAutomation
         }
     }
+
+    /// 是否属于 0.39.0 社媒创作工坊分组（用于在工作台侧栏与移动端清晰区分社媒与交付/多模态）。
+    var isSocialStudioTool: Bool {
+        switch self {
+        case .socialMediaHub, .socialXhsCarousel, .socialWechatStudio, .socialThreadComposer,
+             .socialVideoTeleprompter, .socialAudiogramQuote, .socialHotTopicRadar:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 关键词检索匹配（支持中英文标题、分类与社媒别名）。
+    func matches(query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let extraKeywords: String = isSocialStudioTool ? "社媒 social 创作 运营 自媒体" : ""
+        let haystack = "\(title) \(rawValue) \(section.title) \(section.shortTitle) \(extraKeywords)"
+        return tokens.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// 过滤某个分区下匹配检索词的工具列表。
+    static func filteredTools(in section: WorkspaceHubSection, query: String) -> [WorkspaceHubTool] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return section.tools }
+        return section.tools.filter { $0.matches(query: trimmed) }
+    }
+
+    /// 跨全部分区检索匹配工具。
+    static func filteredToolsAcrossAllSections(query: String) -> [WorkspaceHubTool] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return allCases }
+        return allCases.filter { $0.matches(query: trimmed) }
+    }
 }
 
 /// 独立一级「AI 工作台中心（Workspace Hub）」。
@@ -394,8 +429,10 @@ struct WorkspaceHubView: View {
     var onOpenSettings: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSection: WorkspaceHubSection
     @State private var selectedTool: WorkspaceHubTool
+    @State private var toolSearchQuery: String = ""
     @State private var showOnboarding = false
     @State private var showStorePreviewStage = false
     @State private var storeStageInitialStoreMode = false
@@ -429,7 +466,7 @@ struct WorkspaceHubView: View {
         NavigationStack {
             #if os(macOS)
             desktopLayout
-                .frame(minWidth: 960, minHeight: 660)
+                .frame(minWidth: 820, idealWidth: 1020, minHeight: 620, idealHeight: 720)
             #else
             mobileLayout
                 .navigationTitle("AI 工作台中心")
@@ -473,6 +510,7 @@ struct WorkspaceHubView: View {
                 }
             )
         }
+        .kownEraseToAnyView()
         .sheet(item: $activeSocialRequest) { req in
             SocialStudioRouterSheet(
                 viewModel: viewModel,
@@ -533,44 +571,79 @@ struct WorkspaceHubView: View {
                     }
                 }
 
+                hubSearchField
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        ForEach(WorkspaceHubSection.allCases) { section in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: section.symbol)
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(section.tint)
-                                    Text(section.title)
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 6)
-
-                                ForEach(section.tools) { tool in
-                                    let active = selectedTool == tool
-                                    Button {
-                                        selectedSection = section
-                                        selectedTool = tool
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: tool.symbol)
-                                                .font(.caption.weight(.bold))
-                                                .foregroundStyle(active ? .white : section.tint)
-                                                .frame(width: 24, height: 24)
-                                                .background(active ? section.tint : section.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                            Text(tool.title)
-                                                .font(.callout.weight(active ? .semibold : .regular))
-                                                .foregroundStyle(active ? .primary : .secondary)
-                                                .lineLimit(1)
-                                            Spacer(minLength: 0)
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 6)
-                                        .background(active ? section.tint.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .contentShape(Rectangle())
+                        let visibleSections = WorkspaceHubSection.allCases.compactMap { section -> (WorkspaceHubSection, [WorkspaceHubTool])? in
+                            let tools = WorkspaceHubTool.filteredTools(in: section, query: toolSearchQuery)
+                            return tools.isEmpty ? nil : (section, tools)
+                        }
+                        if visibleSections.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                Text("未找到匹配的工作台工具")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Button("清空搜索") { toolSearchQuery = "" }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                        } else {
+                            ForEach(visibleSections, id: \.0.id) { section, tools in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: section.symbol)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(section.tint)
+                                        Text(section.title)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer(minLength: 4)
+                                        Text("\(tools.count)")
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.tertiary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(.horizontal, 6)
+
+                                    ForEach(tools) { tool in
+                                        let active = selectedTool == tool
+                                        Button {
+                                            selectedSection = section
+                                            selectedTool = tool
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: tool.symbol)
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(active ? .white : section.tint)
+                                                    .frame(width: 24, height: 24)
+                                                    .background(active ? section.tint : section.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                                Text(tool.title)
+                                                    .font(.callout.weight(active ? .semibold : .regular))
+                                                    .foregroundStyle(active ? .primary : .secondary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 0)
+                                                if tool.isSocialStudioTool {
+                                                    Text("社媒")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.62, blue: 0.64) : Color(red: 0.84, green: 0.20, blue: 0.26))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1.5)
+                                                        .background(Color(red: 0.94, green: 0.25, blue: 0.34).opacity(colorScheme == .dark ? 0.24 : 0.12), in: Capsule())
+                                                }
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .background(active ? section.tint.opacity(colorScheme == .dark ? 0.22 : 0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("切换到\(tool.title)")
+                                    }
                                 }
                             }
                         }
@@ -614,6 +687,8 @@ struct WorkspaceHubView: View {
                     Button("完成") { dismiss() }
                         .buttonStyle(.borderedProminent)
                         .tint(selectedSection.tint)
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityLabel("完成并关闭 AI 工作台中心")
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
@@ -638,50 +713,68 @@ struct WorkspaceHubView: View {
 
     #if os(iOS)
     private var mobileLayout: some View {
-        VStack(spacing: 0) {
+        let trimmedQuery = toolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayedTools = trimmedQuery.isEmpty
+            ? selectedSection.tools
+            : WorkspaceHubTool.filteredToolsAcrossAllSections(query: trimmedQuery)
+
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 contextBanner
+                hubSearchField
                 flagshipQuickLaunchStrip
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(WorkspaceHubSection.allCases) { section in
-                            let active = selectedSection == section
-                            Button {
-                                selectedSection = section
-                                if !section.tools.contains(selectedTool), let first = section.tools.first {
-                                    selectedTool = first
+                if trimmedQuery.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(WorkspaceHubSection.allCases) { section in
+                                let active = selectedSection == section
+                                Button {
+                                    selectedSection = section
+                                    if !section.tools.contains(selectedTool), let first = section.tools.first {
+                                        selectedTool = first
+                                    }
+                                } label: {
+                                    Label(section.shortTitle, systemImage: section.symbol)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(active ? .white : section.tint)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                                        .background(active ? section.tint : section.tint.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
                                 }
-                            } label: {
-                                Label(section.shortTitle, systemImage: section.symbol)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(active ? .white : section.tint)
-                                    .padding(.horizontal, 11)
-                                    .frame(minHeight: 36)
-                                    .background(active ? section.tint : section.tint.opacity(0.12), in: Capsule())
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("工作台分区 \(section.title)")
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 14)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, -14)
                 }
-                .padding(.horizontal, -14)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(selectedSection.tools) { tool in
-                            let active = selectedTool == tool
-                            Button {
-                                selectedTool = tool
-                            } label: {
-                                Label(tool.title, systemImage: tool.symbol)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(active ? .white : .primary)
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 34)
-                                    .background(active ? selectedSection.tint : Color.platformControlBackground.opacity(0.75), in: Capsule())
+                        if displayedTools.isEmpty {
+                            Text("未找到匹配工具")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(displayedTools) { tool in
+                                let active = selectedTool == tool
+                                Button {
+                                    selectedSection = tool.section
+                                    selectedTool = tool
+                                } label: {
+                                    Label(tool.title, systemImage: tool.symbol)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(active ? .white : .primary)
+                                        .padding(.horizontal, 11)
+                                        .frame(minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                                        .background(active ? tool.section.tint : Color.platformControlBackground.opacity(0.78), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("切换到\(tool.title)")
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -699,6 +792,36 @@ struct WorkspaceHubView: View {
         }
     }
     #endif
+
+    private var hubSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField("搜索 31 项工作台（社媒 / 播客 / 评测…）", text: $toolSearchQuery)
+                .textFieldStyle(.plain)
+                .font(.caption)
+                .accessibilityLabel("搜索工作台工具")
+            if !toolSearchQuery.isEmpty {
+                Button {
+                    toolSearchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空工作台搜索")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(Color.platformControlBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
 
     // MARK: - 四大旗舰新功能直达卡片条
 
@@ -828,10 +951,10 @@ struct WorkspaceHubView: View {
                                         .lineLimit(1)
                                     Text(launcher.badge)
                                         .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(launcher.tint)
+                                        .foregroundStyle(colorScheme == .dark ? Color.white : launcher.tint)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1.5)
-                                        .background(launcher.tint.opacity(0.12), in: Capsule())
+                                        .background(launcher.tint.opacity(colorScheme == .dark ? 0.34 : 0.12), in: Capsule())
                                 }
                                 Text(launcher.subtitle)
                                     .font(.caption2)

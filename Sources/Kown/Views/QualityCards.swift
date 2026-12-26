@@ -33,9 +33,11 @@ struct SelfRevisionCard: View {
                         Text("查看批评意见").font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(.secondary)
+                    .frame(minHeight: TapTarget.chipHeight, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(showCritique ? "收起批评意见" : "查看批评意见")
                 if showCritique {
                     MarkdownText(text: revision.critique)
                         .font(.callout)
@@ -67,7 +69,10 @@ struct FactCheckCard: View {
     let providerName: String?
     var turnID: UUID? = nil
 
-    private var tint: Color { Color(red: 0.20, green: 0.62, blue: 0.45) }
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var tint: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
+    private var warningColor: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
 
     /// 存疑条目数 —— 存在存疑条目时开启一键修订闭环。
     private var doubtfulCount: Int {
@@ -96,9 +101,9 @@ struct FactCheckCard: View {
                 if doubtfulCount > 0 {
                     Text("\(doubtfulCount) 条存疑")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color(red: 0.86, green: 0.45, blue: 0.16))
+                        .foregroundStyle(warningColor)
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Color(red: 0.86, green: 0.45, blue: 0.16).opacity(0.14), in: Capsule())
+                        .background(warningColor.opacity(0.14), in: Capsule())
                 }
                 Spacer()
                 if let name = providerName {
@@ -161,8 +166,8 @@ struct FactCheckCard: View {
     private func verdictBadge(_ verdict: String) -> some View {
         let (label, color, icon): (String, Color, String) = {
             switch verdict {
-            case "verified":  return ("已验证", Color(red: 0.18, green: 0.65, blue: 0.40), "checkmark.seal.fill")
-            case "doubtful":  return ("存疑", Color(red: 0.86, green: 0.45, blue: 0.16), "exclamationmark.triangle.fill")
+            case "verified":  return ("已验证", tint, "checkmark.seal.fill")
+            case "doubtful":  return ("存疑", warningColor, "exclamationmark.triangle.fill")
             default:           return ("无法核实", .secondary, "questionmark.circle.fill")
             }
         }()
@@ -179,11 +184,13 @@ struct FactCheckCard: View {
 struct AnswerTrustCard: View {
     let report: AnswerTrustReport
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private var tint: Color {
         switch report.verdict {
-        case "high": return Color(red: 0.18, green: 0.62, blue: 0.42)
-        case "medium": return Color(red: 0.88, green: 0.52, blue: 0.18)
-        default: return Color(red: 0.82, green: 0.30, blue: 0.26)
+        case "high": return KownSemanticContrast.positiveGreenForeground(for: colorScheme)
+        case "medium": return KownSemanticContrast.warningOrangeForeground(for: colorScheme)
+        default: return KownSemanticContrast.dangerRedForeground(for: colorScheme)
         }
     }
 
@@ -218,7 +225,7 @@ struct AnswerTrustCard: View {
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 8) {
+            WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
                 metaChip("Web \(report.sourceCount)", icon: "globe")
                 metaChip("知识库 \(report.knowledgeSourceCount)", icon: "books.vertical")
                 metaChip(report.evidenceLocked ? "证据锁定" : "普通分析", icon: "lock.shield")
@@ -266,9 +273,9 @@ struct AnswerTrustCard: View {
     private func claimBadge(_ verdict: String) -> some View {
         let (label, color, icon): (String, Color, String) = {
             switch verdict {
-            case "supported": return ("有证据", Color(red: 0.18, green: 0.62, blue: 0.42), "link.badge.plus")
-            case "weak": return ("弱证据", Color(red: 0.88, green: 0.52, blue: 0.18), "exclamationmark.triangle")
-            default: return ("缺证据", Color(red: 0.82, green: 0.30, blue: 0.26), "lock.slash")
+            case "supported": return ("有证据", KownSemanticContrast.positiveGreenForeground(for: colorScheme), "link.badge.plus")
+            case "weak": return ("弱证据", KownSemanticContrast.warningOrangeForeground(for: colorScheme), "exclamationmark.triangle")
+            default: return ("缺证据", KownSemanticContrast.dangerRedForeground(for: colorScheme), "lock.slash")
             }
         }()
         return Label(label, systemImage: icon)
@@ -324,9 +331,11 @@ struct SynthesisCard: View {
                         Text("查看合成说明").font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(.secondary)
+                    .frame(minHeight: TapTarget.chipHeight, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(showRationale ? "收起合成说明" : "查看合成说明")
                 if showRationale {
                     MarkdownText(text: conclusion.rationale)
                         .font(.callout)
@@ -381,8 +390,10 @@ struct SynthesisSection: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background(tint.opacity(0.12), in: Capsule())
                 .foregroundStyle(tint)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isSynthesizing)
@@ -668,9 +679,12 @@ private struct QualityPatchFooterSection: View {
                         .foregroundStyle(copied ? .green : .secondary)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
+                        .frame(minHeight: TapTarget.chipHeight)
                         .background((copied ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(copied ? "已复制修订稿" : "复制修订稿")
             }
 
             if displayMode == .diff {
@@ -722,11 +736,14 @@ private struct QualityPatchFooterSection: View {
                 .foregroundStyle(selected ? Color.white : .secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background {
                     if selected { Capsule().fill(tint) }
                 }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private func prefixSymbol(_ kind: TextDiff.Kind) -> String {

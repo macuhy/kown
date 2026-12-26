@@ -329,32 +329,68 @@ struct SocialMediaHubView: View {
 
     // MARK: - 顶栏
 
+    private var isCompactHeader: Bool {
+        SocialStudioSheetChromeSpec.usesCompactHeader(
+            posture: duoContext.posture,
+            containerWidth: containerWidth
+        )
+    }
+
     private var topHeaderBar: AnyView {
         let inset = duoContext.contentHorizontalInset
         let btnSide = iPhoneDuoChromeMetrics.headerButtonSide
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+        let newDraftButton = Button(action: createNewDraftAction) {
+            Label(isCompactHeader ? "新建草稿" : "新建草稿", systemImage: "plus")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .frame(minHeight: btnSide)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(hubAccent)
+        .fixedSize()
+        .kownEraseToAnyView()
+
+        let closeBtn: AnyView = {
+            guard let onClose else { return EmptyView().kownEraseToAnyView() }
+            return Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .frame(width: btnSide, height: btnSide)
+            }
+            .buttonStyle(.bordered)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("关闭社媒创作与排期中心")
+            .kownEraseToAnyView()
+        }()
+
+        let headerRows: AnyView = {
+            if isCompactHeader {
+                return VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        headerIdentity
+                        Spacer(minLength: 6)
+                        closeBtn
+                    }
+                    HStack(spacing: 8) {
+                        archiveExportMenu(buttonHeight: btnSide)
+                        newDraftButton
+                        Spacer(minLength: 0)
+                    }
+                }
+                .kownEraseToAnyView()
+            }
+            return HStack(spacing: 10) {
                 headerIdentity
                 Spacer(minLength: 8)
                 archiveExportMenu(buttonHeight: btnSide)
-                Button(action: createNewDraftAction) {
-                    Label(duoContext.isOuterCompact ? "新建" : "新建草稿", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: btnSide)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(hubAccent)
-
-                if let onClose {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .frame(width: btnSide, height: btnSide)
-                    }
-                    .buttonStyle(.bordered)
-                }
+                newDraftButton
+                closeBtn
             }
+            .kownEraseToAnyView()
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            headerRows
 
             if let feedbackBanner, !feedbackBanner.isEmpty {
                 feedbackPill(feedbackBanner)
@@ -401,6 +437,7 @@ struct SocialMediaHubView: View {
                 Text("社媒创作与排期中心")
                     .font(.headline.weight(.bold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
                 Text(headerSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -491,6 +528,7 @@ struct SocialMediaHubView: View {
                 rightInspectorPane
                     .padding(duoContext.contentHorizontalInset)
             }
+            .kownSocialScrollKeyboardDismiss()
             .frame(width: widths.rightWidth)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1025,11 +1063,13 @@ struct SocialMediaHubView: View {
                 rightInspectorPane
                     .padding(14)
             }
+            .kownSocialScrollKeyboardDismiss()
             .background(Color.platformWindowBackground)
             .navigationTitle("草稿编辑与发前自检")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { showingCompactEditorSheet = false }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
         }
@@ -1123,6 +1163,7 @@ struct SocialMediaHubView: View {
                 .frame(minHeight: 140)
                 .padding(6)
                 .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .kownSocialTextEditorKeyboardAccessory()
 
             TextField("话题标签（空格或逗号分隔）", text: tagsBinding(for: draft.id))
                 .textFieldStyle(.roundedBorder)

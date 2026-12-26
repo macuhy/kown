@@ -57,13 +57,16 @@ struct ReasoningDisclosure: View {
                     .foregroundStyle(tint)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
+                    .frame(minHeight: TapTarget.chipHeight)
                     .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(tint.opacity(0.20), lineWidth: 1)
                     }
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "收起思考过程" : "展开思考过程")
 
                 if expanded {
                     ScrollView {

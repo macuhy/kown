@@ -6,7 +6,9 @@ struct VoteResultsCard: View {
     /// providerID(uuidString) → 展示名(从 turn.providerSnapshot 取)。
     let names: [String: String]
 
-    private var tint: Color { Color(red: 0.92, green: 0.62, blue: 0.16) }
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var tint: Color { KownSemanticContrast.amberForeground(for: colorScheme) }
 
     private var ranked: [(id: String, score: CouncilVote.Score)] {
         vote.scores.map { (id: $0.key, score: $0.value) }

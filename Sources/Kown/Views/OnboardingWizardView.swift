@@ -382,6 +382,7 @@ struct OnboardingWizardView: View {
     var onCompleted: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var apiKeyInput: String = ""
     @State private var selectedCandidate: APIKeySmartDetector.ProviderCandidate = APIKeySmartDetector.openAICandidate
@@ -396,7 +397,9 @@ struct OnboardingWizardView: View {
     @State private var showStorePreviewStage = false
     @State private var openStageInStoreMode = false
 
-    private let tint = Color(red: 0.10, green: 0.66, blue: 0.56)
+    private var tint: Color { KownSemanticContrast.councilTealForeground(for: colorScheme) }
+    private var positiveColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
+    private var warningColor: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
 
     private var detection: APIKeySmartDetector.DetectionResult? {
         APIKeySmartDetector.detect(apiKey: apiKeyInput)
@@ -520,7 +523,7 @@ struct OnboardingWizardView: View {
                     Label(progressText, systemImage: configuredEnabledCount >= 2 ? "checkmark.seal.fill" : "sparkles")
                         .font(.caption.weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(configuredEnabledCount >= 2 ? .green : tint)
+                        .foregroundStyle(configuredEnabledCount >= 2 ? positiveColor : tint)
                     Spacer(minLength: 8)
                     HStack(spacing: 4) {
                         ForEach(0..<targetCount, id: \.self) { index in
@@ -561,9 +564,11 @@ struct OnboardingWizardView: View {
                 } label: {
                     Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
                         .font(.caption.weight(.semibold))
+                        .frame(minHeight: TapTarget.chipHeight)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .accessibilityLabel("从剪贴板粘贴 API Key")
             }
 
             SecureField("支持 sk-ant- / AIza / sk-or- / sk- / 智谱密钥…", text: $apiKeyInput)
@@ -617,9 +622,11 @@ struct OnboardingWizardView: View {
                                 Text(candidate.displayName)
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(selected ? .white : .primary)
-                                    .padding(.horizontal, 10)
+                                    .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
+                                    .frame(minHeight: TapTarget.chipHeight)
                                     .background(selected ? tint : Color.platformControlBackground.opacity(0.72), in: Capsule())
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -669,32 +676,37 @@ struct OnboardingWizardView: View {
     }
 
     private var appleOnDeviceCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "cpu.fill")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(isAppleFMAvailable ? Color.purple : .secondary)
-                    .frame(width: 34, height: 34)
-                    .background((isAppleFMAvailable ? Color.purple : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        let headerBlock = HStack(spacing: 10) {
+            Image(systemName: "cpu.fill")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(isAppleFMAvailable ? Color.purple : .secondary)
+                .frame(width: 34, height: 34)
+                .background((isAppleFMAvailable ? Color.purple : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Apple 端侧模型 · 零密钥启用")
-                        .font(.subheadline.weight(.bold))
-                    Text(appleFMNotice ?? "当前设备已就绪，免 API Key、零成本、全离线即可直接开聊。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Apple 端侧模型 · 零密钥启用")
+                    .font(.subheadline.weight(.bold))
+                Text(appleFMNotice ?? "当前设备已就绪，免 API Key、零成本、全离线即可直接开聊。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
 
-                Spacer(minLength: 8)
-
-                if isAppleFMAvailable {
-                    Button("一键启用") {
-                        enableAppleFM()
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    headerBlock
+                    Spacer(minLength: 8)
+                    if isAppleFMAvailable {
+                        appleFMEnableButton
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.purple)
-                    .controlSize(.small)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    headerBlock
+                    if isAppleFMAvailable {
+                        appleFMEnableButton
+                    }
                 }
             }
         }
@@ -707,12 +719,26 @@ struct OnboardingWizardView: View {
         }
     }
 
+    private var appleFMEnableButton: some View {
+        Button {
+            enableAppleFM()
+        } label: {
+            Text("一键启用")
+                .font(.caption.weight(.bold))
+                .frame(minHeight: TapTarget.chipHeight)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.purple)
+        .controlSize(.small)
+        .accessibilityLabel("一键启用 Apple 端侧模型")
+    }
+
     @ViewBuilder
     private var feedbackSection: some View {
         if let err = errorMessage {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(warningColor)
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(.primary)
@@ -720,12 +746,12 @@ struct OnboardingWizardView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(warningColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         if let ok = statusMessage {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(positiveColor)
                 Text(ok)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -733,7 +759,7 @@ struct OnboardingWizardView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(positiveColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 

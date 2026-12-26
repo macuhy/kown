@@ -93,6 +93,7 @@ struct EmptyStateCard: View {
     @State private var formLaunchBot: Persona? = nil
     @State private var localPersonaStore = PersonaStore()
     @State private var localRefreshedProviders: [ProviderConfig]? = nil
+    @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
     /// 和模式栏、输入坞用同一套左右边距，卡片外沿才不会一边宽一边窄。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -501,12 +502,13 @@ struct EmptyStateCard: View {
                                 endPoint: .bottomTrailing
                             )
                         )
-                    Image("AppIcon")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: dense ? 28 : (compact ? 36 : 46), height: dense ? 28 : (compact ? 36 : 46))
-                        .clipShape(RoundedRectangle(cornerRadius: compact ? 10 : 13, style: .continuous))
-                        .shadow(color: modeTint.opacity(0.16), radius: compact ? 8 : 14, x: 0, y: compact ? 4 : 8)
+                    KownBrandIcon(
+                        size: dense ? 28 : (compact ? 36 : 46),
+                        cornerRadius: compact ? 10 : 13,
+                        tint: modeTint,
+                        showBorder: false
+                    )
+                    .shadow(color: modeTint.opacity(0.16), radius: compact ? 8 : 14, x: 0, y: compact ? 4 : 8)
                 }
                 .frame(width: dense ? 36 : (compact ? 46 : 60), height: dense ? 36 : (compact ? 46 : 60))
                 .overlay {
@@ -541,20 +543,16 @@ struct EmptyStateCard: View {
                     .lineLimit(compact ? 2 : nil)
                     .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
 
-                HStack(spacing: 10) {
-                    Label("底部输入即可开始", systemImage: "arrow.down.circle.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(modeTint)
-                        // 分栏窄列放不下整句时折到第二行，避免收成「底部输入即可...」。
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(modeTint.opacity(0.12), in: Capsule())
-
-                    Spacer(minLength: 0)
-
-                    settingsHeroButton
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        heroStartHintPill
+                        Spacer(minLength: 0)
+                        settingsHeroButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        heroStartHintPill
+                        settingsHeroButton
+                    }
                 }
 
                 if !compact {
@@ -675,6 +673,19 @@ struct EmptyStateCard: View {
         }
     }
 
+    /// 空会话介绍卡底部提示药丸。
+    private var heroStartHintPill: some View {
+        Label("底部输入即可开始", systemImage: "arrow.down.circle.fill")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(modeTint)
+            // 分栏窄列放不下整句时折到第二行，避免收成「底部输入即可...」。
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(modeTint.opacity(0.12), in: Capsule())
+    }
+
     /// 空会话介绍卡上的模型入口。很矮的窗口把它放进标题行，普通矮窗口仍放在说明下面。
     private var settingsHeroButton: some View {
         Button(action: onOpenSettings) {
@@ -746,13 +757,18 @@ struct EmptyStateCard: View {
 
                 Spacer(minLength: 0)
 
-                Button("设置", action: onOpenSettings)
-                    .font(.caption.weight(.black))
-                    .foregroundStyle(modeTint)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(modeTint.opacity(0.11), in: Capsule())
-                    .buttonStyle(.plain)
+                Button(action: onOpenSettings) {
+                    Text("设置")
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(modeTint)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(modeTint.opacity(0.11), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开模型设置")
             }
 
             if enabled.isEmpty {
@@ -776,7 +792,7 @@ struct EmptyStateCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             } else {
-                HStack(spacing: 8) {
+                WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
                     ForEach(Array(enabled.prefix(3))) { cfg in
                         mobileProviderPill(cfg)
                     }
@@ -788,8 +804,6 @@ struct EmptyStateCard: View {
                             .frame(width: 36, height: 36)
                             .background(Color.platformControlBackground.opacity(0.52), in: Circle())
                     }
-
-                    Spacer(minLength: 0)
                 }
             }
         }
@@ -998,7 +1012,7 @@ struct EmptyStateCard: View {
                     text: mode == .debate
                         ? "有取舍、争议或策略冲突的问题,更适合用辩论模式"
                         : "把目标、背景和判断标准写清楚,多模型视角会更有价值",
-                    color: .yellow
+                    color: KownSemanticContrast.amberForeground(for: colorScheme)
                 )
                 tipRow("paperclip", text: "把文件或图片拖进输入框,模型会把它们作为上下文", color: .secondary)
                 tipRow("wand.and.stars", text: "发送前用「AI 改写问题」整理提示词,减少歧义", color: Color(red: 0.57, green: 0.42, blue: 0.82))

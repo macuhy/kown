@@ -1079,6 +1079,7 @@ struct SidebarView: View {
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("打开 AI 工作台中心")
         .accessibilityIdentifier("kown.sidebar.workspaceHub")
     }
 
@@ -1130,6 +1131,7 @@ struct SidebarView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .accessibilityLabel("管理侧栏置顶助手")
                 .help("管理侧栏置顶助手")
             }
 

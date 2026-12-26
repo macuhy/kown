@@ -56,6 +56,7 @@ struct DevicePairingSheetView: View {
                 }
                 .padding(20)
             }
+            .kownSocialScrollKeyboardDismiss()
             .navigationTitle("跨设备加密同步密钥")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -63,11 +64,13 @@ struct DevicePairingSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityLabel("关闭跨设备加密同步密钥")
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 480, minHeight: 540)
+        .frame(minWidth: 480, idealWidth: 540, minHeight: 540, idealHeight: 600)
         #endif
         #if os(iOS) && canImport(AVFoundation)
         .sheet(isPresented: $showQRScanner) {
@@ -104,6 +107,32 @@ struct DevicePairingSheetView: View {
 
     // MARK: - 发送端
 
+    @ViewBuilder
+    private var generatePairingButtons: some View {
+        Button {
+            generatePairingCode()
+        } label: {
+            Label(activeBundle == nil ? "生成 60 秒加密二维码" : "重新生成配对码",
+                  systemImage: "lock.rotation")
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityLabel(activeBundle == nil ? "生成 60 秒加密二维码" : "重新生成加密配对码")
+
+        if let bundle = activeBundle, !bundle.isExpired() {
+            Button {
+                Platform.copyText(bundle.pairingString)
+                copiedFeedback = true
+            } label: {
+                Label(copiedFeedback ? "已复制配对串" : "复制加密配对串",
+                      systemImage: copiedFeedback ? "checkmark" : "doc.on.doc")
+                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("复制加密配对串")
+        }
+    }
+
     private var sendSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             Toggle("叠加 6 位口令双重保护", isOn: $requirePasscode)
@@ -118,24 +147,12 @@ struct DevicePairingSheetView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 10) {
-                Button {
-                    generatePairingCode()
-                } label: {
-                    Label(activeBundle == nil ? "生成 60 秒加密二维码" : "重新生成配对码",
-                          systemImage: "lock.rotation")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    generatePairingButtons
                 }
-                .buttonStyle(.borderedProminent)
-
-                if let bundle = activeBundle, !bundle.isExpired() {
-                    Button {
-                        Platform.copyText(bundle.pairingString)
-                        copiedFeedback = true
-                    } label: {
-                        Label(copiedFeedback ? "已复制配对串" : "复制加密配对串",
-                              systemImage: copiedFeedback ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(.bordered)
+                VStack(alignment: .leading, spacing: 8) {
+                    generatePairingButtons
                 }
             }
 
@@ -231,8 +248,10 @@ struct DevicePairingSheetView: View {
                     pasteFromClipboard()
                 } label: {
                     Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                        .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("从剪贴板粘贴加密配对串")
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -244,10 +263,12 @@ struct DevicePairingSheetView: View {
                     .frame(minHeight: 88, maxHeight: 130)
                     .padding(8)
                     .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .kownEraseToAnyView()
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
                     }
+                    .kownSocialTextEditorKeyboardAccessory()
             }
 
             if needsPIN || !inputPasscode.isEmpty {
