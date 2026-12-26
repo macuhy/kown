@@ -2,9 +2,10 @@ import Foundation
 import AVFoundation
 
 /// 回答朗读(TTS)协调器。单例,跨卡片共享:同一时间只读一段,点别处自动切换。
-/// 引擎可选(设置 ▸ 朗读):硅基流动 CosyVoice / Edge / Azure / 系统语音。
+/// 引擎可选(设置 ▸ 朗读):硅基流动 CosyVoice / 讯飞 / 系统语音。
 /// 网络引擎**分段流式**:按句子切片,合成第一段即开播,后台同时往前合成后续段并排队连续播放
 /// —— 长回答的首音延迟从「等整段」降到「等一句」。失败回退系统语音。
+/// 另为双人播客工坊与双屏同传提供多音色音频片合成与多语种即时播报能力。
 @MainActor
 final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     static let shared = SpeechService()
@@ -66,7 +67,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         let engine = TTSConfig.engine
         guard engine.isNetwork else {
-            systemSpeak(trimmed, original: text)
+            systemSpeak(trimmed, original: text, languageCode: "zh-CN")
             return
         }
 
@@ -115,7 +116,7 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 if !enqueuedAny {
                     // 第一段就失败 → 整段系统语音兜底
                     self.lastNote = "「\(engine.displayName)」朗读失败,已回退系统语音(系统语音不支持切换音色):\(error.localizedDescription)"
-                    self.systemSpeak(trimmed, original: text)
+                    self.systemSpeak(trimmed, original: text, languageCode: "zh-CN")
                 } else {
                     // 已经播了一部分 → 让已入队的播完,记一条提示
                     self.producerDone = true
@@ -123,6 +124,20 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 }
             }
         }
+    }
+
+    /// 指定目标语言朗读（用于面对面双屏同传，按目标语种精准匹配语音音色）。
+    func speak(_ text: String, languageCode: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        synthTask?.cancel()
+        synthTask = nil
+        stopPlaybackOnly()
+        pendingSegments.removeAll()
+        isPlayingSegment = false
+        producerDone = true
+        playToken += 1
+        systemSpeak(trimmed, original: text, languageCode: languageCode)
     }
 
     func stop() {
@@ -136,6 +151,75 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         speakingText = nil
         preparing = false
         resetKaraoke()
+    }
+
+    /// 供「双人播客简报」复用的多音色片段合成入口：
+    /// 优先调用当前配置的网络 TTS（硅基流动 CosyVoice / 讯飞）并写出音频文件；
+    /// 若选择 `.system` 或网络引擎未配置/失败且允许兜底，则使用 `AVSpeechSynthesizer.write` 离线渲染为 `.caf`。
+    static func synthesizeClipToFile(text: String,
+                                     voice: String,
+                                     engine: TTSEngineKind,
+                                     ratePercent: Int,
+                                     outputDirectory: URL,
+                                     fileStem: String,
+                                     languageCode: String = "zh-CN",
+                                     allowSystemFallback: Bool = true) async throws -> URL {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TTSError.empty }
+
+        if engine.isNetwork {
+            do {
+                let data = try await synthesize(engine: engine, text: trimmed, voice: voice, rate: ratePercent)
+                let url = outputDirectory.appendingPathComponent("\(fileStem).mp3")
+                try data.write(to: url, options: .atomic)
+                return url
+            } catch {
+                guard allowSystemFallback else { throw error }
+            }
+        }
+        let cafURL = outputDirectory.appendingPathComponent("\(fileStem).caf")
+        try await synthesizeSystemSpeechToFile(
+            text: trimmed,
+            voiceIdentifier: voice,
+            languageCode: languageCode,
+            ratePercent: ratePercent,
+            outputURL: cafURL
+        )
+        return cafURL
+    }
+
+    /// 复用应用内网络 TTS 引擎合成单段原始音频字节（mp3）。
+    static func synthesizeClipData(text: String,
+                                   voice: String,
+                                   engine: TTSEngineKind? = nil,
+                                   ratePercent: Int? = nil) async throws -> Data {
+        let resolvedEngine = engine ?? TTSConfig.engine
+        let resolvedRate = ratePercent ?? TTSConfig.ratePercent
+        return try await synthesize(engine: resolvedEngine, text: text, voice: voice, rate: resolvedRate)
+    }
+
+    /// 使用系统 `AVSpeechSynthesizer.write` 将文本离线渲染成 PCM `.caf` 文件（无网络 / 未配 Key 时也可产出播客）。
+    nonisolated static func synthesizeSystemSpeechToFile(text: String,
+                                                         voiceIdentifier: String? = nil,
+                                                         languageCode: String = "zh-CN",
+                                                         ratePercent: Int = 0,
+                                                         outputURL: URL) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let utterance = AVSpeechUtterance(string: text)
+            if let vid = voiceIdentifier, let exact = AVSpeechSynthesisVoice(identifier: vid) {
+                utterance.voice = exact
+            } else {
+                utterance.voice = AVSpeechSynthesisVoice(language: languageCode)
+                    ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
+            }
+            let baseRate = AVSpeechUtteranceDefaultSpeechRate
+            let multiplier = Float(max(0.65, min(1.45, 1.0 + Double(ratePercent) / 100.0)))
+            utterance.rate = max(AVSpeechUtteranceMinimumSpeechRate,
+                                 min(AVSpeechUtteranceMaximumSpeechRate, baseRate * multiplier))
+
+            let writer = SystemTTSFileWriter(outputURL: outputURL, continuation: cont)
+            writer.start(utterance: utterance)
+        }
     }
 
     /// 顺序定位每段在全文中的起始 Character 偏移 + 段长,供 karaoke 插值。
@@ -256,11 +340,12 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
-    private func systemSpeak(_ trimmed: String, original: String) {
+    private func systemSpeak(_ trimmed: String, original: String, languageCode: String) {
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         activatePlaybackSession()
         let u = AVSpeechUtterance(string: trimmed)
-        u.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        u.voice = AVSpeechSynthesisVoice(language: languageCode)
+            ?? AVSpeechSynthesisVoice(language: "zh-CN")
             ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
         synth.speak(u)
         speakingText = original
@@ -366,6 +451,66 @@ final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             }
             self.progressTimer?.invalidate()
             self.playNextSegment(token: self.playToken)
+        }
+    }
+}
+
+/// 离线系统语音写盘器（基于 `AVSpeechSynthesizer.write(_:toBufferCallback:)`）。
+private final class SystemTTSFileWriter: @unchecked Sendable {
+    private let synth = AVSpeechSynthesizer()
+    private let outputURL: URL
+    private let lock = NSLock()
+    private var audioFile: AVAudioFile?
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var finished = false
+    private var wroteFrames = false
+
+    init(outputURL: URL, continuation: CheckedContinuation<Void, Error>) {
+        self.outputURL = outputURL
+        self.continuation = continuation
+    }
+
+    func start(utterance: AVSpeechUtterance) {
+        synth.write(utterance) { [self] buffer in
+            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return }
+
+            if pcm.frameLength == 0 {
+                finished = true
+                audioFile = nil
+                let cont = continuation
+                continuation = nil
+                if wroteFrames {
+                    cont?.resume()
+                } else {
+                    cont?.resume(throwing: TTSError.empty)
+                }
+                return
+            }
+
+            do {
+                if audioFile == nil {
+                    if FileManager.default.fileExists(atPath: outputURL.path) {
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
+                    audioFile = try AVAudioFile(
+                        forWriting: outputURL,
+                        settings: pcm.format.settings,
+                        commonFormat: pcm.format.commonFormat,
+                        interleaved: pcm.format.isInterleaved
+                    )
+                }
+                try audioFile?.write(from: pcm)
+                wroteFrames = true
+            } catch {
+                finished = true
+                audioFile = nil
+                let cont = continuation
+                continuation = nil
+                cont?.resume(throwing: error)
+            }
         }
     }
 }

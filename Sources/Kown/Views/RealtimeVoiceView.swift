@@ -1,9 +1,11 @@
 import SwiftUI
 import AVFoundation
 
-/// 「实时双工(Beta)」编排器:把协议层(RealtimeVoiceSession)和音频管线
-/// (RealtimeAudioPipeline)接成一条真双工通路 —— 麦克风持续上行、模型语音流式下行、
-/// 服务端 VAD 判定插话即打断(barge-in),双向 transcription 实时上屏。
+/// 「实时双工」编排器:支持 **Gemini Live + OpenAI Realtime 双引擎**，打通：
+/// - 麦克风持续上行（自适应 16kHz / 24kHz PCM16）+ 模型语音流式下行 + barge-in 打断；
+/// - 实时工具调用闭环（`toolCall` → `ToolRouter.execute` → `toolResponse` 实时回传）；
+/// - 通话启动自动注入置顶个人记忆（`MemoryStore.shared`）；
+/// - 低功耗视觉画面共享（~1fps 768px JPEG 上行 + 隐私指示胶囊）。
 /// 会话结束时把双方字幕按轮次落成普通会话记录(Direct 模式)。
 @MainActor
 final class RealtimeVoiceController: ObservableObject {
@@ -22,10 +24,29 @@ final class RealtimeVoiceController: ObservableObject {
         var model: String
     }
 
+    /// 实时语音中执行过的工具留痕条目。
+    struct RealtimeToolLog: Identifiable, Equatable {
+        let id = UUID()
+        let toolName: String
+        let summary: String
+        let isError: Bool
+        let timestamp: Date
+    }
+
     @Published private(set) var phase: Phase = .idle
+    /// 当前实际运行的实时语音引擎（Gemini Live / OpenAI Realtime）。
+    @Published private(set) var activeEngine: RealtimeVoiceEngine = RealtimeVoiceConfig.engine
     /// 模型语音是否还在播(下行队列未清空)→「对方说话」指示。
     @Published private(set) var isModelSpeaking = false
     @Published private(set) var micMuted = false
+    /// 是否正在共享屏幕 / 摄像头画面给模型。
+    @Published private(set) var isSharingVision = false
+    @Published private(set) var visionFramesSent = 0
+    /// 正在执行的实时工具提示（如「🔧 正在调用 web_search…」）。
+    @Published private(set) var activeToolActivity: String?
+    @Published private(set) var toolLogs: [RealtimeToolLog] = []
+    /// 本次通话已注入的置顶个人记忆条数。
+    @Published private(set) var injectedPinnedMemoryCount = 0
     /// 当前未完结轮次的双向增量字幕。
     @Published private(set) var currentInput = ""
     @Published private(set) var currentOutput = ""
@@ -37,11 +58,15 @@ final class RealtimeVoiceController: ObservableObject {
     @Published private(set) var archivedCount = 0
 
     private let viewModel: AppViewModel
-    private var session: RealtimeVoiceSession?
+    private var session: (any RealtimeSessionTransport)?
     private var pipeline: RealtimeAudioPipeline?
-    /// 本次会话用的 Gemini provider(落档时做 providerSnapshot)。
+    private let videoCapturer = RealtimeVideoCapturer()
+    /// 本次会话用的 provider(落档时做 providerSnapshot)。
     private var activeProviderConfig: ProviderConfig?
+    private var activeModelName = ""
     private var activeSystemInstruction = ""
+    private var activeTools: [LLMTool] = []
+    private var activeToolContext: ToolContext?
     /// 断线自动重连一次的预算;setupComplete 后恢复为 1。
     private var reconnectBudget = 1
     /// 用户主动结束标记:close 引发的 .closed 事件不再当错误处理。
@@ -49,12 +74,18 @@ final class RealtimeVoiceController: ObservableObject {
     private var archived = false
     /// 引擎配置变化(插拔耳机)重启管线的防抖。
     private var pipelineRestarting = false
+    private var toolExecutionTasks: [Task<Void, Never>] = []
     #if os(iOS)
     private var interruptionObserver: NSObjectProtocol?
     #endif
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
+        videoCapturer.onFrame = { [weak self] jpeg in
+            guard let self, self.phase == .live, self.isSharingVision else { return }
+            self.visionFramesSent = self.videoCapturer.framesSent
+            self.session?.sendVideoFrame(jpeg, mimeType: "image/jpeg")
+        }
     }
 
     // MARK: - 生命周期
@@ -64,27 +95,38 @@ final class RealtimeVoiceController: ObservableObject {
         case .idle, .failed: break
         default: return
         }
-        // 1. 找第一个启用的 Gemini 配置 + API Key(复用现有 provider 体系)。
-        let geminis = viewModel.providers.filter { $0.kind == .gemini && $0.enabled }
-        guard let cfg = geminis.first(where: { KeychainStore.hasKey(id: $0.id) }) ?? geminis.first else {
-            phase = .failed("需要先配置 Gemini:请在「设置 ▸ 模型」中添加并启用 Google Gemini,并填入 API Key。")
+
+        // 1. 按用户偏好解析 Gemini / OpenAI 双引擎 provider + API Key；若首选未配则自动兜底另一家。
+        let preferred = RealtimeVoiceConfig.engine
+        guard let resolved = resolveProvider(preferred: preferred) else {
+            phase = .failed("需要先配置 Google Gemini 或 OpenAI：请在「设置 ▸ 模型」中启用并填入 API Key。")
             return
         }
-        guard let apiKey = try? KeychainStore.load(id: cfg.id) else {
-            phase = .failed("Gemini「\(cfg.displayName)」未填 API Key,请在「设置 ▸ 模型」中补上。")
-            return
-        }
-        activeProviderConfig = cfg
-        activeSystemInstruction = composeSystemInstruction()
+        activeEngine = resolved.engine
+        activeProviderConfig = resolved.config
+        activeModelName = resolved.engine == .gemini
+            ? RealtimeVoiceConfig.model
+            : RealtimeVoiceConfig.openAIModel
+
+        // 2. 组装本次实时副驾的工具集 + 置顶个人记忆 + 系统提示。
+        let (tools, toolCtx) = buildRealtimeTools()
+        activeTools = tools
+        activeToolContext = toolCtx
+        activeSystemInstruction = composeSystemInstruction(includeTimeContext: toolCtx != nil)
+
         phase = .connecting
-        notice = nil
+        notice = resolved.fallbackNotice
         userClosing = false
         archived = false
         archivedCount = 0
         reconnectBudget = 1
+        activeToolActivity = nil
+        toolLogs = []
+        isSharingVision = false
+        visionFramesSent = 0
 
-        // 2. 先要麦克风权限,拿到再连(避免连上了却没声可发)。
-        // requestMicPermission 的回调已派发回主线程(见其实现),这里 assumeIsolated 取回 MainActor 隔离。
+        // 3. 先要麦克风权限,拿到再连(避免连上了却没声可发)。
+        let apiKey = resolved.apiKey
         RealtimeAudioPipeline.requestMicPermission { [weak self] granted in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -93,7 +135,7 @@ final class RealtimeVoiceController: ObservableObject {
                     self.phase = .failed("麦克风权限被拒绝:请在系统设置中允许 Kown 使用麦克风。")
                     return
                 }
-                self.openSocket(apiKey: apiKey)
+                self.openSocket(apiKey: apiKey, engine: resolved.engine)
             }
         }
     }
@@ -102,6 +144,8 @@ final class RealtimeVoiceController: ObservableObject {
     func end() {
         guard phase != .ended else { return }
         userClosing = true
+        stopVisionSharing()
+        cancelToolTasks()
         session?.close()
         session = nil
         pipeline?.stop()
@@ -110,6 +154,7 @@ final class RealtimeVoiceController: ObservableObject {
         finalizeRound()
         archiveIfNeeded()
         isModelSpeaking = false
+        activeToolActivity = nil
         phase = .ended
     }
 
@@ -124,7 +169,7 @@ final class RealtimeVoiceController: ObservableObject {
         start()
     }
 
-    /// 视图消失兜底:还在跑就按「结束」处理(落档 + 释放 engine/socket/tap)。
+    /// 视图消失兜底:还在跑就按「结束」处理(落档 + 释放 engine/socket/tap/vision)。
     func shutdownIfNeeded() {
         switch phase {
         case .connecting, .live: end()
@@ -143,23 +188,132 @@ final class RealtimeVoiceController: ObservableObject {
         }
     }
 
-    // MARK: - 连接
-
-    private func openSocket(apiKey: String) {
-        let s = RealtimeVoiceSession()
-        s.onEvent = { [weak self] event in self?.handle(event) }
-        session = s
-        s.connect(apiKey: apiKey,
-                  model: RealtimeVoiceConfig.model,
-                  voiceName: RealtimeVoiceConfig.voiceName,
-                  systemInstruction: activeSystemInstruction,
-                  customBaseURL: RealtimeVoiceConfig.wsBaseURL)
+    /// 开关「共享画面边看边聊」（~1fps 768px JPEG 低功耗节流上行）。
+    func toggleVisionSharing() {
+        guard phase == .live else { return }
+        if isSharingVision {
+            stopVisionSharing()
+        } else {
+            isSharingVision = true
+            visionFramesSent = 0
+            videoCapturer.start()
+            if let err = videoCapturer.lastError {
+                isSharingVision = false
+                notice = err
+            }
+        }
     }
 
-    /// setupComplete 后才起音频(协议要求 setup 完成前不得发 realtimeInput)。
+    func stopVisionSharing() {
+        isSharingVision = false
+        videoCapturer.stop()
+    }
+
+    /// 手动拍图 / 提交单张静态画面帧给实时会话。
+    func sendStaticVisionFrame(_ data: Data) {
+        guard phase == .live else { return }
+        if videoCapturer.submitSnapshot(data) {
+            visionFramesSent = videoCapturer.framesSent
+        } else if let err = videoCapturer.lastError {
+            notice = err
+        }
+    }
+
+    // MARK: - 双引擎选择
+
+    private struct ResolvedProvider {
+        let engine: RealtimeVoiceEngine
+        let config: ProviderConfig
+        let apiKey: String
+        let fallbackNotice: String?
+    }
+
+    private func resolveProvider(preferred: RealtimeVoiceEngine) -> ResolvedProvider? {
+        func find(for engine: RealtimeVoiceEngine) -> (ProviderConfig, String)? {
+            let candidates: [ProviderConfig]
+            switch engine {
+            case .gemini:
+                candidates = viewModel.providers.filter { $0.kind == .gemini && $0.enabled }
+            case .openai:
+                candidates = viewModel.providers.filter {
+                    $0.kind == .openAICompatible && $0.enabled
+                        && (($0.vendor?.lowercased() == "openai")
+                            || $0.baseURL.lowercased().contains("openai.com"))
+                } + viewModel.providers.filter {
+                    $0.kind == .openAICompatible && $0.enabled
+                        && $0.vendor?.lowercased() != "openai"
+                        && !$0.baseURL.lowercased().contains("openai.com")
+                }
+            }
+            for cfg in candidates {
+                if let key = try? KeychainStore.load(id: cfg.id), !key.isEmpty {
+                    return (cfg, key)
+                }
+            }
+            return nil
+        }
+
+        if let hit = find(for: preferred) {
+            return ResolvedProvider(engine: preferred, config: hit.0, apiKey: hit.1, fallbackNotice: nil)
+        }
+        let alternate: RealtimeVoiceEngine = (preferred == .gemini) ? .openai : .gemini
+        if let alt = find(for: alternate) {
+            return ResolvedProvider(
+                engine: alternate,
+                config: alt.0,
+                apiKey: alt.1,
+                fallbackNotice: "未检测到已配置密钥的 \(preferred.displayName)，已自动切换至 \(alternate.displayName)。"
+            )
+        }
+        return nil
+    }
+
+    // MARK: - 连接
+
+    private func openSocket(apiKey: String, engine: RealtimeVoiceEngine) {
+        switch engine {
+        case .gemini:
+            let s = RealtimeVoiceSession()
+            s.onEvent = { [weak self] event in self?.handle(event) }
+            session = s
+            s.connect(
+                apiKey: apiKey,
+                model: RealtimeVoiceConfig.model,
+                voiceName: RealtimeVoiceConfig.voiceName,
+                systemInstruction: activeSystemInstruction,
+                customBaseURL: RealtimeVoiceConfig.wsBaseURL,
+                tools: activeTools
+            )
+        case .openai:
+            let s = OpenAIRealtimeSession()
+            s.onEvent = { [weak self] event in self?.handle(event) }
+            session = s
+            let customBase = RealtimeVoiceConfig.openAIWSBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedBase = customBase.isEmpty ? nil : customBase
+            s.connect(
+                apiKey: apiKey,
+                model: RealtimeVoiceConfig.openAIModel,
+                voiceName: RealtimeVoiceConfig.openAIVoice,
+                systemInstruction: activeSystemInstruction,
+                customBaseURL: resolvedBase,
+                tools: activeTools
+            )
+        }
+    }
+
+    /// setupComplete 后才起音频(协议要求 setup 完成前不得发音频)。
+    /// 根据当前引擎自适应 16kHz（Gemini）或 24kHz（OpenAI）上行采样率。
     private func startPipeline() {
+        let requiredIn = session?.requiredInputSampleRate ?? activeEngine.inputSampleRate
+        let requiredOut = session?.outputSampleRate ?? activeEngine.outputSampleRate
+        if let existing = pipeline,
+           existing.targetInputSampleRate != requiredIn || existing.targetOutputSampleRate != requiredOut {
+            existing.stop()
+            pipeline = nil
+        }
+
         if pipeline == nil {
-            let p = RealtimeAudioPipeline()
+            let p = RealtimeAudioPipeline(inputSampleRate: requiredIn, outputSampleRate: requiredOut)
             p.onChunk = { [weak self] data in
                 guard let self, self.phase == .live, !self.micMuted else { return }
                 self.session?.sendAudioChunk(data)
@@ -199,7 +353,7 @@ final class RealtimeVoiceController: ObservableObject {
         pipelineRestarting = false
     }
 
-    // MARK: - 事件处理(协议层 → UI / 管线)
+    // MARK: - 事件处理(协议层 → UI / 管线 / 工具闭环)
 
     private func handle(_ event: RealtimeVoiceEvent) {
         switch event {
@@ -219,6 +373,9 @@ final class RealtimeVoiceController: ObservableObject {
 
         case .outputTranscript(let t):
             currentOutput += t
+
+        case .toolCall(let requests):
+            handleToolCalls(requests)
 
         case .interrupted:
             // 服务端 VAD 判定用户插话:立即停播清队列,当前轮就地归档。
@@ -249,13 +406,51 @@ final class RealtimeVoiceController: ObservableObject {
                     reconnectBudget -= 1
                     notice = "连接断开,正在自动重连…"
                     phase = .connecting
-                    openSocket(apiKey: apiKey)
+                    openSocket(apiKey: apiKey, engine: activeEngine)
                 } else {
                     let detail = (reason?.isEmpty == false) ? ":\(reason!)" : ""
                     failFatal("连接已断开(code \(code))\(detail)。原始信息见「设置 ▸ 调试日志」。")
                 }
             }
         }
+    }
+
+    /// 实时工具调用闭环：`toolCall` → `ToolRouter.execute` → `toolResponse` 实时回传语音流。
+    private func handleToolCalls(_ requests: [RealtimeToolCallRequest]) {
+        guard !requests.isEmpty else { return }
+        let names = requests.map(\.name).joined(separator: "、")
+        activeToolActivity = "正在执行工具：\(names)…"
+
+        let ctx = activeToolContext ?? ToolContext()
+        let router = ToolRouter(context: ctx)
+        let task = Task { [weak self] in
+            var results: [ToolResult] = []
+            for req in requests {
+                if Task.isCancelled { return }
+                let call = ToolCall(id: req.id, name: req.name, argumentsJSON: req.argumentsJSON)
+                let res = await router.execute(call)
+                results.append(res)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.phase == .live else { return }
+                for r in results {
+                    self.toolLogs.append(RealtimeToolLog(
+                        toolName: r.name,
+                        summary: r.summary,
+                        isError: r.isError,
+                        timestamp: Date()
+                    ))
+                }
+                self.activeToolActivity = nil
+                self.session?.sendToolResponses(results)
+            }
+        }
+        toolExecutionTasks.append(task)
+    }
+
+    private func cancelToolTasks() {
+        for t in toolExecutionTasks { t.cancel() }
+        toolExecutionTasks.removeAll()
     }
 
     /// 致命失败:停掉一切、保住已有字幕(落档),进入 failed 态供重试。
@@ -268,12 +463,15 @@ final class RealtimeVoiceController: ObservableObject {
 
     private func cleanupTransport() {
         userClosing = true
+        stopVisionSharing()
+        cancelToolTasks()
         session?.close()
         session = nil
         pipeline?.stop()
         pipeline = nil
         removeObservers()
         isModelSpeaking = false
+        activeToolActivity = nil
         userClosing = false
     }
 
@@ -293,7 +491,7 @@ final class RealtimeVoiceController: ObservableObject {
         guard !archived, !rounds.isEmpty, let cfg = activeProviderConfig else { return }
         archived = true
         var snapshot = cfg
-        snapshot.model = RealtimeVoiceConfig.model
+        snapshot.model = activeModelName.isEmpty ? RealtimeVoiceConfig.model : activeModelName
         let pid = snapshot.id.uuidString
         let turns = rounds.map { round in
             Turn(prompt: round.user.isEmpty ? "(语音,未识别到文字)" : round.user,
@@ -304,7 +502,7 @@ final class RealtimeVoiceController: ObservableObject {
         }
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm"
-        let conv = Conversation(title: "实时语音 \(fmt.string(from: Date()))",
+        let conv = Conversation(title: "实时语音(\(activeEngine.displayName)) \(fmt.string(from: Date()))",
                                 mode: .direct,
                                 turns: turns,
                                 systemPrompt: activeSystemInstruction.isEmpty ? nil : activeSystemInstruction)
@@ -314,9 +512,58 @@ final class RealtimeVoiceController: ObservableObject {
         archivedCount = turns.count
     }
 
-    /// 系统提示 = Persona 前缀(含技能)+ 会话级覆盖(否则全局系统提示)。与 send() 同序。
-    private func composeSystemInstruction() -> String {
+    // MARK: - 工具与置顶记忆装配
+
+    private func buildRealtimeTools() -> ([LLMTool], ToolContext?) {
+        let fx = viewModel.personaEffectsForSend()
+        let webSession = WebSearchSession.makeIfReady(
+            userToggle: viewModel.webSearchEnabledForNextSend || fx.webSearch
+        )
+        #if os(macOS)
+        let bookmark: Data? = (viewModel.fileToolsEnabledForNextSend && LocalFileToolState.shared.isAuthorized)
+            ? LocalFileToolState.shared.bookmark : nil
+        #else
+        let bookmark: Data? = nil
+        #endif
+        let codeExec = CodeExecToolState.shared.isEnabled
+        let tools = ToolCatalog.enabledTools(
+            webSearch: webSession,
+            deviceTools: viewModel.deviceToolsEnabledForNextSend || fx.deviceTools,
+            extraToolNames: fx.extraToolNames,
+            gitHub: false,
+            fileSystem: bookmark != nil,
+            codeExec: codeExec
+        )
+        let ctx: ToolContext? = tools.isEmpty
+            ? nil
+            : ToolContext(webSearch: webSession, github: nil, localFileBookmark: bookmark, codeExec: codeExec)
+        return (tools, ctx)
+    }
+
+    /// 纯函数：从长期记忆快照中提取全部置顶个人记忆并拼成通话系统提示块。
+    nonisolated static func pinnedMemoryBlock(from items: [MemoryItem], limit: Int = 8) -> (block: String?, count: Int) {
+        let pinned = items.filter(\.pinned).prefix(max(0, limit))
+        guard !pinned.isEmpty else { return (nil, 0) }
+        let lines = pinned.map { "- \($0.text)" }
+        let block = "[置顶个人记忆 — 通话期间请主动记住并结合这些长期偏好 / 事实回答，如与当前对话冲突则以当前为准]\n"
+            + lines.joined(separator: "\n")
+        return (block, pinned.count)
+    }
+
+    /// 系统提示 = 当前时间（启用工具时）+ 置顶个人记忆 + Persona 前缀(含技能) + 会话级/全局系统提示。
+    private func composeSystemInstruction(includeTimeContext: Bool) -> String {
         var parts: [String] = []
+        if includeTimeContext {
+            parts.append(currentTimeContextLine())
+        }
+        let personaID = viewModel.selectedConversation?.personaID
+        let injectable = MemoryStore.shared.injectableItems(personaID: personaID)
+        let pinned = Self.pinnedMemoryBlock(from: injectable)
+        injectedPinnedMemoryCount = pinned.count
+        if let block = pinned.block {
+            parts.append(block)
+        }
+
         let fx = viewModel.personaEffectsForSend()
         if !fx.systemPromptPrefix.isEmpty { parts.append(fx.systemPromptPrefix) }
         let convPrompt = viewModel.selectedConversation?.systemPrompt?
@@ -362,7 +609,7 @@ final class RealtimeVoiceController: ObservableObject {
 
 // MARK: - 视图
 
-/// 实时双工(Beta)全屏界面:连接状态 + 实时双向字幕 + 静音 / 设置 / 结束。
+/// 实时双工全屏界面:Gemini + OpenAI 双引擎状态 + 画面共享隐私指示胶囊 + 工具调用进度 + 实时双向字幕。
 /// 动画纪律:**禁 repeatForever**(CPU 卡死前科),全部用事件驱动的一次性过渡。
 struct RealtimeVoiceView: View {
     let viewModel: AppViewModel
@@ -389,6 +636,12 @@ struct RealtimeVoiceView: View {
 
             VStack(spacing: 0) {
                 header
+                if controller.isSharingVision {
+                    visionPrivacyCapsule
+                }
+                if let toolText = controller.activeToolActivity {
+                    toolActivityBar(toolText)
+                }
                 if let notice = controller.notice {
                     noticeBar(notice)
                 }
@@ -431,12 +684,20 @@ struct RealtimeVoiceView: View {
                     Text(statusTitle)
                         .font(.system(.headline, design: .rounded).weight(.bold))
                         .foregroundStyle(orbTint)
-                    Text("实时双工 Beta")
+                    Text(controller.activeEngine.displayName)
                         .font(.caption2.weight(.black))
-                        .foregroundStyle(.purple)
+                        .foregroundStyle(controller.activeEngine == .openai ? .green : .purple)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color.purple.opacity(0.12), in: Capsule())
+                        .background(
+                            (controller.activeEngine == .openai ? Color.green : Color.purple).opacity(0.12),
+                            in: Capsule()
+                        )
+                    if controller.injectedPinnedMemoryCount > 0 {
+                        Label("已载入 \(controller.injectedPinnedMemoryCount) 条置顶记忆", systemImage: "pin.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Text(statusSubtitle)
                     .font(.caption)
@@ -447,6 +708,45 @@ struct RealtimeVoiceView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
+    }
+
+    /// 画面共享隐私指示胶囊：只要视觉上行开启，顶部常驻醒目红点 + 帧计数 + 一键停止按钮。
+    private var visionPrivacyCapsule: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(Color.red)
+                .frame(width: 9, height: 9)
+            Image(systemName: "eye.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.red)
+            Text("画面共享中 · ~1fps 768px · 已发送 \(controller.visionFramesSent) 帧")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+            Button("停止共享") {
+                controller.stopVisionSharing()
+            }
+            .font(.caption.weight(.bold))
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.10))
+    }
+
+    private func toolActivityBar(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.blue.opacity(0.09))
     }
 
     private func noticeBar(_ text: String) -> some View {
@@ -483,6 +783,19 @@ struct RealtimeVoiceView: View {
                        controller.currentOutput.isEmpty {
                         emptyHint
                     }
+                    if !controller.toolLogs.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(controller.toolLogs) { log in
+                                Label(log.summary, systemImage: log.isError ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(log.isError ? .orange : .secondary)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.platformControlBackground.opacity(0.4),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                     ForEach(controller.rounds) { round in
                         if !round.user.isEmpty { userBubble(round.user) }
                         if !round.model.isEmpty { modelBubble(round.model) }
@@ -508,9 +821,9 @@ struct RealtimeVoiceView: View {
 
     private var emptyHint: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(controller.phase == .connecting ? "正在建立实时连接…" : "直接开口说话即可")
+            Text(controller.phase == .connecting ? "正在建立实时连接…" : "直接开口说话，或开启画面共享边看边聊")
                 .font(.callout.weight(.semibold))
-            Text("双向语音全程实时:模型说话时你可以随时插话打断。字幕为服务端实时转写,结束后自动保存为普通会话。")
+            Text("支持 Gemini Live 与 OpenAI Realtime 双引擎；通话期间可随时打断、联网搜索与管理日程提醒，并自动记忆你的置顶偏好。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -580,6 +893,12 @@ struct RealtimeVoiceView: View {
                              prominent: controller.micMuted, tint: controller.micMuted ? .orange : nil) {
                     controller.toggleMute()
                 }
+                actionButton(controller.isSharingVision ? "停止画面共享" : "共享画面",
+                             systemImage: controller.isSharingVision ? "video.slash.fill" : "video.fill",
+                             prominent: controller.isSharingVision,
+                             tint: controller.isSharingVision ? .red : .blue) {
+                    controller.toggleVisionSharing()
+                }
                 actionButton("设置", systemImage: "gearshape") { showSettings = true }
                 actionButton("结束", systemImage: "xmark.circle.fill", role: .destructive,
                              prominent: true, tint: .red) { endAndExit() }
@@ -593,6 +912,7 @@ struct RealtimeVoiceView: View {
                 actionButton("重试", systemImage: "arrow.clockwise", prominent: true, tint: tint) {
                     controller.retry()
                 }
+                actionButton("设置", systemImage: "gearshape") { showSettings = true }
                 actionButton("返回", systemImage: "arrow.uturn.backward") { onExit() }
             }
         }
@@ -664,7 +984,10 @@ struct RealtimeVoiceView: View {
         case .idle:
             return "正在准备实时通道"
         case .connecting:
-            return "正在连接 Gemini Live(\(RealtimeVoiceConfig.model))"
+            let modelName = controller.activeEngine == .gemini
+                ? RealtimeVoiceConfig.model
+                : RealtimeVoiceConfig.openAIModel
+            return "正在连接 \(controller.activeEngine.displayName)(\(modelName))"
         case .live:
             if controller.isModelSpeaking { return "开口即可随时打断" }
             return controller.micMuted ? "麦克风已静音,点「取消静音」继续" : "请说话,服务端自动判定断句"
@@ -678,63 +1001,35 @@ struct RealtimeVoiceView: View {
     }
 }
 
-// MARK: - 设置(模型 / 音色 / 中转地址)
+// MARK: - 设置(双引擎 / 模型 / 音色 / 中转地址)
 
-/// 实时双工的可调项。Live 模型是 preview 名、迭代快,全部做成可改默认值:
-/// 官方更名或走中转时,不用等发版就能自救。改动在下次进入实时模式时生效。
+/// 实时双工的可调项：支持在 Gemini Live 与 OpenAI Realtime 双引擎间自由切换。
 private struct RealtimeVoiceSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var model = RealtimeVoiceConfig.model
-    @State private var voice = RealtimeVoiceConfig.voiceName
-    @State private var wsBase = RealtimeVoiceConfig.wsBaseURL
+    @State private var engine = RealtimeVoiceConfig.engine
+    @State private var geminiModel = RealtimeVoiceConfig.model
+    @State private var geminiVoice = RealtimeVoiceConfig.voiceName
+    @State private var geminiWSBase = RealtimeVoiceConfig.wsBaseURL
+    @State private var openAIModel = RealtimeVoiceConfig.openAIModel
+    @State private var openAIVoice = RealtimeVoiceConfig.openAIVoice
+    @State private var openAIWSBase = RealtimeVoiceConfig.openAIWSBaseURL
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("实时双工设置")
                 .font(.headline)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Live 模型").font(.caption.weight(.semibold))
-                    Spacer()
-                    Menu("建议") {
-                        ForEach(RealtimeVoiceConfig.suggestedModels, id: \.self) { m in
-                            Button(m) { model = m }
-                        }
-                    }
-                    .font(.caption)
+            Picker("实时语音引擎", selection: $engine) {
+                ForEach(RealtimeVoiceEngine.allCases) { e in
+                    Text(e.displayName).tag(e)
                 }
-                TextField("gemini-3.1-flash-live-preview", text: $model)
-                    .textFieldStyle(.roundedBorder)
-                Text("需要支持 Live API(BidiGenerateContent)的原生音频对话模型。")
-                    .font(.caption2).foregroundStyle(.secondary)
             }
+            .pickerStyle(.segmented)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("音色").font(.caption.weight(.semibold))
-                    Spacer()
-                    Menu("建议") {
-                        ForEach(RealtimeVoiceConfig.suggestedVoices, id: \.self) { v in
-                            Button(v) { voice = v }
-                        }
-                    }
-                    .font(.caption)
-                }
-                TextField("Kore", text: $voice)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("WebSocket 中转地址(可选)").font(.caption.weight(.semibold))
-                TextField("留空 = 官方 wss://generativelanguage.googleapis.com", text: $wsBase)
-                    .textFieldStyle(.roundedBorder)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    #endif
-                Text("走中转的用户填中转域名(支持 https:// 或 wss:// 前缀);留空走官方。")
-                    .font(.caption2).foregroundStyle(.secondary)
+            if engine == .gemini {
+                geminiSection
+            } else {
+                openAISection
             }
 
             Text("改动将在下次进入实时模式时生效。")
@@ -744,9 +1039,13 @@ private struct RealtimeVoiceSettingsSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存") {
-                    RealtimeVoiceConfig.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
-                    RealtimeVoiceConfig.voiceName = voice.trimmingCharacters(in: .whitespacesAndNewlines)
-                    RealtimeVoiceConfig.wsBaseURL = wsBase.trimmingCharacters(in: .whitespacesAndNewlines)
+                    RealtimeVoiceConfig.engine = engine
+                    RealtimeVoiceConfig.model = geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    RealtimeVoiceConfig.voiceName = geminiVoice.trimmingCharacters(in: .whitespacesAndNewlines)
+                    RealtimeVoiceConfig.wsBaseURL = geminiWSBase.trimmingCharacters(in: .whitespacesAndNewlines)
+                    RealtimeVoiceConfig.openAIModel = openAIModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    RealtimeVoiceConfig.openAIVoice = openAIVoice.trimmingCharacters(in: .whitespacesAndNewlines)
+                    RealtimeVoiceConfig.openAIWSBaseURL = openAIWSBase.trimmingCharacters(in: .whitespacesAndNewlines)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -754,7 +1053,99 @@ private struct RealtimeVoiceSettingsSheet: View {
         }
         .padding(20)
         #if os(macOS)
-        .frame(minWidth: 420)
+        .frame(minWidth: 440)
         #endif
+    }
+
+    private var geminiSection: some View {
+        Group {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Gemini Live 模型").font(.caption.weight(.semibold))
+                    Spacer()
+                    Menu("建议") {
+                        ForEach(RealtimeVoiceConfig.suggestedModels, id: \.self) { m in
+                            Button(m) { geminiModel = m }
+                        }
+                    }
+                    .font(.caption)
+                }
+                TextField(RealtimeVoiceConfig.defaultModel, text: $geminiModel)
+                    .textFieldStyle(.roundedBorder)
+                Text("上行 16kHz / 下行 24kHz PCM16，支持工具调用与 ~1fps 画面共享。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("音色").font(.caption.weight(.semibold))
+                    Spacer()
+                    Menu("建议") {
+                        ForEach(RealtimeVoiceConfig.suggestedVoices, id: \.self) { v in
+                            Button(v) { geminiVoice = v }
+                        }
+                    }
+                    .font(.caption)
+                }
+                TextField(RealtimeVoiceConfig.defaultVoice, text: $geminiVoice)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("WebSocket 中转地址(可选)").font(.caption.weight(.semibold))
+                TextField("留空 = 官方 wss://generativelanguage.googleapis.com", text: $geminiWSBase)
+                    .textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+            }
+        }
+    }
+
+    private var openAISection: some View {
+        Group {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("OpenAI Realtime 模型").font(.caption.weight(.semibold))
+                    Spacer()
+                    Menu("建议") {
+                        ForEach(RealtimeVoiceConfig.suggestedOpenAIModels, id: \.self) { m in
+                            Button(m) { openAIModel = m }
+                        }
+                    }
+                    .font(.caption)
+                }
+                TextField(RealtimeVoiceConfig.defaultOpenAIModel, text: $openAIModel)
+                    .textFieldStyle(.roundedBorder)
+                Text("双向 24kHz PCM16，支持 server_vad 插话打断、工具调用与画面帧上行。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("音色").font(.caption.weight(.semibold))
+                    Spacer()
+                    Menu("建议") {
+                        ForEach(RealtimeVoiceConfig.suggestedOpenAIVoices, id: \.self) { v in
+                            Button(v) { openAIVoice = v }
+                        }
+                    }
+                    .font(.caption)
+                }
+                TextField(RealtimeVoiceConfig.defaultOpenAIVoice, text: $openAIVoice)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("OpenAI WS 中转地址(可选)").font(.caption.weight(.semibold))
+                TextField("留空 = 官方 wss://api.openai.com/v1/realtime", text: $openAIWSBase)
+                    .textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+            }
+        }
     }
 }
