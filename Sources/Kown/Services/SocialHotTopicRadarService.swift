@@ -99,7 +99,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
                 track: track,
                 customKeyword: effectiveKeyword,
                 limit: clampedLimit
-            )
+            ).map { Self.attachDeterministicFourDimensionAngles(to: $0) }
 
             if !clustered.isEmpty {
                 let engineLabel = usedEngine?.shortName ?? webSearchConfig.engine.shortName
@@ -130,7 +130,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
                     track: track,
                     customKeyword: effectiveKeyword,
                     limit: clampedLimit
-                )
+                ).map { Self.attachDeterministicFourDimensionAngles(to: $0) }
                 if !parsed.isEmpty {
                     let reason = webSearchConfig.enabled ? "联网检索暂不可用" : "未开启联网搜索"
                     return SocialTopicRadarSnapshot(
@@ -151,7 +151,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
             track: track,
             customKeyword: effectiveKeyword,
             limit: clampedLimit
-        )
+        ).map { Self.attachDeterministicFourDimensionAngles(to: $0) }
         let status: String
         if let kw = effectiveKeyword {
             status = "离线灵感推演模式：已围绕「\(kw)」裂变 \(offlineTopics.count) 个高争议常青/前沿选题"
@@ -950,4 +950,495 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
             return buildKeywordFissionTopics(keyword: "AI 超级个体", track: .customKeyword)
         }
     }
+
+    // MARK: - 四维爆款切入风暴（针对任意热点或一句话想法）
+
+    /// 为指定热点选题生成完整「四维爆款切入风暴」（反常识破局派 / 硬核数据实测派 / 避坑实操清单派 / 犀利预言思辨派）。
+    /// 若提供了可用 LLM Provider 且调用成功，将融合模型创意并通过本地 A/B 竞技评分器重新裁决 CTR；否则 100% 零报错回退到本地结构化风暴引擎。
+    func brainstormFourDimensionAngles(
+        for topic: SocialTopicBrief,
+        providers: [ProviderConfig] = [],
+        providerAPIKeyLoader: @Sendable (UUID) -> String? = { _ in nil }
+    ) async -> [SocialTopicAngle] {
+        if let candidate = Self.pickPreferredProvider(from: providers, apiKeyLoader: providerAPIKeyLoader) {
+            let prompt = Self.buildFourDimensionStormPrompt(
+                title: topic.title,
+                summary: topic.summary,
+                track: topic.track,
+                customKeyword: topic.customKeyword
+            )
+            let system = "你是顶级社媒爆款主编与增长操盘手。请严格返回合法 JSON 数组，不要输出多余说明文字。"
+            if let raw = try? await llmExecutor(prompt, system, candidate.provider, candidate.apiKey) {
+                let parsed = Self.parseLLMFourDimensionAnglesJSON(
+                    raw,
+                    topicContext: topic.title,
+                    controversyIndex: topic.controversyIndex
+                )
+                if parsed.count == SocialAngleArchetype.allCases.count {
+                    return parsed
+                }
+            }
+        }
+        return Self.buildDeterministicFourDimensionAngles(
+            topicTitle: topic.title,
+            summary: topic.summary,
+            track: topic.track,
+            customKeyword: topic.customKeyword,
+            controversyIndex: topic.controversyIndex
+        )
+    }
+
+    /// 针对用户输入的「一句话想法」，即时完成争议/情绪画像评估 + 四维爆款切入风暴 + 标题 A/B 竞技评分，输出完整 `SocialTopicBrief`。
+    func brainstormFromOneLineIdea(
+        _ rawIdea: String,
+        track: SocialCreatorTrack = .customKeyword,
+        providers: [ProviderConfig] = [],
+        providerAPIKeyLoader: @Sendable (UUID) -> String? = { _ in nil }
+    ) async -> SocialTopicBrief {
+        let cleaned = rawIdea.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIdea = cleaned.isEmpty ? "普通人如何用多模型 AI 打造高复利副业" : cleaned
+        let controversy = max(72, Self.estimateControversyIndex(corpus: effectiveIdea, sourceCount: 2))
+        let sentiment = Self.estimateSentimentDistribution(corpus: effectiveIdea, controversy: controversy)
+        let subjectCore = Self.extractSubjectCore(from: effectiveIdea, fallbackKeyword: effectiveIdea)
+
+        let summary = "围绕创作者一句话灵感「\(effectiveIdea)」展开四维爆款拆解：分别从认知反差、量化实测、避坑清单与周期预言四个高转化切面构建差异化内容矩阵，避免同质化叙事。"
+        let baseBrief = SocialTopicBrief(
+            title: effectiveIdea,
+            summary: summary,
+            track: track,
+            customKeyword: subjectCore,
+            controversyIndex: controversy,
+            sentiment: sentiment,
+            timelinessScore: 86,
+            angles: [],
+            tags: Array(Set([track.shortName, "一句话风暴", String(subjectCore.prefix(10))])).sorted(),
+            sources: [],
+            origin: .userIdeaStorm
+        )
+
+        let angles = await brainstormFourDimensionAngles(
+            for: baseBrief,
+            providers: providers,
+            providerAPIKeyLoader: providerAPIKeyLoader
+        )
+
+        var enriched = baseBrief
+        enriched.angles = angles
+        enriched.potential = ViralPotentialBreakdown.evaluate(
+            controversyIndex: enriched.controversyIndex,
+            timelinessScore: 86,
+            sentiment: enriched.sentiment,
+            sourceCount: max(2, enriched.sources.count),
+            actionabilityBonus: 12
+        )
+        return enriched
+    }
+
+    /// 同步附加确定性四维切入角度（保证雷达扫描结果即刻自带 4 维提纲与 A/B 标题对）。
+    static func attachDeterministicFourDimensionAngles(to brief: SocialTopicBrief) -> SocialTopicBrief {
+        guard brief.angles.count < SocialAngleArchetype.allCases.count else { return brief }
+        var updated = brief
+        updated.angles = buildDeterministicFourDimensionAngles(
+            topicTitle: brief.title,
+            summary: brief.summary,
+            track: brief.track,
+            customKeyword: brief.customKeyword,
+            controversyIndex: brief.controversyIndex
+        )
+        updated.potential = ViralPotentialBreakdown.evaluate(
+            controversyIndex: updated.controversyIndex,
+            timelinessScore: updated.potential.timelinessScore,
+            sentiment: updated.sentiment,
+            sourceCount: updated.sources.count,
+            actionabilityBonus: 10
+        )
+        return updated
+    }
+
+    /// 确定性「四维爆款切入风暴」生成器：确保任意热点或想法都产出 4 个差异化提纲 + 经 CTR 竞技评分的 A/B 标题对。
+    static func buildDeterministicFourDimensionAngles(
+        topicTitle: String,
+        summary: String,
+        track: SocialCreatorTrack,
+        customKeyword: String? = nil,
+        controversyIndex: Int = 80
+    ) -> [SocialTopicAngle] {
+        let subject = extractSubjectCore(from: topicTitle, fallbackKeyword: customKeyword)
+        let shortSubject = String(subject.prefix(14))
+        let trackLabel = track.shortName
+
+        return SocialAngleArchetype.allCases.map { archetype in
+            switch archetype {
+            case .contrarianBreakthrough:
+                let thesis = "所有人都在按主流剧本讨论「\(shortSubject)」，但真正决定胜负的恰恰是被忽视的反向逻辑。"
+                let outline = [
+                    "【反差开场】先点破关于「\(shortSubject)」最流行、也最容易误导大众的一个默认共识。",
+                    "【错位拆解】对比表层热闹与底层真实利益链，揭示为什么多数人越努力跟风反而越容易掉队。",
+                    "【关键案例】举 1 个反常识逆袭样本，说明换一个切入视角如何把红海做成蓝海。",
+                    "【互动收口】抛出一句高争议站队问题，引导评论区围绕「\(shortSubject)」激烈辩论。"
+                ]
+                let pair = SocialHeadlineABCompetitor.compete(
+                    headlineA: "都在吹「\(shortSubject)」，为什么我反而劝你先冷静 7 天？",
+                    headlineB: "关于「\(shortSubject)」的一点深度思考和个人观点",
+                    topicContext: topicTitle,
+                    archetype: archetype
+                )
+                let engagement = min(98, max(70, (controversyIndex + pair.winner.ctrScore) / 2 + 4))
+                return SocialTopicAngle(
+                    archetype: archetype,
+                    thesis: thesis,
+                    outlinePoints: outline,
+                    targetPlatforms: archetype.defaultPlatforms,
+                    titlePair: pair,
+                    estimatedEngagementScore: engagement
+                )
+
+            case .hardcoreBenchmark:
+                let thesis = "不谈情绪只摊数据：用 3 组可复现指标与成本账本，给「\(shortSubject)」做一次硬核实测体检。"
+                let outline = [
+                    "【测试口径】公开针对「\(shortSubject)」设计的 3 项核心对照指标（效率、成本、稳定度）。",
+                    "【实测对比】用同一任务横向跑出真实耗时与花费账单，拆穿宣传口径与体感落差。",
+                    "【边界暴露】坦诚展示 2 个最容易翻车的压力测试场景，直接拉满内容公信力。",
+                    "【结论象限】按预算与高频需求画出一张决策矩阵，告诉读者什么条件下值得入手/投入。"
+                ]
+                let pair = SocialHeadlineABCompetitor.compete(
+                    headlineA: "深度实测 14 天：拆完「\(shortSubject)」3 笔隐性账单，结果出乎意料",
+                    headlineB: "「\(shortSubject)」真实体验对比：4 组核心数据告诉你值不值得投入",
+                    topicContext: topicTitle,
+                    archetype: archetype
+                )
+                let engagement = min(97, max(68, (controversyIndex + pair.winner.ctrScore) / 2 + 2))
+                return SocialTopicAngle(
+                    archetype: archetype,
+                    thesis: thesis,
+                    outlinePoints: outline,
+                    targetPlatforms: archetype.defaultPlatforms,
+                    titlePair: pair,
+                    estimatedEngagementScore: engagement
+                )
+
+            case .pitfallChecklist:
+                let thesis = "把「\(shortSubject)」浓缩成一张拿来就能用的 5 步避坑清单，帮普通人少交 90% 的试错学费。"
+                let outline = [
+                    "【高频雷区】先列出新手切入「\(shortSubject)」最容易血亏的 3 个典型误区与止损红线。",
+                    "【极简 SOP】拆成 5 步最小闭环行动清单，每一步标明耗时、工具与验收标准。",
+                    "【避坑模板】附上一套可直接抄作业的判断 Checklist（满足 3 项再行动）。",
+                    "【收藏钩子】总结一页速查卡，在结尾引导点赞收藏并按自身情况对号入座。"
+                ]
+                let pair = SocialHeadlineABCompetitor.compete(
+                    headlineA: "别再瞎折腾「\(shortSubject)」！90% 新手踩过的 5 个大坑（附避坑清单）",
+                    headlineB: "「\(shortSubject)」新手实操指南：3 步搭建最小闭环少走弯路",
+                    topicContext: topicTitle,
+                    archetype: archetype
+                )
+                let engagement = min(98, max(72, (controversyIndex + pair.winner.ctrScore) / 2 + 5))
+                return SocialTopicAngle(
+                    archetype: archetype,
+                    thesis: thesis,
+                    outlinePoints: outline,
+                    targetPlatforms: archetype.defaultPlatforms,
+                    titlePair: pair,
+                    estimatedEngagementScore: engagement
+                )
+
+            case .sharpPrediction:
+                let thesis = "把时间线拉长到 12 个月后看「\(shortSubject)」：当下最热闹的卖点很快贬值，真正稀缺的壁垒正在转移。"
+                let outline = [
+                    "【周期定位】判断「\(shortSubject)」正处从尝鲜泡沫迈向淘汰出清的哪一个拐点。",
+                    "【格局推演】给出 3 个可验证的 12 个月预言：谁会加速出局，谁会吃下长尾红利。",
+                    "【跨界映射】对比 \(trackLabel) 历史上的同类技术/商业周期，强化预言说服力。",
+                    "【前置卡位】告诉普通创作者与从业者，现在就能低成本押注的 2 个结构性机会。"
+                ]
+                let pair = SocialHeadlineABCompetitor.compete(
+                    headlineA: "12 个月后回头看：「\(shortSubject)」即将淘汰 80% 伪玩家，3 个新趋势已成型",
+                    headlineB: "从「\(shortSubject)」看未来 1 年 \(trackLabel) 格局重构：谁能笑到最后？",
+                    topicContext: topicTitle,
+                    archetype: archetype
+                )
+                let engagement = min(97, max(70, (controversyIndex + pair.winner.ctrScore) / 2 + 3))
+                return SocialTopicAngle(
+                    archetype: archetype,
+                    thesis: thesis,
+                    outlinePoints: outline,
+                    targetPlatforms: archetype.defaultPlatforms,
+                    titlePair: pair,
+                    estimatedEngagementScore: engagement
+                )
+            }
+        }
+    }
+
+    static func extractSubjectCore(from rawTitle: String, fallbackKeyword: String?) -> String {
+        let cleaned = rawTitle
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let kw = fallbackKeyword?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !kw.isEmpty, kw.count <= 16 {
+            return kw
+        }
+
+        // 若标题含冒号/问号，优先取最具信息密度的主干段
+        let delimiters: [Character] = ["：", ":", "？", "?", "—", "|"]
+        for sep in delimiters {
+            if let idx = cleaned.firstIndex(of: sep) {
+                let left = String(cleaned[..<idx]).trimmingCharacters(in: .whitespaces)
+                if left.count >= 4 && left.count <= 18 {
+                    return left
+                }
+            }
+        }
+        return cleaned.isEmpty ? "热点议题" : String(cleaned.prefix(18))
+    }
+
+    private static func buildFourDimensionStormPrompt(
+        title: String,
+        summary: String,
+        track: SocialCreatorTrack,
+        customKeyword: String?
+    ) -> String {
+        let kwNote = customKeyword.map { "，关键词：\($0)" } ?? ""
+        return """
+        请针对以下社媒选题，输出严格的 4 维爆款切入方案 JSON 数组（必须依次覆盖 4 种 archetype：contrarianBreakthrough、hardcoreBenchmark、pitfallChecklist、sharpPrediction）：
+        选题：\(title)
+        赛道：\(track.displayName)\(kwNote)
+        背景摘要：\(summary)
+
+        JSON 数组中每个对象字段如下：
+        - "archetype": "contrarianBreakthrough" | "hardcoreBenchmark" | "pitfallChecklist" | "sharpPrediction"
+        - "thesis": String（一句话核心破局论点）
+        - "outlinePoints": [String]（3-4条具体创作提纲）
+        - "targetPlatforms": [String]（2-3个推荐平台）
+        - "headlineA": String（A版爆款标题，14-28字）
+        - "headlineB": String（B版对照标题，14-28字）
+        """
+    }
+
+    static func parseLLMFourDimensionAnglesJSON(
+        _ rawText: String,
+        topicContext: String,
+        controversyIndex: Int
+    ) -> [SocialTopicAngle] {
+        guard let data = extractJSONPayload(from: rawText) else { return [] }
+
+        struct RawAngleItem: Decodable {
+            let archetype: String
+            let thesis: String
+            let outlinePoints: [String]
+            let targetPlatforms: [String]?
+            let headlineA: String
+            let headlineB: String
+        }
+
+        struct Wrapper: Decodable {
+            let angles: [RawAngleItem]
+        }
+
+        let decoder = JSONDecoder()
+        let items: [RawAngleItem]
+        if let direct = try? decoder.decode([RawAngleItem].self, from: data) {
+            items = direct
+        } else if let wrapped = try? decoder.decode(Wrapper.self, from: data) {
+            items = wrapped.angles
+        } else {
+            return []
+        }
+
+        var mapped: [SocialAngleArchetype: SocialTopicAngle] = [:]
+        for item in items {
+            guard let archetype = SocialAngleArchetype(rawValue: item.archetype) else { continue }
+            let thesis = item.thesis.trimmingCharacters(in: .whitespacesAndNewlines)
+            let outlines = item.outlinePoints
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let a = item.headlineA.trimmingCharacters(in: .whitespacesAndNewlines)
+            let b = item.headlineB.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !thesis.isEmpty, !outlines.isEmpty, !a.isEmpty, !b.isEmpty else { continue }
+
+            let pair = SocialHeadlineABCompetitor.compete(
+                headlineA: a,
+                headlineB: b,
+                topicContext: topicContext,
+                archetype: archetype
+            )
+            let engagement = min(99, max(65, (controversyIndex + pair.winner.ctrScore) / 2 + 3))
+            mapped[archetype] = SocialTopicAngle(
+                archetype: archetype,
+                thesis: thesis,
+                outlinePoints: outlines,
+                targetPlatforms: item.targetPlatforms,
+                titlePair: pair,
+                estimatedEngagementScore: engagement
+            )
+        }
+
+        return SocialAngleArchetype.allCases.compactMap { mapped[$0] }
+    }
 }
+
+// MARK: - 高点击率标题 A/B 竞技评分器
+
+/// 可解释的社媒爆款标题 CTR 吸引力 A/B 竞技评分器（纯函数，支持 100% 离线确定性评测）。
+enum SocialHeadlineABCompetitor {
+
+    /// 对两个候选标题进行 CTR 吸引力 A/B 竞技打分并自动标出胜出方案。
+    static func compete(
+        headlineA: String,
+        headlineB: String,
+        topicContext: String = "",
+        archetype: SocialAngleArchetype
+    ) -> ViralTitleABPair {
+        let candidateA = scoreHeadline(
+            headlineA,
+            variantLabel: "A",
+            topicContext: topicContext,
+            archetype: archetype
+        )
+        let candidateB = scoreHeadline(
+            headlineB,
+            variantLabel: "B",
+            topicContext: topicContext,
+            archetype: archetype
+        )
+        return ViralTitleABPair(variantA: candidateA, variantB: candidateB)
+    }
+
+    /// 评估单条标题的 CTR 吸引力预估分（1...100）与命中钩子因子。
+    static func scoreHeadline(
+        _ rawHeadline: String,
+        variantLabel: String = "A",
+        topicContext: String = "",
+        archetype: SocialAngleArchetype
+    ) -> ViralTitleCandidate {
+        let headline = rawHeadline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !headline.isEmpty else {
+            return ViralTitleCandidate(
+                variantLabel: variantLabel,
+                headline: "未命名标题",
+                ctrScore: 10,
+                hookTags: ["内容为空"],
+                rationale: "标题为空，缺少基础信息钩子。"
+            )
+        }
+
+        var score = 48
+        var tags: [String] = []
+        var reasons: [String] = []
+
+        // 1. 信息流黄金视距长度（12~28字最适合社媒卡片两行内完整曝光）
+        let len = headline.count
+        if (12...28).contains(len) {
+            score += 12
+            tags.append("黄金字数")
+            reasons.append("字数落在 \(len) 字信息流黄金区")
+        } else if (9...36).contains(len) {
+            score += 6
+            tags.append("适中篇幅")
+        } else {
+            score -= 8
+            reasons.append(len < 9 ? "标题偏短缺少信息密度" : "标题偏长易在移动端被截断")
+        }
+
+        // 2. 具体数字锚点（显著拉升点击预期与确定性）
+        if containsConcreteNumber(headline) {
+            score += 11
+            tags.append("数字锚点")
+            reasons.append("含具体量化数字增强可信度")
+        }
+
+        // 3. 反差冲突与好奇心缺口
+        let contrastHooks = [
+            "居然", "真相", "为什么", "别再", "反而", "竟然", "没想到", "其实",
+            "被低估", "智商税", "出乎意料", "劝你", "到底", "为什么越", "真刚需", "伪"
+        ]
+        if contrastHooks.contains(where: { headline.contains($0) }) {
+            score += 10
+            tags.append("反差悬念")
+            reasons.append("具备认知反差或提问悬念")
+        }
+
+        // 4. 强痛点与利益驱动词
+        let painHooks = [
+            "避坑", "翻车", "血亏", "踩坑", "大坑", "实测", "账单", "成本",
+            "淘汰", "裁员", "省时", "清单", "指南", "闭环", "少走弯路", "重构", "趋势", "红利"
+        ]
+        if painHooks.contains(where: { headline.contains($0) }) {
+            score += 9
+            tags.append("痛点利害")
+            reasons.append("直击受众利害或实操收益")
+        }
+
+        // 5. 切入角度人格契合度
+        let archetypeKeywords: [String]
+        switch archetype {
+        case .contrarianBreakthrough:
+            archetypeKeywords = ["反而", "冷静", "真相", "别再", "吹", "反常识", "错", "劝你"]
+        case .hardcoreBenchmark:
+            archetypeKeywords = ["实测", "数据", "对比", "账单", "拆完", "指标", "跑分", "测试"]
+        case .pitfallChecklist:
+            archetypeKeywords = ["避坑", "清单", "大坑", "新手", "步骤", "闭环", "指南", "实操", "防踩雷"]
+        case .sharpPrediction:
+            archetypeKeywords = ["年后", "个月后", "趋势", "淘汰", "洗牌", "格局", "未来", "预言", "笑到最后"]
+        }
+        if archetypeKeywords.contains(where: { headline.contains($0) }) {
+            score += 8
+            tags.append("角度契合")
+        }
+
+        // 6. 视觉停顿标点节奏（适度分隔提升扫读速度，过度感叹扣分）
+        let hasRhythmPunctuation = headline.contains("：") || headline.contains(":")
+            || headline.contains("？") || headline.contains("?")
+            || headline.contains("！") || headline.contains("｜")
+        let excessiveBang = headline.contains("!!!") || headline.contains("！！！") || headline.contains("???")
+        if excessiveBang {
+            score -= 7
+            reasons.append("过度感叹号易触发营销疲劳")
+        } else if hasRhythmPunctuation {
+            score += 4
+            tags.append("视觉节奏")
+        }
+
+        // 7. 与原话题核心词关联度
+        if !topicContext.isEmpty {
+            let topicTokens = SocialHotTopicRadarService.similarityTokens(for: topicContext)
+            let headlineTokens = SocialHotTopicRadarService.similarityTokens(for: headline)
+            if !topicTokens.intersection(headlineTokens).isEmpty {
+                score += 4
+            }
+        }
+
+        // 8. 泛泛平淡表述惩罚
+        let genericFluff = ["一点思考", "个人观点", "随便聊聊", "简单说说", "关于", "浅谈"]
+        let fluffHits = genericFluff.filter { headline.contains($0) }.count
+        if fluffHits > 0 {
+            score -= fluffHits * 7
+            reasons.append("含平淡泛化词降低了点击紧迫感")
+        }
+
+        let finalScore = min(99, max(15, score))
+        if tags.isEmpty {
+            tags.append("平稳叙事")
+        }
+        let rationale = reasons.isEmpty
+            ? "结构清晰，适合信息流稳健曝光。"
+            : reasons.prefix(2).joined(separator: "；")
+
+        return ViralTitleCandidate(
+            variantLabel: variantLabel,
+            headline: headline,
+            ctrScore: finalScore,
+            hookTags: Array(tags.prefix(3)),
+            rationale: rationale
+        )
+    }
+
+    private static func containsConcreteNumber(_ text: String) -> Bool {
+        if text.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) {
+            return true
+        }
+        let cnNumberHooks = ["三个", "五个", "十个", "三天", "七天", "十倍", "百倍", "九成"]
+        return cnNumberHooks.contains { text.contains($0) }
+    }
+}
+
