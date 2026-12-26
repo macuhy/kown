@@ -146,4 +146,19 @@ final class iPhoneDuoLayoutContextTests: XCTestCase {
         XCTAssertFalse(unfoldedBack.showInlineSidebar)
         XCTAssertFalse(unfoldedBack.showConversationsSheet)
     }
+
+    func testChromeMetricsEnforce44ptTouchTargetsOnIOS() {
+        XCTAssertEqual(iPhoneDuoChromeMetrics.minimumTouchTarget, 44)
+        XCTAssertEqual(iPhoneDuoChromeMetrics.resolvedTouchTarget(isIOS: true), 44)
+        XCTAssertEqual(iPhoneDuoChromeMetrics.resolvedTouchTarget(isIOS: true, desktopSize: 28), 44)
+        XCTAssertEqual(iPhoneDuoChromeMetrics.resolvedTouchTarget(isIOS: false, desktopSize: 32), 32)
+        XCTAssertEqual(iPhoneDuoChromeMetrics.resolvedTouchTarget(isIOS: false, desktopSize: 28), 28)
+        #if os(iOS)
+        XCTAssertGreaterThanOrEqual(iPhoneDuoChromeMetrics.headerButtonSide, 44)
+        XCTAssertGreaterThanOrEqual(iPhoneDuoChromeMetrics.findControlButtonSide, 44)
+        #else
+        XCTAssertEqual(iPhoneDuoChromeMetrics.headerButtonSide, 32)
+        XCTAssertEqual(iPhoneDuoChromeMetrics.findControlButtonSide, 28)
+        #endif
+    }
 }

@@ -310,6 +310,130 @@ extension View {
     }
 }
 
+/// iPhone Duo 顶栏与导航控件的触控热区度量规范（iOS 强制 ≥44pt，macOS 保持紧凑桌面比例）。
+enum iPhoneDuoChromeMetrics {
+    /// iOS / iPhone Duo 最小触控目标尺寸（Apple HIG 44×44pt）。
+    static let minimumTouchTarget: CGFloat = 44
+
+    /// 跨平台工具按钮边长：iOS 统一 44pt，macOS 32pt。
+    static var headerButtonSide: CGFloat {
+        #if os(iOS)
+        return minimumTouchTarget
+        #else
+        return 32
+        #endif
+    }
+
+    /// 会话内查找条辅助按钮（上/下/清除/关闭）触控边长：iOS 44pt，macOS 28pt。
+    static var findControlButtonSide: CGFloat {
+        #if os(iOS)
+        return minimumTouchTarget
+        #else
+        return 28
+        #endif
+    }
+
+    /// 给定目标平台，返回保证满足最小热区的按钮边长（供单测与视图共用）。
+    static func resolvedTouchTarget(isIOS: Bool, desktopSize: CGFloat = 32) -> CGFloat {
+        isIOS ? minimumTouchTarget : desktopSize
+    }
+}
+
+/// 内置 iPhone Duo 形态预览快捷切换菜单，支持在自动响应、外屏 5.4" 与内屏 7.6" 之间一键切换。
+struct DuoPreviewSwitcherMenu: View {
+    let tint: Color
+    var compactIconOnly: Bool = false
+
+    @AppStorage(DuoPreviewMode.storageKey) private var previewModeRaw: String = DuoPreviewMode.auto.rawValue
+
+    private var currentMode: DuoPreviewMode {
+        DuoPreviewMode(rawValue: previewModeRaw) ?? .auto
+    }
+
+    var body: some View {
+        Menu {
+            Section("iPhone Duo 形态预览") {
+                ForEach(DuoPreviewMode.allCases) { mode in
+                    Button {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            previewModeRaw = mode.rawValue
+                        }
+                    } label: {
+                        if currentMode == mode {
+                            Label("\(mode.displayName) · \(shortSpec(mode))", systemImage: "checkmark")
+                        } else {
+                            Label("\(mode.displayName) · \(shortSpec(mode))", systemImage: mode.symbol)
+                        }
+                    }
+                }
+            }
+        } label: {
+            if compactIconOnly {
+                Image(systemName: currentMode == .auto ? "rectangle.split.2x1" : currentMode.symbol)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(currentMode == .auto ? Color.primary : tint)
+                    .frame(width: iPhoneDuoChromeMetrics.headerButtonSide, height: iPhoneDuoChromeMetrics.headerButtonSide)
+                    .background(
+                        currentMode == .auto
+                            ? Color.platformControlBackground.opacity(0.62)
+                            : tint.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                currentMode == .auto ? Color.primary.opacity(0.08) : tint.opacity(0.32),
+                                lineWidth: 1
+                            )
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: currentMode == .auto ? "rectangle.split.2x1" : currentMode.symbol)
+                        .font(.system(size: 12, weight: .bold))
+                    Text(currentMode == .auto ? "Duo 视图" : currentMode.displayName)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(currentMode == .auto ? tint : Color.white)
+                .padding(.horizontal, 10)
+                .frame(height: iPhoneDuoChromeMetrics.headerButtonSide)
+                .background {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(currentMode == .auto ? Color.platformControlBackground.opacity(0.58) : tint)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            currentMode == .auto ? tint.opacity(0.16) : Color.white.opacity(0.24),
+                            lineWidth: 1
+                        )
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .fixedSize()
+        .accessibilityLabel("切换 iPhone Duo 形态预览")
+        .accessibilityValue(currentMode.displayName)
+        .accessibilityIdentifier("kown.duoPreviewSwitcher")
+        .help("切换 iPhone Duo 外屏 5.4\" / 内屏 7.6\" 形态预览")
+    }
+
+    private func shortSpec(_ mode: DuoPreviewMode) -> String {
+        switch mode {
+        case .auto: return "自适应"
+        case .outer54: return "5.4\" 单列"
+        case .inner76: return "7.6\" 双栏"
+        }
+    }
+}
+
 /// 折展切换（外屏单栏 ↔ 内屏分栏）时的侧栏与抽屉连续性纯状态机。
 /// 保证：
 /// 1. 在内屏手动收起侧栏后，折叠到外屏再展开，仍恢复用户收起偏好；

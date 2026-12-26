@@ -29,6 +29,10 @@ struct MainContentView: View {
     @State private var findIndex: Int = 0
     @State private var scrollTarget: UUID?
     @FocusState private var findFocused: Bool
+    /// 内置 iPhone Duo 形态预览模式（供顶栏和更多操作菜单快速切换）。
+    @AppStorage(DuoPreviewMode.storageKey) private var duoPreviewModeRaw: String = DuoPreviewMode.auto.rawValue
+    /// 当前 iPhone Duo 形态上下文。
+    @Environment(\.duoLayoutContext) private var duoContext
     /// 批量执行 / 提示词队列 sheet 开关。
     @State private var showBatch = false
     #if os(iOS)
@@ -43,7 +47,10 @@ struct MainContentView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private var usesCompactPhoneChrome: Bool {
-        AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+        if duoContext.isSimulatedPreview {
+            return duoContext.isOuterCompact
+        }
+        return AdaptiveLayoutPolicy.usesCompactPhoneChrome(
             horizontal: horizontalSizeClass,
             vertical: verticalSizeClass
         )
@@ -124,7 +131,11 @@ struct MainContentView: View {
                     splitModeStatusRow
                 }
                 workspacePathBar
-                if viewModel.showFind { findBar }
+                if viewModel.showFind {
+                    findBar
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .zIndex(2)
+                }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
@@ -207,7 +218,11 @@ struct MainContentView: View {
             VStack(spacing: 0) {
                 desktopSessionHeader
                 workspacePathBar
-                if viewModel.showFind { findBar }
+                if viewModel.showFind {
+                    findBar
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .zIndex(2)
+                }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     // 用对话列实际宽度决定回答是否堆叠；背景 GeometryReader 在 Duo 上会一直报 0。
@@ -293,6 +308,7 @@ struct MainContentView: View {
                 findFocused = false
             }
         }
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: viewModel.showFind)
     }
 
     /// 传给空会话页的可用高度。优先用滚动区实测高度；还没测到时退回整页高度。
@@ -337,8 +353,9 @@ struct MainContentView: View {
                 headerMetric("进行中", label: "状态", tint: .green)
             }
             HStack(spacing: 8) {
+                DuoPreviewSwitcherMenu(tint: tint, compactIconOnly: false)
                 desktopHeaderButton(viewModel.showFind ? "xmark" : "magnifyingglass", tint: tint, help: "会话内查找") {
-                    withAnimation(.easeInOut(duration: 0.18)) { viewModel.showFind.toggle() }
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { viewModel.showFind.toggle() }
                 }
                 desktopHeaderButton("command", tint: tint, help: "命令面板") {
                     viewModel.showCommandPalette = true // pragma: allowlist secret
@@ -456,7 +473,7 @@ struct MainContentView: View {
                 findInput
                 findControls(matches: matches)
             }
-            VStack(spacing: 7) {
+            VStack(spacing: 6) {
                 findInput
                 HStack {
                     Spacer(minLength: 0)
@@ -464,16 +481,27 @@ struct MainContentView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        #if os(iOS)
+        .padding(.horizontal, phoneContentInset)
+        #else
+        .padding(.horizontal, 14)
+        #endif
+        .padding(.vertical, 6)
         .background(.regularMaterial)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(modeTint.opacity(0.14))
+                .frame(height: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.findBar")
     }
 
     private var findInput: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(modeTint.opacity(0.85))
                 .accessibilityHidden(true) // pragma: allowlist secret
             TextField("在本会话内查找", text: $findQuery)
                 .textFieldStyle(.plain)
@@ -494,36 +522,75 @@ struct MainContentView: View {
                     findFocused = true // pragma: allowlist secret
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                            height: iPhoneDuoChromeMetrics.findControlButtonSide
+                        )
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .accessibilityLabel("清空查找关键词")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .frame(minWidth: 160)
+        .padding(.leading, 12)
+        .padding(.trailing, findQuery.isEmpty ? 10 : 2)
+        .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+        .background(Color.platformControlBackground.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(findFocused ? modeTint.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 1)
+        }
+        .frame(minWidth: 150)
     }
 
     private func findControls(matches: [UUID]) -> some View {
-        HStack(spacing: 6) {
-            Text(findStatus(matches: matches))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 54, alignment: .trailing)
-            Button { jumpFind(-1, matches) } label: { Image(systemName: "chevron.up") }
-                .buttonStyle(.borderless)
-                .disabled(matches.isEmpty)
-                .accessibilityLabel("上一处匹配")
-            Button { jumpFind(+1, matches) } label: { Image(systemName: "chevron.down") }
-                .buttonStyle(.borderless)
-                .disabled(matches.isEmpty)
-                .accessibilityLabel("下一处匹配")
-            Button { closeFind() } label: { Image(systemName: "xmark.circle.fill") }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("关闭会话内查找")
+        let side = iPhoneDuoChromeMetrics.findControlButtonSide
+        return HStack(spacing: 4) {
+            if !findQuery.isEmpty {
+                Text(findStatus(matches: matches))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(matches.isEmpty ? .orange : .secondary)
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, alignment: .trailing)
+            }
+            Button { jumpFind(-1, matches) } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(matches.isEmpty ? Color.secondary.opacity(0.4) : Color.primary)
+                    .frame(width: side, height: side)
+                    .background(Color.primary.opacity(0.05), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(matches.isEmpty)
+            .accessibilityLabel("上一处匹配")
+            Button { jumpFind(+1, matches) } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(matches.isEmpty ? Color.secondary.opacity(0.4) : Color.primary)
+                    .frame(width: side, height: side)
+                    .background(Color.primary.opacity(0.05), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(matches.isEmpty)
+            .accessibilityLabel("下一处匹配")
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    closeFind()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: side, height: side)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭会话内查找")
         }
     }
 
@@ -679,7 +746,7 @@ struct MainContentView: View {
             Divider()
             Button {
                 runSessionAction {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                         viewModel.showFind.toggle()
                         if !viewModel.showFind { findQuery = "" }
                     }
@@ -692,6 +759,25 @@ struct MainContentView: View {
                 runSessionAction { showBatch = true } // pragma: allowlist secret
             } label: {
                 Label("批量执行 / 提示词队列", systemImage: "square.grid.3x3.fill.square")
+            }
+            Menu {
+                ForEach(DuoPreviewMode.allCases) { mode in
+                    Button {
+                        runSessionAction {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                duoPreviewModeRaw = mode.rawValue
+                            }
+                        }
+                    } label: {
+                        if duoPreviewModeRaw == mode.rawValue {
+                            Label(mode.displayName, systemImage: "checkmark")
+                        } else {
+                            Label(mode.displayName, systemImage: mode.symbol)
+                        }
+                    }
+                }
+            } label: {
+                Label("iPhone Duo 形态预览", systemImage: "rectangle.split.2x1")
             }
     }
 
@@ -1293,13 +1379,14 @@ struct MainContentView: View {
             Label("到底部", systemImage: "arrow.down.to.line.compact")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(modeTint)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
                 .background(.regularMaterial, in: Capsule())
                 .overlay {
                     Capsule().strokeBorder(modeTint.opacity(0.22), lineWidth: 1)
                 }
                 .shadow(color: modeTint.opacity(0.14), radius: 14, x: 0, y: 7)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("跳到会话底部")
@@ -1351,11 +1438,16 @@ struct MainContentView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.tertiary)
-                        .frame(width: 28, height: 28)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                            height: iPhoneDuoChromeMetrics.findControlButtonSide
+                        )
                         .background(Color.primary.opacity(0.04), in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("移除 workspace")
+                .accessibilityLabel("移除 workspace")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -1405,17 +1497,22 @@ struct MainContentView: View {
     /// 紧凑壳顶栏。左右边距和模式栏、介绍卡相同，会话列表按钮的左边缘才能和下面的卡片对齐。
     /// 标题对齐内容列正中。外屏竖屏右侧有状态轨、横屏只有一侧有状态列时，标题仍和下面的卡片共用这一列的中线。
     private var compactSessionHeader: some View {
-        ZStack {
+        let isViewingLive = viewModel.isRunning && viewModel.runningConvID == viewModel.selectedConversationID
+        return ZStack {
             HStack(spacing: 0) {
                 Button(action: onOpenConversations) {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                        .background(.thinMaterial, in: Circle())
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.minimumTouchTarget,
+                            height: iPhoneDuoChromeMetrics.minimumTouchTarget
+                        )
+                        .background(.ultraThinMaterial, in: Circle())
                         .overlay {
-                            Circle().strokeBorder(modeTint.opacity(0.12), lineWidth: 1)
+                            Circle().strokeBorder(modeTint.opacity(0.14), lineWidth: 1)
                         }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("会话列表")
@@ -1424,21 +1521,28 @@ struct MainContentView: View {
             }
             // 标题对齐内容列中线。左右按钮宽度不同时，标题仍停在下面卡片的正中，不跟着会话列表按钮偏到一侧。
             VStack(spacing: 1) {
-                Text(compactSessionTitle)
-                    .font(.subheadline.weight(.heavy))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if isViewingLive {
+                        Circle()
+                            .fill(modeTint)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text(compactSessionTitle)
+                        .font(.subheadline.weight(.heavy))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
                 Text(viewModel.currentMode.localizedDisplayName) // pragma: allowlist secret
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(modeTint)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .frame(maxWidth: 156)
+            .frame(maxWidth: 164)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay {
-                Capsule().strokeBorder(modeTint.opacity(0.14), lineWidth: 1)
+                Capsule().strokeBorder(modeTint.opacity(isViewingLive ? 0.28 : 0.14), lineWidth: 1)
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("kown.compactTitle")
@@ -1473,29 +1577,72 @@ struct MainContentView: View {
     }
 
     /// 分栏对话列顶栏。高度和侧栏「会话库」一致，标题和侧栏标题落在同一条水平线上。
+    /// 右侧放置轻量化查找与 Duo 形态预览快捷按钮（≥44pt 热区），整列已避开右上角系统状态区与模式轨。
     private var splitSessionHeader: some View {
-        HStack(spacing: 12) {
+        let isViewingLive = viewModel.isRunning && viewModel.runningConvID == viewModel.selectedConversationID
+        return HStack(spacing: 10) {
             if let onToggleSidebar {
                 Button(action: onToggleSidebar) {
-                    Image(systemName: "sidebar.left")
+                    Image(systemName: sidebarVisible ? "sidebar.leading" : "sidebar.left")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(modeTint)
                         // 侧栏开关和旁边按钮一样，点击范围 44 点。
-                        .frame(width: 44, height: 44)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.minimumTouchTarget,
+                            height: iPhoneDuoChromeMetrics.minimumTouchTarget
+                        )
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(modeTint.opacity(0.18), lineWidth: 1)
                         }
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
             }
-            Text(currentConversationTitle)
-                .font(.headline.weight(.black))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                if isViewingLive {
+                    Circle()
+                        .fill(modeTint)
+                        .frame(width: 7, height: 7)
+                }
+                Text(currentConversationTitle)
+                    .font(.headline.weight(.black))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
             Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                        viewModel.showFind.toggle()
+                        if !viewModel.showFind { findQuery = "" }
+                    }
+                } label: {
+                    Image(systemName: viewModel.showFind ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(viewModel.showFind ? modeTint : .primary)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.minimumTouchTarget,
+                            height: iPhoneDuoChromeMetrics.minimumTouchTarget
+                        )
+                        .background(
+                            viewModel.showFind ? modeTint.opacity(0.14) : Color.platformControlBackground.opacity(0.62),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(viewModel.showFind ? modeTint.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(viewModel.showFind ? "关闭会话内查找" : "会话内查找")
+                .accessibilityIdentifier("kown.splitFindToggle")
+
+                DuoPreviewSwitcherMenu(tint: modeTint, compactIconOnly: true)
+            }
         }
         .padding(.horizontal, phoneContentInset)
         .frame(height: AdaptiveLayoutPolicy.splitHeaderHeight)
@@ -1504,7 +1651,7 @@ struct MainContentView: View {
             ZStack {
                 Rectangle().fill(.thinMaterial)
                 LinearGradient(
-                    colors: [modeTint.opacity(0.14), viewModel.currentMode.kownSecondaryTint.opacity(0.08), Color.clear],
+                    colors: [modeTint.opacity(0.12), viewModel.currentMode.kownSecondaryTint.opacity(0.06), Color.clear],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
