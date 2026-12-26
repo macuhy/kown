@@ -306,30 +306,12 @@ enum ResponseCardMetrics {
 struct ResponseColumnView: View {
     let config: ProviderConfig
     @Bindable var state: ResponseState
-    @State private var copied = false
-    @State private var copiedError = false
-    // 折叠/展开:超长「已完成」回答默认折叠,点按展开。
-    // 仅作用于 finished 阶段的纯展示;streaming 期间不折叠,保证自动滚动正常。
-    @State private var expanded = false
-    /// 自动滚底节流闸:flush 每 ~50ms 触发一次 text 变更,N 列 Council 并发时 = N×20Hz 次 scrollTo,
-    /// 每次都强制一次 anchor 解析 + 布局。用它把每列 scrollTo 合并到 ~8Hz。
-    @State private var scrollPending = false
     /// 实测卡片宽度（仅变化 > 1pt 时更新，避免流式高度增长触发多余重绘）。
     @State private var cardWidth: CGFloat = 0
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.colorScheme) private var colorScheme
     /// 对话列实测宽度。窄聊天列里回答卡走紧凑内边距，避免 footer 被挤扁。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
-
-    /// 超过该字符数的已完成回答默认折叠。
-    private let collapseThreshold = 1_400
-    /// 内容超过该字符数后,渲染高度必然远超 textBody 的 minHeight(即使被折叠成
-    /// `collapsedLineLimit` 行也够),此时省略 minHeight 约束。
-    /// 否则 minHeight 会逼着布局系统同步测量整列内容(含 MarkdownText)再与最小值
-    /// 比较,Council/Compare 多列并发时切回会话瞬间主线程被 N 列测量卡住。
-    private let minHeightSkipThreshold = 2_000
-    /// 折叠态最多显示的行数。
-    private let collapsedLineLimit = 14
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -374,11 +356,25 @@ struct ResponseColumnView: View {
                 .padding(.bottom, isTightLayout ? 9 : 11)
 
             separator
-            textBody
+            ResponseBodyScrollView(
+                config: config,
+                state: state,
+                accentColor: accentColor,
+                isNarrow: isNarrow,
+                isTightLayout: isTightLayout,
+                horizontalPadding: horizontalPadding,
+                isDark: isDark
+            )
             separator
-            footer
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, isTightLayout ? 8 : 10)
+            ResponseFooterBarView(
+                config: config,
+                state: state,
+                accentColor: accentColor,
+                isNarrow: isNarrow,
+                isDark: isDark
+            )
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, isTightLayout ? 8 : 10)
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -491,13 +487,12 @@ struct ResponseColumnView: View {
     }
 
     private var responseStatusGroup: some View {
-        HStack(spacing: 6) {
-            httpStatusBadge
-            if !isStreamingPhase {
-                statusDot
-            }
-        }
-        .fixedSize()
+        ResponseHeaderStatusBadge(
+            state: state,
+            accentColor: accentColor,
+            isNarrow: isNarrow,
+            isDark: isDark
+        )
     }
 
     private var modelPill: some View {
@@ -548,6 +543,155 @@ struct ResponseColumnView: View {
         if config.kind.isCLI { return "EXEC" }
         if config.kind.isAppleFM { return "本地" }
         return "POST"
+    }
+
+    private var providerMark: some View {
+        let side: CGFloat = isNarrow ? 34 : 38
+        let corner: CGFloat = isNarrow ? 10 : 12
+        return ZStack {
+            if isStreamingPhase {
+                RoundedRectangle(cornerRadius: corner + 2, style: .continuous)
+                    .strokeBorder(accentColor.opacity(isDark ? 0.48 : 0.34), lineWidth: 1.5)
+                    .frame(width: side + 5, height: side + 5)
+            }
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [accentColor.opacity(0.96), accentColor.opacity(0.56)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Image(systemName: providerSymbol)
+                .font(.system(size: isNarrow ? 14 : 16, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: side, height: side)
+        .overlay {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(Color.white.opacity(isDark ? 0.24 : 0.32), lineWidth: 1)
+        }
+        .shadow(color: accentColor.opacity(isStreamingPhase ? 0.26 : 0.16), radius: isStreamingPhase ? 10 : 8, x: 0, y: 4)
+    }
+
+    private func metadataPill(
+        _ text: String,
+        icon: String,
+        prefix: String? = nil,
+        emphasized: Bool = false
+    ) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(emphasized ? accentColor : Color.secondary)
+            if let prefix {
+                Text(prefix)
+                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                    .foregroundStyle(accentColor)
+            }
+            Text(text)
+                .font(.system(.caption2, design: .monospaced).weight(emphasized ? .semibold : .regular))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .foregroundStyle(
+            emphasized
+                ? Color.primary.opacity(isDark ? 0.88 : 0.78)
+                : Color.primary.opacity(isDark ? 0.62 : 0.52)
+        )
+        .padding(.horizontal, isNarrow ? 7 : 8)
+        .padding(.vertical, 3.5)
+        .background(
+            emphasized
+                ? accentColor.opacity(isDark ? 0.14 : 0.08)
+                : Color.secondary.opacity(isDark ? 0.14 : 0.07),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule().strokeBorder(
+                emphasized
+                    ? accentColor.opacity(isDark ? 0.28 : 0.18)
+                    : (isDark ? Color.white.opacity(0.10) : Color.primary.opacity(0.07)),
+                lineWidth: 1
+            )
+        }
+    }
+
+    private var isStreamingPhase: Bool {
+        if case .streaming = state.phase { return true }
+        return false
+    }
+
+    // MARK: - Colors
+
+    private var accentColor: Color {
+        config.kownTint
+    }
+
+    private var accentGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                accentColor.opacity(0.98),
+                accentColor.opacity(isStreamingPhase ? 0.72 : 0.48),
+                accentColor.opacity(0.18)
+            ],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    private var providerSymbol: String {
+        config.kownSymbol
+    }
+
+    private var separator: some View {
+        Rectangle()
+            .fill(isDark ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
+            .frame(height: 1)
+    }
+}
+
+// MARK: - 独立流式观察子视图（头部阶段徽章 / 稳定 ScrollViewReader 正文 / 底部实时指标）
+
+/// 高频刷新的头部状态徽章独立观察子视图：隔离 `state.text / reasoning / events / charCount` 观察，
+/// 避免单列流式吐字期间引起外层卡片头部模型信息、背景与几何监听重复求值。
+private struct ResponseHeaderStatusBadge: View {
+    let state: ResponseState
+    let accentColor: Color
+    let isNarrow: Bool
+    let isDark: Bool
+
+    private var isStreamingPhase: Bool {
+        if case .streaming = state.phase { return true }
+        return false
+    }
+
+    private var phaseColor: Color {
+        switch state.phase {
+        case .idle:      return .gray.opacity(0.4)
+        case .streaming: return accentColor
+        case .finished:  return .green
+        case .failed:    return .red
+        }
+    }
+
+    private var phaseKey: String {
+        switch state.phase {
+        case .idle: return "idle"
+        case .streaming: return "streaming"
+        case .finished: return "finished"
+        case .failed: return "failed"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            httpStatusBadge
+            if !isStreamingPhase {
+                statusDot
+            }
+        }
+        .fixedSize()
     }
 
     @ViewBuilder
@@ -628,36 +772,6 @@ struct ResponseColumnView: View {
         .overlay { Capsule().strokeBorder(color.opacity(isDark ? 0.30 : 0.20), lineWidth: 1) }
     }
 
-    private var providerMark: some View {
-        let side: CGFloat = isNarrow ? 34 : 38
-        let corner: CGFloat = isNarrow ? 10 : 12
-        return ZStack {
-            if isStreamingPhase {
-                RoundedRectangle(cornerRadius: corner + 2, style: .continuous)
-                    .strokeBorder(accentColor.opacity(isDark ? 0.48 : 0.34), lineWidth: 1.5)
-                    .frame(width: side + 5, height: side + 5)
-            }
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [accentColor.opacity(0.96), accentColor.opacity(0.56)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            Image(systemName: providerSymbol)
-                .font(.system(size: isNarrow ? 14 : 16, weight: .bold))
-                .foregroundStyle(.white)
-        }
-        .frame(width: side, height: side)
-        .overlay {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .strokeBorder(Color.white.opacity(isDark ? 0.24 : 0.32), lineWidth: 1)
-        }
-        .shadow(color: accentColor.opacity(isStreamingPhase ? 0.26 : 0.16), radius: isStreamingPhase ? 10 : 8, x: 0, y: 4)
-    }
-
-    @ViewBuilder
     private var statusDot: some View {
         ZStack {
             Circle()
@@ -669,62 +783,46 @@ struct ResponseColumnView: View {
         .frame(width: 16, height: 16)
         .id(phaseKey)
     }
+}
 
-    private func metadataPill(
-        _ text: String,
-        icon: String,
-        prefix: String? = nil,
-        emphasized: Bool = false
-    ) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(emphasized ? accentColor : Color.secondary)
-            if let prefix {
-                Text(prefix)
-                    .font(.system(.caption2, design: .monospaced).weight(.bold))
-                    .foregroundStyle(accentColor)
-            }
-            Text(text)
-                .font(.system(.caption2, design: .monospaced).weight(emphasized ? .semibold : .regular))
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .foregroundStyle(
-            emphasized
-                ? Color.primary.opacity(isDark ? 0.88 : 0.78)
-                : Color.primary.opacity(isDark ? 0.62 : 0.52)
-        )
-        .padding(.horizontal, isNarrow ? 7 : 8)
-        .padding(.vertical, 3.5)
-        .background(
-            emphasized
-                ? accentColor.opacity(isDark ? 0.14 : 0.08)
-                : Color.secondary.opacity(isDark ? 0.14 : 0.07),
-            in: Capsule()
-        )
-        .overlay {
-            Capsule().strokeBorder(
-                emphasized
-                    ? accentColor.opacity(isDark ? 0.28 : 0.18)
-                    : (isDark ? Color.white.opacity(0.10) : Color.primary.opacity(0.07)),
-                lineWidth: 1
-            )
-        }
+/// 流式正文与滚动区域独立观察子视图：
+/// 始终保持统一的 `ScrollViewReader` 包裹结构，不在 `isStreamingPhase` 变为 `false` 时切换 `if/else`
+/// 分支销毁内部 `ScrollView`，彻底消除流式完成瞬间跳回顶部的体验断裂。
+private struct ResponseBodyScrollView: View {
+    let config: ProviderConfig
+    let state: ResponseState
+    let accentColor: Color
+    let isNarrow: Bool
+    let isTightLayout: Bool
+    let horizontalPadding: CGFloat
+    let isDark: Bool
+
+    @State private var copiedError = false
+    @State private var expanded = false
+    /// 自动滚底节流闸:flush 每 ~50ms 触发一次 text 变更,N 列 Council 并发时 = N×20Hz 次 scrollTo,
+    /// 每次都强制一次 anchor 解析 + 布局。用它把每列 scrollTo 合并到 ~8Hz。
+    @State private var scrollPending = false
+
+    private let collapseThreshold = 1_400
+    private let minHeightSkipThreshold = 2_000
+    private let collapsedLineLimit = 14
+
+    private var isStreamingPhase: Bool {
+        if case .streaming = state.phase { return true }
+        return false
     }
 
-    // MARK: - Body
-
-    @ViewBuilder
-    private var textBody: some View {
-        if isStreamingPhase {
-            ScrollViewReader { proxy in
-                responseScrollContent
-                    .onChange(of: state.text) { _, _ in scheduleScrollToBottom(proxy) }
-                    .onChange(of: state.events.count) { _, _ in scheduleScrollToBottom(proxy) }
-            }
-        } else {
+    var body: some View {
+        ScrollViewReader { proxy in
             responseScrollContent
+                .onChange(of: state.text) { _, _ in
+                    guard isStreamingPhase else { return }
+                    scheduleScrollToBottom(proxy)
+                }
+                .onChange(of: state.events.count) { _, _ in
+                    guard isStreamingPhase else { return }
+                    scheduleScrollToBottom(proxy)
+                }
         }
     }
 
@@ -742,9 +840,7 @@ struct ResponseColumnView: View {
                     )
                 }
                 bodyContent
-                if isStreamingPhase {
-                    Color.clear.frame(height: 1).id("bottom")
-                }
+                Color.clear.frame(height: 1).id("bottom")
             }
             .padding(horizontalPadding)
         }
@@ -1124,15 +1220,26 @@ struct ResponseColumnView: View {
         .padding(.top, isCollapsed ? -14 : 2)
         .accessibilityLabel(expanded ? "收起长文" : "展开全文")
     }
+}
+
+/// 高频刷新的底部耗时/首字/吐字速度/字数统计独立观察子视图：
+/// 仅在底部指标条内读取 `state.charCount / elapsedSeconds / ttftMs / tokensPerSecond / tokens`，
+/// 与卡片外框、头部和滚动区域彻底解耦。
+private struct ResponseFooterBarView: View {
+    let config: ProviderConfig
+    let state: ResponseState
+    let accentColor: Color
+    let isNarrow: Bool
+    let isDark: Bool
+
+    @State private var copied = false
 
     private var isStreamingPhase: Bool {
         if case .streaming = state.phase { return true }
         return false
     }
 
-    // MARK: - Footer
-
-    private var footer: some View {
+    var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 footerMetrics
@@ -1242,52 +1349,6 @@ struct ResponseColumnView: View {
                 )
             }
             .fixedSize()
-    }
-
-    // MARK: - Colors
-
-    private var accentColor: Color {
-        config.kownTint
-    }
-
-    private var accentGradient: LinearGradient {
-        LinearGradient(
-            colors: [
-                accentColor.opacity(0.98),
-                accentColor.opacity(isStreamingPhase ? 0.72 : 0.48),
-                accentColor.opacity(0.18)
-            ],
-            startPoint: .leading,
-            endPoint: .trailing
-        )
-    }
-
-    private var phaseColor: Color {
-        switch state.phase {
-        case .idle:      return .gray.opacity(0.4)
-        case .streaming: return accentColor
-        case .finished:  return .green
-        case .failed:    return .red
-        }
-    }
-
-    private var providerSymbol: String {
-        config.kownSymbol
-    }
-
-    private var phaseKey: String {
-        switch state.phase {
-        case .idle: return "idle"
-        case .streaming: return "streaming"
-        case .finished: return "finished"
-        case .failed: return "failed"
-        }
-    }
-
-    private var separator: some View {
-        Rectangle()
-            .fill(isDark ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
-            .frame(height: 1)
     }
 }
 

@@ -150,6 +150,70 @@ struct FooterActionChip: View {
     }
 }
 
+/// 独立叶子朗读按钮：将 `SpeechService.shared` 的观察范围收束到单颗胶囊按钮，
+/// 避免点一次朗读触发整屏多列历史回答卡片全量重绘。
+private struct FooterSpeechLeafButton: View {
+    let text: String
+    let activeTint: Color
+    var density: AnswerFooterLayout.Density = .regular
+    var compactIconOnly: Bool = false
+
+    @ObservedObject private var speech = SpeechService.shared
+
+    var body: some View {
+        let reading = speech.speakingText == text
+        Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                speech.toggle(text)
+            }
+        } label: {
+            FooterActionChip(
+                title: reading ? "停止" : "朗读",
+                systemImage: reading ? "stop.fill" : "speaker.wave.2",
+                tint: reading ? activeTint : .secondary,
+                isActive: reading,
+                density: density,
+                compactIconOnly: compactIconOnly
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
+    }
+}
+
+/// 独立叶子收藏按钮：将 `FavoritesStore.shared` 的观察范围收束到单颗胶囊按钮，
+/// 避免在 Duo 双列同屏点一次收藏引发整屏所有历史卡片重绘。
+private struct FooterFavoriteLeafButton: View {
+    let text: String
+    let providerName: String
+    let model: String
+    var density: AnswerFooterLayout.Density = .regular
+    var compactIconOnly: Bool = false
+    var onToggled: ((Bool) -> Void)? = nil
+
+    @ObservedObject private var favorites = FavoritesStore.shared
+
+    var body: some View {
+        let faved = favorites.contains(text)
+        Button {
+            let adding = !faved
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                favorites.toggle(text: text, providerName: providerName, model: model)
+            }
+            onToggled?(adding)
+        } label: {
+            FooterActionChip(
+                title: faved ? "已收藏" : "收藏",
+                systemImage: faved ? "star.fill" : "star",
+                tint: faved ? .yellow : .secondary,
+                isActive: faved,
+                density: density,
+                compactIconOnly: compactIconOnly
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
+    }
+}
+
 /// SourcesChip 的底部槽位包装：在 iOS 上补足 ≥44pt 舒适触控热区并与相邻操作胶囊垂直居中对齐。
 struct FooterSourcesChipSlot: View {
     let sources: [SourceRef]
@@ -271,8 +335,6 @@ struct AnswerFooterBar: View {
     @State private var copied = false
     @State private var imageCopied = false
     @State private var showDeliverableStudio = false
-    @ObservedObject private var speech = SpeechService.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     @Environment(\.panelColumnWidth) private var panelColumnWidth
@@ -430,38 +492,19 @@ struct AnswerFooterBar: View {
             .menuIndicator(.hidden)
             .fixedSize()
         }
-        let reading = speech.speakingText == text
-        Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
-                speech.toggle(text)
-            }
-        } label: {
-            FooterActionChip(
-                title: reading ? "停止" : "朗读",
-                systemImage: reading ? "stop.fill" : "speaker.wave.2",
-                tint: reading ? tint : .secondary,
-                isActive: reading,
-                density: density
-            )
-        }
-        .buttonStyle(FooterChipButtonStyle())
-        let faved = favorites.contains(text)
-        Button {
-            let adding = !faved
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
-                favorites.toggle(text: text, providerName: providerName, model: model)
-            }
+        FooterSpeechLeafButton(
+            text: text,
+            activeTint: tint,
+            density: density
+        )
+        FooterFavoriteLeafButton(
+            text: text,
+            providerName: providerName,
+            model: model,
+            density: density
+        ) { adding in
             recordFavoriteSignal(addingToFavorites: adding)
-        } label: {
-            FooterActionChip(
-                title: faved ? "已收藏" : "收藏",
-                systemImage: faved ? "star.fill" : "star",
-                tint: faved ? .yellow : .secondary,
-                isActive: faved,
-                density: density
-            )
         }
-        .buttonStyle(FooterChipButtonStyle())
         Button {
             if AnswerImageExporter.copyToClipboard(providerName: providerName, model: model, text: text) {
                 recordCopySignal()
@@ -1070,8 +1113,6 @@ struct HistoricalResponseCard: View {
     @State private var expanded = false
     @State private var bodyCollapsed = false
     @State private var showDeliverableStudio = false
-    @ObservedObject private var speech = SpeechService.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。窄聊天列里历史回答卡走紧凑间距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
@@ -1460,33 +1501,23 @@ struct HistoricalResponseCard: View {
             .buttonStyle(FooterChipButtonStyle())
         }
         if !text.isEmpty {
-            let reading = speech.speakingText == text
-            Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
-                    speech.toggle(text)
-                }
-            } label: {
-                chipLabel(reading ? "停止" : "朗读",
-                          systemImage: reading ? "stop.fill" : "speaker.wave.2",
-                          tint: reading ? Color.accentColor : .secondary,
-                          isActive: reading)
-            }
-            .buttonStyle(FooterChipButtonStyle())
+            FooterSpeechLeafButton(
+                text: text,
+                activeTint: Color.accentColor,
+                density: footerDensity,
+                compactIconOnly: compactFooter
+            )
         }
         if !text.isEmpty {
-            let faved = favorites.contains(text)
-            Button {
-                let adding = !faved
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
-                    favorites.toggle(text: text, providerName: config.displayName, model: config.model)
-                }
+            FooterFavoriteLeafButton(
+                text: text,
+                providerName: config.displayName,
+                model: config.model,
+                density: footerDensity,
+                compactIconOnly: compactFooter
+            ) { adding in
                 if adding { recordCardImplicit(.favoriteAnswer) }
-            } label: {
-                chipLabel(faved ? "已收藏" : "收藏", systemImage: faved ? "star.fill" : "star",
-                          tint: faved ? .yellow : .secondary,
-                          isActive: faved)
             }
-            .buttonStyle(FooterChipButtonStyle())
         }
         Button {
             Platform.copyText(text)
@@ -2165,8 +2196,6 @@ struct ChairSummaryCard: View {
 
     @State private var copied = false
     @State private var imageCopied = false
-    @ObservedObject private var speech = SpeechService.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。窄聊天列里 Chair / Judge 卡片走紧凑间距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
@@ -2447,26 +2476,17 @@ struct ChairSummaryCard: View {
             .menuIndicator(.hidden)
             .fixedSize()
         }
-        let reading = speech.speakingText == shownText
-        Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
-                speech.toggle(shownText)
-            }
-        } label: {
-            footerChip(reading ? "停止" : "朗读", systemImage: reading ? "stop.fill" : "speaker.wave.2",
-                       tint: reading ? role.tint : .secondary, isActive: reading)
-        }
-        .buttonStyle(FooterChipButtonStyle())
-        let faved = favorites.contains(shownText)
-        Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
-                favorites.toggle(text: shownText, providerName: "\(role.prefix) · \(config.displayName)", model: config.model)
-            }
-        } label: {
-            footerChip(faved ? "已收藏" : "收藏", systemImage: faved ? "star.fill" : "star",
-                       tint: faved ? .yellow : .secondary, isActive: faved)
-        }
-        .buttonStyle(FooterChipButtonStyle())
+        FooterSpeechLeafButton(
+            text: shownText,
+            activeTint: role.tint,
+            density: chairFooterDensity
+        )
+        FooterFavoriteLeafButton(
+            text: shownText,
+            providerName: "\(role.prefix) · \(config.displayName)",
+            model: config.model,
+            density: chairFooterDensity
+        )
         Button {
             if AnswerImageExporter.copyToClipboard(providerName: "\(role.prefix) · \(config.displayName)", model: config.model, text: shownText) {
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageCopied = true }
@@ -2816,11 +2836,32 @@ struct AdaptivePanelGrid<Content: View>: View {
     var count: Int? = nil
     private let content: Content
 
+    /// 首帧尚未完成几何测量时，用 `chatColumnWidth` 估算网格可用宽度时扣除的典型水平边距。
+    nonisolated static var fallbackHorizontalInset: CGFloat { 32 }
+
+    /// 解析当前有效网格可用宽度：优先采用实测 `measuredWidth`；首帧尚未测得（<= 0）且父级已注入 `chatColumnWidth` 时，
+    /// 直接按 `max(0, chatColumnWidth - fallbackInset)` 估算，消除 Duo 7.6" 内屏滚动历史会话时首帧「1 列 → 2 列」高度跳变。
+    nonisolated static func effectiveWidth(
+        measuredWidth: CGFloat,
+        chatColumnWidth: CGFloat,
+        fallbackInset: CGFloat = fallbackHorizontalInset
+    ) -> CGFloat {
+        if measuredWidth.isFinite, measuredWidth > 0 {
+            return measuredWidth
+        }
+        if chatColumnWidth.isFinite, chatColumnWidth > 0 {
+            return max(0, chatColumnWidth - max(0, fallbackInset))
+        }
+        return 0
+    }
+
     /// 用户在设置里选的每行面板数。0(默认)= 自动按宽度铺(历史行为)。
     @AppStorage("kown.panelsPerRow.v1") private var panelsPerRow: Int = 0
     /// 测得的可用宽度(经 onGeometryChange 上报),用于自动模式算列数。
     /// 背景 GeometryReader 在 Duo 上会一直报 0，旋转后也不会更新，所以改用 onGeometryChange。
     @State private var measuredWidth: CGFloat = 0
+    /// 父级注入的聊天列实测宽度：用于首帧 `measuredWidth == 0` 时的零跳变宽度预估。
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     init(
         minColumnWidth: CGFloat = 540,
@@ -2950,11 +2991,16 @@ struct AdaptivePanelGrid<Content: View>: View {
         dualColumnThreshold: CGFloat = duoDualColumnMinWidth,
         spacing: CGFloat = 14,
         creaseGutterOverride: CGFloat? = nil,
-        panelCount: Int? = nil
+        panelCount: Int? = nil,
+        chatColumnWidth: CGFloat = 0
     ) -> GridMetrics {
+        let resolvedWidth = effectiveWidth(
+            measuredWidth: measuredWidth,
+            chatColumnWidth: chatColumnWidth
+        )
         let cols = resolvedColumnCount(
             panelsPerRow: panelsPerRow,
-            measuredWidth: measuredWidth,
+            measuredWidth: resolvedWidth,
             minColumnWidth: minColumnWidth,
             dualColumnThreshold: dualColumnThreshold,
             spacing: spacing,
@@ -2963,14 +3009,14 @@ struct AdaptivePanelGrid<Content: View>: View {
         )
         let colSpacing = resolvedColumnSpacing(
             columnCount: cols,
-            measuredWidth: measuredWidth,
+            measuredWidth: resolvedWidth,
             baseSpacing: spacing,
             creaseGutterOverride: creaseGutterOverride
         )
         let estimatedWidth: CGFloat
-        if measuredWidth > 0 {
+        if resolvedWidth > 0 {
             let totalGutter = CGFloat(max(0, cols - 1)) * colSpacing
-            estimatedWidth = max(0, (measuredWidth - totalGutter) / CGFloat(max(1, cols)))
+            estimatedWidth = max(0, (resolvedWidth - totalGutter) / CGFloat(max(1, cols)))
         } else {
             estimatedWidth = 0
         }
@@ -2991,14 +3037,14 @@ struct AdaptivePanelGrid<Content: View>: View {
             dualColumnThreshold: dualColumnThreshold,
             spacing: spacing,
             creaseGutterOverride: creaseGutterSpacing,
-            panelCount: count
+            panelCount: count,
+            chatColumnWidth: chatColumnWidth
         )
     }
 
     /// flexible 均分填满整宽;minimum 给下限,双列时使用中央折痕呼吸间距。
-    private var columns: [GridItem] {
-        let metrics = resolvedGridMetrics
-        return Array(
+    private func columns(for metrics: GridMetrics) -> [GridItem] {
+        Array(
             repeating: GridItem(
                 .flexible(minimum: Self.panelMinimumWidth),
                 spacing: metrics.columnSpacing,
@@ -3011,7 +3057,7 @@ struct AdaptivePanelGrid<Content: View>: View {
     var body: some View {
         let metrics = resolvedGridMetrics
         LazyVGrid(
-            columns: columns,
+            columns: columns(for: metrics),
             alignment: .leading,
             spacing: metrics.rowSpacing
         ) {
@@ -3019,11 +3065,15 @@ struct AdaptivePanelGrid<Content: View>: View {
         }
         .environment(\.panelColumnWidth, metrics.estimatedColumnWidth)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        // 与 RootView 测量窗口宽度同一做法：直接读当前视图尺寸，折叠和旋转后也会更新。
+        // 与 RootView 测量窗口宽度同一做法：直接读当前视图尺寸，折叠和旋转后也会更新；
+        // 仅在宽度变化超过 1pt 时才写入状态，避免亚像素波动触发无效回流。
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
-        } action: { width in
-            measuredWidth = width
+        } action: { newWidth in
+            guard newWidth.isFinite, newWidth > 0 else { return }
+            if abs(measuredWidth - newWidth) > 1 {
+                measuredWidth = newWidth
+            }
         }
     }
 }

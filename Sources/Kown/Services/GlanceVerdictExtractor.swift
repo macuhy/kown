@@ -35,8 +35,10 @@ struct GlanceResponseEntry: Identifiable, Hashable, Sendable {
 enum GlanceVerdictExtractor {
     /// 一句话理由最大字符长度。
     static let maxReasonLength = 28
-    /// 核心大字结论最大字符长度。
+    /// 核心大字结论最大字符长度（中文）。
     static let maxHeroVerdictLength = 4
+    /// 英文完整词核心结论最大字符长度（避免 4 字符把英文单词腰斩成乱码）。
+    static let maxEnglishHeroVerdictLength = 12
     /// 送入 LLM 精炼时单家回答的最大截断字符数。
     static let maxAnswerCharsForLLM = 1_500
     /// LLM 精炼最大输出 token 数。
@@ -69,8 +71,20 @@ enum GlanceVerdictExtractor {
                 ? "AI \(slot)"
                 : shortDisplayLabel(providerName: entry.providerName, modelName: entry.modelName, slotCode: slot)
             let cleaned = stripMarkdown(entry.responseText)
-            let verdict = extractHeroVerdict(from: cleaned, axis: questionAxis)
-            let reason = extractOneLineReason(from: cleaned, heroVerdict: verdict, maxLength: maxReasonLength)
+            let pureCode = detectPureCodeResponse(raw: entry.responseText, cleaned: cleaned)
+            let verdict: String
+            let reason: String
+            if pureCode.isPureCode {
+                verdict = "代码方案"
+                if let lang = pureCode.language {
+                    reason = clampOneLineReason("已提供 \(lang) 代码实现，点击查看详情。", maxLength: maxReasonLength)
+                } else {
+                    reason = clampOneLineReason("已提供代码实现，点击查看完整源码。", maxLength: maxReasonLength)
+                }
+            } else {
+                verdict = extractHeroVerdict(from: cleaned, axis: questionAxis)
+                reason = extractOneLineReason(from: cleaned, heroVerdict: verdict, maxLength: maxReasonLength)
+            }
 
             rawCards.append(
                 GlanceVerdictCardItem(
@@ -123,10 +137,49 @@ enum GlanceVerdictExtractor {
         )
     }
 
+    /// 基于提问与各模型回答内容（模型标识、字符长度与稳定 FNV-1a 64-bit 哈希）生成内容指纹。
+    /// 防止单卡重试或换模型重答后 `turn.id` 不变却错误命中过期旧缓存。
+    static func contentFingerprint(prompt: String, entries: [GlanceResponseEntry]) -> String {
+        var components: [String] = []
+        components.reserveCapacity(entries.count + 1)
+        let normalizedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        components.append("p:\(normalizedPrompt.utf8.count):\(fnv1a64Hex(normalizedPrompt))")
+        for entry in entries {
+            let trimmed = entry.responseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let meta = "\(entry.id.uuidString)|\(entry.providerName)|\(entry.modelName)"
+            components.append("\(fnv1a64Hex(meta)):\(trimmed.utf8.count):\(fnv1a64Hex(trimmed))")
+        }
+        return fnv1a64Hex(components.joined(separator: "\n"))
+    }
+
+    /// 便捷入口：直接为 `Turn` 计算内容指纹。
+    static func contentFingerprint(for turn: Turn) -> String {
+        let entries: [GlanceResponseEntry] = turn.orderedPanelConfigs.map { cfg in
+            let key = cfg.id.uuidString
+            return GlanceResponseEntry(
+                id: cfg.id,
+                providerName: cfg.displayName,
+                modelName: cfg.model,
+                responseText: turn.responses[key] ?? ""
+            )
+        }
+        return contentFingerprint(prompt: turn.prompt, entries: entries)
+    }
+
+    private static func fnv1a64Hex(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* prime
+        }
+        return String(format: "%016llx", hash)
+    }
+
     // MARK: - 可选 LLM 结构化精炼
 
     /// 使用快模型（主席优先，否则首个非 CLI 启用模型）精炼更传神的 1~4 字大字结论与分歧短句。
-    /// 失败、无可用模型或解析失败时无缝退回原 `summary`，并在成功时按 `turnID` 写入缓存。
+    /// 失败、无可用模型或解析失败时无缝退回原 `summary`，并在成功时按 `turnID` 与内容指纹写入缓存。
     @MainActor
     static func refineWithLLM(
         summary: GlanceVerdictSummary,
@@ -135,8 +188,9 @@ enum GlanceVerdictExtractor {
         firstEnabled: ProviderConfig?,
         store: GlanceVerdictStore? = .shared
     ) async -> GlanceVerdictSummary {
+        let fingerprint = contentFingerprint(prompt: summary.prompt, entries: entries)
         if let turnID = summary.turnID,
-           let cached = store?.summary(for: turnID),
+           let cached = store?.summary(for: turnID, expectedFingerprint: fingerprint),
            cached.source == .llmRefined {
             return cached
         }
@@ -175,7 +229,7 @@ enum GlanceVerdictExtractor {
                 return summary
             }
             if refined.turnID != nil {
-                store?.save(refined)
+                store?.save(refined, contentFingerprint: fingerprint)
             }
             return refined
         } catch {
@@ -269,8 +323,9 @@ enum GlanceVerdictExtractor {
 
         // 移除 <think>...</think> 或 <thinking>...</thinking> 思考过程。
         text = replaceRegex(text, pattern: #"(?s)<think(?:ing)?>.*?</think(?:ing)?>"#, with: " ")
-        // 移除围栏代码块。
-        text = replaceRegex(text, pattern: #"(?s)```[\s\S]*?```"#, with: " ")
+        // 移除完整围栏代码块及未闭合尾部围栏，避免代码内关键字污染极性与理由。
+        text = replaceRegex(text, pattern: #"(?s)```[^\n]*\n?[\s\S]*?```"#, with: " ")
+        text = replaceRegex(text, pattern: #"(?s)```[\s\S]*$"#, with: " ")
         // 图片语法 ![alt](url) -> alt。
         text = replaceRegex(text, pattern: #"!\[([^\]]*)\]\([^)]+\)"#, with: "$1")
         // 链接语法 [label](url) -> label。
@@ -364,11 +419,11 @@ enum GlanceVerdictExtractor {
         if p.contains("划算吗") || p.contains("划不划算") {
             return PolarityAxis(positive: "划算", negative: "不划算")
         }
-        if p.contains("值得吗") || p.contains("值不值得") || p.contains("值吗") {
-            return PolarityAxis(positive: "值得", negative: "不值得")
-        }
         if p.contains("推荐吗") || p.contains("推不推荐") {
             return PolarityAxis(positive: "推荐", negative: "不推荐")
+        }
+        if p.contains("值得吗") || p.contains("值不值得") || p.contains("值吗") || p.contains("值得") {
+            return PolarityAxis(positive: "值得", negative: "不值得")
         }
         if p.contains("会不会") || p.contains("会吗") {
             return PolarityAxis(positive: "会", negative: "不会")
@@ -388,7 +443,47 @@ enum GlanceVerdictExtractor {
         if p.contains("支持还是反对") || p.contains("赞成吗") {
             return PolarityAxis(positive: "支持", negative: "反对")
         }
+        if p.hasPrefix("can ") || p.hasPrefix("should ") || p.hasPrefix("is ")
+            || p.hasPrefix("are ") || p.hasPrefix("do ") || p.hasPrefix("does ")
+            || p.hasPrefix("will ") || p.hasPrefix("would ") {
+            return PolarityAxis(positive: "Yes", negative: "No")
+        }
         return nil
+    }
+
+    private static func detectPureCodeResponse(raw: String, cleaned: String) -> (isPureCode: Bool, language: String?) {
+        guard raw.contains("```") else { return (false, nil) }
+        let meaningful = cleaned.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard meaningful.count < 2 else { return (false, nil) }
+        return (true, extractFirstCodeFenceLanguage(from: raw))
+    }
+
+    private static func extractFirstCodeFenceLanguage(from raw: String) -> String? {
+        guard let fenceRange = raw.range(of: "```") else { return nil }
+        let after = raw[fenceRange.upperBound...]
+        let firstLine = after.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !firstLine.isEmpty, firstLine.count <= 16, !firstLine.contains(" ") else { return nil }
+        switch firstLine.lowercased() {
+        case "swift": return "Swift"
+        case "python", "py": return "Python"
+        case "javascript", "js": return "JS"
+        case "typescript", "ts": return "TS"
+        case "sql": return "SQL"
+        case "json": return "JSON"
+        case "bash", "sh", "zsh", "shell": return "Shell"
+        case "go", "golang": return "Go"
+        case "rust", "rs": return "Rust"
+        case "java": return "Java"
+        case "kotlin", "kt": return "Kotlin"
+        case "c", "cpp", "c++": return firstLine.uppercased()
+        case "html": return "HTML"
+        case "css": return "CSS"
+        case "yaml", "yml": return "YAML"
+        default:
+            return firstLine.prefix(1).uppercased() + firstLine.dropFirst()
+        }
     }
 
     private struct VerdictRule {
@@ -412,7 +507,7 @@ enum GlanceVerdictExtractor {
         VerdictRule(tokens: ["反对", "不赞成", "不支持"], label: "反对", polarity: -1),
         VerdictRule(tokens: ["谣言", "假的", "为假", "不是真的", "错误", "不对", "并非", "不是"], label: "假", polarity: -1),
         // 明确肯定
-        VerdictRule(tokens: ["可以吃", "能吃", "可以食用", "完全能", "能"], label: "能", polarity: 1),
+        VerdictRule(tokens: ["可以吃", "能吃", "可以食用", "完全能用", "完全能", "能用", "能行", "能"], label: "能", polarity: 1),
         VerdictRule(tokens: ["完全可以", "可以", "可行", "没问题"], label: "可以", polarity: 1),
         VerdictRule(tokens: ["强烈推荐", "非常推荐", "值得推荐", "推荐"], label: "推荐", polarity: 1),
         VerdictRule(tokens: ["非常值得", "很值得", "值得"], label: "值得", polarity: 1),
@@ -427,60 +522,398 @@ enum GlanceVerdictExtractor {
         VerdictRule(tokens: ["视情况", "看情况", "取决于", "不一定", "因人而异"], label: "看情况", polarity: 0)
     ]
 
+    private struct WeightedClause {
+        let text: String
+        let weight: Double
+        let isPostPivot: Bool
+        let isConcessive: Bool
+    }
+
+    private struct ClauseVerdictHit {
+        let polarity: Int // -1 negative, +1 positive, 0 cautious
+        let label: String
+        let priority: Int
+        let positionOffset: Int
+    }
+
+    /// 中文与英文让步前缀词（权重降低，避免让步前提反客为主）。
+    private static let concessiveMarkers: [String] = [
+        "虽然", "尽管", "虽说", "固然", "诚然", "有人觉得", "有人认为", "不少人觉得", "很多人认为",
+        "表面上看", "乍一看", "虽然过去", "过去", "以前", "以往"
+    ]
+    private static let englishConcessiveMarkers: [String] = [
+        "even though", "although", "though", "while", "some people think", "some say", "used to"
+    ]
+
+    /// 中文与英文转折结论词（最长匹配优先；转折后子句获得显著更高权重）。
+    private static let chinesePivotMarkers: [String] = [
+        "但是", "不过", "然而", "实际上", "事实上", "其实", "只是", "可是", "相反", "反而", "但"
+    ]
+    private static let englishPivotMarkers: [String] = [
+        "nevertheless", "however", "actually", "in fact", "instead", "but", "yet"
+    ]
+
+    /// 伪否定词组：含「不」字但表达肯定或中性过渡，极性分析前先屏蔽以防误判否定。
+    private static let chinesePseudoNegations: [String] = [
+        "不要担心", "不要怕", "不要紧", "不要犹豫", "不要错过",
+        "不用担心", "不用怕", "不必担心", "不必焦虑", "无需担心", "无须担心",
+        "不难发现", "不难看出", "不难理解", "不难想象",
+        "不得不说", "不得不承认", "不可否认", "不容置疑", "毫无疑问", "毋庸置疑",
+        "不仅仅", "不仅", "不但", "不只是", "不只", "不妨", "不管", "不论"
+    ]
+    private static let englishPseudoNegations: [String] = [
+        "don't worry", "do not worry", "no worries", "no problem", "no doubt",
+        "not only", "nothing wrong", "not bad", "cannot go wrong", "can't go wrong"
+    ]
+
+    private static let englishNegativePhrases: [String] = [
+        "not safe", "unsafe", "not recommended", "do not", "don't", "cannot", "can't",
+        "should not", "shouldn't", "avoid", "not worth", "throw it away", "discard", "never", "nope", "no"
+    ]
+    private static let englishCautiousPhrases: [String] = [
+        "it depends", "depends on", "depends", "maybe", "partially", "mixed", "cautiously"
+    ]
+    private static let englishPositivePhrases: [String] = [
+        "completely safe", "strongly recommend", "recommended", "recommend", "safe to",
+        "worth it", "go ahead", "fine to", "can eat", "can use", "works well", "yes", "safe", "sure", "definitely"
+    ]
+
     private static func extractHeroVerdict(from cleanedText: String, axis: PolarityAxis?) -> String {
         let trimmed = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "待定" }
 
         // 优先检查首句 / 显式「结论：」段，避免后文举例中的否定词干扰。
         let leadZone = extractLeadZone(from: trimmed)
+        let sanitizedLead = neutralizePseudoNegations(leadZone)
+        let leadSentences = splitIntoSentences(sanitizedLead)
+        let firstSentence = leadSentences.first ?? sanitizedLead
+        let secondSentence = leadSentences.count >= 2 ? leadSentences[1] : ""
 
-        // 先检测极短开头英文肯定/否定（Yes / No）。
-        let lowerLead = leadZone.lowercased()
-        if let eng = matchEnglishLeadingVerdict(lowerLead) {
-            if let axis {
-                if eng == "No" { return axis.negative }
-                if eng == "Yes" { return axis.positive }
+        let hasFirstSentencePivotOrConcession = containsPivotOrConcession(firstSentence)
+            || startsWithPivotMarker(secondSentence)
+
+        // 若首句不含转折/让步且第二句不以转折词开头，优先按首句快速精确判定（防止第二句补充条件稀释显式首句结论）。
+        if !hasFirstSentencePivotOrConcession {
+            if let eng = matchEnglishLeadingVerdict(firstSentence.lowercased()) {
+                return resolveAxisVerdict(polarity: eng == "No" ? -1 : (eng == "Yes" ? 1 : 0), fallbackLabel: eng, axis: axis)
             }
-            return eng
+            if let firstHit = evaluateWeightedClauses(in: firstSentence) {
+                return resolveAxisVerdict(polarity: firstHit.polarity, fallbackLabel: firstHit.label, axis: axis)
+            }
         }
 
-        // 在开头结论区扫描规则，优先取最早出现且最具体的匹配（否定先于肯定）。
-        var bestMatch: (index: String.Index, priority: Int, rule: VerdictRule)?
-        for (ruleIdx, rule) in verdictRules.enumerated() {
+        // 含转折/让步结构（或首句为中性铺垫）时，对整个前导区执行转折子句加权极性识别。
+        if let weightedHit = evaluateWeightedClauses(in: sanitizedLead) {
+            return resolveAxisVerdict(polarity: weightedHit.polarity, fallbackLabel: weightedHit.label, axis: axis)
+        }
+
+        // 若无明确二元极性，从首句抽取凝练短判断（英文保留完整词）。
+        return fallbackShortVerdict(from: leadZone)
+    }
+
+    private static func resolveAxisVerdict(polarity: Int, fallbackLabel: String, axis: PolarityAxis?) -> String {
+        if let axis {
+            if polarity == -1 { return axis.negative }
+            if polarity == 1 { return axis.positive }
+        }
+        return fallbackLabel
+    }
+
+    private static func neutralizePseudoNegations(_ text: String) -> String {
+        var s = text
+        for phrase in chinesePseudoNegations {
+            s = s.replacingOccurrences(of: phrase, with: " ")
+        }
+        for phrase in englishPseudoNegations {
+            let escaped = NSRegularExpression.escapedPattern(for: phrase)
+            s = replaceRegex(s, pattern: "(?i)\\b\(escaped)\\b", with: " ")
+        }
+        return s
+    }
+
+    private static func containsPivotOrConcession(_ text: String) -> Bool {
+        if chinesePivotMarkers.contains(where: { text.contains($0) }) { return true }
+        if concessiveMarkers.contains(where: { text.contains($0) }) { return true }
+        let lower = text.lowercased()
+        if englishPivotMarkers.contains(where: { containsEnglishWordBoundary(lower, phrase: $0) }) { return true }
+        if englishConcessiveMarkers.contains(where: { containsEnglishWordBoundary(lower, phrase: $0) }) { return true }
+        return false
+    }
+
+    private static func startsWithPivotMarker(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !trimmed.isEmpty else { return false }
+        for marker in chinesePivotMarkers where trimmed.hasPrefix(marker) {
+            return true
+        }
+        let lower = trimmed.lowercased()
+        for marker in englishPivotMarkers where matchesEnglishWordPrefix(lower, phrase: marker) {
+            return true
+        }
+        return false
+    }
+
+    private static func splitWeightedClauses(in sanitizedText: String) -> [WeightedClause] {
+        // 先按中英文标点切成基础分句，再在分句内部按转折词切分，确保无逗号转折句（如「虽然能吃但我建议不能吃」）也能精准拆分。
+        let normalized = sanitizedText
+            .replacingOccurrences(of: ". ", with: "。\n")
+            .replacingOccurrences(of: "! ", with: "！\n")
+            .replacingOccurrences(of: "? ", with: "？\n")
+        let roughParts = normalized
+            .components(separatedBy: CharacterSet(charactersIn: "，,。；;！!？?\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var rawClauses: [(text: String, startsWithPivot: Bool)] = []
+        for part in roughParts {
+            splitOnPivotMarkers(part, into: &rawClauses)
+        }
+        guard !rawClauses.isEmpty else { return [] }
+
+        let lastPivotIndex = rawClauses.lastIndex(where: \.startsWithPivot)
+        let anyPivot = lastPivotIndex != nil
+
+        var seenPivot = false
+        var weighted: [WeightedClause] = []
+        weighted.reserveCapacity(rawClauses.count)
+
+        for (idx, item) in rawClauses.enumerated() {
+            if item.startsWithPivot { seenPivot = true }
+            let lower = item.text.lowercased()
+            let isConcessive = concessiveMarkers.contains(where: { item.text.contains($0) })
+                || englishConcessiveMarkers.contains(where: { containsEnglishWordBoundary(lower, phrase: $0) })
+
+            let weight: Double
+            if anyPivot {
+                if seenPivot {
+                    weight = (idx >= (lastPivotIndex ?? idx)) ? 2.8 : 2.3
+                } else if isConcessive {
+                    weight = 0.25
+                } else {
+                    weight = 0.65
+                }
+            } else {
+                if isConcessive {
+                    weight = 0.4
+                } else {
+                    weight = max(0.7, 1.0 - Double(idx) * 0.08)
+                }
+            }
+
+            weighted.append(
+                WeightedClause(
+                    text: item.text,
+                    weight: weight,
+                    isPostPivot: seenPivot,
+                    isConcessive: isConcessive
+                )
+            )
+        }
+        return weighted
+    }
+
+    private static func splitOnPivotMarkers(
+        _ segment: String,
+        into output: inout [(text: String, startsWithPivot: Bool)]
+    ) {
+        var remaining = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        var currentStartsWithPivot = false
+
+        while !remaining.isEmpty {
+            guard let pivot = earliestPivotMatch(in: remaining) else {
+                output.append((remaining, currentStartsWithPivot))
+                return
+            }
+            let before = String(remaining[..<pivot.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !before.isEmpty {
+                output.append((before, currentStartsWithPivot))
+            }
+            remaining = String(remaining[pivot.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            currentStartsWithPivot = true
+        }
+    }
+
+    private static func earliestPivotMatch(in text: String) -> Range<String.Index>? {
+        var best: Range<String.Index>?
+        for marker in chinesePivotMarkers {
+            if let range = text.range(of: marker) {
+                if let current = best {
+                    if range.lowerBound < current.lowerBound
+                        || (range.lowerBound == current.lowerBound && marker.count > text[current].count) {
+                        best = range
+                    }
+                } else {
+                    best = range
+                }
+            }
+        }
+        let lower = text.lowercased()
+        for marker in englishPivotMarkers {
+            if let lowerRange = englishWordBoundaryRange(in: lower, phrase: marker) {
+                let startOffset = lower.distance(from: lower.startIndex, to: lowerRange.lowerBound)
+                let endOffset = lower.distance(from: lower.startIndex, to: lowerRange.upperBound)
+                let mappedStart = text.index(text.startIndex, offsetBy: startOffset)
+                let mappedEnd = text.index(text.startIndex, offsetBy: endOffset)
+                let range = mappedStart..<mappedEnd
+                if let current = best {
+                    if range.lowerBound < current.lowerBound {
+                        best = range
+                    }
+                } else {
+                    best = range
+                }
+            }
+        }
+        return best
+    }
+
+    private static func evaluateWeightedClauses(in sanitizedText: String) -> ClauseVerdictHit? {
+        let clauses = splitWeightedClauses(in: sanitizedText)
+        guard !clauses.isEmpty else { return nil }
+
+        var negativeScore = 0.0
+        var positiveScore = 0.0
+        var cautiousScore = 0.0
+
+        var bestNegative: (weight: Double, hit: ClauseVerdictHit)?
+        var bestPositive: (weight: Double, hit: ClauseVerdictHit)?
+        var bestCautious: (weight: Double, hit: ClauseVerdictHit)?
+
+        for clause in clauses {
+            guard let hit = detectClauseVerdict(in: clause.text) else { continue }
+            switch hit.polarity {
+            case -1:
+                negativeScore += clause.weight
+                if bestNegative == nil || clause.weight >= bestNegative!.weight {
+                    bestNegative = (clause.weight, hit)
+                }
+            case 1:
+                positiveScore += clause.weight
+                if bestPositive == nil || clause.weight >= bestPositive!.weight {
+                    bestPositive = (clause.weight, hit)
+                }
+            default:
+                cautiousScore += clause.weight
+                if bestCautious == nil || clause.weight >= bestCautious!.weight {
+                    bestCautious = (clause.weight, hit)
+                }
+            }
+        }
+
+        if negativeScore == 0, positiveScore == 0, cautiousScore == 0 {
+            return nil
+        }
+
+        if cautiousScore > max(negativeScore, positiveScore), let bestCautious {
+            return bestCautious.hit
+        }
+        if negativeScore > positiveScore, let bestNegative {
+            return bestNegative.hit
+        }
+        if positiveScore > negativeScore, let bestPositive {
+            return bestPositive.hit
+        }
+        // 分数持平时保守偏向否定（安全优先），否则取正/中性。
+        return bestNegative?.hit ?? bestCautious?.hit ?? bestPositive?.hit
+    }
+
+    /// 单个分句内极性识别：同一分句内显式否定（如「我强烈建议不能吃」）优先于框架性正向动词（「建议」）。
+    private static func detectClauseVerdict(in clause: String) -> ClauseVerdictHit? {
+        let lower = clause.lowercased()
+
+        // 1. 先检查该分句内显式否定规则
+        if let neg = bestRuleMatch(in: clause, targetPolarity: -1) {
+            return neg
+        }
+        for phrase in englishNegativePhrases where containsEnglishWordBoundary(lower, phrase: phrase) {
+            return ClauseVerdictHit(polarity: -1, label: "No", priority: 0, positionOffset: 0)
+        }
+
+        // 2. 再检查视情况 / 谨慎规则
+        if let caut = bestRuleMatch(in: clause, targetPolarity: 0) {
+            return caut
+        }
+        for phrase in englishCautiousPhrases where containsEnglishWordBoundary(lower, phrase: phrase) {
+            return ClauseVerdictHit(polarity: 0, label: "Depends", priority: 0, positionOffset: 0)
+        }
+
+        // 3. 最后检查肯定规则（含前置否定与单字上下文边界保护）
+        if let pos = bestRuleMatch(in: clause, targetPolarity: 1) {
+            return pos
+        }
+        for phrase in englishPositivePhrases where containsEnglishWordBoundary(lower, phrase: phrase) {
+            return ClauseVerdictHit(polarity: 1, label: "Yes", priority: 0, positionOffset: 0)
+        }
+        return nil
+    }
+
+    private static func bestRuleMatch(in text: String, targetPolarity: Int) -> ClauseVerdictHit? {
+        var best: (index: String.Index, priority: Int, rule: VerdictRule)?
+        for (ruleIdx, rule) in verdictRules.enumerated() where rule.polarity == targetPolarity {
             for token in rule.tokens {
-                if let range = leadZone.range(of: token) {
-                    // 检查正词前方紧邻处是否带否定词（如 "并不安全"、"并非推荐"、"未必能"）。
-                    if rule.polarity == 1 && hasPrecedingNegation(in: leadZone, before: range.lowerBound) {
+                if let range = text.range(of: token) {
+                    if targetPolarity == 1 && hasPrecedingNegation(in: text, before: range.lowerBound) {
                         continue
                     }
-                    // 对单字词（如 "能"、"会"）要求更严谨的上下文边界，减少误伤（如 "可能"、"性能"、"社会"）。
-                    if token.count == 1 && !isValidSingleCharVerdict(token, in: leadZone, at: range) {
+                    if token.count == 1 && !isValidSingleCharVerdict(token, in: text, at: range) {
                         continue
                     }
                     let candidate = (index: range.lowerBound, priority: ruleIdx, rule: rule)
-                    if let current = bestMatch {
+                    if let current = best {
                         if candidate.index < current.index
                             || (candidate.index == current.index && candidate.priority < current.priority) {
-                            bestMatch = candidate
+                            best = candidate
                         }
                     } else {
-                        bestMatch = candidate
+                        best = candidate
                     }
                     break
                 }
             }
         }
+        guard let best else { return nil }
+        let offset = text.distance(from: text.startIndex, to: best.index)
+        return ClauseVerdictHit(
+            polarity: best.rule.polarity,
+            label: best.rule.label,
+            priority: best.priority,
+            positionOffset: offset
+        )
+    }
 
-        if let matched = bestMatch {
-            if let axis {
-                if matched.rule.polarity == -1 { return axis.negative }
-                if matched.rule.polarity == 1 { return axis.positive }
+    private static func containsEnglishWordBoundary(_ lower: String, phrase: String) -> Bool {
+        englishWordBoundaryRange(in: lower, phrase: phrase) != nil
+    }
+
+    private static func englishWordBoundaryRange(in lower: String, phrase: String) -> Range<String.Index>? {
+        var searchStart = lower.startIndex
+        while searchStart < lower.endIndex,
+              let range = lower.range(of: phrase, range: searchStart..<lower.endIndex) {
+            let beforeOK = range.lowerBound == lower.startIndex
+                || !lower[lower.index(before: range.lowerBound)].isLetter
+            let afterOK = range.upperBound == lower.endIndex
+                || !lower[range.upperBound].isLetter
+            if beforeOK && afterOK {
+                return range
             }
-            return matched.rule.label
+            searchStart = range.upperBound
         }
+        return nil
+    }
 
-        // 若无明确二元极性，从首句抽取 ≤4 字凝练短判断。
-        return fallbackShortVerdict(from: leadZone)
+    private static func matchesEnglishWordPrefix(_ lower: String, phrase: String) -> Bool {
+        if lower == phrase { return true }
+        guard lower.hasPrefix(phrase) else { return false }
+        let rest = lower.dropFirst(phrase.count)
+        guard let next = rest.first else { return true }
+        return !next.isLetter
+    }
+
+    private static func isMostlyASCII(_ text: String) -> Bool {
+        let nonSpace = text.filter { !$0.isWhitespace }
+        guard !nonSpace.isEmpty else { return false }
+        let asciiCount = nonSpace.filter(\.isASCII).count
+        return Double(asciiCount) / Double(nonSpace.count) >= 0.7
     }
 
     private static func extractLeadZone(from text: String) -> String {
@@ -501,11 +934,13 @@ enum GlanceVerdictExtractor {
         let trimmed = lowerLead.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let prefixes: [(String, String)] = [
             ("no,", "No"), ("no.", "No"), ("no!", "No"), ("no ", "No"),
-            ("don't", "No"), ("do not", "No"), ("cannot", "No"), ("can't", "No"), ("unsafe", "No"),
+            ("don't", "No"), ("do not", "No"), ("cannot", "No"), ("can't", "No"), ("unsafe", "No"), ("avoid", "No"),
+            ("it depends", "Depends"), ("depends", "Depends"),
             ("yes,", "Yes"), ("yes.", "Yes"), ("yes!", "Yes"), ("yes ", "Yes"), ("safe", "Yes")
         ]
         if trimmed == "no" { return "No" }
         if trimmed == "yes" { return "Yes" }
+        if trimmed == "depends" || trimmed == "it depends" { return "Depends" }
         for (prefix, verdict) in prefixes {
             if lowerLead.hasPrefix(prefix) { return verdict }
         }
@@ -862,6 +1297,25 @@ enum GlanceVerdictExtractor {
             .replacingOccurrences(of: "\n", with: "")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !cleaned.isEmpty else { return "待定" }
+
+        // 英文结论保留完整单词（最多 12 字符），避免按中文 4 字符截断把英文单词腰斩成乱码。
+        if isMostlyASCII(cleaned) {
+            let fillerWords: Set<String> = [
+                "the", "a", "an", "this", "that", "it", "we", "i",
+                "use", "choose", "pick", "prefer", "try", "consider",
+                "recommend", "recommendation", "verdict", "answer", "conclusion"
+            ]
+            let tokens = cleaned
+                .split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ":" || $0 == ";" || $0 == "—" })
+                .map { String($0).trimmingCharacters(in: .punctuationCharacters) }
+                .filter { !$0.isEmpty }
+            let chosen = tokens.first(where: { !fillerWords.contains($0.lowercased()) }) ?? tokens.first ?? cleaned
+            if chosen.count <= maxEnglishHeroVerdictLength {
+                return chosen
+            }
+            return String(chosen.prefix(maxEnglishHeroVerdictLength - 1)) + "…"
+        }
+
         if cleaned.count <= maxHeroVerdictLength {
             return cleaned
         }
@@ -964,7 +1418,7 @@ enum GlanceVerdictExtractor {
 
 // MARK: - 本地持久化缓存（按 turnID 落盘）
 
-/// 「一眼看结论」摘要本地缓存，按 `turnID` 存储并持久化到磁盘 JSON。
+/// 「一眼看结论」摘要本地缓存，按 `turnID` 与内容指纹存储并后台防抖异步持久化到磁盘 JSON。
 @MainActor
 @Observable
 final class GlanceVerdictStore {
@@ -972,11 +1426,37 @@ final class GlanceVerdictStore {
 
     /// 最多保留的轮次缓存条数，避免长期使用文件无限膨胀。
     static let maxCachedEntries = 200
+    /// 默认写盘防抖延迟（250ms），合并短时间内连续写入并移出主线程。
+    static let defaultPersistDebounceNanoseconds: UInt64 = 250_000_000
+
+    private struct PersistedEntry: Codable, Sendable {
+        var summary: GlanceVerdictSummary
+        var contentFingerprint: String?
+    }
+
+    private struct PersistedPayload: Codable, Sendable {
+        var version: Int = 2
+        var entries: [PersistedEntry]
+    }
 
     private(set) var summariesByTurnID: [UUID: GlanceVerdictSummary] = [:]
+    private(set) var fingerprintsByTurnID: [UUID: String] = [:]
     private let storeURL: URL
+    private let persistDebounceNanoseconds: UInt64
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
+    @ObservationIgnored private var persistGeneration: UInt64 = 0
 
-    init(storeURL: URL? = nil, loadFromDisk: Bool = true) {
+    /// 串行后台写盘队列，防止并发防抖写入与同步 flush 竞争同一文件。
+    private nonisolated static let ioQueue = DispatchQueue(label: "com.kown.glance-verdict-store.io", qos: .utility)
+    /// 按规范路径登记尚未落盘的防抖 flush 闭包，保证同进程立即构造新 Store 读取时数据零丢失。
+    @MainActor private static var pendingFlushByURL: [URL: (token: UUID, flush: () -> Void)] = [:]
+
+    init(
+        storeURL: URL? = nil,
+        loadFromDisk: Bool = true,
+        persistDebounceNanoseconds: UInt64 = GlanceVerdictStore.defaultPersistDebounceNanoseconds
+    ) {
+        self.persistDebounceNanoseconds = persistDebounceNanoseconds
         if let storeURL {
             self.storeURL = storeURL
         } else {
@@ -996,40 +1476,84 @@ final class GlanceVerdictStore {
         }
     }
 
-    /// 读取指定 `turnID` 对应的缓存摘要。
+    /// 读取指定 `turnID` 对应的缓存摘要（不做指纹校验，保持历史调用 100% 兼容）。
     func summary(for turnID: UUID) -> GlanceVerdictSummary? {
         summariesByTurnID[turnID]
     }
 
-    /// 写入或更新某轮的结论摘要并原子落盘（`turnID == nil` 的临时样板不落盘）。
-    func save(_ summary: GlanceVerdictSummary) {
+    /// 读取指定 `turnID` 对应的缓存摘要，并校验回答内容指纹；指纹不匹配时视为过期失效返回 `nil`。
+    func summary(for turnID: UUID, expectedFingerprint: String?) -> GlanceVerdictSummary? {
+        guard let cached = summariesByTurnID[turnID] else { return nil }
+        guard let expectedFingerprint else { return cached }
+        guard fingerprintsByTurnID[turnID] == expectedFingerprint else { return nil }
+        return cached
+    }
+
+    /// 读取指定 `turnID` 已记录的内容指纹。
+    func fingerprint(for turnID: UUID) -> String? {
+        fingerprintsByTurnID[turnID]
+    }
+
+    /// 写入或更新某轮的结论摘要（可选附带回答内容指纹）并调度后台防抖落盘（`turnID == nil` 的临时样板不落盘）。
+    func save(_ summary: GlanceVerdictSummary, contentFingerprint: String? = nil) {
         guard let turnID = summary.turnID else { return }
         summariesByTurnID[turnID] = summary
+        if let contentFingerprint {
+            fingerprintsByTurnID[turnID] = contentFingerprint
+        } else {
+            fingerprintsByTurnID.removeValue(forKey: turnID)
+        }
         trimIfNeeded()
-        persist()
+        schedulePersist()
     }
 
-    /// 删除指定轮次缓存并同步落盘。
+    /// 删除指定轮次缓存并调度后台防抖落盘。
     func remove(for turnID: UUID) {
-        guard summariesByTurnID.removeValue(forKey: turnID) != nil else { return }
-        persist()
+        let removedSummary = summariesByTurnID.removeValue(forKey: turnID)
+        let removedFingerprint = fingerprintsByTurnID.removeValue(forKey: turnID)
+        guard removedSummary != nil || removedFingerprint != nil else { return }
+        schedulePersist()
     }
 
-    /// 清空全部缓存并同步落盘。
+    /// 清空全部缓存并调度后台防抖落盘。
     func clear() {
         summariesByTurnID.removeAll()
-        persist()
+        fingerprintsByTurnID.removeAll()
+        schedulePersist()
     }
 
-    /// 从磁盘重新加载缓存。
+    /// 立即把尚未完成的防抖写入刷新到磁盘（用于测试或应用退后台前收尾）。
+    func flushPendingPersistence() {
+        let canonical = storeURL.standardizedFileURL
+        if let pending = Self.pendingFlushByURL.removeValue(forKey: canonical) {
+            pending.flush()
+        }
+    }
+
+    /// 从磁盘重新加载缓存（兼容 v2 带指纹封装与 v1 旧数组格式）。
     func reloadFromDisk() {
+        flushPendingPersistence()
         guard let data = try? Data(contentsOf: storeURL), !data.isEmpty else {
             summariesByTurnID = [:]
+            fingerprintsByTurnID = [:]
             return
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let list = try? decoder.decode([GlanceVerdictSummary].self, from: data) {
+        if let payload = try? decoder.decode(PersistedPayload.self, from: data) {
+            var map: [UUID: GlanceVerdictSummary] = [:]
+            var fpMap: [UUID: String] = [:]
+            for item in payload.entries {
+                if let id = item.summary.turnID {
+                    map[id] = item.summary
+                    if let fp = item.contentFingerprint {
+                        fpMap[id] = fp
+                    }
+                }
+            }
+            summariesByTurnID = map
+            fingerprintsByTurnID = fpMap
+        } else if let list = try? decoder.decode([GlanceVerdictSummary].self, from: data) {
             var map: [UUID: GlanceVerdictSummary] = [:]
             for item in list {
                 if let id = item.turnID {
@@ -1037,6 +1561,7 @@ final class GlanceVerdictStore {
                 }
             }
             summariesByTurnID = map
+            fingerprintsByTurnID = [:]
         }
     }
 
@@ -1046,26 +1571,75 @@ final class GlanceVerdictStore {
         guard summariesByTurnID.count > Self.maxCachedEntries else { return }
         let sorted = summariesByTurnID.values.sorted { $0.generatedAt > $1.generatedAt }
         var kept: [UUID: GlanceVerdictSummary] = [:]
+        var keptFingerprints: [UUID: String] = [:]
         for item in sorted.prefix(Self.maxCachedEntries) {
             if let id = item.turnID {
                 kept[id] = item
+                if let fp = fingerprintsByTurnID[id] {
+                    keptFingerprints[id] = fp
+                }
             }
         }
         summariesByTurnID = kept
+        fingerprintsByTurnID = keptFingerprints
     }
 
-    private func persist() {
-        let dir = storeURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(
-            at: dir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700 as NSNumber]
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        let items = summariesByTurnID.values.sorted { $0.generatedAt > $1.generatedAt }
-        guard let data = try? encoder.encode(items) else { return }
-        try? data.write(to: storeURL, options: [.atomic])
+    private func schedulePersist() {
+        persistTask?.cancel()
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        let targetURL = storeURL
+        let canonicalURL = storeURL.standardizedFileURL
+        let debounce = persistDebounceNanoseconds
+        let token = UUID()
+
+        let entries: [PersistedEntry] = summariesByTurnID.values
+            .sorted { $0.generatedAt > $1.generatedAt }
+            .map { summary in
+                PersistedEntry(
+                    summary: summary,
+                    contentFingerprint: summary.turnID.flatMap { fingerprintsByTurnID[$0] }
+                )
+            }
+
+        let flushClosure: () -> Void = { [weak self] in
+            self?.persistTask?.cancel()
+            self?.persistTask = nil
+            Self.writeSnapshotSync(entries: entries, to: targetURL)
+        }
+        Self.pendingFlushByURL[canonicalURL] = (token: token, flush: flushClosure)
+
+        persistTask = Task.detached(priority: .utility) { [weak self] in
+            if debounce > 0 {
+                try? await Task.sleep(nanoseconds: debounce)
+            }
+            guard !Task.isCancelled else { return }
+            Self.writeSnapshotSync(entries: entries, to: targetURL)
+            await MainActor.run {
+                if Self.pendingFlushByURL[canonicalURL]?.token == token {
+                    Self.pendingFlushByURL.removeValue(forKey: canonicalURL)
+                }
+                if let self, self.persistGeneration == generation {
+                    self.persistTask = nil
+                }
+            }
+        }
+    }
+
+    private nonisolated static func writeSnapshotSync(entries: [PersistedEntry], to url: URL) {
+        ioQueue.sync {
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700 as NSNumber]
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let payload = PersistedPayload(entries: entries)
+            guard let data = try? encoder.encode(payload) else { return }
+            try? data.write(to: url, options: [.atomic])
+        }
     }
 }

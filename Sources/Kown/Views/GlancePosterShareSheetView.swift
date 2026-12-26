@@ -6,6 +6,57 @@ import AppKit
 import UIKit
 #endif
 
+/// 分享海报编辑弹窗在浅色 / 深色系统外观下的高对比色策略（纯逻辑，便于单测验证）。
+/// 1:1 海报画布本身维持皇家深海蓝 + 纯白 / 鹅黄锁定配色，不随系统外观反色；
+/// 弹窗自身的编辑控件与半透明徽标胶囊则根据系统外观自动切换高对比前景色，根治深色模式下黑底黑字问题。
+enum PosterShareSheetContrast {
+    enum Tone: Equatable, Sendable {
+        /// 锁定不透明浅色底（如暖鹅黄 `#FCE39C`）上的深海主墨色。
+        case darkInkOnOpaqueLight
+        /// 系统自适应半透明胶囊上的语义主色（浅色深字 / 深色白字）。
+        case semanticPrimary
+        /// 深色模式下琥珀半透明底上的高亮琥珀金文字。
+        case brightAmberOnDarkSurface
+        /// 浅色模式下琥珀半透明底上的深海主墨色文字。
+        case darkInkOnAmberTint
+        /// 浅色模式下琥珀半透明底上的深海蓝文字。
+        case royalBlueOnAmberTint
+    }
+
+    static func formatBadgeTone(colorScheme: ColorScheme) -> Tone {
+        colorScheme == .dark ? .brightAmberOnDarkSurface : .royalBlueOnAmberTint
+    }
+
+    static func cardHeaderTone(isDissenting: Bool, colorScheme: ColorScheme) -> Tone {
+        _ = colorScheme
+        return isDissenting ? .darkInkOnOpaqueLight : .semanticPrimary
+    }
+
+    static func dissentToggleTone(isDissenting: Bool, colorScheme: ColorScheme) -> Tone {
+        guard isDissenting else { return .semanticPrimary }
+        return colorScheme == .dark ? .brightAmberOnDarkSurface : .darkInkOnAmberTint
+    }
+
+    static func foregroundColor(for tone: Tone) -> Color {
+        switch tone {
+        case .darkInkOnOpaqueLight, .darkInkOnAmberTint:
+            return PosterGlancePalette.inkPrimary
+        case .semanticPrimary:
+            return .primary
+        case .brightAmberOnDarkSurface:
+            return PosterGlancePalette.amberBanner
+        case .royalBlueOnAmberTint:
+            return PosterGlancePalette.royalBlueCanvas
+        }
+    }
+
+    static func primaryExportTint(colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.18, green: 0.40, blue: 0.90)
+            : PosterGlancePalette.royalBlueCanvas
+    }
+}
+
 /// 打开「一眼看结论」分享海报弹窗的请求载荷。
 struct PosterGlanceShareRequest: Identifiable, Sendable {
     let id = UUID()
@@ -25,6 +76,7 @@ struct GlancePosterShareSheetView: View {
     let request: PosterGlanceShareRequest
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTurnID: UUID
     @State private var payload: PosterGlancePayload
     @State private var options = PosterGlanceRenderOptions()
@@ -197,12 +249,22 @@ struct GlancePosterShareSheetView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
+                    let formatTone = PosterShareSheetContrast.formatBadgeTone(colorScheme: colorScheme)
                     Text("3× PNG")
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
-                        .foregroundStyle(PosterGlancePalette.royalBlueCanvas)
+                        .foregroundStyle(PosterShareSheetContrast.foregroundColor(for: formatTone))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(PosterGlancePalette.amberBanner.opacity(0.24), in: Capsule())
+                        .background(
+                            PosterGlancePalette.amberBanner.opacity(colorScheme == .dark ? 0.20 : 0.24),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            if colorScheme == .dark {
+                                Capsule()
+                                    .strokeBorder(PosterGlancePalette.amberBanner.opacity(0.42), lineWidth: 0.8)
+                            }
+                        }
                 }
                 .padding(.horizontal, 16)
 
@@ -443,22 +505,36 @@ struct GlancePosterShareSheetView: View {
                     ForEach($payload.cards) { $card in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
+                                let headerTone = PosterShareSheetContrast.cardHeaderTone(
+                                    isDissenting: card.isDissenting,
+                                    colorScheme: colorScheme
+                                )
                                 Text(card.headerLabel(for: options.labelMode))
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(PosterGlancePalette.inkPrimary)
+                                    .foregroundStyle(PosterShareSheetContrast.foregroundColor(for: headerTone))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(
                                         card.isDissenting
                                             ? PosterGlancePalette.dissentCardFill
-                                            : Color.primary.opacity(0.08),
+                                            : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
                                         in: Capsule()
                                     )
+                                    .overlay {
+                                        if !card.isDissenting {
+                                            Capsule()
+                                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.08), lineWidth: 0.75)
+                                        }
+                                    }
                                 Text(card.realDisplayName)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
+                                let toggleTone = PosterShareSheetContrast.dissentToggleTone(
+                                    isDissenting: card.isDissenting,
+                                    colorScheme: colorScheme
+                                )
                                 Button {
                                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
                                         card.isDissenting.toggle()
@@ -473,11 +549,21 @@ struct GlancePosterShareSheetView: View {
                                     .padding(.vertical, 4)
                                     .background(
                                         card.isDissenting
-                                            ? PosterGlancePalette.amberBanner.opacity(0.28)
-                                            : Color.primary.opacity(0.06),
+                                            ? PosterGlancePalette.amberBanner.opacity(colorScheme == .dark ? 0.20 : 0.28)
+                                            : Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06),
                                         in: Capsule()
                                     )
-                                    .foregroundStyle(card.isDissenting ? PosterGlancePalette.inkPrimary : .secondary)
+                                    .overlay {
+                                        if card.isDissenting && colorScheme == .dark {
+                                            Capsule()
+                                                .strokeBorder(PosterGlancePalette.amberBanner.opacity(0.45), lineWidth: 0.8)
+                                        }
+                                    }
+                                    .foregroundStyle(
+                                        card.isDissenting
+                                            ? PosterShareSheetContrast.foregroundColor(for: toggleTone)
+                                            : Color.secondary
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -585,7 +671,7 @@ struct GlancePosterShareSheetView: View {
                 .font(.subheadline.weight(.bold))
         }
         .buttonStyle(.borderedProminent)
-        .tint(PosterGlancePalette.royalBlueCanvas)
+        .tint(PosterShareSheetContrast.primaryExportTint(colorScheme: colorScheme))
         .disabled(isExporting)
         #else
         Button {
@@ -595,7 +681,7 @@ struct GlancePosterShareSheetView: View {
                 .font(.subheadline.weight(.bold))
         }
         .buttonStyle(.borderedProminent)
-        .tint(PosterGlancePalette.royalBlueCanvas)
+        .tint(PosterShareSheetContrast.primaryExportTint(colorScheme: colorScheme))
         .disabled(isExporting)
         #endif
     }

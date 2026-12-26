@@ -320,24 +320,17 @@ struct CouncilTurnsView: View {
                 )
             }
             if let chair = liveChair, let chairState = liveChairState {
-                ChairSummaryCard(
+                LiveCouncilSummaryCard(
                     config: chair,
-                    text: nil,
-                    error: chairErrorMessage(chairState),
-                    liveText: chairState.text,
-                    isStreaming: isChairStreaming(chairState),
-                    reasoning: chairState.reasoning
+                    state: chairState,
+                    role: .chair
                 )
             }
             if let summary = liveSummary, let summaryState = liveSummaryState {
-                ChairSummaryCard(
+                LiveCouncilSummaryCard(
                     config: summary,
-                    text: nil,
-                    error: chairErrorMessage(summaryState),
-                    liveText: summaryState.text,
-                    isStreaming: isChairStreaming(summaryState),
-                    role: .summary,
-                    reasoning: summaryState.reasoning
+                    state: summaryState,
+                    role: .summary
                 )
             }
         }
@@ -367,14 +360,34 @@ struct CouncilTurnsView: View {
         for (id, cfg) in turn.providerSnapshot { map[id] = cfg.displayName }
         return map
     }
+}
 
-    private func isChairStreaming(_ state: ResponseState) -> Bool {
+/// 隔离直播态主席综合 / 总结汇总卡片的流式观察孤岛：
+/// 将 `state.text / reasoning / phase` 读取收束到子视图内部，切断 `CouncilTurnsView.body` 对高频 token 的依赖。
+private struct LiveCouncilSummaryCard: View {
+    let config: ProviderConfig
+    let state: ResponseState
+    let role: ChairSummaryCard.Role
+
+    private var isStreaming: Bool {
         if case .streaming = state.phase { return true }
         return false
     }
 
-    private func chairErrorMessage(_ state: ResponseState) -> String? {
+    private var errorMessage: String? {
         if case .failed(let msg) = state.phase { return msg }
         return nil
+    }
+
+    var body: some View {
+        ChairSummaryCard(
+            config: config,
+            text: nil,
+            error: errorMessage,
+            liveText: state.text,
+            isStreaming: isStreaming,
+            role: role,
+            reasoning: state.reasoning
+        )
     }
 }
