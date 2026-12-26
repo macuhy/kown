@@ -23,39 +23,57 @@ enum OCRService {
     }
 
     /// 核心:对一张 `CGImage` 做文字识别,返回拼好的多行文本。两平台共用。
+    /// 使用同步 `VNImageRequestHandler.perform`（不挂 completionHandler），避免系统框架异常时
+    /// `CheckedContinuation` 被重复 resume；并在无 GPU / 受限沙箱下自动尝试 CPU 计算设备降级。
     static func recognizeText(in cgImage: CGImage, orientation: CGImagePropertyOrientation = .up) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(throwing: OCRError.noText)
-                    return
-                }
-                // 每个观测取最优候选,按观测顺序(Vision 已按视觉行序返回)拼成多行文本。
-                let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.isEmpty {
-                    continuation.resume(throwing: OCRError.noText)
-                } else {
-                    continuation.resume(returning: text)
-                }
-            }
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = true
-
-            // Vision 请求是同步阻塞的,丢到后台队列避免卡主线程。
             DispatchQueue.global(qos: .userInitiated).async {
-                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-                do {
+                func performRecognition(cpuOnly: Bool, level: VNRequestTextRecognitionLevel) throws -> String? {
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = level
+                    request.recognitionLanguages = ["zh-Hans", "en-US"]
+                    request.usesLanguageCorrection = true
+                    if cpuOnly {
+                        applyCPUComputeDevice(to: request)
+                    }
+                    let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
                     try handler.perform([request])
+                    guard let observations = request.results else { return nil }
+                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                    let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return text.isEmpty ? nil : text
+                }
+
+                do {
+                    if let text = try performRecognition(cpuOnly: false, level: .accurate) {
+                        continuation.resume(returning: text)
+                    } else {
+                        continuation.resume(throwing: OCRError.noText)
+                    }
                 } catch {
-                    continuation.resume(throwing: error)
+                    do {
+                        if let text = try performRecognition(cpuOnly: true, level: .accurate) {
+                            continuation.resume(returning: text)
+                        } else if let fastText = try performRecognition(cpuOnly: true, level: .fast) {
+                            continuation.resume(returning: fastText)
+                        } else {
+                            continuation.resume(throwing: OCRError.noText)
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        }
+    }
+
+    private static func applyCPUComputeDevice(to request: VNRecognizeTextRequest) {
+        if let stageDevices = try? request.supportedComputeStageDevices,
+           let cpu = stageDevices[.main]?.first(where: {
+               if case .cpu = $0 { return true }
+               return false
+           }) {
+            request.setComputeDevice(cpu, for: .main)
         }
     }
 
@@ -82,36 +100,44 @@ enum OCRService {
     static func recognizeChatMessages(in cgImage: CGImage,
                                       orientation: CGImagePropertyOrientation = .up) async throws -> [ChatMessage] {
         let lines: [ChatLine] = try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
-                // 在回调里就地归边:bbox 是归一化坐标(Vision 原点在左下)。
-                var lines: [ChatLine] = []
-                for obs in observations {
-                    guard let candidate = obs.topCandidates(1).first, candidate.confidence > 0.3 else { continue }
-                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { continue }
-                    let box = obs.boundingBox
-                    let leftGap = box.minX
-                    let rightGap = 1 - box.maxX
-                    // 两边距离差太小视为居中(时间戳「昨天 14:32」、撤回/入群提示),不算发言。
-                    guard abs(leftGap - rightGap) > 0.08 else { continue }
-                    lines.append(ChatLine(text: text, box: box, side: leftGap < rightGap ? .other : .me))
-                }
-                continuation.resume(returning: lines)
-            }
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-            request.usesLanguageCorrection = true
             DispatchQueue.global(qos: .userInitiated).async {
-                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-                do {
+                func performChatRecognition(cpuOnly: Bool) throws -> [ChatLine] {
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = .accurate
+                    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+                    request.usesLanguageCorrection = true
+                    if cpuOnly {
+                        applyCPUComputeDevice(to: request)
+                    }
+                    let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
                     try handler.perform([request])
+                    let observations = request.results ?? []
+                    // 在后台就地归边:bbox 是归一化坐标(Vision 原点在左下)。
+                    var lines: [ChatLine] = []
+                    for obs in observations {
+                        guard let candidate = obs.topCandidates(1).first, candidate.confidence > 0.3 else { continue }
+                        let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { continue }
+                        let box = obs.boundingBox
+                        let leftGap = box.minX
+                        let rightGap = 1 - box.maxX
+                        // 两边距离差太小视为居中(时间戳「昨天 14:32」、撤回/入群提示),不算发言。
+                        guard abs(leftGap - rightGap) > 0.08 else { continue }
+                        lines.append(ChatLine(text: text, box: box, side: leftGap < rightGap ? .other : .me))
+                    }
+                    return lines
+                }
+
+                do {
+                    let result = try performChatRecognition(cpuOnly: false)
+                    continuation.resume(returning: result)
                 } catch {
-                    continuation.resume(throwing: error)
+                    do {
+                        let result = try performChatRecognition(cpuOnly: true)
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
         }

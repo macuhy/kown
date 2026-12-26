@@ -463,6 +463,9 @@ extension AppViewModel {
             BackgroundAudioKeepalive.shared.stop()
             // 深入模式的 Live Activity(若有)同步收掉;没有时是 no-op。
             DeepTaskEvents.postEnded(success: false)
+            if MultiModeActivityBridge.shared.currentProgress?.completed == false {
+                MultiModeActivityBridge.shared.end(success: false, cancelled: false, finalPhase: "后台时间已到，已挂起")
+            }
         }
 
         let roundDate = Date()
@@ -540,6 +543,35 @@ extension AppViewModel {
             let agentInstructionForSend: String? = deepAgent ? Self.deepAgentInstruction : nil
             // 深入模式 → Live Activity(灵动岛):iOS target 侧 LiveActivityController 订阅此事件。
             if deepAgent { DeepTaskEvents.postStarted(title: String(promptSnapshot.prefix(40)), totalRounds: agentMaxRounds) }
+            // 全模式并发实时活动（议会 / 多轮辩论 / 擂台淘汰赛）：经 MultiModeActivityBridge 同步至灵动岛/锁屏。
+            let multiModeActivityKind: MultiModeActivityKind? = {
+                switch modeSnapshot {
+                case .council: return .council
+                case .debate: return .debate
+                case .tournament: return .tournament
+                default: return nil
+                }
+            }()
+            let multiModeTotalRounds: Int = {
+                switch modeSnapshot {
+                case .debate:
+                    return panel.count > 1 ? max(1, min(4, debateRoundsSnapshot)) : 1
+                case .tournament:
+                    return panel.count >= 2 ? max(1, Int(ceil(log2(Double(panel.count))))) : 1
+                default:
+                    return 1
+                }
+            }()
+            if let activityKind = multiModeActivityKind {
+                MultiModeActivityBridge.shared.start(
+                    mode: activityKind,
+                    title: String(promptSnapshot.prefix(40)),
+                    conversationID: convID,
+                    totalModels: panel.count,
+                    totalRounds: multiModeTotalRounds,
+                    taskID: roundID
+                )
+            }
 
             var responses: [String: String] = [:]
             var errors: [String: String] = [:]
@@ -582,6 +614,13 @@ extension AppViewModel {
                     }
 
                     let title = PromptBuilders.debateRoundTitle(round: roundIndex, total: totalRounds)
+                    MultiModeActivityBridge.shared.updateDebateProgress(
+                        completedModels: 0,
+                        totalModels: panel.count,
+                        round: roundIndex,
+                        totalRounds: totalRounds,
+                        phase: "\(title)进行中…"
+                    )
                     let prompts = Dictionary(uniqueKeysWithValues: panel.map { cfg -> (UUID, String) in
                         let p: String
                         if roundIndex == 1 {
@@ -617,7 +656,15 @@ extension AppViewModel {
                         tools: effectiveTools,
                         toolContext: effectiveToolContext,
                         conversationTitle: convTitleSnapshot,
-                        conversationID: convIDString
+                        conversationID: convIDString,
+                        onModelCompleted: { completed, total in
+                            MultiModeActivityBridge.shared.updateDebateProgress(
+                                completedModels: completed,
+                                totalModels: total,
+                                round: roundIndex,
+                                totalRounds: totalRounds
+                            )
+                        }
                     )
                     responses = result.responses
                     errors = result.errors
@@ -674,7 +721,26 @@ extension AppViewModel {
                     conversationTitle: convTitleSnapshot,
                     conversationID: convIDString,
                     maxToolRounds: agentMaxRounds,
-                    agentInstruction: agentInstructionForSend
+                    agentInstruction: agentInstructionForSend,
+                    onModelCompleted: { completed, total in
+                        switch modeAtSend {
+                        case .council:
+                            MultiModeActivityBridge.shared.updateCouncilProgress(
+                                completedModels: completed,
+                                totalModels: total
+                            )
+                        case .tournament:
+                            MultiModeActivityBridge.shared.updateTournamentProgress(
+                                completedModels: completed,
+                                totalModels: total,
+                                round: 1,
+                                totalRounds: multiModeTotalRounds,
+                                phase: completed >= total ? "选手已全部作答，准备裁定…" : "选手并发作答中…"
+                            )
+                        default:
+                            break
+                        }
+                    }
                 )
                 responses = panelResult.responses
                 errors = panelResult.errors
@@ -783,6 +849,24 @@ extension AppViewModel {
                     // (CouncilTurnsView 靠 liveStates[cfg.id] 才渲染面板卡)。chair 用单独的
                     // liveChairState,不依赖 liveStates;turn 结束时(后面)会统一清空。
                     self.liveChairState?.reset()
+                    switch modeAtSend {
+                    case .council:
+                        MultiModeActivityBridge.shared.updateCouncilProgress(
+                            completedModels: panel.count,
+                            totalModels: panel.count,
+                            phase: "正在汇总主席结论…"
+                        )
+                    case .debate:
+                        MultiModeActivityBridge.shared.updateDebateProgress(
+                            completedModels: panel.count,
+                            totalModels: panel.count,
+                            round: multiModeTotalRounds,
+                            totalRounds: multiModeTotalRounds,
+                            phase: "主持正在总结陈词…"
+                        )
+                    default:
+                        break
+                    }
                     let synthesisPrompt: String
                     switch modeAtSend {
                     case .compare:
@@ -835,6 +919,11 @@ extension AppViewModel {
                 let nonEmpty = responses.filter { !$0.value.isEmpty }
                 if !nonEmpty.isEmpty {
                     self.liveSummaryState?.reset()
+                    MultiModeActivityBridge.shared.updateCouncilProgress(
+                        completedModels: panel.count,
+                        totalModels: panel.count,
+                        phase: "正在生成最终总结…"
+                    )
                     let aggPrompt = PromptBuilders.buildSummaryPrompt(
                         originalPrompt: promptSnapshot,
                         panel: panel, responses: responses, errors: errors,
@@ -1069,6 +1158,10 @@ extension AppViewModel {
             self.runningConvID = nil
             // 深入模式:收掉 Live Activity(灵动岛显示「已完成」后自动消失)。
             if deepAgent { DeepTaskEvents.postEnded(success: true) }
+            if multiModeActivityKind != nil {
+                let wasCancelled = Task.isCancelled
+                MultiModeActivityBridge.shared.end(success: !wasCancelled, cancelled: wasCancelled)
+            }
         }
     }
 
@@ -1413,6 +1506,9 @@ extension AppViewModel {
         BackgroundCompanion.shared.end()
         // 深入模式的 Live Activity(若有)同步收掉;没有时是 no-op。
         DeepTaskEvents.postEnded(success: false)
+        if MultiModeActivityBridge.shared.currentProgress?.completed == false {
+            MultiModeActivityBridge.shared.end(success: false, cancelled: true)
+        }
         for state in liveStates.values where isStreaming(state) {
             state.fail("已取消")
         }
@@ -1822,7 +1918,8 @@ extension AppViewModel {
         conversationTitle: String,
         conversationID: String,
         maxToolRounds: Int = 6,
-        agentInstruction: String? = nil
+        agentInstruction: String? = nil,
+        onModelCompleted: ((Int, Int) -> Void)? = nil
     ) async -> (responses: [String: String], errors: [String: String]) {
         startLivePanelRound(panel)
 
@@ -1831,6 +1928,7 @@ extension AppViewModel {
         await withTaskGroup(of: (Int, UUID, String, String?).self) { group in
             var limiter = PanelConcurrencyLimiter(totalCount: panel.count)
             var orderedResults = Array<(UUID, String, String?)?>(repeating: nil, count: panel.count)
+            var completedCount = 0
 
             func enqueue(_ index: Int) {
                 let cfg = panel[index]
@@ -1866,6 +1964,8 @@ extension AppViewModel {
             }
             while let (index, id, text, err) = await group.next() {
                 orderedResults[index] = (id, text, err)
+                completedCount += 1
+                onModelCompleted?(completedCount, panel.count)
                 if let nextIndex = limiter.reserveNextIndex() {
                     enqueue(nextIndex)
                 }
@@ -2081,6 +2181,7 @@ extension AppViewModel {
 
         var rounds: [TournamentRound] = []
         var roundIndex = 1
+        let totalBracketRounds = max(1, Int(ceil(log2(Double(max(panel.count, 2))))))
         while contenders.count >= 2 {
             if Task.isCancelled { break }
             let matchCount = contenders.count / 2
@@ -2088,6 +2189,13 @@ extension AppViewModel {
             let title = PromptBuilders.tournamentRoundTitle(matchCount: matchCount, isFinalRound: isFinalRound)
             var round = TournamentRound(index: roundIndex, title: title, matches: [])
             self.liveTournamentRounds = rounds + [round]
+            MultiModeActivityBridge.shared.updateTournamentProgress(
+                completedModels: 0,
+                totalModels: max(1, matchCount),
+                round: roundIndex,
+                totalRounds: totalBracketRounds,
+                phase: "裁判裁定\(title)中…"
+            )
 
             var winners: [String] = []
             var i = 0
@@ -2179,6 +2287,13 @@ extension AppViewModel {
                 round.matches.append(m)
                 winners.append(winnerKey)
                 self.liveTournamentRounds = rounds + [round]
+                MultiModeActivityBridge.shared.updateTournamentProgress(
+                    completedModels: round.matches.count,
+                    totalModels: max(1, matchCount),
+                    round: roundIndex,
+                    totalRounds: totalBracketRounds,
+                    phase: "\(title)已裁定 \(round.matches.count)/\(max(1, matchCount)) 场"
+                )
                 i += 2
             }
 

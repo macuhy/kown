@@ -44,6 +44,10 @@ struct KownApp: App {
 
     init() {
         CrashLogger.install()
+        #if os(iOS)
+        // BGTaskScheduler 必须在应用启动完成前注册处理器（幂等）。
+        BackgroundSchedulerBridge.shared.register()
+        #endif
         #if os(macOS)
         captureCLIPromptIfAny()
         #endif
@@ -66,8 +70,21 @@ struct KownApp: App {
             .task {
                 // 启动简易定时任务调度器(仅 app 运行期间发火;后台常驻执行受 OS 限制)。
                 SchedulerService.shared.start(viewModel: viewModel)
-                // 深入模式 Live Activity(灵动岛):激活 iOS target 侧控制器(SwiftPM/mac 下 no-op)。
+                // 深入模式 & 全模式 Live Activity(灵动岛):激活 iOS target 侧控制器(SwiftPM/mac 下 no-op)。
                 DeepTaskEvents.activateLiveActivityControllerIfAvailable()
+                MultiModeActivityBridge.shared.activateIfAvailable()
+                let vm = viewModel
+                MultiModeActivityBridge.shared.onCancelRequested = { record in
+                    if let activeID = vm.runningConvID,
+                       record.matches(taskID: nil, conversationID: activeID) {
+                        vm.cancel()
+                    } else if record.conversationID == nil && record.taskID == nil {
+                        vm.cancel()
+                    }
+                }
+                // iOS 后台定时简报/任务刷新桥接：确保注册并刷新下一次唤醒计划（macOS 下为空安全兼容）。
+                BackgroundSchedulerBridge.shared.register()
+                _ = BackgroundSchedulerBridge.shared.scheduleNextRefresh()
                 #if os(macOS)
                 // 注册全局热键 ⌃⌥K(唤起主窗口 + 聚焦输入框)。
                 MacQuickAsk.registerHotKey(viewModel: viewModel)
@@ -118,6 +135,10 @@ struct KownApp: App {
                 ConversationStore.flushAll()
                 UsageStore.shared.flushPendingWrites()
                 AgentRunStore.shared.flushPendingWrites()
+            }
+            if newPhase == .background {
+                // 退入后台时根据当前定时任务重新计算并提交下一次 BGAppRefreshTaskRequest。
+                _ = BackgroundSchedulerBridge.shared.scheduleNextRefresh()
             }
             guard newPhase == .active else { return }
             #if os(iOS)
