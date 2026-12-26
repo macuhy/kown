@@ -626,3 +626,923 @@ enum DeAIHumanizer: Sendable {
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 }
+
+
+// MARK: - 六大社媒平台体裁定义
+
+/// 一稿六改覆盖的 6 大主流社媒平台频道。
+enum SocialPlatformChannel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case xiaohongshu
+    case xThread
+    case zhihu
+    case wechatOfficial
+    case linkedIn
+    case bilibiliScript
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .xiaohongshu:    return "小红书图文"
+        case .xThread:        return "X 短评串"
+        case .zhihu:          return "知乎深答"
+        case .wechatOfficial: return "公众号长文"
+        case .linkedIn:       return "LinkedIn 洞见"
+        case .bilibiliScript: return "B站口播稿"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .xiaohongshu:    return "小红书"
+        case .xThread:        return "X 短评"
+        case .zhihu:          return "知乎"
+        case .wechatOfficial: return "公众号"
+        case .linkedIn:       return "LinkedIn"
+        case .bilibiliScript: return "B站口播"
+        }
+    }
+
+    var systemSymbol: String {
+        switch self {
+        case .xiaohongshu:    return "sparkles"
+        case .xThread:        return "bubble.left.and.text.bubble.right"
+        case .zhihu:          return "lightbulb.max"
+        case .wechatOfficial: return "doc.richtext"
+        case .linkedIn:       return "briefcase"
+        case .bilibiliScript: return "play.rectangle"
+        }
+    }
+
+    var targetLengthHint: String {
+        switch self {
+        case .xiaohongshu:    return "300～800 字 · 短段高呼吸"
+        case .xThread:        return "3～5 条 Thread · 高密短句"
+        case .zhihu:          return "800～2000 字 · 结论先行"
+        case .wechatOfficial: return "1200～2500 字 · 小标题深读"
+        case .linkedIn:       return "400～1000 字 · 专业洞见"
+        case .bilibiliScript: return "600～1500 字 · 含画面口播提示"
+        }
+    }
+
+    var nativeStyleSpec: String {
+        switch self {
+        case .xiaohongshu:
+            return "原生小红书图文：第一行抓眼球情绪/痛点标题，正文短段落+空行强呼吸感，要点用序号或小锚点，结尾带自然互动提问和 3～5 个精准 #标签。"
+        case .xThread:
+            return "原生 X/Twitter 短评串：1/N 必须一句话暴论或反常识 Hook，后续每条控制在 140～240 字内、直击一个核心证据，末条用一句话金句收尾。"
+        case .zhihu:
+            return "原生知乎深度回答：开篇先亮明核心判断（拒绝废话铺垫），中间按 2～3 层结构拆解事实与反常识机制，结尾冷静收敛，不堆砌花哨 Emoji。"
+        case .wechatOfficial:
+            return "原生微信公众号长文：吸睛但不标题党的主标题 + 场景共鸣导语 + 清晰小标题分段 + 1 处金句引用块（> 引用）+ 温和引导转发/在看。"
+        case .linkedIn:
+            return "原生 LinkedIn 职场洞见：克制专业、从一线实战/观察切入，提炼 3 条可执行洞察，结尾抛一个开放式行业讨论问题并附 3 个专业标签。"
+        case .bilibiliScript:
+            return "原生 B站口播逐字稿：前 3 秒黄金悬念 Hook，穿插 [画面/字幕/节奏] 口播提示，全程像面对镜头聊天，有反转与梗，结尾自然引导弹幕与三连。"
+        }
+    }
+
+    var defaultHashtags: [String] {
+        switch self {
+        case .xiaohongshu:    return ["#干货分享", "#效率提升", "#真实体验", "#思路打开"]
+        case .xThread:        return ["#BuildInPublic", "#AI洞察"]
+        case .zhihu:          return ["#深度思考", "#行业观察"]
+        case .wechatOfficial: return ["#深度复盘", "#长期主义"]
+        case .linkedIn:       return ["#ProductStrategy", "#Leadership", "#TechInsights"]
+        case .bilibiliScript: return ["#硬核科普", "#涨知识", "#干货"]
+        }
+    }
+}
+
+/// 单平台改写草稿模型。
+struct PlatformRewriteDraft: Identifiable, Codable, Equatable, Sendable {
+    var id: SocialPlatformChannel { platform }
+    var platform: SocialPlatformChannel
+    var title: String
+    var body: String
+    var hashtags: [String]
+    var naturalnessReport: DeAIDiagnosisReport
+    var characterCount: Int
+    var usedLLMEngine: Bool
+    var customTweakNote: String?
+    var updatedAt: Date
+
+    init(
+        platform: SocialPlatformChannel,
+        title: String,
+        body: String,
+        hashtags: [String] = [],
+        naturalnessReport: DeAIDiagnosisReport,
+        usedLLMEngine: Bool,
+        customTweakNote: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.platform = platform
+        self.title = title
+        self.body = body
+        self.hashtags = hashtags
+        self.naturalnessReport = naturalnessReport
+        self.usedLLMEngine = usedLLMEngine
+        self.customTweakNote = customTweakNote
+        self.updatedAt = updatedAt
+        let combinedLength = title.count + body.count + hashtags.joined(separator: " ").count
+        self.characterCount = combinedLength
+    }
+
+    /// 完整可直接粘贴发布的文本（含标题、正文与标签）。
+    var fullShareableText: String {
+        var parts: [String] = []
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty && !cleanBody.hasPrefix(cleanTitle) {
+            parts.append(cleanTitle)
+        }
+        if !cleanBody.isEmpty {
+            parts.append(cleanBody)
+        }
+        if !hashtags.isEmpty {
+            let tagLine = hashtags.joined(separator: " ")
+            if !cleanBody.contains(tagLine) {
+                parts.append(tagLine)
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
+/// 并发矩阵流式改写进度事件。
+struct MatrixStreamUpdate: Sendable {
+    var platform: SocialPlatformChannel
+    var accumulatedText: String
+    var isCompleted: Bool
+    var draft: PlatformRewriteDraft?
+    var errorMessage: String?
+}
+
+// MARK: - LLM 执行器抽象（支持实时流式模型 + 测试注入 + 无模型兜底）
+
+/// 社媒改写底层流式 LLM 执行器协议。
+protocol SocialRewriteLLMExecutor: Sendable {
+    func streamRewrite(
+        systemPrompt: String,
+        userPrompt: String,
+        platform: SocialPlatformChannel
+    ) -> AsyncThrowingStream<String, Error>
+}
+
+/// 基于 Kown 现有 `ProviderConfig` + `ProviderRegistry` 的真实流式改写执行器。
+struct ProviderLLMRewriteExecutor: SocialRewriteLLMExecutor {
+    let config: ProviderConfig
+    let apiKey: String
+
+    func streamRewrite(
+        systemPrompt: String,
+        userPrompt: String,
+        platform: SocialPlatformChannel
+    ) -> AsyncThrowingStream<String, Error> {
+        let client = ProviderRegistry.client(for: config.kind)
+        var options = ChatOptions.default
+        options.systemPrompt = systemPrompt
+        options.temperature = 0.72
+        let frozenOptions = options
+        let providerConfig = config
+        let key = apiKey
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await chunk in client.stream(
+                        prompt: userPrompt,
+                        options: frozenOptions,
+                        config: providerConfig,
+                        apiKey: key
+                    ) {
+                        if case .text(let delta) = chunk, !delta.isEmpty {
+                            continuation.yield(delta)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    /// 从当前已启用的 providers 中选取首个可用线路（优先有密钥或本地免密线路）；无可用线路时返回 nil 自动走离线结构化兜底。
+    @MainActor
+    static func makeAvailable(from providers: [ProviderConfig]) -> ProviderLLMRewriteExecutor? {
+        for provider in providers where provider.enabled {
+            if PIIRedactor.isLocalProvider(provider) {
+                return ProviderLLMRewriteExecutor(config: provider, apiKey: "")
+            }
+            if let key = try? KeychainStore.load(id: provider.id),
+               !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ProviderLLMRewriteExecutor(config: provider, apiKey: key)
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - 一稿六改并发矩阵引擎
+
+/// 个人 IP 语感驱动的一稿六改并发流式改写引擎。
+///
+/// 结合 `CreatorVoiceProfile` 语感指纹与 `DeAIHumanizer` 去 AI 味约束，
+/// 将任意源文本并发改写为小红书 / X 短评 / 知乎深答 / 公众号 / LinkedIn / B站口播 6 大平台原生体裁；
+/// 当用户未配置可用 LLM 或网络不可达时，自动切换为高质量离线结构化体裁转换器兜底。
+struct SocialCrossPlatformRewriter: Sendable {
+    /// 离线兜底流式切片间隔（默认 0 纳秒，保证单元测试零等待；UI 可按需设轻微流式节奏）。
+    var fallbackChunkDelayNanoseconds: UInt64
+
+    init(fallbackChunkDelayNanoseconds: UInt64 = 0) {
+        self.fallbackChunkDelayNanoseconds = fallbackChunkDelayNanoseconds
+    }
+
+    // MARK: - Prompt 构造
+
+    /// 为指定平台构造融合「创作者语感指纹 + 去 AI 味铁律 + 原生体裁规范」的系统提示词。
+    func buildSystemPrompt(
+        for platform: SocialPlatformChannel,
+        profile: CreatorVoiceProfile,
+        deAIOptions: DeAIHumanizerOptions = .balanced,
+        customTweak: String? = nil
+    ) -> String {
+        var sections: [String] = [
+            "你是一位精通中文与双语社媒增长的顶级内容主编，擅长 1:1 复刻指定创作者的真实语感，并将原始草稿彻底重构为平台原生爆款。",
+            profile.stylePromptBlock,
+            "【目标平台体裁规范：\(platform.displayName)】\n- \(platform.nativeStyleSpec)\n- 建议篇幅：\(platform.targetLengthHint)",
+            """
+            【去 AI 味硬性铁律（\(deAIOptions.intensity.displayName)）】
+            - 严禁使用：总而言之、综上所述、值得注意的是、需要指出的是、不可否认的是、在当今时代、随着科技的飞速发展、赋能、抓手、闭环、颗粒度、组合拳、希望以上内容对您有所帮助。
+            - 严禁使用「不仅……而且……」「一方面……另一方面……」「首先……其次……最后……」等机械对称排比。
+            - 保持人类说话的呼吸感与长短句起伏，首行直接出标题或强 Hook，不要输出多余寒暄或解释。
+            """
+        ]
+
+        if let tweak = customTweak?.trimmingCharacters(in: .whitespacesAndNewlines), !tweak.isEmpty {
+            sections.append("【本平台单次微调要求】\n- \(tweak)")
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// 构造单平台改写用户提示词。
+    func buildUserPrompt(
+        sourceText: String,
+        platform: SocialPlatformChannel,
+        customTweak: String? = nil
+    ) -> String {
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var prompt = """
+        请将以下原始素材改写为【\(platform.displayName)】可直接发布的成稿。
+        严格忠于原始核心信息，不要编造未提及的数据；直接输出成稿正文（第一行为标题或开场 Hook，末尾可附精准 #标签）：
+
+        ---
+        \(trimmed)
+        ---
+        """
+        if let tweak = customTweak?.trimmingCharacters(in: .whitespacesAndNewlines), !tweak.isEmpty {
+            prompt += "\n\n额外微调指令：\(tweak)"
+        }
+        return prompt
+    }
+
+    // MARK: - 单平台与六平台并发流式改写
+
+    /// 对单个平台执行流式改写（优先真实模型，失败或无模型时自动无缝降级为结构化体裁转换）。
+    func rewriteSinglePlatform(
+        sourceText: String,
+        platform: SocialPlatformChannel,
+        profile: CreatorVoiceProfile,
+        deAIOptions: DeAIHumanizerOptions = .balanced,
+        customTweak: String? = nil,
+        executor: SocialRewriteLLMExecutor? = nil,
+        onUpdate: (@Sendable (MatrixStreamUpdate) async -> Void)? = nil
+    ) async -> PlatformRewriteDraft {
+        let cleanSource = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSource.isEmpty else {
+            let emptyDraft = PlatformRewriteDraft(
+                platform: platform,
+                title: "\(platform.shortName)待生成",
+                body: "请先输入源文本或从当前对话一键载入内容。",
+                hashtags: [],
+                naturalnessReport: .empty,
+                usedLLMEngine: false,
+                customTweakNote: customTweak
+            )
+            await onUpdate?(MatrixStreamUpdate(
+                platform: platform,
+                accumulatedText: emptyDraft.fullShareableText,
+                isCompleted: true,
+                draft: emptyDraft,
+                errorMessage: nil
+            ))
+            return emptyDraft
+        }
+
+        // 1. 尝试实时 LLM 流式改写
+        if let executor {
+            let systemPrompt = buildSystemPrompt(
+                for: platform,
+                profile: profile,
+                deAIOptions: deAIOptions,
+                customTweak: customTweak
+            )
+            let userPrompt = buildUserPrompt(
+                sourceText: cleanSource,
+                platform: platform,
+                customTweak: customTweak
+            )
+            var buffer = ""
+            do {
+                for try await delta in executor.streamRewrite(
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    platform: platform
+                ) {
+                    if Task.isCancelled { break }
+                    buffer += delta
+                    await onUpdate?(MatrixStreamUpdate(
+                        platform: platform,
+                        accumulatedText: buffer,
+                        isCompleted: false,
+                        draft: nil,
+                        errorMessage: nil
+                    ))
+                }
+                let trimmedLLM = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedLLM.isEmpty {
+                    let finalDraft = finalizeDraft(
+                        rawText: trimmedLLM,
+                        platform: platform,
+                        profile: profile,
+                        deAIOptions: deAIOptions,
+                        usedLLMEngine: true,
+                        customTweak: customTweak
+                    )
+                    await onUpdate?(MatrixStreamUpdate(
+                        platform: platform,
+                        accumulatedText: finalDraft.fullShareableText,
+                        isCompleted: true,
+                        draft: finalDraft,
+                        errorMessage: nil
+                    ))
+                    return finalDraft
+                }
+            } catch {
+                // 静默降级至高质量离线结构化改写兜底，保障单平台不留空白
+            }
+        }
+
+        // 2. 无模型 / 离线 / 模型异常时走高质量结构化体裁转换兜底
+        let fallbackDraft = StructuredFallbackMatrixAdapter.convert(
+            sourceText: cleanSource,
+            platform: platform,
+            profile: profile,
+            deAIOptions: deAIOptions,
+            customTweak: customTweak
+        )
+
+        let fullText = fallbackDraft.fullShareableText
+        if let onUpdate {
+            let segments = splitForStreamingPreview(fullText)
+            var acc = ""
+            for (index, segment) in segments.enumerated() {
+                if Task.isCancelled { break }
+                acc += segment
+                let isLast = (index == segments.count - 1)
+                await onUpdate(MatrixStreamUpdate(
+                    platform: platform,
+                    accumulatedText: acc,
+                    isCompleted: isLast,
+                    draft: isLast ? fallbackDraft : nil,
+                    errorMessage: nil
+                ))
+                if !isLast && fallbackChunkDelayNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: fallbackChunkDelayNanoseconds)
+                }
+            }
+        }
+        return fallbackDraft
+    }
+
+    /// 并发一稿六改：同时启动所有目标平台流式改写并实时回传更新。
+    func rewriteAllPlatforms(
+        sourceText: String,
+        profile: CreatorVoiceProfile,
+        platforms: [SocialPlatformChannel] = SocialPlatformChannel.allCases,
+        deAIOptions: DeAIHumanizerOptions = .balanced,
+        customTweaks: [SocialPlatformChannel: String] = [:],
+        executor: SocialRewriteLLMExecutor? = nil,
+        onUpdate: (@Sendable (MatrixStreamUpdate) async -> Void)? = nil
+    ) async -> [SocialPlatformChannel: PlatformRewriteDraft] {
+        var results: [SocialPlatformChannel: PlatformRewriteDraft] = [:]
+        await withTaskGroup(of: (SocialPlatformChannel, PlatformRewriteDraft).self) { group in
+            for platform in platforms {
+                let tweak = customTweaks[platform]
+                group.addTask {
+                    let draft = await self.rewriteSinglePlatform(
+                        sourceText: sourceText,
+                        platform: platform,
+                        profile: profile,
+                        deAIOptions: deAIOptions,
+                        customTweak: tweak,
+                        executor: executor,
+                        onUpdate: onUpdate
+                    )
+                    return (platform, draft)
+                }
+            }
+            for await (platform, draft) in group {
+                results[platform] = draft
+            }
+        }
+        return results
+    }
+
+    // MARK: - 会话提取与 SafeShare 脱敏复制
+
+    /// 从当前 Kown 会话一键提取最新一轮最具代表性的回答作为改写源文本。
+    static func extractLatestSourceText(from conversation: Conversation?) -> String? {
+        guard let conversation else { return nil }
+        for turn in conversation.turns.reversed() {
+            if let chair = turn.chairSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !chair.isEmpty {
+                return chair
+            }
+            if let summary = turn.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                return summary
+            }
+            for pid in turn.panelOrder {
+                if let resp = turn.responses[pid]?.trimmingCharacters(in: .whitespacesAndNewlines), !resp.isEmpty {
+                    return resp
+                }
+            }
+            if let anyResp = turn.responses.values
+                .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                .first(where: { !$0.isEmpty }) {
+                return anyResp
+            }
+        }
+        return nil
+    }
+
+    /// 使用 Kown 的 `ExportSanitizer` 执行 SafeShare 脱敏复制载荷准备。
+    static func safeShareCopyPayload(
+        for draft: PlatformRewriteDraft,
+        sanitizePII: Bool = ExportSanitizer.isDefaultEnabled
+    ) -> ExportSanitizationResult {
+        let options = sanitizePII ? ExportSanitizer.defaultOptions : .disabled
+        return ExportSanitizer.sanitize(draft.fullShareableText, options: options)
+    }
+
+    // MARK: - 内部后处理
+
+    private func finalizeDraft(
+        rawText: String,
+        platform: SocialPlatformChannel,
+        profile: CreatorVoiceProfile,
+        deAIOptions: DeAIHumanizerOptions,
+        usedLLMEngine: Bool,
+        customTweak: String?
+    ) -> PlatformRewriteDraft {
+        let extraTaboos = deAIOptions.extraTabooPhrases + profile.avoidPhrases
+        let initialReport = DeAIHumanizer.diagnose(rawText, extraTabooPhrases: extraTaboos)
+
+        // 若模型输出仍带明显 AI 腔，自动追加一轮规则净化
+        let polishedText: String
+        let finalReport: DeAIDiagnosisReport
+        if initialReport.naturalnessScore < 76 {
+            let cleaned = DeAIHumanizer.humanize(rawText, profile: profile, options: deAIOptions)
+            polishedText = cleaned.humanizedText
+            finalReport = cleaned.afterReport
+        } else {
+            polishedText = rawText
+            finalReport = initialReport
+        }
+
+        let (title, body, tags) = parseStructuredOutput(polishedText, fallbackTags: platform.defaultHashtags)
+        return PlatformRewriteDraft(
+            platform: platform,
+            title: title,
+            body: body,
+            hashtags: tags,
+            naturalnessReport: finalReport,
+            usedLLMEngine: usedLLMEngine,
+            customTweakNote: customTweak
+        )
+    }
+
+    private func parseStructuredOutput(
+        _ text: String,
+        fallbackTags: [String]
+    ) -> (title: String, body: String, hashtags: [String]) {
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+
+        let extractedTags = extractHashtags(from: text)
+        let title = lines.first(where: { !$0.isEmpty })?
+            .replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression)
+            ?? ""
+
+        let bodyLines: [String]
+        if let firstNonEmptyIdx = lines.firstIndex(where: { !$0.isEmpty }) {
+            bodyLines = Array(lines.dropFirst(firstNonEmptyIdx + 1))
+        } else {
+            bodyLines = lines
+        }
+        let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalBody = body.isEmpty ? text : body
+        let finalTags = extractedTags.isEmpty ? fallbackTags : extractedTags
+        return (title, finalBody, finalTags)
+    }
+
+    private func extractHashtags(from text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"#[\p{Han}A-Za-z0-9_]{2,20}"#) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var seen = Set<String>()
+        var tags: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            if let r = Range(match.range, in: text) {
+                let tag = String(text[r])
+                if seen.insert(tag).inserted {
+                    tags.append(tag)
+                }
+            }
+        }
+        return Array(tags.prefix(5))
+    }
+
+    private func splitForStreamingPreview(_ text: String) -> [String] {
+        guard text.count > 48 else { return [text] }
+        let blocks = text.components(separatedBy: "\n\n")
+        if blocks.count >= 2 {
+            return blocks.enumerated().map { idx, block in
+                idx == blocks.count - 1 ? block : block + "\n\n"
+            }
+        }
+        let mid = text.index(text.startIndex, offsetBy: text.count / 2)
+        return [String(text[..<mid]), String(text[mid...])]
+    }
+}
+
+// MARK: - 离线高质量结构化体裁转换器（无模型兜底）
+
+private enum StructuredFallbackMatrixAdapter: Sendable {
+
+    static func convert(
+        sourceText: String,
+        platform: SocialPlatformChannel,
+        profile: CreatorVoiceProfile,
+        deAIOptions: DeAIHumanizerOptions,
+        customTweak: String?
+    ) -> PlatformRewriteDraft {
+        // 先跑一遍去 AI 味净化，确保兜底成稿天然干净
+        let humanized = DeAIHumanizer.humanize(sourceText, profile: profile, options: deAIOptions)
+        let cleanText = humanized.humanizedText
+        let points = extractCorePoints(from: cleanText)
+        let headline = buildHeadline(from: points, fallback: cleanText)
+        let catchphrase = profile.effectiveCatchphrases.first ?? defaultCatchphrase(for: profile.metrics.dominantPerspective)
+        let secondaryCatch = profile.effectiveCatchphrases.dropFirst().first ?? "关键一点"
+        let emoji = pickEmoji(for: profile, platform: platform)
+        let tweak = customTweak?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferConcise = tweak?.contains("短") == true || tweak?.contains("精简") == true || tweak?.contains("省流") == true
+        let preferSharper = tweak?.contains("犀利") == true || tweak?.contains("反转") == true || tweak?.contains("毒舌") == true
+
+        let selectedPoints = preferConcise ? Array(points.prefix(3)) : points
+
+        let (title, body, tags): (String, String, [String])
+        switch platform {
+        case .xiaohongshu:
+            (title, body, tags) = renderXiaohongshu(
+                headline: headline,
+                points: selectedPoints,
+                profile: profile,
+                catchphrase: catchphrase,
+                emoji: emoji,
+                sharper: preferSharper,
+                tweak: tweak
+            )
+        case .xThread:
+            (title, body, tags) = renderXThread(
+                headline: headline,
+                points: selectedPoints,
+                catchphrase: catchphrase,
+                sharper: preferSharper,
+                tweak: tweak
+            )
+        case .zhihu:
+            (title, body, tags) = renderZhihu(
+                headline: headline,
+                points: selectedPoints,
+                profile: profile,
+                catchphrase: catchphrase,
+                secondaryCatch: secondaryCatch,
+                tweak: tweak
+            )
+        case .wechatOfficial:
+            (title, body, tags) = renderWechatOfficial(
+                headline: headline,
+                points: selectedPoints,
+                profile: profile,
+                catchphrase: catchphrase,
+                secondaryCatch: secondaryCatch,
+                tweak: tweak
+            )
+        case .linkedIn:
+            (title, body, tags) = renderLinkedIn(
+                headline: headline,
+                points: selectedPoints,
+                profile: profile,
+                tweak: tweak
+            )
+        case .bilibiliScript:
+            (title, body, tags) = renderBilibiliScript(
+                headline: headline,
+                points: selectedPoints,
+                profile: profile,
+                catchphrase: catchphrase,
+                sharper: preferSharper,
+                tweak: tweak
+            )
+        }
+
+        let combined = ([title, body, tags.joined(separator: " ")]
+            .filter { !$0.isEmpty })
+            .joined(separator: "\n\n")
+        let report = DeAIHumanizer.diagnose(
+            combined,
+            extraTabooPhrases: deAIOptions.extraTabooPhrases + profile.avoidPhrases
+        )
+
+        return PlatformRewriteDraft(
+            platform: platform,
+            title: title,
+            body: body,
+            hashtags: tags,
+            naturalnessReport: report,
+            usedLLMEngine: false,
+            customTweakNote: tweak
+        )
+    }
+
+    // MARK: - 6 大平台原生结构渲染
+
+    private static func renderXiaohongshu(
+        headline: String,
+        points: [String],
+        profile: CreatorVoiceProfile,
+        catchphrase: String,
+        emoji: String,
+        sharper: Bool,
+        tweak: String?
+    ) -> (String, String, [String]) {
+        let prefix = emoji.isEmpty ? "" : "\(emoji) "
+        let title = sharper
+            ? "\(prefix)别再踩坑了！关于「\(headline)」的大实话"
+            : "\(prefix)\(catchphrase)：\(headline)（建议收藏）"
+
+        let opener = profile.metrics.dominantPerspective == .secondPersonDirect
+            ? "姐妹们/朋友们，今天把这件事一次性聊透，帮你少走弯路👇"
+            : "\(catchphrase)，我把最核心的结论直接摊开聊，不绕弯子。"
+
+        let bullets = points.prefix(4).enumerated().map { idx, pt -> String in
+            let marker = emoji.isEmpty ? "\(idx + 1)." : "\(idx + 1)️⃣"
+            return "\(marker) \(pt)"
+        }.joined(separator: "\n\n")
+
+        var closing = "你平时遇到类似情况是怎么处理的？评论区聊聊，我挨个回复～"
+        if let tweak, !tweak.isEmpty {
+            closing = "（按「\(tweak)」微调）\(closing)"
+        }
+
+        let body = [opener, bullets, closing].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return (title, body, SocialPlatformChannel.xiaohongshu.defaultHashtags)
+    }
+
+    private static func renderXThread(
+        headline: String,
+        points: [String],
+        catchphrase: String,
+        sharper: Bool,
+        tweak: String?
+    ) -> (String, String, [String]) {
+        let coreItems = Array(points.prefix(3))
+        let total = max(3, coreItems.count + 2)
+        let title = sharper
+            ? "1/\(total) 反常识结论：\(headline) — 多数人一开始就看反了。🧵"
+            : "1/\(total) \(catchphrase)，聊透「\(headline)」，省流版拆解。🧵"
+
+        var tweets: [String] = []
+        for (idx, pt) in coreItems.enumerated() {
+            let shortened = trimToConciseSentence(pt, maxChars: 120)
+            tweets.append("\(idx + 2)/\(total) \(shortened)")
+        }
+        let closingLead = tweak.map { "[\($0)] " } ?? ""
+        tweets.append("\(total)/\(total) \(closingLead)一句话带走：别看热闹，盯住真正能落地的动作。觉得有用欢迎转给正在纠结的人。")
+
+        return (title, tweets.joined(separator: "\n\n"), SocialPlatformChannel.xThread.defaultHashtags)
+    }
+
+    private static func renderZhihu(
+        headline: String,
+        points: [String],
+        profile: CreatorVoiceProfile,
+        catchphrase: String,
+        secondaryCatch: String,
+        tweak: String?
+    ) -> (String, String, [String]) {
+        let title = "先给结论：\(headline)"
+        let lead = points.first ?? headline
+        let rest = Array(points.dropFirst().prefix(3))
+
+        var blocks: [String] = [
+            "直接说核心判断：\(lead)",
+            "\(catchphrase)，很多人容易把表象当成原因。把这件事拆成几个关键层面来看，逻辑马上就清楚了："
+        ]
+
+        if !rest.isEmpty {
+            for (idx, pt) in rest.enumerated() {
+                blocks.append("**\(idx + 1). 拆解视角 \(idx + 1)**\n\(pt)")
+            }
+        }
+
+        let closingNote: String
+        if let tweak, !tweak.isEmpty {
+            closingNote = "\(secondaryCatch)，如果顺着「\(tweak)」再往前推一步，你会发现真正决定长期结果的，是执行细节而不是口号。"
+        } else {
+            closingNote = "\(secondaryCatch)，回到真实场景做取舍，比空谈概念管用得多。以上仅代表\(profile.name)视角的一线复盘，欢迎理性补充。"
+        }
+        blocks.append(closingNote)
+
+        return (title, blocks.joined(separator: "\n\n"), SocialPlatformChannel.zhihu.defaultHashtags)
+    }
+
+    private static func renderWechatOfficial(
+        headline: String,
+        points: [String],
+        profile: CreatorVoiceProfile,
+        catchphrase: String,
+        secondaryCatch: String,
+        tweak: String?
+    ) -> (String, String, [String]) {
+        let title = "深度复盘｜\(headline)"
+        let intro = "\(catchphrase)，最近围绕这件事的讨论很多，但真正讲到点子上的并不多。今天我试着从「\(profile.name)」的观察角度，把背后的脉络一次理顺。"
+
+        let sectionTitles = ["01 真正的核心，往往藏在细节里", "02 换个视角看清取舍", "03 下一步可以直接落地的动作"]
+        var sections: [String] = [intro]
+        for (idx, pt) in points.prefix(3).enumerated() {
+            let heading = idx < sectionTitles.count ? sectionTitles[idx] : "0\(idx + 1) 关键观察"
+            sections.append("## \(heading)\n\n\(pt)")
+        }
+
+        let quoteSource = points.last ?? headline
+        sections.append("> 金句摘录：\(trimToConciseSentence(quoteSource, maxChars: 64))")
+
+        let tail = tweak.map { "（编者按：本稿已按「\($0)」角度精修）" } ?? ""
+        sections.append("\(secondaryCatch)，好观点值得反复对照自己的真实工作流。\(tail)如果这篇对你有一点启发，欢迎点个「在看」或转发给同频的朋友。")
+
+        return (title, sections.joined(separator: "\n\n"), SocialPlatformChannel.wechatOfficial.defaultHashtags)
+    }
+
+    private static func renderLinkedIn(
+        headline: String,
+        points: [String],
+        profile: CreatorVoiceProfile,
+        tweak: String?
+    ) -> (String, String, [String]) {
+        let title = "A practical take on: \(headline)"
+        let opener = "最近和几位一线团队负责人复盘「\(headline)」时，有一个观察反复出现："
+        let bullets = points.prefix(3).map { "• \($0)" }.joined(separator: "\n")
+        let reflection = tweak.map { "结合「\($0)」重新审视，团队最容易忽略的往往是执行一致性。" }
+            ?? "站在「\(profile.name)」的实践视角，真正拉开差距的从来不是工具本身，而是判断力与落地节奏。"
+        let question = "你们团队目前在这件事上踩过最大的坑是什么？欢迎在评论区交流你的做法。"
+
+        let body = [opener, bullets, reflection, question].joined(separator: "\n\n")
+        return (title, body, SocialPlatformChannel.linkedIn.defaultHashtags)
+    }
+
+    private static func renderBilibiliScript(
+        headline: String,
+        points: [String],
+        profile: CreatorVoiceProfile,
+        catchphrase: String,
+        sharper: Bool,
+        tweak: String?
+    ) -> (String, String, [String]) {
+        let title = sharper
+            ? "[00:00 黄金3秒 Hook] 别划走！关于「\(headline)」，90% 的人都想错了！"
+            : "[00:00 黄金3秒 Hook] 哈喽大家好！\(catchphrase)，今天 3 分钟把「\(headline)」讲透！"
+
+        var scriptBlocks: [String] = [
+            "[镜头推进 · 屏幕上大字标题]\n各位先别急着下结论，我直接把最核心的干货摆在桌面上。"
+        ]
+
+        for (idx, pt) in points.prefix(3).enumerated() {
+            let cue = idx == 0 ? "[切白板/关键信息弹幕]" : (idx == 1 ? "[节奏加快 · 举个例子]" : "[拉回正面镜头 · 敲黑板]")
+            scriptBlocks.append("\(cue)\n第 \(idx + 1) 个重点：\(pt)")
+        }
+
+        let tweakCue = tweak.map { "[口播微调提示：\($0)]\n" } ?? ""
+        scriptBlocks.append("\(tweakCue)[结尾互动 CTA]\n好了，这期「\(profile.name)」风格省流拆解就到这里！你更认同哪一条？把你的看法打在弹幕和评论区，觉得讲得实在别忘了长按点赞一键三连，我们下期见！")
+
+        return (title, scriptBlocks.joined(separator: "\n\n"), SocialPlatformChannel.bilibiliScript.defaultHashtags)
+    }
+
+    // MARK: - 文本提炼工具
+
+    private static func extractCorePoints(from text: String) -> [String] {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let rawParagraphs = normalized
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { stripMarkdownPrefix($0) }
+            .filter { $0.count >= 6 }
+
+        if rawParagraphs.count >= 2 {
+            return Array(rawParagraphs.prefix(5))
+        }
+
+        // 单段长文按中文/英文句末切分
+        var sentences: [String] = []
+        var current = ""
+        for ch in normalized {
+            current.append(ch)
+            if ch == "。" || ch == "！" || ch == "？" || ch == "!" || ch == "?" {
+                let s = stripMarkdownPrefix(current.trimmingCharacters(in: .whitespacesAndNewlines))
+                if s.count >= 6 { sentences.append(s) }
+                current = ""
+            }
+        }
+        let tail = stripMarkdownPrefix(current.trimmingCharacters(in: .whitespacesAndNewlines))
+        if tail.count >= 6 { sentences.append(tail) }
+
+        if !sentences.isEmpty {
+            return Array(sentences.prefix(5))
+        }
+        return [normalized.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+
+    private static func buildHeadline(from points: [String], fallback: String) -> String {
+        let candidate = points.first ?? fallback
+        let cleaned = candidate
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        if cleaned.count <= 26 {
+            return cleaned
+        }
+        if let comma = cleaned.firstIndex(where: { $0 == "，" || $0 == "," || $0 == "：" || $0 == ":" }) {
+            let prefix = String(cleaned[..<comma])
+            if prefix.count >= 8 && prefix.count <= 28 {
+                return prefix
+            }
+        }
+        return String(cleaned.prefix(24))
+    }
+
+    private static func stripMarkdownPrefix(_ line: String) -> String {
+        line.replacingOccurrences(
+            of: #"^(?:#{1,6}\s+|[-*•]\s+|\d+[.、)]\s+|>\s+)"#,
+            with: "",
+            options: .regularExpression
+        )
+        .replacingOccurrences(of: "**", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func trimToConciseSentence(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        return String(text.prefix(maxChars - 1)) + "…"
+    }
+
+    private static func defaultCatchphrase(for perspective: VoicePersonPerspective) -> String {
+        switch perspective {
+        case .firstPersonSingular: return "说白了"
+        case .firstPersonPlural:   return "换个视角看"
+        case .secondPersonDirect:  return "讲真"
+        case .thirdPersonObjective: return "拆开来看"
+        }
+    }
+
+    private static func pickEmoji(for profile: CreatorVoiceProfile, platform: SocialPlatformChannel) -> String {
+        if profile.metrics.emojiDensity == .none {
+            return ""
+        }
+        if let fav = profile.metrics.favoriteEmojis.first {
+            return fav
+        }
+        switch platform {
+        case .xiaohongshu:    return "✨"
+        case .bilibiliScript: return "🎬"
+        default:              return ""
+        }
+    }
+}
