@@ -1183,3 +1183,529 @@ enum ShortVideoScriptService {
         }
     }
 }
+
+// MARK: - 剪映 / Premiere / Final Cut Pro 标准 SRT & WebVTT 时间轴字幕导出
+
+/// 支持导出的标准时间轴字幕格式。
+enum ShortVideoSubtitleFormat: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case srt
+    case vtt
+
+    var id: String { rawValue }
+
+    var fileExtension: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .srt: return "SRT 字幕（剪映 / Premiere / FCP）"
+        case .vtt: return "WebVTT 字幕（网页 / YouTube / B 站）"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .srt: return ".srt"
+        case .vtt: return ".vtt"
+        }
+    }
+}
+
+/// 呼吸短句断行与时间轴字幕导出配置。
+struct ShortVideoSubtitleOptions: Codable, Hashable, Sendable {
+    /// 单行字幕最大等效汉字数（默认 14 汉字，严防 9:16 竖屏字幕换行或遮挡画面主体）。
+    var maxChineseCharsPerLine: Int
+    /// 是否按剪映/短视频规范剥离字幕句尾逗号、句号、分号（保留问号与感叹号）。
+    var stripTrailingSoftPunctuation: Bool
+    /// 单条字幕保底展示时长（秒），避免一闪而过。
+    var minimumCueDuration: TimeInterval
+    /// 是否在多模型交锋镜头的字幕前加 `[模型名] ` 标签（默认关闭保持画面清爽）。
+    var includeSpeakerPrefix: Bool
+
+    static let `default` = ShortVideoSubtitleOptions()
+
+    init(
+        maxChineseCharsPerLine: Int = 14,
+        stripTrailingSoftPunctuation: Bool = true,
+        minimumCueDuration: TimeInterval = 0.45,
+        includeSpeakerPrefix: Bool = false
+    ) {
+        self.maxChineseCharsPerLine = max(6, min(28, maxChineseCharsPerLine))
+        self.stripTrailingSoftPunctuation = stripTrailingSoftPunctuation
+        self.minimumCueDuration = max(0.2, min(1.5, minimumCueDuration))
+        self.includeSpeakerPrefix = includeSpeakerPrefix
+    }
+}
+
+extension ShortVideoScriptService {
+
+    // MARK: - 3. 呼吸短句自动断行（单行 ≤14 汉字防遮挡）
+
+    /// 将口播台词按自然呼吸气口切分为适合短视频大字字幕的短句数组：
+    /// - 优先在强句末（。！？；）与次停顿（，、：）处切分；
+    /// - 超过单行限宽（默认 14 等效汉字）时在自然连词或均衡中点切分，绝不把英文单词或数字从中间腰斩；
+    /// - 合并过短相邻气口碎片（前提是不越过限宽），避免出现孤零零的 1~2 字字幕。
+    static func splitIntoBreathPhrases(
+        _ spokenLine: String,
+        options: ShortVideoSubtitleOptions = .default
+    ) -> [String] {
+        let cleaned = stripMarkdown(spokenLine)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+
+        let maxWidth = Double(options.maxChineseCharsPerLine)
+
+        // 第一步：按强标点拆成主句（保留 ？! 情绪标点）
+        struct RawClause {
+            var text: String
+            var endedStrong: Bool
+        }
+
+        let strongEnders: Set<Character> = ["。", "！", "!", "？", "?", "；", ";", "\n"]
+        let softBreakers: Set<Character> = ["，", ",", "、", "：", ":", "—", "–"]
+        let keepPunctuation: Set<Character> = ["？", "?", "！", "!"]
+
+        var majorClauses: [RawClause] = []
+        var buffer = ""
+        for ch in cleaned {
+            if strongEnders.contains(ch) {
+                if keepPunctuation.contains(ch) {
+                    buffer.append(ch)
+                }
+                let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    majorClauses.append(RawClause(text: trimmed, endedStrong: true))
+                }
+                buffer = ""
+            } else {
+                buffer.append(ch)
+            }
+        }
+        let tailMajor = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tailMajor.isEmpty {
+            majorClauses.append(RawClause(text: tailMajor, endedStrong: true))
+        }
+
+        // 第二步：每个主句再按次停顿拆成呼吸短语，并合并过短相邻段（不越过 maxWidth）
+        var breathPieces: [String] = []
+        for major in majorClauses {
+            var subClauses: [String] = []
+            var subBuf = ""
+            let chars = Array(major.text)
+            for (idx, ch) in chars.enumerated() {
+                // 数字千分位逗号不切（如 1,000）
+                let isNumericComma = (ch == ",")
+                    && idx > 0
+                    && idx + 1 < chars.count
+                    && SpeechDurationEstimator.isASCIIDigit(chars[idx - 1])
+                    && SpeechDurationEstimator.isASCIIDigit(chars[idx + 1])
+
+                if softBreakers.contains(ch) && !isNumericComma {
+                    let piece = sanitizeCueFragment(subBuf, stripTrailingSoft: options.stripTrailingSoftPunctuation)
+                    if !piece.isEmpty { subClauses.append(piece) }
+                    subBuf = ""
+                } else {
+                    subBuf.append(ch)
+                }
+            }
+            let lastSub = sanitizeCueFragment(subBuf, stripTrailingSoft: options.stripTrailingSoftPunctuation)
+            if !lastSub.isEmpty { subClauses.append(lastSub) }
+
+            // 合并同一主句内相邻短碎片（例如 "其实" + "没那么复杂" -> "其实没那么复杂"）
+            var merged: [String] = []
+            for piece in subClauses {
+                if let prev = merged.last,
+                   !prev.hasSuffix("？"), !prev.hasSuffix("?"), !prev.hasSuffix("！"), !prev.hasSuffix("!") {
+                    let prevWidth = SpeechDurationEstimator.visualChineseWidth(of: prev)
+                    let pieceWidth = SpeechDurationEstimator.visualChineseWidth(of: piece)
+                    let sep = needsSpaceBetween(prev, piece) ? " " : ""
+                    let sepWidth = sep.isEmpty ? 0.0 : 0.25
+                    if (prevWidth <= 5.0 || pieceWidth <= 4.0) && (prevWidth + sepWidth + pieceWidth) <= maxWidth {
+                        merged[merged.count - 1] = prev + sep + piece
+                        continue
+                    }
+                }
+                merged.append(piece)
+            }
+
+            // 第三步：对仍超出单行限宽的长句按原子词元均衡切分
+            for piece in merged {
+                let wrapped = wrapLongPhrase(piece, maxWidth: maxWidth, stripTrailingSoft: options.stripTrailingSoftPunctuation)
+                breathPieces.append(contentsOf: wrapped)
+            }
+        }
+
+        return breathPieces.filter { !$0.isEmpty }
+    }
+
+    // MARK: - 4. 毫秒级时间轴对齐与 SRT / WebVTT 导出
+
+    /// 按各分镜起止时间与口播真实语速权重，为全片生成严格单调、零重叠、毫秒级对齐的 `SubtitleCue` 列表。
+    static func buildSubtitleCues(
+        for project: ShortVideoScriptProject,
+        options: ShortVideoSubtitleOptions = .default
+    ) -> [SubtitleCue] {
+        guard !project.shots.isEmpty else { return [] }
+        let timelineShots = SpeechDurationEstimator.recalculateTimeline(shots: project.shots, pace: project.pace)
+        var cues: [SubtitleCue] = []
+        var nextIndex = 1
+        var previousEndMs = 0
+
+        for shot in timelineShots {
+            let phrases = splitIntoBreathPhrases(shot.spokenLine, options: options)
+            guard !phrases.isEmpty else { continue }
+
+            let rawStartMs = max(previousEndMs, milliseconds(from: shot.startSeconds))
+            let rawEndMs = max(rawStartMs + 200, milliseconds(from: shot.endSeconds))
+            let shotSpanMs = rawEndMs - rawStartMs
+
+            let weights: [Double] = phrases.map { phrase in
+                let est = SpeechDurationEstimator.analyze(phrase, pace: project.pace).totalSeconds
+                return max(0.25, est)
+            }
+            let totalWeight = weights.reduce(0, +)
+
+            var cursorMs = rawStartMs
+            let minCueMs = min(
+                milliseconds(from: options.minimumCueDuration),
+                max(120, shotSpanMs / max(1, phrases.count))
+            )
+
+            for (idx, phrase) in phrases.enumerated() {
+                let remainingCues = phrases.count - idx - 1
+                let cueEndMs: Int
+                if idx == phrases.count - 1 {
+                    cueEndMs = rawEndMs
+                } else {
+                    let proportional = Int((Double(shotSpanMs) * (weights[idx] / totalWeight)).rounded())
+                    let maxAllowedEnd = rawEndMs - remainingCues * minCueMs
+                    let candidate = cursorMs + max(minCueMs, proportional)
+                    cueEndMs = max(cursorMs + 100, min(maxAllowedEnd, candidate))
+                }
+
+                let finalText: String
+                if options.includeSpeakerPrefix, let tag = shot.speakerTag, !tag.isEmpty, idx == 0 {
+                    finalText = "[\(tag)] \(phrase)"
+                } else {
+                    finalText = phrase
+                }
+
+                cues.append(
+                    SubtitleCue(
+                        index: nextIndex,
+                        shotIndex: shot.index,
+                        startSeconds: Double(cursorMs) / 1000.0,
+                        endSeconds: Double(cueEndMs) / 1000.0,
+                        text: finalText,
+                        speakerTag: shot.speakerTag
+                    )
+                )
+                nextIndex += 1
+                cursorMs = cueEndMs
+                previousEndMs = cueEndMs
+            }
+        }
+
+        return cues
+    }
+
+    /// 格式化标准 SubRip (SRT) 毫秒时间码：`HH:MM:SS,mmm`（如 `00:00:03,200`）。
+    static func formatSRTTimecode(_ seconds: TimeInterval) -> String {
+        formatTimecode(seconds, millisecondSeparator: ",")
+    }
+
+    /// 格式化标准 WebVTT 毫秒时间码：`HH:MM:SS.mmm`（如 `00:00:03.200`）。
+    static func formatVTTTimecode(_ seconds: TimeInterval) -> String {
+        formatTimecode(seconds, millisecondSeparator: ".")
+    }
+
+    /// 导出剪映 / Premiere / Final Cut Pro 可直接导入对齐的标准 `.srt` 字幕全文。
+    static func exportSRT(
+        project: ShortVideoScriptProject,
+        options: ShortVideoSubtitleOptions = .default
+    ) -> String {
+        let cues = buildSubtitleCues(for: project, options: options)
+        return renderSRT(from: cues)
+    }
+
+    /// 由给定 `SubtitleCue` 数组渲染标准 `.srt` 文本。
+    static func renderSRT(from cues: [SubtitleCue]) -> String {
+        guard !cues.isEmpty else { return "" }
+        let blocks: [String] = cues.enumerated().map { idx, cue in
+            let start = formatSRTTimecode(cue.startSeconds)
+            let end = formatSRTTimecode(cue.endSeconds)
+            return "\(idx + 1)\n\(start) --> \(end)\n\(cue.text)"
+        }
+        return blocks.joined(separator: "\n\n") + "\n"
+    }
+
+    /// 导出标准 `.vtt` (WebVTT) 时间轴字幕全文。
+    static func exportWebVTT(
+        project: ShortVideoScriptProject,
+        options: ShortVideoSubtitleOptions = .default
+    ) -> String {
+        let cues = buildSubtitleCues(for: project, options: options)
+        return renderWebVTT(from: cues, title: project.title)
+    }
+
+    /// 由给定 `SubtitleCue` 数组渲染标准 `WEBVTT` 文本。
+    static func renderWebVTT(from cues: [SubtitleCue], title: String? = nil) -> String {
+        var lines: [String] = ["WEBVTT"]
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            lines.append("NOTE \(title)")
+        }
+        lines.append("")
+        for (idx, cue) in cues.enumerated() {
+            let start = formatVTTTimecode(cue.startSeconds)
+            let end = formatVTTTimecode(cue.endSeconds)
+            lines.append("\(idx + 1)")
+            lines.append("\(start) --> \(end)")
+            lines.append(cue.text)
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 统一入口按指定格式导出字幕文本。
+    static func exportSubtitle(
+        project: ShortVideoScriptProject,
+        format: ShortVideoSubtitleFormat,
+        options: ShortVideoSubtitleOptions = .default
+    ) -> String {
+        switch format {
+        case .srt: return exportSRT(project: project, options: options)
+        case .vtt: return exportWebVTT(project: project, options: options)
+        }
+    }
+
+    /// 一键保存 `.srt` 或 `.vtt` 字幕文件到本地目录，供剪映 / Final Cut Pro / Premiere 直接拖拽导入字幕轨。
+    @discardableResult
+    static func saveSubtitleFile(
+        project: ShortVideoScriptProject,
+        format: ShortVideoSubtitleFormat = .srt,
+        options: ShortVideoSubtitleOptions = .default,
+        directory: URL? = nil
+    ) throws -> URL {
+        let content = exportSubtitle(project: project, format: format, options: options)
+        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ShortVideoScriptError.emptyShots
+        }
+        let targetDir = try resolveExportDirectory(explicit: directory)
+        let stem = sanitizedExportFileStem(for: project.title)
+        let fileURL = targetDir.appendingPathComponent("\(stem).\(format.fileExtension)")
+        do {
+            try Data(content.utf8).write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            throw ShortVideoScriptError.exportFailed(error.localizedDescription)
+        }
+    }
+
+    /// 清洗导出文件名（保留中英文与数字，去除路径分隔符与非法符号）。
+    static func sanitizedExportFileStem(for rawTitle: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+        let filtered = rawTitle
+            .components(separatedBy: invalid)
+            .joined(separator: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ._"))
+        let stem = filtered.isEmpty ? "kown_short_video" : String(filtered.prefix(48))
+        return stem
+    }
+
+    static func resolveExportDirectory(explicit: URL?) throws -> URL {
+        let dir = explicit ?? Platform.userDocumentsDir.appendingPathComponent("KownShortVideos", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        } catch {
+            throw ShortVideoScriptError.exportFailed("无法创建导出目录：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 字幕断行与时间码私有辅助
+
+    private static func milliseconds(from seconds: TimeInterval) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int((seconds * 1000.0).rounded())
+    }
+
+    private static func formatTimecode(_ seconds: TimeInterval, millisecondSeparator: String) -> String {
+        let totalMs = milliseconds(from: seconds)
+        let ms = totalMs % 1000
+        let totalSecs = totalMs / 1000
+        let secs = totalSecs % 60
+        let mins = (totalSecs / 60) % 60
+        let hours = totalSecs / 3600
+        return String(format: "%02d:%02d:%02d%@%03d", hours, mins, secs, millisecondSeparator, ms)
+    }
+
+    private static func sanitizeCueFragment(_ raw: String, stripTrailingSoft: Bool) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 去掉开头的孤立软标点
+        let leadingTrim = CharacterSet(charactersIn: " ，,、。；;：:—–")
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let first = s.first, first.unicodeScalars.allSatisfy({ leadingTrim.contains($0) }) {
+            s.removeFirst()
+        }
+        if stripTrailingSoft {
+            let trailingSoft = CharacterSet(charactersIn: " ，,、。；;：:—–")
+            while let last = s.last, last.unicodeScalars.allSatisfy({ trailingSoft.contains($0) }) {
+                s.removeLast()
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func needsSpaceBetween(_ lhs: String, _ rhs: String) -> Bool {
+        guard let last = lhs.last, let first = rhs.first else { return false }
+        let lhsASCII = SpeechDurationEstimator.isASCIILetter(last) || SpeechDurationEstimator.isASCIIDigit(last)
+        let rhsASCII = SpeechDurationEstimator.isASCIILetter(first) || SpeechDurationEstimator.isASCIIDigit(first)
+        return lhsASCII && rhsASCII
+    }
+
+    /// 将单句拆成原子词元（每个汉字为一个原子，连续英文词/数字如 `GPT-4o`、`99.8%` 为不可分割原子）。
+    private static func tokenizeForWrapping(_ text: String) -> [String] {
+        var tokens: [String] = []
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch.isWhitespace {
+                i += 1
+                continue
+            }
+            if SpeechDurationEstimator.isASCIILetter(ch) || SpeechDurationEstimator.isASCIIDigit(ch) {
+                var word = String(ch)
+                var j = i + 1
+                while j < chars.count {
+                    let c = chars[j]
+                    if SpeechDurationEstimator.isASCIILetter(c)
+                        || SpeechDurationEstimator.isASCIIDigit(c)
+                        || c == "-" || c == "_" || c == "'" || c == "%" || c == "+" {
+                        word.append(c)
+                        j += 1
+                    } else if c == "." && j + 1 < chars.count &&
+                                (SpeechDurationEstimator.isASCIILetter(chars[j + 1]) || SpeechDurationEstimator.isASCIIDigit(chars[j + 1])) {
+                        word.append(c)
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                tokens.append(word)
+                i = j
+            } else {
+                // 闭合引号/右括号/末尾感叹号尽量附着在前一 token 上避免孤立在行首
+                let attachToPrev: Set<Character> = ["”", "」", "》", ")", "）", "？", "?", "！", "!"]
+                if attachToPrev.contains(ch), !tokens.isEmpty {
+                    tokens[tokens.count - 1].append(ch)
+                } else {
+                    tokens.append(String(ch))
+                }
+                i += 1
+            }
+        }
+        return tokens
+    }
+
+    /// 将超过单行限宽的长句切分为视觉宽度均 ≤ `maxWidth` 的均衡呼吸短句。
+    private static func wrapLongPhrase(
+        _ phrase: String,
+        maxWidth: Double,
+        stripTrailingSoft: Bool
+    ) -> [String] {
+        let totalWidth = SpeechDurationEstimator.visualChineseWidth(of: phrase)
+        if totalWidth <= maxWidth {
+            return [phrase]
+        }
+
+        let tokens = tokenizeForWrapping(phrase)
+        guard tokens.count > 1 else { return [phrase] }
+
+        // 计算目标行数与每行理想均衡宽度（防止前面塞满 14 字、最后孤零零剩 2 字）
+        let estimatedLines = max(2, Int(ceil(totalWidth / maxWidth)))
+        let balancedTarget = min(maxWidth, max(maxWidth * 0.68, totalWidth / Double(estimatedLines) + 1.0))
+        let breakLeadChars: Set<String> = ["但", "却", "而", "并", "或", "就", "把", "让", "在", "从", "对", "跟", "比", "其", "因", "所", "如", "直", "结"]
+
+        var lines: [String] = []
+        var currentTokens: [String] = []
+        var currentWidth: Double = 0
+
+        for (idx, token) in tokens.enumerated() {
+            let tokenWidth = SpeechDurationEstimator.visualChineseWidth(of: token)
+            let needsSpace = currentTokens.last.map { needsSpaceBetween($0, token) } ?? false
+            let spaceWidth = needsSpace ? 0.25 : 0.0
+            let projected = currentWidth + spaceWidth + tokenWidth
+
+            let remainingTokens = tokens[(idx)...]
+            let remainingWidth = remainingTokens.reduce(0.0) { acc, t in
+                acc + SpeechDurationEstimator.visualChineseWidth(of: t)
+            }
+
+            // 如果加入当前 token 超出绝对上限，或在接近均衡点且遇到自然连词开头时断行
+            let exceedsHardLimit = !currentTokens.isEmpty && projected > maxWidth
+            let goodNaturalBreak = !currentTokens.isEmpty
+                && currentWidth >= balancedTarget * 0.82
+                && remainingWidth >= 3.0
+                && remainingWidth <= maxWidth * Double(estimatedLines - lines.count)
+                && breakLeadChars.contains(token)
+
+            if exceedsHardLimit || goodNaturalBreak {
+                let lineText = joinTokens(currentTokens)
+                let cleaned = sanitizeCueFragment(lineText, stripTrailingSoft: stripTrailingSoft)
+                if !cleaned.isEmpty { lines.append(cleaned) }
+                currentTokens = [token]
+                currentWidth = tokenWidth
+            } else {
+                currentTokens.append(token)
+                currentWidth = projected
+            }
+        }
+
+        if !currentTokens.isEmpty {
+            let tail = sanitizeCueFragment(joinTokens(currentTokens), stripTrailingSoft: stripTrailingSoft)
+            if !tail.isEmpty {
+                // 若最后一行只剩 1~2 字孤儿，尽量从上一行尾部借 2~3 字做视觉平衡（前提是都不超 maxWidth）
+                if SpeechDurationEstimator.visualChineseWidth(of: tail) <= 2.5,
+                   let prev = lines.last {
+                    let combined = prev + (needsSpaceBetween(prev, tail) ? " " : "") + tail
+                    if SpeechDurationEstimator.visualChineseWidth(of: combined) <= maxWidth {
+                        lines[lines.count - 1] = combined
+                    } else {
+                        let prevTokens = tokenizeForWrapping(prev)
+                        if prevTokens.count >= 5 {
+                            let splitAt = prevTokens.count - 2
+                            let newPrev = joinTokens(Array(prevTokens[..<splitAt]))
+                            let newTail = joinTokens(Array(prevTokens[splitAt...]) + currentTokens)
+                            if SpeechDurationEstimator.visualChineseWidth(of: newPrev) <= maxWidth,
+                               SpeechDurationEstimator.visualChineseWidth(of: newTail) <= maxWidth {
+                                lines[lines.count - 1] = newPrev
+                                lines.append(newTail)
+                            } else {
+                                lines.append(tail)
+                            }
+                        } else {
+                            lines.append(tail)
+                        }
+                    }
+                } else {
+                    lines.append(tail)
+                }
+            }
+        }
+
+        return lines
+    }
+
+    private static func joinTokens(_ tokens: [String]) -> String {
+        var output = ""
+        for token in tokens {
+            if !output.isEmpty && needsSpaceBetween(output, token) {
+                output.append(" ")
+            }
+            output.append(token)
+        }
+        return output
+    }
+}
