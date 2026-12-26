@@ -872,3 +872,103 @@ enum SocialPosterCreatorStore {
         defaults.removeObject(forKey: storageKey)
     }
 }
+
+// MARK: - 配套社媒爆款发帖文案一键生成器
+
+/// 一键生成的配套社媒发帖文案结构。
+struct GeneratedSocialPosterCopy: Equatable, Sendable {
+    let hookTitle: String
+    let body: String
+    let hashtags: [String]
+    let fullText: String
+}
+
+/// 根据当前海报分歧结论、目标社媒画幅比例与创作者署名自动生成高互动发帖文案，严格遵守 SafeShare PII 脱敏。
+enum SocialPosterCopyGenerator {
+    static func generate(
+        payload: PosterGlancePayload,
+        options: PosterGlanceRenderOptions
+    ) -> GeneratedSocialPosterCopy {
+        let resolved = payload.resolvedForDisplay(options: options).payload
+        let modelCount = max(resolved.cards.count, 1)
+        let hasDissent = resolved.cards.contains(where: \.isDissenting)
+        let cleanPrompt = resolved.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptSnippet = cleanPrompt.isEmpty ? "这个热门问题" : cleanPrompt
+        let summary = resolved.bannerSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let divergence = resolved.bannerDivergence.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hookTitle: String
+        let callToAction: String
+        var tags: [String]
+
+        switch options.aspectStyle {
+        case .portrait3x4:
+            hookTitle = hasDissent
+                ? "🔥 实测 \(modelCount) 个 AI 居然吵起来了：\(summary)！"
+                : "✅ 同时问了 \(modelCount) 个 AI，结论居然全票一致：\(summary)"
+            callToAction = hasDissent
+                ? "👇 你更站多数派还是异议派？评论区聊聊你的判断！"
+                : "👇 你认同这波 AI 共识吗？评论区说说你的看法！"
+            tags = ["#AI实测", "#多模型对比", "#小红书AI", "#Kown一眼看结论"]
+        case .story9x16:
+            hookTitle = hasDissent
+                ? "⚡ \(modelCount) 大 AI 同题翻车还是反转？\(summary)！"
+                : "⚡ \(modelCount) 大 AI 一眼看结论：\(summary)"
+            callToAction = "投票区：这题你会听哪个 AI 的？"
+            tags = ["#AI对比", "#大模型评测", "#科技日常", "#Kown"]
+        case .landscape16x9:
+            hookTitle = "【多模型横评】\(promptSnippet) — \(summary)"
+            callToAction = "完整结论卡见配图，欢迎转发讨论你心中的最优解。"
+            tags = ["#AI评测", "#LLM对比", "#多模型工作流", "#Kown"]
+        case .square1x1, .none:
+            hookTitle = "把「\(promptSnippet)」同时抛给 \(modelCount) 个 AI：\(summary)"
+            callToAction = hasDissent
+                ? "同样的问题，不同模型给的理由完全不一样，你站哪一边？"
+                : "这回几个主流模型观点难得一致，你怎么看？"
+            tags = ["#AI对比", "#多模型实测", "#实用干货", "#Kown一眼看结论"]
+        }
+
+        tags.append(hasDissent ? "#AI分歧现场" : "#AI达成共识")
+
+        var bodyLines: [String] = []
+        bodyLines.append("📌 提问：\(promptSnippet)")
+        if !divergence.isEmpty {
+            bodyLines.append("⚡️ \(divergence)")
+        }
+
+        let cardBullets = resolved.cards.prefix(4).map { card -> String in
+            let label = card.headerLabel(for: options.labelMode)
+            let marker = card.isDissenting ? "🔸" : "▫️"
+            return "\(marker) \(label)【\(card.verdict)】：\(card.rationale)"
+        }
+        if !cardBullets.isEmpty {
+            bodyLines.append(contentsOf: cardBullets)
+        }
+
+        bodyLines.append(callToAction)
+
+        let sig = options.creatorSignature
+        if sig.isEnabled && (sig.hasVisibleIdentity || sig.sanitizedShareURL != nil) {
+            var creditParts: [String] = []
+            if !sig.trimmedDisplayName.isEmpty { creditParts.append(sig.trimmedDisplayName) }
+            if !sig.normalizedHandle.isEmpty { creditParts.append(sig.normalizedHandle) }
+            if !creditParts.isEmpty {
+                bodyLines.append("— 整理自 \(creditParts.joined(separator: " "))")
+            }
+            if let shareURL = sig.sanitizedShareURL {
+                bodyLines.append("🔗 \(shareURL)")
+            }
+        }
+
+        let bodyText = bodyLines.joined(separator: "\n")
+        let hashtagLine = tags.joined(separator: " ")
+        let fullText = "\(hookTitle)\n\n\(bodyText)\n\n\(hashtagLine)"
+
+        return GeneratedSocialPosterCopy(
+            hookTitle: hookTitle,
+            body: bodyText,
+            hashtags: tags,
+            fullText: fullText
+        )
+    }
+}

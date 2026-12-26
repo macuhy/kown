@@ -7,7 +7,7 @@ import UIKit
 #endif
 
 /// 分享海报编辑弹窗在浅色 / 深色系统外观下的高对比色策略（纯逻辑，便于单测验证）。
-/// 1:1 海报画布本身维持皇家深海蓝 + 纯白 / 鹅黄锁定配色，不随系统外观反色；
+/// 海报画布本身维持所选皮肤的锁定配色，不随系统外观反色；
 /// 弹窗自身的编辑控件与半透明徽标胶囊则根据系统外观自动切换高对比前景色，根治深色模式下黑底黑字问题。
 enum PosterShareSheetContrast {
     enum Tone: Equatable, Sendable {
@@ -55,6 +55,24 @@ enum PosterShareSheetContrast {
             ? Color(red: 0.18, green: 0.40, blue: 0.90)
             : PosterGlancePalette.royalBlueCanvas
     }
+
+    static func swatchCardBackground(isSelected: Bool, colorScheme: ColorScheme) -> Color {
+        if isSelected {
+            return colorScheme == .dark
+                ? Color(red: 0.16, green: 0.28, blue: 0.56).opacity(0.60)
+                : PosterGlancePalette.royalBlueCanvas.opacity(0.10)
+        }
+        return Color.platformControlBackground.opacity(colorScheme == .dark ? 0.78 : 0.72)
+    }
+
+    static func swatchCardBorder(isSelected: Bool, colorScheme: ColorScheme) -> Color {
+        if isSelected {
+            return colorScheme == .dark
+                ? PosterGlancePalette.amberBanner
+                : PosterGlancePalette.royalBlueCanvas
+        }
+        return Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10)
+    }
 }
 
 /// 打开「一眼看结论」分享海报弹窗的请求载荷。
@@ -71,7 +89,7 @@ struct PosterGlanceShareRequest: Identifiable, Sendable {
     }
 }
 
-/// 1:1 高清「四个 AI，一眼看结论」分享海报实时预览与导出弹窗。
+/// 高清「四个 AI，一眼看结论」社交海报工坊弹窗：支持 6 款皮肤色卡秒切、4 大社媒画幅比例、创作者 IP 二维码与一键配套发帖文案。
 struct GlancePosterShareSheetView: View {
     let request: PosterGlanceShareRequest
 
@@ -79,12 +97,14 @@ struct GlancePosterShareSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTurnID: UUID
     @State private var payload: PosterGlancePayload
-    @State private var options = PosterGlanceRenderOptions()
+    @State private var options: PosterGlanceRenderOptions
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
     @State private var isExporting = false
-    @State private var expandCardEditors = true
+    @State private var expandCreatorEditor: Bool
+    @State private var expandCardEditors = false
     @State private var previewViewportWidth: CGFloat = 460
+    @State private var previewViewportHeight: CGFloat = 580
     #if os(iOS)
     @State private var activityPayload: PosterGlanceActivityPayload?
     #endif
@@ -92,9 +112,16 @@ struct GlancePosterShareSheetView: View {
     init(request: PosterGlanceShareRequest) {
         self.request = request
         let initialTurn = request.initialTurn ?? Turn(prompt: "", systemPrompt: "")
-        let initialOptions = PosterGlanceRenderOptions(labelMode: request.initialLabelMode)
+        let savedCreator = SocialPosterCreatorStore.load()
+        let initialOptions = PosterGlanceRenderOptions(
+            labelMode: request.initialLabelMode,
+            skin: SocialPosterSkinCatalog.defaultSkinID,
+            aspectStyle: .portrait3x4,
+            creatorSignature: savedCreator
+        )
         _selectedTurnID = State(initialValue: initialTurn.id)
         _options = State(initialValue: initialOptions)
+        _expandCreatorEditor = State(initialValue: savedCreator.isEnabled)
         _payload = State(
             initialValue: PosterGlanceBuilder.build(
                 from: initialTurn,
@@ -108,14 +135,24 @@ struct GlancePosterShareSheetView: View {
         request.turns.first(where: { $0.id == selectedTurnID }) ?? request.initialTurn
     }
 
+    private var activeSkin: SocialPosterSkinTokens {
+        SocialPosterSkinCatalog.tokens(for: options.skin)
+    }
+
     private var resolvedOutput: (payload: PosterGlancePayload, report: ExportSanitizationReport) {
         payload.resolvedForDisplay(options: options)
     }
 
     private var activeCanvasWidth: CGFloat {
-        options.style == .royalPoster
-            ? PosterGlanceRenderer.posterCanvasWidth
-            : PosterGlanceRenderer.compactCanvasWidth
+        PosterGlanceRenderer.canvasWidth(for: options)
+    }
+
+    private var activeFixedCanvasSize: CGSize? {
+        PosterGlanceRenderer.fixedCanvasPointSize(for: options)
+    }
+
+    private var generatedSocialCopy: GeneratedSocialPosterCopy {
+        SocialPosterCopyGenerator.generate(payload: payload, options: options)
     }
 
     var body: some View {
@@ -130,8 +167,9 @@ struct GlancePosterShareSheetView: View {
             Divider()
             exportActionFooter
         }
+        .kownEraseToAnyView()
         #if os(macOS)
-        .frame(minWidth: 900, idealWidth: 980, minHeight: 700, idealHeight: 780)
+        .frame(minWidth: 940, idealWidth: 1040, minHeight: 720, idealHeight: 800)
         #else
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -147,6 +185,10 @@ struct GlancePosterShareSheetView: View {
                 labelMode: options.labelMode
             )
         }
+        .onChange(of: options.creatorSignature) { _, updated in
+            SocialPosterCreatorStore.save(updated)
+        }
+        .kownEraseToAnyView()
     }
 
     // MARK: - 顶部标题栏
@@ -155,19 +197,21 @@ struct GlancePosterShareSheetView: View {
         HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(PosterGlancePalette.royalBlueCanvas)
-                Image(systemName: "rectangle.grid.2x2.fill")
+                    .fill(activeSkin.canvasGradient)
+                Image(systemName: activeSkin.symbolName)
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(PosterGlancePalette.amberBanner)
+                    .foregroundStyle(activeSkin.bannerFill.color)
             }
             .frame(width: 34, height: 34)
+            .kownEraseToAnyView()
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("一眼看结论 · 分享海报")
+                Text("一眼看结论 · 爆款海报工坊")
                     .font(.system(.headline, design: .rounded).weight(.bold))
-                Text("\(request.mode.localizedDisplayName)模式 · 3× 高清 PNG 实时预览")
+                Text("\(request.mode.localizedDisplayName)模式 · \(activeSkin.name) · 3× 高清 PNG")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 8)
@@ -180,7 +224,8 @@ struct GlancePosterShareSheetView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 190)
+                .frame(maxWidth: 180)
+                .kownEraseToAnyView()
             }
 
             Button {
@@ -205,6 +250,7 @@ struct GlancePosterShareSheetView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .background(.bar)
+        .kownEraseToAnyView()
     }
 
     // MARK: - 主体布局（macOS 双栏 / iOS 自适应）
@@ -219,9 +265,10 @@ struct GlancePosterShareSheetView: View {
                 controlsPanel
                     .padding(18)
             }
-            .frame(width: 368)
+            .frame(width: 392)
             .background(Color.platformWindowBackground)
         }
+        .kownEraseToAnyView()
     }
     #else
     private var iosAdaptiveBody: some View {
@@ -235,6 +282,7 @@ struct GlancePosterShareSheetView: View {
             .padding(.top, 12)
         }
         .background(Color.platformWindowBackground)
+        .kownEraseToAnyView()
     }
     #endif
 
@@ -244,38 +292,18 @@ struct GlancePosterShareSheetView: View {
         let resolved = resolvedOutput
         return ScrollView([.vertical]) {
             VStack(spacing: 14) {
-                HStack(spacing: 8) {
-                    Label(options.style.title, systemImage: options.style == .royalPoster ? "photo.artframe" : "rectangle.on.rectangle")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    let formatTone = PosterShareSheetContrast.formatBadgeTone(colorScheme: colorScheme)
-                    Text("3× PNG")
-                        .font(.system(.caption2, design: .monospaced).weight(.bold))
-                        .foregroundStyle(PosterShareSheetContrast.foregroundColor(for: formatTone))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            PosterGlancePalette.amberBanner.opacity(colorScheme == .dark ? 0.20 : 0.24),
-                            in: Capsule()
-                        )
-                        .overlay {
-                            if colorScheme == .dark {
-                                Capsule()
-                                    .strokeBorder(PosterGlancePalette.amberBanner.opacity(0.42), lineWidth: 0.8)
-                            }
-                        }
-                }
-                .padding(.horizontal, 16)
-
+                previewStageHeader
                 PosterGlanceFittedPreview(
                     payload: resolved.payload,
                     options: options,
                     canvasWidth: activeCanvasWidth,
-                    availableWidth: max(260, previewViewportWidth - 36)
+                    fixedCanvasSize: activeFixedCanvasSize,
+                    availableWidth: max(250, previewViewportWidth - 40),
+                    availableHeight: max(300, previewViewportHeight - 130)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .shadow(color: Color.black.opacity(0.20), radius: 22, x: 0, y: 12)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: Color.black.opacity(0.22), radius: 22, x: 0, y: 12)
+                .kownEraseToAnyView()
 
                 sanitizationBadge(report: resolved.report)
                     .padding(.horizontal, 16)
@@ -283,23 +311,63 @@ struct GlancePosterShareSheetView: View {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity)
         }
-        .background(
-            LinearGradient(
-                colors: [
-                    Color.primary.opacity(0.03),
-                    PosterGlancePalette.royalBlueCanvas.opacity(0.06)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if width > 100, abs(previewViewportWidth - width) > 1 {
-                previewViewportWidth = width
+        .kownEraseToAnyView()
+        .background(previewStageBackdrop)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            if size.width > 100, abs(previewViewportWidth - size.width) > 1 {
+                previewViewportWidth = size.width
+            }
+            if size.height > 150, abs(previewViewportHeight - size.height) > 1 {
+                previewViewportHeight = size.height
             }
         }
+        .kownEraseToAnyView()
+    }
+
+    private var previewStageHeader: some View {
+        let formatTone = PosterShareSheetContrast.formatBadgeTone(colorScheme: colorScheme)
+        let ratioTitle = options.aspectStyle?.title ?? options.style.title
+        let specText = options.aspectStyle.map { "\($0.pixelSpecLabel) · 3× PNG" } ?? "3× PNG"
+
+        return HStack(spacing: 8) {
+            Label("\(activeSkin.shortName) · \(ratioTitle)", systemImage: options.aspectStyle?.symbolName ?? "photo.artframe")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(specText)
+                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                .foregroundStyle(PosterShareSheetContrast.foregroundColor(for: formatTone))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .kownEraseToAnyView()
+                .background(
+                    PosterGlancePalette.amberBanner.opacity(colorScheme == .dark ? 0.20 : 0.24),
+                    in: Capsule()
+                )
+                .overlay {
+                    if colorScheme == .dark {
+                        Capsule()
+                            .strokeBorder(PosterGlancePalette.amberBanner.opacity(0.42), lineWidth: 0.8)
+                    }
+                }
+        }
+        .padding(.horizontal, 16)
+        .kownEraseToAnyView()
+    }
+
+    private var previewStageBackdrop: some View {
+        LinearGradient(
+            colors: [
+                Color.primary.opacity(0.03),
+                activeSkin.swatchPrimary.color.opacity(colorScheme == .dark ? 0.14 : 0.08)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .kownEraseToAnyView()
     }
 
     private func sanitizationBadge(report: ExportSanitizationReport) -> some View {
@@ -328,67 +396,396 @@ struct GlancePosterShareSheetView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .kownEraseToAnyView()
     }
 
     // MARK: - 实时控制与文案微调面板
 
     private var controlsPanel: some View {
         VStack(alignment: .leading, spacing: 18) {
+            skinPickerSection
+            aspectRatioSection
             stylePickerSection
+            creatorSignatureSection
+            socialCopySection
             labelModeSection
             privacyToggleSection
             posterCopyEditorSection
             cardEditorsSection
         }
+        .kownEraseToAnyView()
     }
 
-    private var stylePickerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            sectionTitle("海报风格", systemImage: "paintbrush.pointed.fill")
-            HStack(spacing: 8) {
-                ForEach(PosterGlanceStyle.allCases) { style in
-                    let selected = options.style == style
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                            options.style = style
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 5) {
-                                Image(systemName: style == .royalPoster ? "rectangle.portrait.inset.filled" : "square.grid.2x2")
-                                    .font(.caption.weight(.bold))
-                                Text(style.shortTitle)
-                                    .font(.caption.weight(.bold))
-                                    .lineLimit(1)
-                            }
-                            Text(style.subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(selected ? Color.white.opacity(0.84) : .secondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .foregroundStyle(selected ? Color.white : Color.primary)
-                        .background(
-                            selected
-                                ? PosterGlancePalette.royalBlueCanvas
-                                : Color.platformControlBackground.opacity(0.75),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(
-                                    selected ? PosterGlancePalette.amberBanner : Color.primary.opacity(0.10),
-                                    lineWidth: selected ? 1.5 : 1
-                                )
+    // MARK: - 1. 可视化 6 皮肤色卡选择器
+
+    private var skinPickerSection: some View {
+        let rows = AnswerCardExportLayout.chunkedRows(SocialPosterSkinCatalog.allSkins, columns: 3)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("主题皮肤（6 款色卡秒切）", systemImage: "paintpalette.fill")
+                Spacer(minLength: 4)
+                Text(activeSkin.recommendedPlatform)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack(spacing: 8) {
+                        ForEach(row, id: \.id) { skin in
+                            skinSwatchButton(skin)
                         }
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
+        .kownEraseToAnyView()
     }
+
+    private func skinSwatchButton(_ skin: SocialPosterSkinTokens) -> some View {
+        let selected = options.skin == skin.id
+        return Button {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                options.skin = skin.id
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 0) {
+                    skin.swatchPrimary.color
+                    skin.swatchSecondary.color.frame(width: 24)
+                    skin.swatchAccent.color.frame(width: 16)
+                }
+                .frame(height: 18)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6)
+                }
+                .kownEraseToAnyView()
+
+                HStack(spacing: 3) {
+                    Text(skin.shortName)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(colorScheme == .dark ? PosterGlancePalette.amberBanner : PosterGlancePalette.royalBlueCanvas)
+                    }
+                }
+
+                Text(skin.recommendedPlatform)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .kownEraseToAnyView()
+            .background(
+                PosterShareSheetContrast.swatchCardBackground(isSelected: selected, colorScheme: colorScheme),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        PosterShareSheetContrast.swatchCardBorder(isSelected: selected, colorScheme: colorScheme),
+                        lineWidth: selected ? 1.6 : 0.9
+                    )
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 2. 四社媒画幅比例切换
+
+    private var aspectRatioSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("社媒画幅比例", systemImage: "aspectratio.fill")
+                Spacer(minLength: 4)
+                if let aspect = options.aspectStyle {
+                    Text(aspect.pixelSpecLabel)
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 7) {
+                ForEach(PosterGlanceAspectStyle.allCases) { aspect in
+                    aspectRatioButton(aspect)
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func aspectRatioButton(_ aspect: PosterGlanceAspectStyle) -> some View {
+        let selected = options.aspectStyle == aspect
+        let miniSize = aspectPreviewGlyphSize(for: aspect)
+
+        return Button {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                options.aspectStyle = aspect
+            }
+        } label: {
+            VStack(spacing: 4) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .strokeBorder(
+                            selected
+                                ? (colorScheme == .dark ? PosterGlancePalette.amberBanner : PosterGlancePalette.royalBlueCanvas)
+                                : Color.secondary.opacity(0.65),
+                            lineWidth: selected ? 1.8 : 1.2
+                        )
+                        .frame(width: miniSize.width, height: miniSize.height)
+                }
+                .frame(height: 22)
+
+                Text(aspect.ratioLabel)
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .foregroundStyle(.primary)
+
+                Text(aspect.platformSubtitle)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .kownEraseToAnyView()
+            .background(
+                PosterShareSheetContrast.swatchCardBackground(isSelected: selected, colorScheme: colorScheme),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        PosterShareSheetContrast.swatchCardBorder(isSelected: selected, colorScheme: colorScheme),
+                        lineWidth: selected ? 1.5 : 0.9
+                    )
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    private func aspectPreviewGlyphSize(for aspect: PosterGlanceAspectStyle) -> CGSize {
+        switch aspect {
+        case .square1x1: return CGSize(width: 15, height: 15)
+        case .portrait3x4: return CGSize(width: 13.5, height: 18)
+        case .story9x16: return CGSize(width: 11, height: 20)
+        case .landscape16x9: return CGSize(width: 22, height: 12.5)
+        }
+    }
+
+    // MARK: - 3. 版式风格
+
+    private var stylePickerSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("版式构图", systemImage: "paintbrush.pointed.fill")
+            HStack(spacing: 8) {
+                ForEach(PosterGlanceStyle.allCases) { style in
+                    styleCardButton(style)
+                }
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func styleCardButton(_ style: PosterGlanceStyle) -> some View {
+        let selected = options.style == style
+        return Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                options.style = style
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Image(systemName: style == .royalPoster ? "rectangle.portrait.inset.filled" : "square.grid.2x2")
+                        .font(.caption.weight(.bold))
+                    Text(style.shortTitle)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                Text(style.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(selected ? Color.white.opacity(0.84) : .secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .kownEraseToAnyView()
+            .background(
+                selected
+                    ? PosterShareSheetContrast.primaryExportTint(colorScheme: colorScheme)
+                    : Color.platformControlBackground.opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        selected ? PosterGlancePalette.amberBanner : Color.primary.opacity(0.10),
+                        lineWidth: selected ? 1.5 : 1
+                    )
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 4. 创作者个人 IP 署名与二维码折叠配置
+
+    private var creatorSignatureSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expandCreatorEditor.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    sectionTitle("创作者个人 IP 署名与二维码", systemImage: "person.badge.shield.checkmark.fill")
+                    Spacer(minLength: 4)
+                    if options.creatorSignature.isEnabled {
+                        Text(options.creatorSignature.shouldRenderQRCode ? "已启用 · 含码" : "已启用")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(colorScheme == .dark ? PosterGlancePalette.amberBanner : PosterGlancePalette.royalBlueCanvas)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(PosterGlancePalette.amberBanner.opacity(0.20), in: Capsule())
+                    }
+                    Image(systemName: expandCreatorEditor ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .kownEraseToAnyView()
+
+            if expandCreatorEditor {
+                creatorEditorCard
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var creatorEditorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $options.creatorSignature.isEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("在海报底部展示创作者署名角标")
+                        .font(.subheadline.weight(.medium))
+                    Text("自动记住本次填写内容，下次生成海报自动带出")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+
+            if options.creatorSignature.isEnabled {
+                HStack(spacing: 8) {
+                    labeledField("创作者昵称") {
+                        TextField("例如：Kown 评测君", text: $options.creatorSignature.displayName)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("@账号") {
+                        TextField("@kown_ai", text: $options.creatorSignature.handle)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                labeledField("一句话 Slogan") {
+                    TextField("多模型实测，一眼看清分歧", text: $options.creatorSignature.slogan)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Toggle(isOn: $options.creatorSignature.showQRCode) {
+                    Text("右下角嵌入 CoreImage 原生分享二维码")
+                        .font(.caption.weight(.semibold))
+                }
+                .toggleStyle(.switch)
+
+                if options.creatorSignature.showQRCode {
+                    labeledField("主页 / 文章 / 公开对战页链接") {
+                        TextField("https://kown.app/...", text: $options.creatorSignature.shareURLString)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    labeledField("二维码引导词") {
+                        TextField("扫码看原文", text: $options.creatorSignature.qrCaption)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            Color.platformControlBackground.opacity(0.68),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.9)
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 5. 配套社媒发帖文案一键生成
+
+    private var socialCopySection: some View {
+        let copy = generatedSocialCopy
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("配套社媒发帖文案", systemImage: "text.bubble.fill")
+                Spacer(minLength: 4)
+                Button {
+                    copySocialPostText()
+                } label: {
+                    Label("一键复制文案", systemImage: "doc.on.clipboard.fill")
+                        .font(.caption2.weight(.bold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(copy.hookTitle)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                Text(copy.hashtags.joined(separator: " "))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .kownEraseToAnyView()
+            .background(
+                Color.platformControlBackground.opacity(0.65),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.85)
+            }
+            .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 6. 模型名显示与隐私脱敏
 
     private var labelModeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -404,6 +801,7 @@ struct GlancePosterShareSheetView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+        .kownEraseToAnyView()
     }
 
     private var privacyToggleSection: some View {
@@ -422,6 +820,7 @@ struct GlancePosterShareSheetView: View {
             .padding(12)
             .background(Color.platformControlBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
+        .kownEraseToAnyView()
     }
 
     private var posterCopyEditorSection: some View {
@@ -435,7 +834,7 @@ struct GlancePosterShareSheetView: View {
                 }
             }
 
-            labeledField("琥珀横幅汇总语") {
+            labeledField("顶部横幅汇总语") {
                 HStack(spacing: 6) {
                     TextField(
                         "例如：3 个说不能，D 说能",
@@ -480,6 +879,7 @@ struct GlancePosterShareSheetView: View {
                     .textFieldStyle(.roundedBorder)
             }
         }
+        .kownEraseToAnyView()
     }
 
     private var cardEditorsSection: some View {
@@ -503,97 +903,104 @@ struct GlancePosterShareSheetView: View {
             if expandCardEditors {
                 VStack(spacing: 10) {
                     ForEach($payload.cards) { $card in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                let headerTone = PosterShareSheetContrast.cardHeaderTone(
-                                    isDissenting: card.isDissenting,
-                                    colorScheme: colorScheme
-                                )
-                                Text(card.headerLabel(for: options.labelMode))
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(PosterShareSheetContrast.foregroundColor(for: headerTone))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(
-                                        card.isDissenting
-                                            ? PosterGlancePalette.dissentCardFill
-                                            : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
-                                        in: Capsule()
-                                    )
-                                    .overlay {
-                                        if !card.isDissenting {
-                                            Capsule()
-                                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.08), lineWidth: 0.75)
-                                        }
-                                    }
-                                Text(card.realDisplayName)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                let toggleTone = PosterShareSheetContrast.dissentToggleTone(
-                                    isDissenting: card.isDissenting,
-                                    colorScheme: colorScheme
-                                )
-                                Button {
-                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                        card.isDissenting.toggle()
-                                    }
-                                } label: {
-                                    Label(
-                                        card.isDissenting ? "异议高亮" : "多数派",
-                                        systemImage: card.isDissenting ? "sun.max.fill" : "circle.grid.2x2"
-                                    )
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        card.isDissenting
-                                            ? PosterGlancePalette.amberBanner.opacity(colorScheme == .dark ? 0.20 : 0.28)
-                                            : Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06),
-                                        in: Capsule()
-                                    )
-                                    .overlay {
-                                        if card.isDissenting && colorScheme == .dark {
-                                            Capsule()
-                                                .strokeBorder(PosterGlancePalette.amberBanner.opacity(0.45), lineWidth: 0.8)
-                                        }
-                                    }
-                                    .foregroundStyle(
-                                        card.isDissenting
-                                            ? PosterShareSheetContrast.foregroundColor(for: toggleTone)
-                                            : Color.secondary
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            HStack(spacing: 8) {
-                                TextField("大字结论", text: $card.verdict)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 96)
-                                TextField("一句话理由", text: $card.rationale)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                        .padding(10)
-                        .background(
-                            Color.platformControlBackground.opacity(0.62),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(
-                                    card.isDissenting
-                                        ? PosterGlancePalette.amberBanner.opacity(0.75)
-                                        : Color.primary.opacity(0.08),
-                                    lineWidth: 1
-                                )
-                        }
+                        singleCardEditorRow(card: $card)
                     }
                 }
             }
         }
+        .kownEraseToAnyView()
+    }
+
+    private func singleCardEditorRow(card: Binding<PosterGlanceCardItem>) -> some View {
+        let current = card.wrappedValue
+        let headerTone = PosterShareSheetContrast.cardHeaderTone(
+            isDissenting: current.isDissenting,
+            colorScheme: colorScheme
+        )
+        let toggleTone = PosterShareSheetContrast.dissentToggleTone(
+            isDissenting: current.isDissenting,
+            colorScheme: colorScheme
+        )
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(current.headerLabel(for: options.labelMode))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(PosterShareSheetContrast.foregroundColor(for: headerTone))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .kownEraseToAnyView()
+                    .background(
+                        current.isDissenting
+                            ? PosterGlancePalette.dissentCardFill
+                            : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                        in: Capsule()
+                    )
+                    .overlay {
+                        if !current.isDissenting {
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.08), lineWidth: 0.75)
+                        }
+                    }
+
+                Text(current.realDisplayName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                        card.wrappedValue.isDissenting.toggle()
+                    }
+                } label: {
+                    Label(
+                        current.isDissenting ? "异议高亮" : "多数派",
+                        systemImage: current.isDissenting ? "sun.max.fill" : "circle.grid.2x2"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .kownEraseToAnyView()
+                    .background(
+                        current.isDissenting
+                            ? PosterGlancePalette.amberBanner.opacity(colorScheme == .dark ? 0.20 : 0.28)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(
+                        current.isDissenting
+                            ? PosterShareSheetContrast.foregroundColor(for: toggleTone)
+                            : Color.secondary
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                TextField("大字结论", text: card.verdict)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 96)
+                TextField("一句话理由", text: card.rationale)
+                    .textFieldStyle(.roundedBorder)
+            }
+        }
+        .padding(10)
+        .background(
+            Color.platformControlBackground.opacity(0.62),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    current.isDissenting
+                        ? PosterGlancePalette.amberBanner.opacity(0.75)
+                        : Color.primary.opacity(0.08),
+                    lineWidth: 1
+                )
+        }
+        .kownEraseToAnyView()
     }
 
     // MARK: - 底部高清导出操作栏
@@ -617,6 +1024,7 @@ struct GlancePosterShareSheetView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     classicTurnImageButton
+                    copySocialCaptionButton
                     Spacer(minLength: 6)
                     primaryExportButtons
                 }
@@ -624,11 +1032,10 @@ struct GlancePosterShareSheetView: View {
                     HStack(spacing: 10) {
                         primaryExportButtons
                     }
-                    if currentTurn != nil {
-                        HStack {
-                            classicTurnImageButton
-                            Spacer(minLength: 0)
-                        }
+                    HStack(spacing: 8) {
+                        copySocialCaptionButton
+                        classicTurnImageButton
+                        Spacer(minLength: 0)
                     }
                 }
             }
@@ -636,6 +1043,19 @@ struct GlancePosterShareSheetView: View {
             .padding(.vertical, 12)
         }
         .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var copySocialCaptionButton: some View {
+        Button {
+            copySocialPostText()
+        } label: {
+            Label("复制发帖文案", systemImage: "text.badge.plus")
+                .font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .disabled(isExporting)
+        .kownEraseToAnyView()
     }
 
     @ViewBuilder
@@ -700,12 +1120,25 @@ struct GlancePosterShareSheetView: View {
         showFeedback("已重新从本轮回答提炼结论与分歧", isError: false)
     }
 
+    private func copySocialPostText() {
+        let generated = generatedSocialCopy
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(generated.fullText, forType: .string)
+        #else
+        UIPasteboard.general.string = generated.fullText
+        #endif
+        showFeedback("已复制配套爆款发帖文案与标签（\(generated.hashtags.count) 个标签）", isError: false)
+    }
+
     private func copyPosterPNG() {
         isExporting = true
         let ok = PosterGlanceRenderer.copyToClipboard(payload: payload, options: options)
         isExporting = false
         if ok {
-            showFeedback("已复制 3× 高清海报 PNG 到剪贴板", isError: false)
+            let ratioText = options.aspectStyle?.pixelSpecLabel ?? "高清"
+            showFeedback("已复制 \(activeSkin.shortName) \(ratioText) 3× PNG 到剪贴板", isError: false)
         } else {
             showFeedback("海报渲染失败，请重试", isError: true)
         }
@@ -734,7 +1167,7 @@ struct GlancePosterShareSheetView: View {
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = PosterGlanceRenderer.suggestedFileName(
             for: payload,
-            style: options.style
+            options: options
         )
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
@@ -789,39 +1222,53 @@ struct GlancePosterShareSheetView: View {
                 .foregroundStyle(.secondary)
             content()
         }
+        .kownEraseToAnyView()
     }
 }
 
-/// 按预览舞台可用宽度等比缩放海报画布，保证窄屏 iPhone 与桌面宽屏都能完整一屏看清。
+/// 按预览舞台可用宽高比等比缩放海报画布，保证 1:1 / 3:4 / 9:16 / 16:9 在窄屏 iPhone 与桌面宽屏都能完整一屏看清。
 private struct PosterGlanceFittedPreview: View {
     let payload: PosterGlancePayload
     let options: PosterGlanceRenderOptions
     let canvasWidth: CGFloat
+    let fixedCanvasSize: CGSize?
     let availableWidth: CGFloat
+    let availableHeight: CGFloat
 
     @State private var measuredHeight: CGFloat = 620
 
+    private var effectiveHeight: CGFloat {
+        fixedCanvasSize?.height ?? measuredHeight
+    }
+
     private var scaleFactor: CGFloat {
         guard canvasWidth > 0, availableWidth > 0 else { return 1 }
-        return min(1.0, availableWidth / canvasWidth)
+        let widthScale = availableWidth / canvasWidth
+        if let fixed = fixedCanvasSize, fixed.height > 0, availableHeight > 0 {
+            let heightScale = availableHeight / fixed.height
+            return min(1.35, min(widthScale, heightScale))
+        }
+        return min(1.0, widthScale)
     }
 
     var body: some View {
         let scale = scaleFactor
+        let targetHeight = effectiveHeight
         PosterGlanceCanvasView(payload: payload, options: options)
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { height in
-                if height > 10, abs(measuredHeight - height) > 1 {
+                if fixedCanvasSize == nil, height > 10, abs(measuredHeight - height) > 1 {
                     measuredHeight = height
                 }
             }
             .scaleEffect(scale, anchor: .topLeading)
             .frame(
                 width: canvasWidth * scale,
-                height: measuredHeight * scale,
+                height: targetHeight * scale,
                 alignment: .topLeading
             )
+            .kownEraseToAnyView()
     }
 }
 
