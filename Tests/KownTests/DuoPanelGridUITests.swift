@@ -192,4 +192,61 @@ final class DuoPanelGridUITests: XCTestCase {
         XCTAssertFalse(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 2, availableWidth: 466, stacksVertically: true))
         XCTAssertFalse(TournamentTurnsView.usesTwoColumnBracketGrid(matchCount: 2, availableWidth: 540, stacksVertically: false))
     }
+
+    // MARK: - Round 08/20: AnswerFooterBar 与双列窄卡底部操作区触控策略
+
+    /// Duo 内屏双列窄面板（~280–360pt）识别为 dualColumnNarrow，独立 Sources 行并收短重答标题。
+    func testAnswerFooterDensityForDuoNarrowDualColumn() {
+        for panelWidth: CGFloat in [270, 302, 323.5, 360] {
+            let density = AnswerFooterLayout.density(
+                panelColumnWidth: panelWidth,
+                chatColumnWidth: 669,
+                isCompactEnvironment: false
+            )
+            XCTAssertEqual(density, .dualColumnNarrow, "双列窄卡宽度 \(panelWidth) 应命中 dualColumnNarrow")
+            XCTAssertTrue(AnswerFooterLayout.separatesSourcesRow(for: density))
+            XCTAssertEqual(AnswerFooterLayout.regenerateTitle(for: density), "重答")
+            XCTAssertEqual(AnswerFooterLayout.horizontalSpacing(for: density), 6)
+        }
+    }
+
+    /// Duo 外屏紧凑单列与桌面宽屏分别命中 compactOuter / regular，且保持完整操作标题。
+    func testAnswerFooterDensityForOuterScreenAndDesktop() {
+        let outer = AnswerFooterLayout.density(
+            panelColumnWidth: 0,
+            chatColumnWidth: 420,
+            isCompactEnvironment: true
+        )
+        XCTAssertEqual(outer, .compactOuter)
+        XCTAssertFalse(AnswerFooterLayout.separatesSourcesRow(for: outer))
+        XCTAssertEqual(AnswerFooterLayout.regenerateTitle(for: outer), "换模型")
+
+        let desktop = AnswerFooterLayout.density(
+            panelColumnWidth: 580,
+            chatColumnWidth: 1200,
+            isCompactEnvironment: false
+        )
+        XCTAssertEqual(desktop, .regular)
+        XCTAssertFalse(AnswerFooterLayout.separatesSourcesRow(for: desktop))
+        XCTAssertEqual(AnswerFooterLayout.regenerateTitle(for: desktop), "换模型")
+    }
+
+    /// 触控最小尺寸保证：iOS（touchHeight = 44）下所有操作胶囊最小宽度 ≥44pt；macOS（nil）保持紧凑。
+    func testAnswerFooterTouchTargetMinimums() {
+        XCTAssertEqual(
+            AnswerFooterLayout.chipMinimumWidth(for: .dualColumnNarrow, touchHeight: 44),
+            44
+        )
+        XCTAssertEqual(
+            AnswerFooterLayout.chipMinimumWidth(for: .compactOuter, touchHeight: 44),
+            44
+        )
+        XCTAssertEqual(
+            AnswerFooterLayout.chipMinimumWidth(for: .dualColumnNarrow, touchHeight: 36),
+            44
+        )
+        XCTAssertNil(
+            AnswerFooterLayout.chipMinimumWidth(for: .regular, touchHeight: nil)
+        )
+    }
 }

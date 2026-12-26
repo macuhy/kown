@@ -1,5 +1,173 @@
 import SwiftUI
 
+/// 回答卡片底部操作栏在 Duo 双列窄卡（~280–360pt）、外屏紧凑单列与桌面宽屏下的自适应排版与触控策略。
+enum AnswerFooterLayout {
+    enum Density: Equatable, Sendable {
+        /// 桌面端宽卡或跨栏全宽综合卡（Chair / Judge）。
+        case regular
+        /// Duo 7.6" 内屏双列并排下的单卡（~270–360pt 列宽）。
+        case dualColumnNarrow
+        /// Duo 5.4" 外屏单列或分栏收窄后的单列。
+        case compactOuter
+    }
+
+    /// 双列并排单卡进入窄卡底部排版的列宽阈值。
+    nonisolated static let narrowPanelMaxWidth: CGFloat = 365
+    /// 单列外屏紧凑排版的聊天列宽阈值。
+    nonisolated static let outerCompactMaxWidth: CGFloat = 480
+    /// iOS 触控最小尺寸下限（符合 Apple HIG ≥44pt 舒适触控区）。
+    nonisolated static let comfortableTouchMinimum: CGFloat = 44
+
+    /// 根据网格单列宽、聊天列宽与紧凑环境解析底部操作栏密度档位。
+    nonisolated static func density(
+        panelColumnWidth: CGFloat,
+        chatColumnWidth: CGFloat,
+        isCompactEnvironment: Bool
+    ) -> Density {
+        if panelColumnWidth > 0 && panelColumnWidth < narrowPanelMaxWidth {
+            return .dualColumnNarrow
+        }
+        if isCompactEnvironment || (chatColumnWidth > 0 && chatColumnWidth < outerCompactMaxWidth) {
+            return .compactOuter
+        }
+        return .regular
+    }
+
+    nonisolated static func horizontalSpacing(for density: Density) -> CGFloat {
+        switch density {
+        case .dualColumnNarrow: return 6
+        case .compactOuter:     return 7
+        case .regular:          return 8
+        }
+    }
+
+    nonisolated static func verticalSpacing(for density: Density) -> CGFloat {
+        switch density {
+        case .dualColumnNarrow: return 6
+        case .compactOuter:     return 6
+        case .regular:          return 7
+        }
+    }
+
+    nonisolated static func chipHorizontalPadding(for density: Density) -> CGFloat {
+        switch density {
+        case .dualColumnNarrow: return 7
+        case .compactOuter:     return 8
+        case .regular:          return 9
+        }
+    }
+
+    /// iOS 下确保每个胶囊按钮的最小宽高均 ≥44pt；macOS 保持紧凑鼠标尺寸（nil）。
+    nonisolated static func chipMinimumWidth(
+        for density: Density,
+        touchHeight: CGFloat? = TapTarget.chipHeight
+    ) -> CGFloat? {
+        _ = density
+        guard let touchHeight else { return nil }
+        return max(comfortableTouchMinimum, touchHeight)
+    }
+
+    /// Duo 双列窄卡下把「引用来源 SourcesChip / 指标」与「操作按钮行」分成上下两层，避免中段折行凌乱。
+    nonisolated static func separatesSourcesRow(for density: Density) -> Bool {
+        density == .dualColumnNarrow
+    }
+
+    /// 窄双列面板把「换模型」缩短为 2 字「重答」，与朗读/收藏/图片/复制/引用/保存/交付等宽，一行稳定排满 4 颗。
+    nonisolated static func regenerateTitle(for density: Density) -> String {
+        density == .dualColumnNarrow ? "重答" : "换模型"
+    }
+}
+
+/// 底部操作胶囊按钮的轻量弹簧微交互反馈（触控按压缩放 + 透明度响应）。
+struct FooterChipButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.80 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+/// 回答底部操作胶囊统一外观：支持激活态高亮、图标替换过渡、≥44pt 触控区与双列窄卡密度适配。
+struct FooterActionChip: View {
+    let title: String
+    let systemImage: String
+    let tint: Color
+    var isActive: Bool = false
+    var density: AnswerFooterLayout.Density = .regular
+    var compactIconOnly: Bool = false
+
+    private var foreground: Color {
+        if compactIconOnly && tint == Color.secondary {
+            return Color.primary.opacity(0.76)
+        }
+        return tint
+    }
+
+    private var minWidth: CGFloat? {
+        if let touchMin = AnswerFooterLayout.chipMinimumWidth(for: density) {
+            return touchMin
+        }
+        return compactIconOnly ? 32 : nil
+    }
+
+    private var minHeight: CGFloat? {
+        TapTarget.chipHeight ?? (compactIconOnly ? 32 : nil)
+    }
+
+    var body: some View {
+        let base = Label {
+            Text(title)
+        } icon: {
+            Image(systemName: systemImage)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .font(.caption2.weight(isActive ? .bold : .semibold))
+        .lineLimit(1)
+        .foregroundStyle(foreground)
+
+        Group {
+            if compactIconOnly {
+                base.labelStyle(.iconOnly)
+            } else {
+                base.labelStyle(.titleAndIcon)
+            }
+        }
+        .padding(.horizontal, compactIconOnly ? 8 : AnswerFooterLayout.chipHorizontalPadding(for: density))
+        .padding(.vertical, compactIconOnly ? 6 : 5)
+        .frame(minWidth: minWidth, minHeight: minHeight)
+        .background(
+            tint.opacity(isActive ? 0.16 : (compactIconOnly ? 0.14 : 0.10)),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule()
+                .strokeBorder(tint.opacity(isActive ? 0.36 : 0.14), lineWidth: isActive ? 1.1 : 0.75)
+        }
+        .contentShape(Capsule())
+        .fixedSize()
+        .accessibilityLabel(title)
+    }
+}
+
+/// SourcesChip 的底部槽位包装：在 iOS 上补足 ≥44pt 舒适触控热区并与相邻操作胶囊垂直居中对齐。
+struct FooterSourcesChipSlot: View {
+    let sources: [SourceRef]
+    var density: AnswerFooterLayout.Density = .regular
+
+    var body: some View {
+        if !sources.isEmpty {
+            SourcesChip(sources: sources)
+                .frame(
+                    minWidth: AnswerFooterLayout.chipMinimumWidth(for: density),
+                    minHeight: TapTarget.chipHeight
+                )
+                .contentShape(Capsule())
+                .fixedSize()
+        }
+    }
+}
+
 /// 回答操作栏:Sources 小药丸 + 朗读 / 图片(复制) / 复制。独立 View 自带 @State,
 /// 供没有自带 footer 的卡片(如 Direct 气泡)复用。
 struct AnswerFooterBar: View {
@@ -19,17 +187,57 @@ struct AnswerFooterBar: View {
     @State private var imageCopied = false
     @ObservedObject private var speech = SpeechService.shared
     @ObservedObject private var favorites = FavoritesStore.shared
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
+
+    private var isCompactEnvironment: Bool {
+        #if os(iOS)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
+        #else
+        return false
+        #endif
+    }
+
+    private var density: AnswerFooterLayout.Density {
+        AnswerFooterLayout.density(
+            panelColumnWidth: panelColumnWidth,
+            chatColumnWidth: chatColumnWidth,
+            isCompactEnvironment: isCompactEnvironment
+        )
+    }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                if !sources.isEmpty { SourcesChip(sources: sources) }
-                Spacer(minLength: 6)
-                footerActions
-            }
-            WrappingHStack(horizontalSpacing: 8, verticalSpacing: 7) {
-                if !sources.isEmpty { SourcesChip(sources: sources) }
-                footerActions
+        let hSpacing = AnswerFooterLayout.horizontalSpacing(for: density)
+        let vSpacing = AnswerFooterLayout.verticalSpacing(for: density)
+        Group {
+            if AnswerFooterLayout.separatesSourcesRow(for: density) {
+                VStack(alignment: .leading, spacing: vSpacing) {
+                    if !sources.isEmpty {
+                        HStack(spacing: hSpacing) {
+                            FooterSourcesChipSlot(sources: sources, density: density)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: vSpacing) {
+                        footerActions
+                    }
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: hSpacing) {
+                        if !sources.isEmpty { FooterSourcesChipSlot(sources: sources, density: density) }
+                        Spacer(minLength: 6)
+                        footerActions
+                    }
+                    WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: vSpacing) {
+                        if !sources.isEmpty { FooterSourcesChipSlot(sources: sources, density: density) }
+                        footerActions
+                    }
+                }
             }
         }
     }
@@ -42,39 +250,82 @@ struct AnswerFooterBar: View {
                     Button("\(p.displayName) · \(p.model)") { onRegenerate(p.id) }
                 }
             } label: {
-                chip("换模型", systemImage: "arrow.triangle.2.circlepath", color: .secondary)
+                FooterActionChip(
+                    title: AnswerFooterLayout.regenerateTitle(for: density),
+                    systemImage: "arrow.triangle.2.circlepath",
+                    tint: .secondary,
+                    density: density
+                )
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
         }
         let reading = speech.speakingText == text
-        Button { speech.toggle(text) } label: {
-            chip(reading ? "停止" : "朗读", systemImage: reading ? "stop.fill" : "speaker.wave.2",
-                 color: reading ? tint : .secondary)
-        }.buttonStyle(.borderless)
-        let faved = favorites.contains(text)
-        Button { favorites.toggle(text: text, providerName: providerName, model: model) } label: {
-            chip(faved ? "已收藏" : "收藏", systemImage: faved ? "star.fill" : "star",
-                 color: faved ? .yellow : .secondary)
-        }.buttonStyle(.borderless)
         Button {
-            if AnswerImageExporter.copyToClipboard(providerName: providerName, model: model, text: text) {
-                withAnimation { imageCopied = true }
-                Task { @MainActor in try? await Task.sleep(for: .seconds(1.4)); withAnimation { imageCopied = false } }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                speech.toggle(text)
             }
         } label: {
-            chip(imageCopied ? "已复制" : "图片", systemImage: imageCopied ? "checkmark" : "photo",
-                 color: imageCopied ? .green : .secondary)
-        }.buttonStyle(.borderless)
+            FooterActionChip(
+                title: reading ? "停止" : "朗读",
+                systemImage: reading ? "stop.fill" : "speaker.wave.2",
+                tint: reading ? tint : .secondary,
+                isActive: reading,
+                density: density
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
+        let faved = favorites.contains(text)
+        Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                favorites.toggle(text: text, providerName: providerName, model: model)
+            }
+        } label: {
+            FooterActionChip(
+                title: faved ? "已收藏" : "收藏",
+                systemImage: faved ? "star.fill" : "star",
+                tint: faved ? .yellow : .secondary,
+                isActive: faved,
+                density: density
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
+        Button {
+            if AnswerImageExporter.copyToClipboard(providerName: providerName, model: model, text: text) {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageCopied = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.4))
+                    withAnimation(.easeInOut(duration: 0.2)) { imageCopied = false }
+                }
+            }
+        } label: {
+            FooterActionChip(
+                title: imageCopied ? "已复制" : "图片",
+                systemImage: imageCopied ? "checkmark" : "photo",
+                tint: imageCopied ? .green : .secondary,
+                isActive: imageCopied,
+                density: density
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
         Button {
             Platform.copyText(text)
-            withAnimation { copied = true }
-            Task { @MainActor in try? await Task.sleep(for: .seconds(1.4)); withAnimation { copied = false } }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.4))
+                withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+            }
         } label: {
-            chip(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc",
-                 color: copied ? .green : .secondary)
-        }.buttonStyle(.borderless)
+            FooterActionChip(
+                title: copied ? "已复制" : "复制",
+                systemImage: copied ? "checkmark" : "doc.on.doc",
+                tint: copied ? .green : .secondary,
+                isActive: copied,
+                density: density
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
         if !text.isEmpty { QuoteReplyMenu(text: text) }
         if !text.isEmpty { SaveToDeviceMenu(text: text) }
         if !text.isEmpty {
@@ -88,15 +339,6 @@ struct AnswerFooterBar: View {
                 tint: tint
             )
         }
-    }
-
-    private func chip(_ title: String, systemImage: String, color: Color) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption2.weight(.semibold)).lineLimit(1).foregroundStyle(color)
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            // iOS 上按钮至少 44 点高，手指更容易点中。
-            .frame(minHeight: TapTarget.chipHeight)
-            .background(color.opacity(0.10), in: Capsule()).fixedSize()
     }
 }
 
@@ -116,15 +358,23 @@ struct SaveToDeviceMenu: View {
             let base = Label("保存", systemImage: "tray.and.arrow.down")
                 .font(.caption2.weight(.semibold)).lineLimit(1)
                 // 紧凑图标和旁边的朗读、复制用同一档前景色，避免保存按钮看起来像禁用。
-                .foregroundStyle(compact ? Color.primary.opacity(0.72) : Color.secondary)
+                .foregroundStyle(compact ? Color.primary.opacity(0.76) : Color.secondary)
             Group {
                 if compact { base.labelStyle(.iconOnly) }
                 else { base.labelStyle(.titleAndIcon) }
             }
-            .padding(.horizontal, 8).padding(.vertical, compact ? 6 : 4)
-            // iOS 上「保存」和旁边的回答操作一样高，至少 44 点。
-            .frame(minWidth: compact ? 32 : nil, minHeight: TapTarget.chipHeight ?? (compact ? 32 : nil))
-            .background(Color.secondary.opacity(compact ? 0.14 : 0.10), in: Capsule()).fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, compact ? 6 : 5)
+            // iOS 上「保存」和旁边的回答操作一样，宽高均至少 44 点。
+            .frame(
+                minWidth: TapTarget.chipHeight ?? (compact ? 32 : nil),
+                minHeight: TapTarget.chipHeight ?? (compact ? 32 : nil)
+            )
+            .background(Color.secondary.opacity(compact ? 0.14 : 0.10), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Color.secondary.opacity(0.14), lineWidth: 0.75)
+            }
+            .contentShape(Capsule())
+            .fixedSize()
             .accessibilityLabel("保存")
         }
         .menuStyle(.borderlessButton)
@@ -515,6 +765,8 @@ struct HistoricalResponseCard: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。窄聊天列里历史回答卡走紧凑间距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    /// 多模型网格中单卡估算宽度（Duo 7.6" 内屏双列约 270–360pt）。
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
     /// iOS 紧凑宽度:footer 动作按钮只显示图标,避免窄卡片里文字被逐字竖排。
     /// 窄列也改回短标题。只显示图标时，保存会单独换到下一行，和交付分不清。
     private var compactFooter: Bool {
@@ -532,7 +784,20 @@ struct HistoricalResponseCard: View {
         #endif
     }
 
-    private var cardCorner: CGFloat { isCompact ? 18 : 20 }
+    private var footerDensity: AnswerFooterLayout.Density {
+        AnswerFooterLayout.density(
+            panelColumnWidth: panelColumnWidth,
+            chatColumnWidth: chatColumnWidth,
+            isCompactEnvironment: isCompact
+        )
+    }
+
+    /// 外屏单列或 Duo 内屏双列窄卡（~270–360pt）统一采用克制内边距，留出更多正文阅读宽度。
+    private var isNarrowCard: Bool {
+        footerDensity != .regular
+    }
+
+    private var cardCorner: CGFloat { isNarrowCard ? 18 : 20 }
     /// 超过此长度的回答默认折叠(底部渐隐 + 展开全部),防超长回答撑爆布局。
     private static let collapseThreshold = 4000
 
@@ -542,9 +807,9 @@ struct HistoricalResponseCard: View {
                 .fill(accentGradient)
                 .frame(height: 4)
             header
-                .padding(.horizontal, isCompact ? 12 : 16)
-                .padding(.top, isCompact ? 11 : 13)
-                .padding(.bottom, isCompact ? 10 : 11)
+                .padding(.horizontal, isNarrowCard ? 12 : 16)
+                .padding(.top, isNarrowCard ? 11 : 13)
+                .padding(.bottom, isNarrowCard ? 10 : 11)
             if !bodyCollapsed {
                 softDivider
                 VStack(alignment: .leading, spacing: 10) {
@@ -553,12 +818,12 @@ struct HistoricalResponseCard: View {
                     }
                     body_
                 }
-                .padding(isCompact ? 12 : 16)
+                .padding(isNarrowCard ? 12 : 16)
                 .background(bodyBackground)
                 softDivider
                 footer
-                    .padding(.horizontal, isCompact ? 12 : 16)
-                    .padding(.vertical, isCompact ? 8 : 10)
+                    .padding(.horizontal, isNarrowCard ? 11 : 16)
+                    .padding(.vertical, isNarrowCard ? 9 : 10)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
@@ -704,13 +969,15 @@ struct HistoricalResponseCard: View {
                                 }
                             }
                             .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .frame(minHeight: TapTarget.chipHeight)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                             .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 1))
                             .foregroundStyle(Color.accentColor)
+                            .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(FooterChipButtonStyle())
                         .disabled(isRetrying)
                     }
                 }
@@ -750,26 +1017,62 @@ struct HistoricalResponseCard: View {
                         }
                     }
                 if isLong {
-                    Button(expanded ? "收起" : "展开全部(\(displayCount) 字)") {
+                    Button {
                         withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+                    } label: {
+                        Label(
+                            expanded ? "收起" : "展开全部（\(displayCount) 字）",
+                            systemImage: expanded ? "chevron.up" : "chevron.down"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background(accentColor.opacity(0.10), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
+                    .buttonStyle(FooterChipButtonStyle())
                 }
             }
         }
     }
 
+    private var hasFooterMetricsOrSources: Bool {
+        !text.isEmpty || (tokenUsage.map { $0.input > 0 || $0.output > 0 } ?? false) || !sources.isEmpty
+    }
+
     private var footer: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                footerMetrics
-                Spacer(minLength: 6)
-                footerActions
-            }
-            WrappingHStack(horizontalSpacing: 8, verticalSpacing: 7) {
-                footerMetrics
-                footerActions
+        let hSpacing = AnswerFooterLayout.horizontalSpacing(for: footerDensity)
+        let vSpacing = AnswerFooterLayout.verticalSpacing(for: footerDensity)
+        return Group {
+            if AnswerFooterLayout.separatesSourcesRow(for: footerDensity) {
+                // Duo 内屏双列窄卡（~270–360pt）：元信息+引用来源与操作按钮分两层排布，视觉整洁不串行。
+                VStack(alignment: .leading, spacing: vSpacing) {
+                    if hasFooterMetricsOrSources {
+                        WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: 5) {
+                            footerMetrics
+                            if !sources.isEmpty {
+                                FooterSourcesChipSlot(sources: sources, density: footerDensity)
+                            }
+                        }
+                    }
+                    WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: vSpacing) {
+                        footerActions(includeSources: false)
+                    }
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: hSpacing) {
+                        footerMetrics
+                        Spacer(minLength: 6)
+                        footerActions(includeSources: true)
+                    }
+                    WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: vSpacing) {
+                        footerMetrics
+                        footerActions(includeSources: true)
+                    }
+                }
             }
         }
     }
@@ -785,9 +1088,9 @@ struct HistoricalResponseCard: View {
     }
 
     @ViewBuilder
-    private var footerActions: some View {
-        if !sources.isEmpty {
-            SourcesChip(sources: sources)
+    private func footerActions(includeSources: Bool) -> some View {
+        if includeSources, !sources.isEmpty {
+            FooterSourcesChipSlot(sources: sources, density: footerDensity)
         }
         if let onRegenerate, !regenerateProviders.isEmpty {
             Menu {
@@ -795,7 +1098,11 @@ struct HistoricalResponseCard: View {
                     Button("\(p.displayName) · \(p.model)") { onRegenerate(p.id) }
                 }
             } label: {
-                chipLabel("换模型", systemImage: "arrow.triangle.2.circlepath", tint: .secondary)
+                chipLabel(
+                    AnswerFooterLayout.regenerateTitle(for: footerDensity),
+                    systemImage: "arrow.triangle.2.circlepath",
+                    tint: .secondary
+                )
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -804,49 +1111,59 @@ struct HistoricalResponseCard: View {
         if !text.isEmpty {
             Button {
                 if AnswerImageExporter.copyToClipboard(providerName: config.displayName, model: config.model, text: text) {
-                    withAnimation { imageCopied = true }
-                    Task { @MainActor in try? await Task.sleep(for: .seconds(1.4)); withAnimation { imageCopied = false } }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageCopied = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.4))
+                        withAnimation(.easeInOut(duration: 0.2)) { imageCopied = false }
+                    }
                 }
             } label: {
                 chipLabel(imageCopied ? "已复制" : "图片", systemImage: imageCopied ? "checkmark" : "photo",
-                          tint: imageCopied ? .green : .secondary)
+                          tint: imageCopied ? .green : .secondary, isActive: imageCopied)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FooterChipButtonStyle())
         }
         if !text.isEmpty {
             let reading = speech.speakingText == text
             Button {
-                speech.toggle(text)
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                    speech.toggle(text)
+                }
             } label: {
                 chipLabel(reading ? "停止" : "朗读",
                           systemImage: reading ? "stop.fill" : "speaker.wave.2",
-                          tint: reading ? Color.accentColor : .secondary)
+                          tint: reading ? Color.accentColor : .secondary,
+                          isActive: reading)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FooterChipButtonStyle())
         }
         if !text.isEmpty {
             let faved = favorites.contains(text)
             Button {
-                favorites.toggle(text: text, providerName: config.displayName, model: config.model)
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                    favorites.toggle(text: text, providerName: config.displayName, model: config.model)
+                }
             } label: {
                 chipLabel(faved ? "已收藏" : "收藏", systemImage: faved ? "star.fill" : "star",
-                          tint: faved ? .yellow : .secondary)
+                          tint: faved ? .yellow : .secondary,
+                          isActive: faved)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FooterChipButtonStyle())
         }
         Button {
             Platform.copyText(text)
-            withAnimation { copied = true }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.4))
-                withAnimation { copied = false }
+                withAnimation(.easeInOut(duration: 0.2)) { copied = false }
             }
         } label: {
             chipLabel(copied ? "已复制" : "复制",
                       systemImage: copied ? "checkmark" : "doc.on.doc",
-                      tint: copied ? .green : .secondary)
+                      tint: copied ? .green : .secondary,
+                      isActive: copied)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(FooterChipButtonStyle())
         .disabled(text.isEmpty)
         if !text.isEmpty { QuoteReplyMenu(text: text, compact: compactFooter) }
         if !text.isEmpty { SaveToDeviceMenu(text: text, compact: compactFooter) }
@@ -865,29 +1182,16 @@ struct HistoricalResponseCard: View {
         }
     }
 
-    /// footer 动作按钮的统一外观:单行不换行 + 固定尺寸;iOS 紧凑宽度只显示图标。
-    /// 现在窄列也走带标题的样式，图标分支留给以后按宽度再收。
-    @ViewBuilder
-    private func chipLabel(_ title: String, systemImage: String, tint: Color) -> some View {
-        let base = Label(title, systemImage: systemImage)
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            // 窄卡片只显示图标时，次要灰色太淡。改用更深的前景色，图标才看得清。
-            .foregroundStyle(compactFooter && tint == Color.secondary ? Color.primary.opacity(0.72) : tint)
-        Group {
-            if compactFooter {
-                base.labelStyle(.iconOnly)
-            } else {
-                base.labelStyle(.titleAndIcon)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, compactFooter ? 6 : 4)
-        // 图标按钮至少留出更好点的高度，避免一排操作挤成细条。iOS 上统一到 44 点。
-        .frame(minWidth: compactFooter ? 32 : nil, minHeight: TapTarget.chipHeight ?? (compactFooter ? 32 : nil))
-        .background(tint.opacity(compactFooter ? 0.14 : 0.10), in: Capsule())
-        .fixedSize()
-        .accessibilityLabel(title)
+    /// footer 动作按钮的统一外观：与 AnswerFooterBar 共用 FooterActionChip，保证 ≥44pt 触控区与激活态反馈。
+    private func chipLabel(_ title: String, systemImage: String, tint: Color, isActive: Bool = false) -> some View {
+        FooterActionChip(
+            title: title,
+            systemImage: systemImage,
+            tint: tint,
+            isActive: isActive,
+            density: footerDensity,
+            compactIconOnly: compactFooter
+        )
     }
 
     private var accentColor: Color {
@@ -1739,15 +2043,25 @@ struct ChairSummaryCard: View {
     }
 
     /// 综合 / 总结 卡的操作栏:朗读 / 图片(复制) / 复制 + Sources。
+    private var chairFooterDensity: AnswerFooterLayout.Density {
+        AnswerFooterLayout.density(
+            panelColumnWidth: 0,
+            chatColumnWidth: chatColumnWidth,
+            isCompactEnvironment: isCompact
+        )
+    }
+
     private var chairFooter: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                if !sources.isEmpty { SourcesChip(sources: sources) }
+        let hSpacing = AnswerFooterLayout.horizontalSpacing(for: chairFooterDensity)
+        let vSpacing = AnswerFooterLayout.verticalSpacing(for: chairFooterDensity)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: hSpacing) {
+                if !sources.isEmpty { FooterSourcesChipSlot(sources: sources, density: chairFooterDensity) }
                 Spacer(minLength: 6)
                 chairFooterActions
             }
-            WrappingHStack(horizontalSpacing: 8, verticalSpacing: 7) {
-                if !sources.isEmpty { SourcesChip(sources: sources) }
+            WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: vSpacing) {
+                if !sources.isEmpty { FooterSourcesChipSlot(sources: sources, density: chairFooterDensity) }
                 chairFooterActions
             }
         }
@@ -1768,52 +2082,62 @@ struct ChairSummaryCard: View {
             .fixedSize()
         }
         let reading = speech.speakingText == shownText
-        Button { speech.toggle(shownText) } label: {
+        Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                speech.toggle(shownText)
+            }
+        } label: {
             footerChip(reading ? "停止" : "朗读", systemImage: reading ? "stop.fill" : "speaker.wave.2",
-                       tint: reading ? role.tint : .secondary)
+                       tint: reading ? role.tint : .secondary, isActive: reading)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(FooterChipButtonStyle())
         let faved = favorites.contains(shownText)
         Button {
-            favorites.toggle(text: shownText, providerName: "\(role.prefix) · \(config.displayName)", model: config.model)
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
+                favorites.toggle(text: shownText, providerName: "\(role.prefix) · \(config.displayName)", model: config.model)
+            }
         } label: {
             footerChip(faved ? "已收藏" : "收藏", systemImage: faved ? "star.fill" : "star",
-                       tint: faved ? .yellow : .secondary)
+                       tint: faved ? .yellow : .secondary, isActive: faved)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(FooterChipButtonStyle())
         Button {
             if AnswerImageExporter.copyToClipboard(providerName: "\(role.prefix) · \(config.displayName)", model: config.model, text: shownText) {
-                withAnimation { imageCopied = true }
-                Task { @MainActor in try? await Task.sleep(for: .seconds(1.4)); withAnimation { imageCopied = false } }
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageCopied = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.4))
+                    withAnimation(.easeInOut(duration: 0.2)) { imageCopied = false }
+                }
             }
         } label: {
             footerChip(imageCopied ? "已复制" : "图片", systemImage: imageCopied ? "checkmark" : "photo",
-                       tint: imageCopied ? .green : .secondary)
+                       tint: imageCopied ? .green : .secondary, isActive: imageCopied)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(FooterChipButtonStyle())
         Button {
             Platform.copyText(shownText)
-            withAnimation { copied = true }
-            Task { @MainActor in try? await Task.sleep(for: .seconds(1.4)); withAnimation { copied = false } }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.4))
+                withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+            }
         } label: {
             footerChip(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc",
-                       tint: copied ? .green : .secondary)
+                       tint: copied ? .green : .secondary, isActive: copied)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(FooterChipButtonStyle())
         if !shownText.isEmpty { QuoteReplyMenu(text: shownText) }
         if !shownText.isEmpty { SaveToDeviceMenu(text: shownText) }
     }
 
-    private func footerChip(_ title: String, systemImage: String, tint: Color) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption2.weight(.semibold))
-            .lineLimit(1)
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            // iOS 上按钮至少 44 点高，手指更容易点中。
-            .frame(minHeight: TapTarget.chipHeight)
-            .background(tint.opacity(0.10), in: Capsule())
-            .fixedSize()
+    private func footerChip(_ title: String, systemImage: String, tint: Color, isActive: Bool = false) -> some View {
+        FooterActionChip(
+            title: title,
+            systemImage: systemImage,
+            tint: tint,
+            isActive: isActive,
+            density: chairFooterDensity
+        )
     }
 
     @ViewBuilder
