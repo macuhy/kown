@@ -234,6 +234,7 @@ struct ActiveProviderBar: View {
                 viewModel.providers = latest
             }
         }
+        .kownEraseToAnyView()
     }
 
     @ViewBuilder

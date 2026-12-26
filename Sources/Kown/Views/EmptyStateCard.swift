@@ -222,6 +222,7 @@ struct EmptyStateCard: View {
         .onReceive(NotificationCenter.default.publisher(for: OnboardingProviderSupport.providersDidQuickConfigureNotification)) { _ in
             refreshLocalProviders()
         }
+        .kownEraseToAnyView()
         .sheet(item: $formLaunchBot) { bot in
             MiniAppFormLauncherView(persona: bot) { assembled in
                 applyMiniAppLaunch(bot: bot, assembledPrompt: assembled)
@@ -234,6 +235,7 @@ struct EmptyStateCard: View {
                 }
             )
         }
+        .kownEraseToAnyView()
     }
 
     private func refreshLocalProviders() {
@@ -449,41 +451,42 @@ struct EmptyStateCard: View {
             // 滚动区太矮时先不画介绍卡。翻译模式的模型条会把外屏横屏压到只剩标题，示例提问会整段看不见。
             if !hidesHero {
                 // 分栏窄列用收紧后的介绍卡，场景芯片才能整排停在输入坞上方。
-                mobileHeroCard(compact: compact, dense: usesShortHero)
+                mobileHeroCard(compact: compact, dense: usesShortHero).kownEraseToAnyView()
             }
             // 0 模型时保留显眼的「60 秒粘贴 Key 快速配置」入口（矮屏/横屏切换紧凑条，不丢入口且不破坏 hero 顶边对齐）。
             if onboardingStyle != .hidden {
-                mobileQuickOnboardingEntry(style: onboardingStyle)
+                mobileQuickOnboardingEntry(style: onboardingStyle).kownEraseToAnyView()
             }
             // 矮窗口先给可点的示例提问，场景模板仍保留，只是排到后面。
             if compact {
                 // 滚动区矮到放不下标题时，示例提问自己占住首屏，场景模板仍排在后面。
-                samplePromptSection(compact: true, dense: dense, hidesHeader: hidesSampleHeader) // pragma: allowlist secret
+                samplePromptSection(compact: true, dense: dense, hidesHeader: hidesSampleHeader).kownEraseToAnyView() // pragma: allowlist secret
                 // 矮窗口收起场景说明，第一排模板才能整颗停在输入坞上方。
                 // 滚动区再矮到标题都会被输入坞切开时，整块场景模板先让位。
                 if !hidesScenarios {
-                    scenarioSection(compact: true, hidesSubtitle: hidesSectionSubtitle) // pragma: allowlist secret
+                    scenarioSection(compact: true, hidesSubtitle: hidesSectionSubtitle).kownEraseToAnyView() // pragma: allowlist secret
                 }
             } else {
                 if !miniAppBots.isEmpty {
-                    miniAppBotsCard
+                    miniAppBotsCard.kownEraseToAnyView()
                 }
-                scenarioSection(compact: false)
-                samplePromptSection(compact: false, dense: false)
+                scenarioSection(compact: false).kownEraseToAnyView()
+                samplePromptSection(compact: false, dense: false).kownEraseToAnyView()
             }
             // 滚动区矮到放不下快速开始标题时，先留给场景芯片，标题不再被输入坞切开。
             if !hidesQuickStart {
-                mobileQuickStartCard
+                mobileQuickStartCard.kownEraseToAnyView()
             }
             // 输入坞上已经有模型入口。矮窗口再画状态卡，标题会只剩被模型条切掉的一半。
             if !hidesProviderSummary {
-                mobileProviderSummaryCard
+                mobileProviderSummaryCard.kownEraseToAnyView()
             }
         }
         .padding(.horizontal, contentHorizontalInset)
         .padding(.top, contentTopInset)
         .padding(.bottom, compact ? 8 : 14)
         .frame(maxWidth: .infinity, alignment: .top)
+        .kownEraseToAnyView()
     }
 
     private func mobileHeroCard(compact: Bool, dense: Bool) -> some View {

@@ -124,7 +124,7 @@ struct MainContentView: View {
 
     var body: some View {
         ZStack {
-            MainWorkspaceBackdrop(mode: viewModel.currentMode)
+            MainWorkspaceBackdrop(mode: viewModel.currentMode).kownEraseToAnyView()
             #if os(iOS)
             // 输入坞放回纵向排列，键盘升起时整列跟着上移，输入框不会被键盘盖住。
             // 叠在底部的写法量不到键盘安全区，Duo 外屏横屏会把问题框压进键盘里。
@@ -134,9 +134,9 @@ struct MainContentView: View {
                 // 外屏横屏弹出键盘时先收起标题行，剩下的高度留给对话。
                 if !collapsesChromeForKeyboard {
                     if usesCompactPhoneChrome {
-                        compactSessionHeader
+                        compactSessionHeader.kownEraseToAnyView()
                     } else {
-                        splitSessionHeader
+                        splitSessionHeader.kownEraseToAnyView()
                     }
                 }
                 // 右侧状态轨够宽时，模式选择改放到轨上。
@@ -144,18 +144,19 @@ struct MainContentView: View {
                 if !usesTrailingModeRail {
                     // 键盘弹起后模式栏和标题行一起让位，键盘收起再回来。
                     if !collapsesChromeForKeyboard {
-                        mobileModeBar
+                        mobileModeBar.kownEraseToAnyView()
                     }
                 } else if !usesCompactPhoneChrome {
-                    splitModeStatusRow
+                    splitModeStatusRow.kownEraseToAnyView()
                 }
-                workspacePathBar
+                workspacePathBar.kownEraseToAnyView()
                 if viewModel.showFind {
                     findBar
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .zIndex(2)
+                        .kownEraseToAnyView()
                 }
-                foldEscalationBanner
+                foldEscalationBanner.kownEraseToAnyView()
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
@@ -167,7 +168,8 @@ struct MainContentView: View {
                             chatColumnWidth = width
                         }
                     }
-                mobileComposerDock
+                    .kownEraseToAnyView()
+                mobileComposerDock.kownEraseToAnyView()
             }
             // 列底量在键盘留白之前（命名坐标空间 kown.duoViewport），避免外框底边循环累加。
             .onGeometryChange(for: CGRect.self) { proxy in
@@ -179,6 +181,7 @@ struct MainContentView: View {
             }
             // 只抬起仍被键盘盖住的高度。系统安全区已经让开时，这里保持 0。
             .padding(.bottom, keyboardBottomInset)
+            .kownEraseToAnyView()
             // 合并尺寸、安全区与视口内列框测量（>= 0.5pt 容差，不再清零滚动区高度/模式栏宽度引发重排风暴）。
             .onGeometryChange(for: ColumnOuterGeometry.self) { proxy in
                 ColumnOuterGeometry(
@@ -217,6 +220,7 @@ struct MainContentView: View {
             // 横屏状态图标可能落在左侧或右侧。系统安全区不够时，整列一起让开，模式栏和输入坞仍对齐。
             .padding(.leading, leadingStatusClearance)
             .padding(.trailing, trailingStatusClearance)
+            .kownEraseToAnyView()
             // 量的是补齐之前的内容边缘（kown.duoViewport 命名坐标空间）。补齐加在外层，测量结果不会来回跳。
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName))
@@ -229,6 +233,7 @@ struct MainContentView: View {
             .padding(.trailing, trailingMarginBalance)
             // 分栏右侧空位不够时，对话列再让开模式轨。已经够宽的横屏空位或双栏工作台激活时返回 0。
             .padding(.trailing, splitModeRailTrailingPadding)
+            .kownEraseToAnyView()
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
                 let frame = keyboardFrame(from: notification)
                 lastKeyboardFrame = frame
@@ -249,16 +254,18 @@ struct MainContentView: View {
             .onChange(of: isDuoWorkbenchSplitActive) { _, _ in
                 refreshCompactTitleOffset(headerFrame: compactHeaderFrame)
             }
+            .kownEraseToAnyView()
             #else
             VStack(spacing: 0) {
-                desktopSessionHeader
-                workspacePathBar
+                desktopSessionHeader.kownEraseToAnyView()
+                workspacePathBar.kownEraseToAnyView()
                 if viewModel.showFind {
                     findBar
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .zIndex(2)
+                        .kownEraseToAnyView()
                 }
-                foldEscalationBanner
+                foldEscalationBanner.kownEraseToAnyView()
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     // 用对话列实际宽度决定回答是否堆叠；补齐 >= 0.5pt 容差避免亚像素抖动。
@@ -270,17 +277,20 @@ struct MainContentView: View {
                             chatColumnWidth = width
                         }
                     }
+                    .kownEraseToAnyView()
                 PendingFileWritesView()
                     .padding(.horizontal, 14)
                     .padding(.bottom, 6)
                 VStack(spacing: 0) {
                     ActiveProviderBar(viewModel: viewModel, onOpenSettings: { showSettings = true }) // pragma: allowlist secret
+                        .kownEraseToAnyView()
                     InputBarView(
                         viewModel: viewModel,
                         showSystemPromptDrawer: $showSystemPromptDrawer,
                         inputFocused: $inputFocused,
                         onOpenSettings: { showSettings = true } // pragma: allowlist secret
                     )
+                    .kownEraseToAnyView()
                 }
                 .background {
                     Rectangle()
@@ -298,7 +308,9 @@ struct MainContentView: View {
                         .fill(Color.primary.opacity(0.07))
                         .frame(height: 1)
                 }
+                .kownEraseToAnyView()
             }
+            .kownEraseToAnyView()
             #endif
         }
         #if os(iOS)
@@ -314,12 +326,14 @@ struct MainContentView: View {
                     .ignoresSafeArea(.container, edges: [.top, .trailing])
                     // 键盘上方放不下整条轨时，轨留在原位。放得下时，更多和新建仍停在键盘上方。
                     .ignoresSafeArea(.keyboard, edges: modeRailIgnoresKeyboard ? .bottom : [])
+                    .kownEraseToAnyView()
             }
         }
         #endif
         // 对话列跟着当前窗口宽度走。旋转后如果子视图还停在旧宽度，这里把它收回窗口内。
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(currentConversationTitle)
+        .kownEraseToAnyView()
         // Duo 的导航栏会把额外按钮挤出工具栏、叠到内容上。更多操作改画在模式栏里，位置由当前窗口宽度决定。
         .sheet(isPresented: $showBatch) {
             BatchView(viewModel: viewModel)
@@ -356,6 +370,7 @@ struct MainContentView: View {
                 .presentationContentInteraction(.scrolls)
                 #endif
         }
+        .kownEraseToAnyView()
         .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding( // pragma: allowlist secret
             get: { viewModel.budgetGate != nil },
             set: { if !$0 { viewModel.budgetGate = nil } }
@@ -382,6 +397,7 @@ struct MainContentView: View {
             inputFocused = true // pragma: allowlist secret
             #endif
         }
+        .kownEraseToAnyView()
         .onChange(of: viewModel.showFind) { _, showing in
             if showing {
                 DispatchQueue.main.async { findFocused = true } // pragma: allowlist secret
@@ -409,6 +425,7 @@ struct MainContentView: View {
             conversation: viewModel.selectedConversation,
             draftPrompt: viewModel.prompt
         )
+        .kownEraseToAnyView()
     }
 
     /// 外屏速查展开到 7.6" 内屏时的非侵入式「一键升舱」顶部胶囊横幅。
@@ -1378,6 +1395,7 @@ struct MainContentView: View {
                     personas: viewModel.personaStore.personas,
                     viewModel: viewModel
                 )
+                .kownEraseToAnyView()
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
@@ -1395,6 +1413,7 @@ struct MainContentView: View {
                 }
             }
             #endif
+            .kownEraseToAnyView()
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1432,6 +1451,7 @@ struct MainContentView: View {
                                     presentGlancePoster(for: conv, turnID: turnID, initialLabelMode: labelMode)
                                 }
                             )
+                            .kownEraseToAnyView()
                         case .direct:
                             DirectTurnsView(
                                 conversation: conv ?? Conversation(),
@@ -1452,6 +1472,7 @@ struct MainContentView: View {
                                 onEscalateCouncil: { viewModel.escalateToCouncil(turnID: $0) },
                                 onClearContextCutoff: { viewModel.clearContextCutoff() }
                             )
+                            .kownEraseToAnyView()
                         case .compare:
                             CompareTurnsView(
                                 viewModel: viewModel,
@@ -1470,6 +1491,7 @@ struct MainContentView: View {
                                     presentGlancePoster(for: conv, turnID: turnID, initialLabelMode: labelMode)
                                 }
                             )
+                            .kownEraseToAnyView()
                         case .debate:
                             DebateTurnsView(
                                 viewModel: viewModel,
@@ -1487,6 +1509,7 @@ struct MainContentView: View {
                                 onExportTurn: { exportTurnReport($0) },
                                 onShareTurn: { shareTurnImage($0) }
                             )
+                            .kownEraseToAnyView()
                         case .structured:
                             StructuredTurnsView(
                                 viewModel: viewModel,
@@ -1500,6 +1523,7 @@ struct MainContentView: View {
                                 onExportTurn: { exportTurnReport($0) },
                                 onShareTurn: { shareTurnImage($0) }
                             )
+                            .kownEraseToAnyView()
                         case .tournament:
                             TournamentTurnsView(
                                 viewModel: viewModel,
@@ -1515,6 +1539,7 @@ struct MainContentView: View {
                                 onExportTurn: { exportTurnReport($0) },
                                 onShareTurn: { shareTurnImage($0) }
                             )
+                            .kownEraseToAnyView()
                         case .translate:
                             // Translate 复用 Direct 的单模型气泡列表(仅换头部标签/主题色)。
                             DirectTurnsView(
@@ -1533,9 +1558,10 @@ struct MainContentView: View {
                                 onUndoWrite: { viewModel.undoWrite(turnID: $0, write: $1) },
                                 onClearContextCutoff: { viewModel.clearContextCutoff() }
                             )
+                            .kownEraseToAnyView()
                         }
                         if hasTurns, !(viewModel.runningConvID == conv?.id && viewModel.isRunning) {
-                            postAnswerTools
+                            postAnswerTools.kownEraseToAnyView()
                         }
                     }
                     .scrollTargetLayout()
@@ -1554,6 +1580,7 @@ struct MainContentView: View {
                 .onChange(of: viewModel.liveTurnPrompt) { _, _ in
                     withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
+                .kownEraseToAnyView()
                 .onChange(of: scrollTarget) { _, target in
                     guard let target else { return }
                     withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(target, anchor: .top) }
@@ -1582,7 +1609,9 @@ struct MainContentView: View {
                         .padding(.bottom, 18)
                     }
                 }
+                .kownEraseToAnyView()
             }
+            .kownEraseToAnyView()
         }
     }
 
@@ -1932,6 +1961,7 @@ struct MainContentView: View {
                 viewModel: viewModel,
                 offeredWidth: resolvedModeTabSlotWidth
             )
+            .kownEraseToAnyView()
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, 104)
             .overlay(alignment: .trailing) {
@@ -1987,6 +2017,7 @@ struct MainContentView: View {
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
         }
+        .kownEraseToAnyView()
         // 把子控件收进这一块，端到端才能量到模式栏自己的左右边缘，而不是某一颗模式按钮。
         .accessibilityElement(children: .contain)
         // 标识放在左右边距里面。放到外层时，量到的是整列宽度，对不上介绍卡。
@@ -2004,6 +2035,7 @@ struct MainContentView: View {
                 modeBarWidth = width
             }
         }
+        .kownEraseToAnyView()
     }
 
     /// 模式栏里的新建会话。放在这里是为了离开导航栏右上角的状态图标。
@@ -2406,6 +2438,7 @@ struct MainContentView: View {
                 onOpenSettings: { showSettings = true }, // pragma: allowlist secret
                 compactChrome: EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight)
             )
+            .kownEraseToAnyView()
             InputBarView(
                 viewModel: viewModel,
                 showSystemPromptDrawer: $showSystemPromptDrawer,
@@ -2413,6 +2446,7 @@ struct MainContentView: View {
                 onOpenSettings: { showSettings = true }, // pragma: allowlist secret
                 compactChrome: EmptyStateLayout.usesDenseShortWindow(availableHeight: emptyStateAvailableHeight)
             )
+            .kownEraseToAnyView()
         }
         // content 已在上方 VStack 中被 .clipped()，底部输入坞直接悬浮在统一 MainWorkspaceBackdrop 上，
         // 彻底消除分栏右侧模式轨交界处的矩形色块断层与双层横线，让悬浮圆角卡片阴影自然呈现。

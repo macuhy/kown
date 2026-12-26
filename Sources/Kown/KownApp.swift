@@ -60,13 +60,16 @@ struct KownApp: App {
                 #if os(macOS)
                     .frame(minWidth: 1100, minHeight: 720)
                 #endif
+                    .kownEraseToAnyView()
 
                 if showLaunchSplash {
                     LaunchSplashView()
                         .transition(.opacity)
                         .zIndex(10)
+                        .kownEraseToAnyView()
                 }
             }
+            .kownEraseToAnyView()
             .task {
                 // 启动简易定时任务调度器(仅 app 运行期间发火;后台常驻执行受 OS 限制)。
                 SchedulerService.shared.start(viewModel: viewModel)
@@ -127,6 +130,7 @@ struct KownApp: App {
             .onKownConversationHandoff { payload in
                 _ = viewModel.handleHandoff(payload)
             }
+            .kownEraseToAnyView()
         }
         .onChange(of: scenePhase) { _, newPhase in
             // app 进入后台 / 失焦时强制刷掉 conversation save 缓冲,
@@ -406,6 +410,7 @@ private struct LaunchSplashView: View {
                 }
             }
         }
+        .kownEraseToAnyView()
     }
 }
 
