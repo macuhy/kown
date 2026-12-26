@@ -5,6 +5,10 @@ struct RootView: View {
     @State private var showSettings = false
     @State private var showConversations = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// 内置 iPhone Duo 形态预览模式（auto / 外屏 5.4" / 内屏 7.6"）。
+    @AppStorage(DuoPreviewMode.storageKey) private var duoPreviewModeRaw: String = DuoPreviewMode.auto.rawValue
+    /// 跨平台窗口尺寸，用于实时解析 `iPhoneDuoLayoutContext`。
+    @State private var rootWindowSize: CGSize = .zero
     // [MeetingNotes] 录音/会议转写工具 sheet 开关。
     @State private var showMeetingNotes = false
     // [VoiceJournal] 语音随手记 sheet 开关(跨平台)。
@@ -118,6 +122,32 @@ struct RootView: View {
     }
     #endif
 
+    private var duoPreviewMode: DuoPreviewMode {
+        DuoPreviewMode(rawValue: duoPreviewModeRaw) ?? .auto
+    }
+
+    private var duoLayoutContext: iPhoneDuoLayoutContext {
+        #if os(iOS)
+        return iPhoneDuoLayoutContext.resolve(
+            containerSize: rootWindowSize.width > 0
+                ? rootWindowSize
+                : CGSize(width: availableWindowWidth, height: availableWindowHeight),
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass,
+            previewMode: duoPreviewMode,
+            isMacOS: false
+        )
+        #else
+        return iPhoneDuoLayoutContext.resolve(
+            containerSize: rootWindowSize,
+            horizontalSizeClass: nil,
+            verticalSizeClass: nil,
+            previewMode: duoPreviewMode,
+            isMacOS: true
+        )
+        #endif
+    }
+
     var body: some View {
         Group {
             #if os(iOS)
@@ -136,6 +166,14 @@ struct RootView: View {
             #else
             desktopBody
             #endif
+        }
+        .duoLayoutContext(duoLayoutContext)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            if rootWindowSize != size {
+                rootWindowSize = size
+            }
         }
         #if os(iOS)
         // 用窗口实际宽度决定分栏方式和 Artifacts 走 inspector 还是 sheet；不看设备型号、idiom 或朝向。
