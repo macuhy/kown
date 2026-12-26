@@ -65,10 +65,22 @@ struct InterpreterTurn: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-/// 纯函数状态机：管理双语语种对、当前发言方、180° 倒置与目标 Locale 计算。
+/// 同传物理折痕分栏方向：
+/// - `.horizontalCrease`：上下半屏 + 24pt 横向折痕安全槽（竖屏及外屏默认）；
+/// - `.verticalCrease`：左右并排双栏 + 24pt 纵向折痕安全槽（7.6" 内屏展开且横屏 `width > height`）。
+enum DuoInterpreterSplitAxis: String, Equatable, Sendable {
+    case horizontalCrease
+    case verticalCrease
+}
+
+/// 纯函数状态机：管理双语语种对、当前发言方、180° 倒置、折痕方向与安全避让计算。
 struct DuoInterpreterSessionState: Equatable, Sendable {
-    /// 中央折痕安全槽高度，与 `iPhoneDuoSpec.innerHingeSafeGutter` (24pt) 对齐。
+    /// 中央折痕安全槽厚度，与 `iPhoneDuoSpec.innerHingeSafeGutter` (24pt) 对齐。
     static let centralCreaseHeight: CGFloat = iPhoneDuoSpec.innerHingeSafeGutter
+    /// 横屏纵向折痕安全槽宽度，同样与 24pt 物理折痕区对齐。
+    static let centralCreaseWidth: CGFloat = iPhoneDuoSpec.innerHingeSafeGutter
+    /// 同传所有交互按钮与语种切换项的最小触控热区（≥ 44×44pt）。
+    static let minimumControlTouchTarget: CGFloat = iPhoneDuoChromeMetrics.minimumTouchTarget
 
     var selfLanguage: InterpreterLanguage
     var partnerLanguage: InterpreterLanguage
@@ -86,6 +98,31 @@ struct DuoInterpreterSessionState: Equatable, Sendable {
         self.activeSpeaker = activeSpeaker
         self.faceToFaceRotated = faceToFaceRotated
         self.autoSpeakTranslation = autoSpeakTranslation
+    }
+
+    /// 判定同传折痕方向：仅当处于 7.6" 内屏展开且横屏（`width > height`）时切换左右并排纵向折痕布局。
+    static func resolveSplitAxis(
+        posture: DuoDisplayPosture,
+        containerSize: CGSize
+    ) -> DuoInterpreterSplitAxis {
+        guard posture == .innerUnfolded,
+              containerSize.width.isFinite,
+              containerSize.height.isFinite,
+              containerSize.width > 0,
+              containerSize.height > 0,
+              containerSize.width > containerSize.height else {
+            return .horizontalCrease
+        }
+        return .verticalCrease
+    }
+
+    /// 计算 `partnerSide` 靠近物理屏幕顶缘（灵动岛 / Sheet 顶部拖动条）一侧的安全避让内边距。
+    /// 旋转 180° 时该边距作用于未旋转坐标系的 `.bottom`（旋转后即处于屏幕顶缘），避免大麦克风按钮碰撞灵动岛或拖动条。
+    static func partnerTopEdgeSafePadding(isRotated180: Bool, isIOS: Bool) -> CGFloat {
+        if isRotated180 {
+            return isIOS ? 32 : 24
+        }
+        return isIOS ? 18 : 12
     }
 
     func sourceLanguage(for side: InterpreterSide) -> InterpreterLanguage {
@@ -297,16 +334,17 @@ final class DuoInterpreterController: ObservableObject {
 // MARK: - iPhone Duo 180° 面对面双屏实时同传台
 
 /// 针对 iPhone Duo 平放桌面面对面场景的双屏同传视图：
-/// - 以中央 `24pt` 折痕槽（`iPhoneDuoSpec.innerHingeSafeGutter`）为界；
-/// - 上半屏默认 180° 倒置面向对方；
-/// - 下半屏正向 0° 面向自己；
-/// - 各自独立语种选择器与大触控麦克风按钮，说话时自动切换 `SpeechRecognizer` Locale 并双屏实时呈现译文。
+/// - 以中央纯视觉 `24pt` 物理折痕安全槽（`iPhoneDuoSpec.innerHingeSafeGutter`）为界，槽内零交互按钮；
+/// - 竖屏采用上下半屏 + 横向 24pt 折痕槽，7.6" 内屏横屏自动切换左右并排 + 纵向 24pt 折痕槽；
+/// - 对方半屏默认 180° 倒置并预留顶缘（灵动岛 / Sheet 拖动条）安全避让边距，使用内联 `>= 44pt` 语种快捷条避免原生 Menu 倒置弹出；
+/// - 我方半屏承载专属控制工具栏（互换语种 / 180° 面对面 / 自动播报 / 清空 / 关闭），每颗按钮均满足 `>= 44×44pt` 热区并自适应 Dynamic Type。
 struct DuoInterpreterView: View {
     let viewModel: AppViewModel
     var onClose: (() -> Void)? = nil
 
     @StateObject private var controller: DuoInterpreterController
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.colorScheme) private var colorScheme
 
     init(viewModel: AppViewModel, onClose: (() -> Void)? = nil) {
         self.viewModel = viewModel
@@ -315,82 +353,237 @@ struct DuoInterpreterView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // 上半屏：面向对方（默认 180° 倒置）
-            halfScreenPane(side: .partnerSide)
-                .rotationEffect(.degrees(controller.state.partnerRotationDegrees))
+        GeometryReader { proxy in
+            let measuredSize = proxy.size.width > 0 && proxy.size.height > 0
+                ? proxy.size
+                : duoContext.containerSize
+            let splitAxis = DuoInterpreterSessionState.resolveSplitAxis(
+                posture: duoContext.posture,
+                containerSize: measuredSize
+            )
 
-            // 中央 24pt 铰链折痕安全槽 + 快捷控制条
-            centralCreaseBar
+            Group {
+                if splitAxis == .verticalCrease {
+                    HStack(spacing: 0) {
+                        halfScreenPane(side: .partnerSide, splitAxis: splitAxis)
+                            .rotationEffect(.degrees(controller.state.partnerRotationDegrees))
 
-            // 下半屏：正向面向自己（0°）
-            halfScreenPane(side: .selfSide)
+                        centralCreaseBar(axis: .verticalCrease)
+
+                        halfScreenPane(side: .selfSide, splitAxis: splitAxis)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        halfScreenPane(side: .partnerSide, splitAxis: splitAxis)
+                            .rotationEffect(.degrees(controller.state.partnerRotationDegrees))
+
+                        centralCreaseBar(axis: .horizontalCrease)
+
+                        halfScreenPane(side: .selfSide, splitAxis: splitAxis)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color.platformWindowBackground.ignoresSafeArea())
         .onDisappear { controller.shutdown() }
     }
 
-    /// 中央 24pt 折痕分界区（`iPhoneDuoSpec.innerHingeSafeGutter == 24`）。
-    private var centralCreaseBar: some View {
-        ZStack {
-            Color.primary.opacity(0.06)
-            HStack(spacing: 12) {
-                Button {
-                    controller.swapLanguages()
-                } label: {
-                    Label("互换语种", systemImage: "arrow.up.arrow.down")
-                        .font(.caption2.weight(.semibold))
-                }
-                .buttonStyle(.plain)
+    /// 中央 24pt 物理折痕安全视觉分隔带（纯展示、零交互按钮、不可点击）。
+    private func centralCreaseBar(axis: DuoInterpreterSplitAxis) -> some View {
+        let isVertical = axis == .verticalCrease
+        let gradient = LinearGradient(
+            colors: [
+                Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.025),
+                Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.065),
+                Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.025)
+            ],
+            startPoint: isVertical ? .leading : .top,
+            endPoint: isVertical ? .trailing : .bottom
+        )
 
-                Button {
-                    controller.state.faceToFaceRotated.toggle()
-                } label: {
-                    Label(
-                        controller.state.faceToFaceRotated ? "180° 面对面" : "同向平铺",
-                        systemImage: "rectangle.portrait.rotate"
-                    )
-                    .font(.caption2.weight(.semibold))
-                }
-                .buttonStyle(.plain)
+        return ZStack {
+            Rectangle().fill(gradient)
+            if isVertical {
+                Rectangle()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                    .frame(width: 1)
+                    .padding(.vertical, 18)
+            } else {
+                Rectangle()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                    .frame(height: 1)
+                    .padding(.horizontal, 18)
+            }
+        }
+        .frame(
+            width: isVertical ? DuoInterpreterSessionState.centralCreaseWidth : nil,
+            height: isVertical ? nil : DuoInterpreterSessionState.centralCreaseHeight
+        )
+        .frame(
+            maxWidth: isVertical ? DuoInterpreterSessionState.centralCreaseWidth : .infinity,
+            maxHeight: isVertical ? .infinity : DuoInterpreterSessionState.centralCreaseHeight
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .accessibilityIdentifier("kown.duoInterpreterCreaseBar")
+    }
 
-                Button {
-                    controller.state.autoSpeakTranslation.toggle()
-                } label: {
-                    Image(systemName: controller.state.autoSpeakTranslation ? "speaker.wave.2.fill" : "speaker.slash")
-                        .font(.caption)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("自动播报译文")
+    /// 我方半屏专属控制工具栏：承载全部 5 颗控制按钮，每颗按钮严格满足 `>= 44×44pt` 热区并支持 Dynamic Type。
+    private func selfControlToolbar(splitAxis: DuoInterpreterSplitAxis) -> some View {
+        let minTouch = DuoInterpreterSessionState.minimumControlTouchTarget
+        let swapSymbol = splitAxis == .verticalCrease ? "arrow.left.arrow.right" : "arrow.up.arrow.down"
 
-                if !controller.turns.isEmpty {
+        return HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Button {
+                        controller.swapLanguages()
+                    } label: {
+                        Label("互换语种", systemImage: swapSymbol)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: minTouch, minHeight: minTouch)
+                            .background(Color.platformControlBackground.opacity(0.75), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("kown.duoInterpreter.swapLanguages")
+
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            controller.state.faceToFaceRotated.toggle()
+                        }
+                    } label: {
+                        Label(
+                            controller.state.faceToFaceRotated ? "180° 面对面" : "同向平铺",
+                            systemImage: "rectangle.portrait.rotate"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(controller.state.faceToFaceRotated ? Color.blue : Color.primary)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: minTouch, minHeight: minTouch)
+                        .background(
+                            controller.state.faceToFaceRotated
+                                ? Color.blue.opacity(0.14)
+                                : Color.platformControlBackground.opacity(0.75),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("kown.duoInterpreter.toggleRotation")
+
+                    Button {
+                        controller.state.autoSpeakTranslation.toggle()
+                    } label: {
+                        Image(systemName: controller.state.autoSpeakTranslation ? "speaker.wave.2.fill" : "speaker.slash")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(controller.state.autoSpeakTranslation ? Color.blue : Color.secondary)
+                            .frame(minWidth: minTouch, minHeight: minTouch)
+                            .background(
+                                controller.state.autoSpeakTranslation
+                                    ? Color.blue.opacity(0.14)
+                                    : Color.platformControlBackground.opacity(0.75),
+                                in: Circle()
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(controller.state.autoSpeakTranslation ? "已开启自动播报译文" : "已关闭自动播报译文")
+                    .accessibilityIdentifier("kown.duoInterpreter.toggleAutoSpeak")
+
                     Button {
                         controller.clearHistory()
                     } label: {
                         Image(systemName: "trash")
-                            .font(.caption)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(controller.turns.isEmpty ? Color.secondary.opacity(0.45) : Color.secondary)
+                            .frame(minWidth: minTouch, minHeight: minTouch)
+                            .background(Color.platformControlBackground.opacity(0.75), in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(controller.turns.isEmpty)
+                    .accessibilityLabel("清空同传记录")
+                    .accessibilityIdentifier("kown.duoInterpreter.clearHistory")
                 }
-
-                if let onClose {
-                    Button {
-                        controller.shutdown()
-                        onClose()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
+                .padding(.vertical, 1)
             }
-            .foregroundStyle(.secondary)
+
+            if let onClose {
+                Button {
+                    controller.shutdown()
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: minTouch, minHeight: minTouch)
+                        .background(Color.platformControlBackground.opacity(0.85), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭双屏同传")
+                .accessibilityIdentifier("kown.duoInterpreter.close")
+            }
         }
-        .frame(height: DuoInterpreterSessionState.centralCreaseHeight)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.duoInterpreter.selfToolbar")
     }
 
-    private func halfScreenPane(side: InterpreterSide) -> some View {
+    /// 对方半屏内联语种快捷切换条（每项 `>= 44pt` 高，完全避免原生 `Menu` 在 180° 旋转子树中倒置弹出）。
+    private func partnerInlineLanguageStrip(
+        selection: Binding<InterpreterLanguage>,
+        accent: Color
+    ) -> some View {
+        let minTouch = DuoInterpreterSessionState.minimumControlTouchTarget
+        return ScrollViewReader { scrollProxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(InterpreterLanguage.presets) { lang in
+                        let isSelected = selection.wrappedValue.id == lang.id
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                selection.wrappedValue = lang
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(lang.flag)
+                                Text(lang.nativeName)
+                                    .font(.subheadline.weight(isSelected ? .bold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: minTouch, minHeight: minTouch)
+                            .background(
+                                isSelected ? accent : Color.platformControlBackground.opacity(0.75),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .id(lang.id)
+                        .accessibilityLabel("\(lang.displayName) \(lang.nativeName)")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityIdentifier("kown.duoInterpreter.partnerLang.\(lang.id)")
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .onChange(of: selection.wrappedValue.id) { _, newID in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    scrollProxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+        .accessibilityIdentifier("kown.duoInterpreter.partnerLanguageStrip")
+    }
+
+    private func halfScreenPane(side: InterpreterSide, splitAxis: DuoInterpreterSplitAxis) -> some View {
         let langBinding = Binding<InterpreterLanguage>(
             get: { controller.state.sourceLanguage(for: side) },
             set: { newLang in
@@ -404,38 +597,76 @@ struct DuoInterpreterView: View {
         let isListening = controller.state.activeSpeaker == side
         let accent: Color = side == .selfSide ? .blue : .indigo
         let display = controller.latestDisplayFor(side: side)
+        let minTouch = DuoInterpreterSessionState.minimumControlTouchTarget
+        let isPartnerRotated180 = side == .partnerSide && controller.state.faceToFaceRotated
+        #if os(iOS)
+        let isIOS = true
+        #else
+        let isIOS = false
+        #endif
+        let partnerTopEdgePadding = DuoInterpreterSessionState.partnerTopEdgeSafePadding(
+            isRotated180: isPartnerRotated180,
+            isIOS: isIOS
+        )
 
-        return VStack(spacing: 12) {
-            // 顶部语种选择栏
+        let topPadding: CGFloat
+        let bottomPadding: CGFloat
+        if side == .partnerSide {
+            // 旋转 180° 时，未旋转坐标系的 `.bottom` 会落到物理屏幕顶缘（灵动岛 / Sheet 顶部拖动条），在此施加充足安全避让边距。
+            topPadding = isPartnerRotated180 ? 12 : partnerTopEdgePadding
+            bottomPadding = isPartnerRotated180 ? partnerTopEdgePadding : 12
+        } else {
+            topPadding = 12
+            bottomPadding = 12
+        }
+
+        return VStack(spacing: 10) {
+            if side == .selfSide {
+                selfControlToolbar(splitAxis: splitAxis)
+            }
+
+            // 语种选择栏：我方使用正向 0° Menu（>= 44pt），对方使用内联 >= 44pt 快捷条彻底规避 180° Menu 倒置问题。
             HStack(spacing: 8) {
-                Menu {
-                    ForEach(InterpreterLanguage.presets) { lang in
-                        Button("\(lang.flag) \(lang.displayName) · \(lang.nativeName)") {
-                            langBinding.wrappedValue = lang
+                if side == .selfSide {
+                    Menu {
+                        ForEach(InterpreterLanguage.presets) { lang in
+                            Button("\(lang.flag) \(lang.displayName) · \(lang.nativeName)") {
+                                langBinding.wrappedValue = lang
+                            }
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(langBinding.wrappedValue.flag)
+                            Text(langBinding.wrappedValue.nativeName)
+                                .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: minTouch)
+                        .background(accent.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(langBinding.wrappedValue.flag)
-                        Text(langBinding.wrappedValue.nativeName)
-                            .font(.subheadline.weight(.bold))
-                        Image(systemName: "chevron.down")
-                            .font(.caption2)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(accent.opacity(0.14), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    #else
+                    .buttonStyle(.plain)
+                    #endif
+                    .accessibilityIdentifier("kown.duoInterpreter.selfLanguageMenu")
 
-                Spacer()
+                    Spacer(minLength: 4)
+                } else {
+                    partnerInlineLanguageStrip(selection: langBinding, accent: accent)
+                }
 
                 Text(side == .selfSide ? "我方" : "对方")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
                     .background(Color.primary.opacity(0.06), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             // 大号实时同传译文展示区
@@ -460,7 +691,7 @@ struct DuoInterpreterView: View {
             .background(Color.platformControlBackground.opacity(0.55),
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-            // 底部大触控麦克风按钮（保证 ≥ 44pt 拇指热区）
+            // 底部大触控麦克风按钮（保证 ≥ 46pt 拇指热区）
             Button {
                 controller.toggleMic(for: side)
             } label: {
@@ -469,16 +700,22 @@ struct DuoInterpreterView: View {
                         .font(.title3.weight(.bold))
                     Text(isListening ? "说完点击翻译" : "按此说话 · \(langBinding.wrappedValue.nativeName)")
                         .font(.callout.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, minHeight: 46)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: max(46, minTouch))
                 .background(isListening ? Color.red : accent,
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("kown.duoInterpreter.mic.\(side.rawValue)")
         }
         .padding(.horizontal, duoContext.isOuterCompact ? 12 : 18)
-        .padding(.vertical, 12)
+        .padding(.top, topPadding)
+        .padding(.bottom, bottomPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

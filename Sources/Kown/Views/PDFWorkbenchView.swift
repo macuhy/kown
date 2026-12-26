@@ -7,35 +7,118 @@ import AppKit
 import UIKit
 #endif
 
+// MARK: - 后台异步 PDF 加载与导入工具（消除主线程同步磁盘 I/O）
+
+/// 将后台线程构造完成的只读 `PDFDocument` 安全移交回主线程视图缓存（移交后后台不再持有引用）。
+struct DuoLoadedPDFDocument: @unchecked Sendable {
+    let url: URL
+    let document: PDFDocument?
+    let pageCount: Int
+    let isLocked: Bool
+}
+
+/// 后台导入并解析完成的 PDF 结果。
+struct DuoImportedPDFResult: @unchecked Sendable {
+    let target: DuoPDFDocumentTarget
+    let document: PDFDocument?
+    let isLocked: Bool
+}
+
+enum DuoPDFDocumentLoader {
+    /// 在后台任务中加载并解析本地 PDF 文档，避免阻塞主线程。
+    static func load(url: URL) async -> DuoLoadedPDFDocument {
+        await Task.detached(priority: .userInitiated) {
+            guard let doc = PDFDocument(url: url) else {
+                return DuoLoadedPDFDocument(url: url, document: nil, pageCount: 0, isLocked: false)
+            }
+            return DuoLoadedPDFDocument(
+                url: url,
+                document: doc,
+                pageCount: max(1, doc.pageCount),
+                isLocked: doc.isLocked
+            )
+        }.value
+    }
+
+    /// 在后台任务中复制安全作用域 PDF 到应用临时工作台缓存目录并完成解析。
+    static func importAndParse(from sourceURL: URL) async throws -> DuoImportedPDFResult {
+        try await Task.detached(priority: .userInitiated) {
+            let accessed = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+            }
+
+            let cacheDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kown-pdf-workbench", isDirectory: true)
+            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            let cachedURL = cacheDir.appendingPathComponent("\(UUID().uuidString)-\(sourceURL.lastPathComponent)")
+            let data = try Data(contentsOf: sourceURL)
+            try data.write(to: cachedURL, options: .atomic)
+
+            guard let doc = PDFDocument(url: cachedURL) else {
+                let fallback = DuoPDFDocumentTarget(title: sourceURL.lastPathComponent, url: cachedURL, totalPages: 1)
+                return DuoImportedPDFResult(target: fallback, document: nil, isLocked: false)
+            }
+            let target = DuoPDFDocumentTarget(
+                title: sourceURL.lastPathComponent,
+                url: cachedURL,
+                totalPages: max(1, doc.pageCount)
+            )
+            return DuoImportedPDFResult(target: target, document: doc, isLocked: doc.isLocked)
+        }.value
+    }
+}
+
 // MARK: - 跨平台 PDFKit.PDFView 封装
 
 #if os(macOS)
-/// macOS 端基于 `PDFKit.PDFView` 的原生 PDF 渲染视图：支持 1-based 精准跳页、缩放同步与选中文本回传。
+/// 感知首次非零布局完成的 `PDFView` 子类，确保延迟跳页在 `bounds.width > 0` 后精确落地。
+final class DuoLayoutAwarePDFView: PDFView {
+    var onLayoutReady: ((CGSize) -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayoutReady?(bounds.size)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        onLayoutReady?(bounds.size)
+    }
+}
+
+/// macOS 端基于 `PDFKit.PDFView` 的原生 PDF 渲染视图：支持 1-based 精准跳页、手势缩放同步与选中文本回传。
 struct PDFKitCanvasView: NSViewRepresentable {
     let url: URL
+    var document: PDFDocument? = nil
     let targetPage: Int
     let zoomScale: CGFloat
     let autoScales: Bool
     var onDocumentLoaded: ((Int) -> Void)?
     var onPageChanged: ((Int) -> Void)?
     var onSelectionChanged: ((String) -> Void)?
+    var onScaleChanged: ((CGFloat) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onDocumentLoaded: onDocumentLoaded,
             onPageChanged: onPageChanged,
-            onSelectionChanged: onSelectionChanged
+            onSelectionChanged: onSelectionChanged,
+            onScaleChanged: onScaleChanged
         )
     }
 
     func makeNSView(context: Context) -> PDFView {
-        let pdfView = PDFView()
+        let pdfView = DuoLayoutAwarePDFView()
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.displaysPageBreaks = true
         pdfView.autoScales = autoScales
         pdfView.backgroundColor = NSColor.controlBackgroundColor
         context.coordinator.attach(to: pdfView)
+        pdfView.onLayoutReady = { [weak coordinator = context.coordinator] size in
+            coordinator?.handleLayoutReady(size: size)
+        }
         applyState(to: pdfView, coordinator: context.coordinator)
         return pdfView
     }
@@ -44,72 +127,57 @@ struct PDFKitCanvasView: NSViewRepresentable {
         context.coordinator.onDocumentLoaded = onDocumentLoaded
         context.coordinator.onPageChanged = onPageChanged
         context.coordinator.onSelectionChanged = onSelectionChanged
+        context.coordinator.onScaleChanged = onScaleChanged
         applyState(to: pdfView, coordinator: context.coordinator)
     }
 
     private func applyState(to pdfView: PDFView, coordinator: Coordinator) {
-        if coordinator.loadedURL != url {
+        coordinator.desiredAutoScales = autoScales
+        coordinator.desiredZoomScale = zoomScale
+
+        if coordinator.loadedURL != url || pdfView.document !== document {
             coordinator.loadedURL = url
-            let doc = PDFDocument(url: url)
-            pdfView.document = doc
             coordinator.lastAppliedPage = nil
-            if let doc {
-                let total = max(1, doc.pageCount)
+            coordinator.pendingTargetPage = nil
+            coordinator.withProgrammaticState {
+                pdfView.document = document
+            }
+            if let document {
+                let total = max(1, document.pageCount)
                 Task { @MainActor in
                     coordinator.onDocumentLoaded?(total)
                 }
             }
         }
 
-        if let doc = pdfView.document, doc.pageCount > 0 {
-            let clamped = DuoFoldEscalationPlanner.clampedPDFPage(targetPage, pageCount: doc.pageCount)
-            let currentIdx = pdfView.currentPage.map { doc.index(for: $0) + 1 }
-            if coordinator.lastAppliedPage != clamped && currentIdx != clamped,
-               let page = doc.page(at: clamped - 1) {
-                coordinator.isProgrammaticNavigation = true
-                coordinator.lastAppliedPage = clamped
-                pdfView.go(to: page)
-                coordinator.isProgrammaticNavigation = false
-            }
-        }
-
-        if autoScales {
-            if !pdfView.autoScales {
-                pdfView.autoScales = true
-            }
-            let fit = pdfView.scaleFactorForSizeToFit
-            if fit.isFinite && fit > 0 && abs(pdfView.scaleFactor - fit) > 0.02 {
-                pdfView.scaleFactor = fit
-            }
-        } else {
-            pdfView.autoScales = false
-            let minScale = max(0.25, pdfView.minScaleFactor)
-            let maxScale = max(minScale, min(4.0, pdfView.maxScaleFactor))
-            let targetScale = min(max(zoomScale, minScale), maxScale)
-            if targetScale.isFinite && abs(pdfView.scaleFactor - targetScale) > 0.02 {
-                pdfView.scaleFactor = targetScale
-            }
-        }
+        coordinator.applyScale(to: pdfView, autoScales: autoScales, zoomScale: zoomScale)
+        coordinator.applyTargetPage(targetPage, to: pdfView)
     }
 
     @MainActor
     final class Coordinator: NSObject {
         var loadedURL: URL?
         var lastAppliedPage: Int?
-        var isProgrammaticNavigation = false
+        var pendingTargetPage: Int?
+        var desiredAutoScales: Bool = true
+        var desiredZoomScale: CGFloat = 1.0
+        var isApplyingProgrammaticState = false
         weak var pdfView: PDFView?
         var onDocumentLoaded: ((Int) -> Void)?
         var onPageChanged: ((Int) -> Void)?
         var onSelectionChanged: ((String) -> Void)?
+        var onScaleChanged: ((CGFloat) -> Void)?
 
         init(
             onDocumentLoaded: ((Int) -> Void)?,
             onPageChanged: ((Int) -> Void)?,
-            onSelectionChanged: ((String) -> Void)?
+            onSelectionChanged: ((String) -> Void)?,
+            onScaleChanged: ((CGFloat) -> Void)? = nil
         ) {
             self.onDocumentLoaded = onDocumentLoaded
             self.onPageChanged = onPageChanged
             self.onSelectionChanged = onSelectionChanged
+            self.onScaleChanged = onScaleChanged
         }
 
         func attach(to view: PDFView) {
@@ -117,11 +185,81 @@ struct PDFKitCanvasView: NSViewRepresentable {
             let nc = NotificationCenter.default
             nc.addObserver(self, selector: #selector(handlePageChanged(_:)), name: .PDFViewPageChanged, object: view)
             nc.addObserver(self, selector: #selector(handleSelectionChanged(_:)), name: .PDFViewSelectionChanged, object: view)
+            nc.addObserver(self, selector: #selector(handleScaleChanged(_:)), name: .PDFViewScaleChanged, object: view)
+        }
+
+        func withProgrammaticState(_ block: () -> Void) {
+            let previous = isApplyingProgrammaticState
+            isApplyingProgrammaticState = true
+            defer { isApplyingProgrammaticState = previous }
+            block()
+        }
+
+        func applyScale(to pdfView: PDFView, autoScales: Bool, zoomScale: CGFloat) {
+            guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: pdfView.bounds.width) else {
+                return
+            }
+            withProgrammaticState {
+                if autoScales {
+                    if !pdfView.autoScales {
+                        pdfView.autoScales = true
+                    }
+                    let fit = pdfView.scaleFactorForSizeToFit
+                    if fit.isFinite && fit > 0 && abs(pdfView.scaleFactor - fit) > DuoPDFWorkbenchPolicy.scaleSyncEpsilon {
+                        pdfView.scaleFactor = fit
+                    }
+                } else {
+                    if pdfView.autoScales {
+                        pdfView.autoScales = false
+                    }
+                    let minScale = max(DuoPDFWorkbenchPolicy.minZoomScale, pdfView.minScaleFactor)
+                    let maxScale = max(minScale, min(DuoPDFWorkbenchPolicy.maxZoomScale, pdfView.maxScaleFactor))
+                    let targetScale = min(max(zoomScale, minScale), maxScale)
+                    if targetScale.isFinite && abs(pdfView.scaleFactor - targetScale) > DuoPDFWorkbenchPolicy.scaleSyncEpsilon {
+                        pdfView.scaleFactor = targetScale
+                    }
+                }
+            }
+        }
+
+        func applyTargetPage(_ targetPage: Int, to pdfView: PDFView) {
+            guard let doc = pdfView.document, doc.pageCount > 0 else { return }
+            let clamped = DuoFoldEscalationPlanner.clampedPDFPage(targetPage, pageCount: doc.pageCount)
+
+            // 视口尚未获得有效宽度时暂缓执行 `go(to:)` 与锁定 `lastAppliedPage`，防止折展恢复漂回第 1 页。
+            guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: pdfView.bounds.width) else {
+                pendingTargetPage = clamped
+                return
+            }
+
+            let currentIdx = pdfView.currentPage.map { doc.index(for: $0) + 1 }
+            if lastAppliedPage != clamped && currentIdx != clamped,
+               let page = doc.page(at: clamped - 1) {
+                withProgrammaticState {
+                    pdfView.go(to: page)
+                    lastAppliedPage = clamped
+                    pendingTargetPage = nil
+                }
+            } else if lastAppliedPage == nil {
+                lastAppliedPage = clamped
+                pendingTargetPage = nil
+            }
+        }
+
+        func handleLayoutReady(size: CGSize) {
+            guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: size.width),
+                  let view = pdfView else { return }
+            if let pending = pendingTargetPage {
+                applyScale(to: view, autoScales: desiredAutoScales, zoomScale: desiredZoomScale)
+                applyTargetPage(pending, to: view)
+            }
         }
 
         @objc private func handlePageChanged(_ note: Notification) {
-            guard !isProgrammaticNavigation,
+            guard !isApplyingProgrammaticState,
+                  pendingTargetPage == nil,
                   let view = pdfView,
+                  DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: view.bounds.width),
                   let doc = view.document,
                   let page = view.currentPage else { return }
             let oneBased = doc.index(for: page) + 1
@@ -137,6 +275,26 @@ struct PDFKitCanvasView: NSViewRepresentable {
             let selected = view.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             Task { @MainActor [weak self] in
                 self?.onSelectionChanged?(selected)
+            }
+        }
+
+        @objc private func handleScaleChanged(_ note: Notification) {
+            guard !isApplyingProgrammaticState,
+                  let view = pdfView,
+                  DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: view.bounds.width) else { return }
+            let reported = view.scaleFactor
+            guard DuoPDFWorkbenchPolicy.shouldTreatScaleNotificationAsUserGesture(
+                reportedScale: reported,
+                scaleFactorForSizeToFit: view.scaleFactorForSizeToFit,
+                isCurrentlyAutoScaling: desiredAutoScales
+            ) else { return }
+
+            let clamped = DuoPDFWorkbenchPolicy.clampedZoomScale(reported)
+            guard desiredAutoScales || abs(clamped - desiredZoomScale) > 0.005 else { return }
+            desiredAutoScales = false
+            desiredZoomScale = clamped
+            Task { @MainActor [weak self] in
+                self?.onScaleChanged?(clamped)
             }
         }
 
@@ -146,32 +304,48 @@ struct PDFKitCanvasView: NSViewRepresentable {
     }
 }
 #else
-/// iOS 端基于 `PDFKit.PDFView` 的原生 PDF 渲染视图：支持 1-based 精准跳页、缩放同步与选中文本回传。
+/// 感知首次非零布局完成的 `PDFView` 子类，确保延迟跳页在 `bounds.width > 0` 后精确落地。
+final class DuoLayoutAwarePDFView: PDFView {
+    var onLayoutReady: ((CGSize) -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayoutReady?(bounds.size)
+    }
+}
+
+/// iOS 端基于 `PDFKit.PDFView` 的原生 PDF 渲染视图：支持 1-based 精准跳页、捏合缩放保持与选中文本回传。
 struct PDFKitCanvasView: UIViewRepresentable {
     let url: URL
+    var document: PDFDocument? = nil
     let targetPage: Int
     let zoomScale: CGFloat
     let autoScales: Bool
     var onDocumentLoaded: ((Int) -> Void)?
     var onPageChanged: ((Int) -> Void)?
     var onSelectionChanged: ((String) -> Void)?
+    var onScaleChanged: ((CGFloat) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onDocumentLoaded: onDocumentLoaded,
             onPageChanged: onPageChanged,
-            onSelectionChanged: onSelectionChanged
+            onSelectionChanged: onSelectionChanged,
+            onScaleChanged: onScaleChanged
         )
     }
 
     func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
+        let pdfView = DuoLayoutAwarePDFView()
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.displaysPageBreaks = true
         pdfView.autoScales = autoScales
         pdfView.backgroundColor = .secondarySystemBackground
         context.coordinator.attach(to: pdfView)
+        pdfView.onLayoutReady = { [weak coordinator = context.coordinator] size in
+            coordinator?.handleLayoutReady(size: size)
+        }
         applyState(to: pdfView, coordinator: context.coordinator)
         return pdfView
     }
@@ -180,72 +354,57 @@ struct PDFKitCanvasView: UIViewRepresentable {
         context.coordinator.onDocumentLoaded = onDocumentLoaded
         context.coordinator.onPageChanged = onPageChanged
         context.coordinator.onSelectionChanged = onSelectionChanged
+        context.coordinator.onScaleChanged = onScaleChanged
         applyState(to: pdfView, coordinator: context.coordinator)
     }
 
     private func applyState(to pdfView: PDFView, coordinator: Coordinator) {
-        if coordinator.loadedURL != url {
+        coordinator.desiredAutoScales = autoScales
+        coordinator.desiredZoomScale = zoomScale
+
+        if coordinator.loadedURL != url || pdfView.document !== document {
             coordinator.loadedURL = url
-            let doc = PDFDocument(url: url)
-            pdfView.document = doc
             coordinator.lastAppliedPage = nil
-            if let doc {
-                let total = max(1, doc.pageCount)
+            coordinator.pendingTargetPage = nil
+            coordinator.withProgrammaticState {
+                pdfView.document = document
+            }
+            if let document {
+                let total = max(1, document.pageCount)
                 Task { @MainActor in
                     coordinator.onDocumentLoaded?(total)
                 }
             }
         }
 
-        if let doc = pdfView.document, doc.pageCount > 0 {
-            let clamped = DuoFoldEscalationPlanner.clampedPDFPage(targetPage, pageCount: doc.pageCount)
-            let currentIdx = pdfView.currentPage.map { doc.index(for: $0) + 1 }
-            if coordinator.lastAppliedPage != clamped && currentIdx != clamped,
-               let page = doc.page(at: clamped - 1) {
-                coordinator.isProgrammaticNavigation = true
-                coordinator.lastAppliedPage = clamped
-                pdfView.go(to: page)
-                coordinator.isProgrammaticNavigation = false
-            }
-        }
-
-        if autoScales {
-            if !pdfView.autoScales {
-                pdfView.autoScales = true
-            }
-            let fit = pdfView.scaleFactorForSizeToFit
-            if fit.isFinite && fit > 0 && abs(pdfView.scaleFactor - fit) > 0.02 {
-                pdfView.scaleFactor = fit
-            }
-        } else {
-            pdfView.autoScales = false
-            let minScale = max(0.25, pdfView.minScaleFactor)
-            let maxScale = max(minScale, min(4.0, pdfView.maxScaleFactor))
-            let targetScale = min(max(zoomScale, minScale), maxScale)
-            if targetScale.isFinite && abs(pdfView.scaleFactor - targetScale) > 0.02 {
-                pdfView.scaleFactor = targetScale
-            }
-        }
+        coordinator.applyScale(to: pdfView, autoScales: autoScales, zoomScale: zoomScale)
+        coordinator.applyTargetPage(targetPage, to: pdfView)
     }
 
     @MainActor
     final class Coordinator: NSObject {
         var loadedURL: URL?
         var lastAppliedPage: Int?
-        var isProgrammaticNavigation = false
+        var pendingTargetPage: Int?
+        var desiredAutoScales: Bool = true
+        var desiredZoomScale: CGFloat = 1.0
+        var isApplyingProgrammaticState = false
         weak var pdfView: PDFView?
         var onDocumentLoaded: ((Int) -> Void)?
         var onPageChanged: ((Int) -> Void)?
         var onSelectionChanged: ((String) -> Void)?
+        var onScaleChanged: ((CGFloat) -> Void)?
 
         init(
             onDocumentLoaded: ((Int) -> Void)?,
             onPageChanged: ((Int) -> Void)?,
-            onSelectionChanged: ((String) -> Void)?
+            onSelectionChanged: ((String) -> Void)?,
+            onScaleChanged: ((CGFloat) -> Void)? = nil
         ) {
             self.onDocumentLoaded = onDocumentLoaded
             self.onPageChanged = onPageChanged
             self.onSelectionChanged = onSelectionChanged
+            self.onScaleChanged = onScaleChanged
         }
 
         func attach(to view: PDFView) {
@@ -253,11 +412,81 @@ struct PDFKitCanvasView: UIViewRepresentable {
             let nc = NotificationCenter.default
             nc.addObserver(self, selector: #selector(handlePageChanged(_:)), name: .PDFViewPageChanged, object: view)
             nc.addObserver(self, selector: #selector(handleSelectionChanged(_:)), name: .PDFViewSelectionChanged, object: view)
+            nc.addObserver(self, selector: #selector(handleScaleChanged(_:)), name: .PDFViewScaleChanged, object: view)
+        }
+
+        func withProgrammaticState(_ block: () -> Void) {
+            let previous = isApplyingProgrammaticState
+            isApplyingProgrammaticState = true
+            defer { isApplyingProgrammaticState = previous }
+            block()
+        }
+
+        func applyScale(to pdfView: PDFView, autoScales: Bool, zoomScale: CGFloat) {
+            guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: pdfView.bounds.width) else {
+                return
+            }
+            withProgrammaticState {
+                if autoScales {
+                    if !pdfView.autoScales {
+                        pdfView.autoScales = true
+                    }
+                    let fit = pdfView.scaleFactorForSizeToFit
+                    if fit.isFinite && fit > 0 && abs(pdfView.scaleFactor - fit) > DuoPDFWorkbenchPolicy.scaleSyncEpsilon {
+                        pdfView.scaleFactor = fit
+                    }
+                } else {
+                    if pdfView.autoScales {
+                        pdfView.autoScales = false
+                    }
+                    let minScale = max(DuoPDFWorkbenchPolicy.minZoomScale, pdfView.minScaleFactor)
+                    let maxScale = max(minScale, min(DuoPDFWorkbenchPolicy.maxZoomScale, pdfView.maxScaleFactor))
+                    let targetScale = min(max(zoomScale, minScale), maxScale)
+                    if targetScale.isFinite && abs(pdfView.scaleFactor - targetScale) > DuoPDFWorkbenchPolicy.scaleSyncEpsilon {
+                        pdfView.scaleFactor = targetScale
+                    }
+                }
+            }
+        }
+
+        func applyTargetPage(_ targetPage: Int, to pdfView: PDFView) {
+            guard let doc = pdfView.document, doc.pageCount > 0 else { return }
+            let clamped = DuoFoldEscalationPlanner.clampedPDFPage(targetPage, pageCount: doc.pageCount)
+
+            // 视口尚未获得有效宽度时暂缓执行 `go(to:)` 与锁定 `lastAppliedPage`，防止折展恢复漂回第 1 页。
+            guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: pdfView.bounds.width) else {
+                pendingTargetPage = clamped
+                return
+            }
+
+            let currentIdx = pdfView.currentPage.map { doc.index(for: $0) + 1 }
+            if lastAppliedPage != clamped && currentIdx != clamped,
+               let page = doc.page(at: clamped - 1) {
+                withProgrammaticState {
+                    pdfView.go(to: page)
+                    lastAppliedPage = clamped
+                    pendingTargetPage = nil
+                }
+            } else if lastAppliedPage == nil {
+                lastAppliedPage = clamped
+                pendingTargetPage = nil
+            }
+        }
+
+        func handleLayoutReady(size: CGSize) {
+            guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: size.width),
+                  let view = pdfView else { return }
+            if let pending = pendingTargetPage {
+                applyScale(to: view, autoScales: desiredAutoScales, zoomScale: desiredZoomScale)
+                applyTargetPage(pending, to: view)
+            }
         }
 
         @objc private func handlePageChanged(_ note: Notification) {
-            guard !isProgrammaticNavigation,
+            guard !isApplyingProgrammaticState,
+                  pendingTargetPage == nil,
                   let view = pdfView,
+                  DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: view.bounds.width),
                   let doc = view.document,
                   let page = view.currentPage else { return }
             let oneBased = doc.index(for: page) + 1
@@ -273,6 +502,26 @@ struct PDFKitCanvasView: UIViewRepresentable {
             let selected = view.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             Task { @MainActor [weak self] in
                 self?.onSelectionChanged?(selected)
+            }
+        }
+
+        @objc private func handleScaleChanged(_ note: Notification) {
+            guard !isApplyingProgrammaticState,
+                  let view = pdfView,
+                  DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: view.bounds.width) else { return }
+            let reported = view.scaleFactor
+            guard DuoPDFWorkbenchPolicy.shouldTreatScaleNotificationAsUserGesture(
+                reportedScale: reported,
+                scaleFactorForSizeToFit: view.scaleFactorForSizeToFit,
+                isCurrentlyAutoScaling: desiredAutoScales
+            ) else { return }
+
+            let clamped = DuoPDFWorkbenchPolicy.clampedZoomScale(reported)
+            guard desiredAutoScales || abs(clamped - desiredZoomScale) > 0.005 else { return }
+            desiredAutoScales = false
+            desiredZoomScale = clamped
+            Task { @MainActor [weak self] in
+                self?.onScaleChanged?(clamped)
             }
         }
 
@@ -286,7 +535,7 @@ struct PDFKitCanvasView: UIViewRepresentable {
 // MARK: - 原生 PDF 对照工作台视图
 
 /// iPhone Duo 折痕双栏 Studio 的原生 PDF 对照阅读器：
-/// 支持 1-based 页码精准跳转、前后翻页栏、缩放调节、多文档切换与「将当前页/选中文本引用到输入框追问」。
+/// 支持后台异步加载与内存缓存、捏合缩放保持、1-based 页码精准跳转、7.6" 竖屏半宽响应式工具栏与引用追问。
 struct PDFWorkbenchView: View {
     @Bindable var viewModel: AppViewModel
     @Bindable var coordinator: DuoWorkbenchCoordinator
@@ -297,6 +546,15 @@ struct PDFWorkbenchView: View {
     @State private var showJumpField = false
     @State private var pageJumpInput = ""
     @State private var detectedPageCount: Int?
+    @State private var cachedDocuments: [URL: PDFDocument] = [:]
+    @State private var cachedDocumentOrder: [URL] = []
+    @State private var isLoadingDocument = false
+    @State private var loadError: String?
+    @State private var toolbarWidth: CGFloat = 0
+    @FocusState private var isJumpFieldFocused: Bool
+
+    private static let maxCachedDocuments = 6
+    private static let zoomPresets: [CGFloat] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     private var tint: Color { viewModel.currentMode.kownTint }
 
@@ -321,31 +579,49 @@ struct PDFWorkbenchView: View {
             documentBar
             Divider()
             if let activePDF = coordinator.activePDF {
-                PDFKitCanvasView(
-                    url: activePDF.url,
-                    targetPage: coordinator.currentPDFPage,
-                    zoomScale: coordinator.pdfZoomScale,
-                    autoScales: coordinator.pdfAutoScales,
-                    onDocumentLoaded: { total in
-                        detectedPageCount = total
-                        if activePDF.totalPages != total {
-                            let updated = DuoPDFDocumentTarget(
-                                id: activePDF.id,
-                                title: activePDF.title,
-                                url: activePDF.url,
-                                totalPages: total
-                            )
-                            coordinator.activePDF = updated
+                ZStack {
+                    if let cachedDoc = cachedDocuments[activePDF.url] {
+                        PDFKitCanvasView(
+                            url: activePDF.url,
+                            document: cachedDoc,
+                            targetPage: coordinator.currentPDFPage,
+                            zoomScale: coordinator.pdfZoomScale,
+                            autoScales: coordinator.pdfAutoScales,
+                            onDocumentLoaded: { total in
+                                syncLoadedPageCount(total, for: activePDF)
+                            },
+                            onPageChanged: { newPage in
+                                coordinator.setPDFPage(newPage, totalPages: effectiveTotalPages)
+                            },
+                            onSelectionChanged: { selected in
+                                coordinator.pdfSelectedText = selected
+                            },
+                            onScaleChanged: { newScale in
+                                coordinator.syncPDFZoomFromUserGesture(scale: newScale)
+                            }
+                        )
+                    } else if let loadError {
+                        VStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text(loadError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 20)
                         }
-                        coordinator.setPDFPage(coordinator.currentPDFPage, totalPages: total)
-                    },
-                    onPageChanged: { newPage in
-                        coordinator.setPDFPage(newPage, totalPages: effectiveTotalPages)
-                    },
-                    onSelectionChanged: { selected in
-                        coordinator.pdfSelectedText = selected
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在后台加载 PDF…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                )
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
                 pageAndZoomToolbar(for: activePDF)
@@ -359,6 +635,9 @@ struct PDFWorkbenchView: View {
             if coordinator.activePDF == nil, let first = viewModel.latestAttachedPDFTarget() {
                 coordinator.selectPDF(first)
             }
+        }
+        .task(id: coordinator.activePDF?.url) {
+            await loadActivePDFIfNeeded()
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -374,13 +653,14 @@ struct PDFWorkbenchView: View {
     // MARK: - 顶部文档选择与导入栏
 
     private var documentBar: some View {
-        HStack(spacing: 8) {
+        let touchTargetHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        return HStack(spacing: 8) {
             if let active = coordinator.activePDF {
                 if availablePDFs.count > 1 {
                     Menu {
                         ForEach(availablePDFs) { doc in
                             Button {
-                                detectedPageCount = nil
+                                detectedPageCount = cachedDocuments[doc.url].map { max(1, $0.pageCount) }
                                 coordinator.selectPDF(doc)
                             } label: {
                                 if doc.url == active.url {
@@ -403,12 +683,16 @@ struct PDFWorkbenchView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
+                        .frame(minHeight: touchTargetHeight)
                         .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
+                        .contentShape(Capsule())
                     }
                     #if os(macOS)
                     .menuStyle(.borderlessButton)
+                    #else
+                    .buttonStyle(.plain)
                     #endif
+                    .accessibilityIdentifier("kown.pdfDocumentSwitcher")
                 } else {
                     HStack(spacing: 6) {
                         Image(systemName: "doc.richtext.fill")
@@ -419,6 +703,7 @@ struct PDFWorkbenchView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    .frame(minHeight: touchTargetHeight)
                 }
             } else {
                 Label("选择 PDF 对照阅读", systemImage: "doc.richtext")
@@ -440,116 +725,28 @@ struct PDFWorkbenchView: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityIdentifier("kown.pdfOpenButton")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
 
-    // MARK: - 翻页、精准跳页与缩放栏
+    // MARK: - 翻页、精准跳页与缩放栏（7.6" 竖屏 323pt 响应式零溢出）
 
     private func pageAndZoomToolbar(for pdf: DuoPDFDocumentTarget) -> some View {
         let side = iPhoneDuoChromeMetrics.findControlButtonSide
         let total = effectiveTotalPages
         let current = DuoFoldEscalationPlanner.clampedPDFPage(coordinator.currentPDFPage, pageCount: total)
         let zoomPercent = Int((coordinator.pdfZoomScale * 100).rounded())
+        let preferCompactZoom = DuoPDFWorkbenchPolicy.usesCompactZoomMenu(availableWidth: toolbarWidth)
 
         return VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    coordinator.stepPDFPage(by: -1)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .bold))
-                        .frame(width: side, height: side)
-                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
-                        .contentShape(Circle())
+            ViewThatFits(in: .horizontal) {
+                if !preferCompactZoom {
+                    fullPageAndZoomRow(side: side, current: current, total: total, zoomPercent: zoomPercent)
                 }
-                .buttonStyle(.plain)
-                .disabled(current <= 1)
-                .accessibilityLabel("上一页")
-                .accessibilityIdentifier("kown.pdfPrevPage")
-
-                Button {
-                    pageJumpInput = "\(current)"
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                        showJumpField.toggle()
-                    }
-                } label: {
-                    Text("第 \(current) / \(total) 页")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: side)
-                        .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("跳转页码，当前第 \(current) 页，共 \(total) 页")
-                .accessibilityIdentifier("kown.pdfPageIndicator")
-
-                Button {
-                    coordinator.stepPDFPage(by: 1)
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .bold))
-                        .frame(width: side, height: side)
-                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(current >= total)
-                .accessibilityLabel("下一页")
-                .accessibilityIdentifier("kown.pdfNextPage")
-
-                Spacer(minLength: 4)
-
-                // 缩放控制
-                HStack(spacing: 4) {
-                    Button {
-                        coordinator.pdfAutoScales = false
-                        coordinator.pdfZoomScale = max(0.5, coordinator.pdfZoomScale - 0.2)
-                    } label: {
-                        Image(systemName: "minus.magnifyingglass")
-                            .font(.system(size: 12, weight: .bold))
-                            .frame(width: side, height: side)
-                            .background(Color.platformControlBackground.opacity(0.65), in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("缩小")
-
-                    Button {
-                        coordinator.pdfAutoScales = true
-                        coordinator.pdfZoomScale = 1.0
-                    } label: {
-                        Text(coordinator.pdfAutoScales ? "适配" : "\(zoomPercent)%")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(coordinator.pdfAutoScales ? tint : .secondary)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: side)
-                            .background(
-                                coordinator.pdfAutoScales ? tint.opacity(0.12) : Color.platformControlBackground.opacity(0.65),
-                                in: Capsule()
-                            )
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("重置缩放适配页面")
-
-                    Button {
-                        coordinator.pdfAutoScales = false
-                        coordinator.pdfZoomScale = min(3.0, coordinator.pdfZoomScale + 0.2)
-                    } label: {
-                        Image(systemName: "plus.magnifyingglass")
-                            .font(.system(size: 12, weight: .bold))
-                            .frame(width: side, height: side)
-                            .background(Color.platformControlBackground.opacity(0.65), in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("放大")
-                }
+                compactPageAndZoomRow(side: side, current: current, total: total, zoomPercent: zoomPercent)
             }
 
             if showJumpField {
@@ -557,28 +754,237 @@ struct PDFWorkbenchView: View {
                     Text("跳至页码 (1-\(total))")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     TextField("页码", text: $pageJumpInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospacedDigit())
                         .frame(width: 72)
+                        .frame(minHeight: side)
+                        .focused($isJumpFieldFocused)
                         #if os(iOS)
                         .keyboardType(.numberPad)
+                        .toolbar {
+                            ToolbarItemGroup(placement: .keyboard) {
+                                if isJumpFieldFocused {
+                                    Button("完成") {
+                                        isJumpFieldFocused = false
+                                    }
+                                    Spacer()
+                                    Button("跳转") {
+                                        commitPageJump()
+                                    }
+                                    .fontWeight(.bold)
+                                }
+                            }
+                        }
                         #endif
                         .onSubmit { commitPageJump() }
-                    Button("跳转") {
+                    Button {
                         commitPageJump()
+                    } label: {
+                        Text("跳转")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: side)
+                            .background(tint, in: Capsule())
+                            .contentShape(Capsule())
                     }
-                    .font(.caption.weight(.bold))
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    Spacer()
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("kown.pdfJumpSubmit")
+                    Spacer(minLength: 0)
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            toolbarWidth = newWidth
+        }
         .background(.ultraThinMaterial)
+    }
+
+    private func fullPageAndZoomRow(side: CGFloat, current: Int, total: Int, zoomPercent: Int) -> some View {
+        HStack(spacing: 6) {
+            pageNavigationControls(side: side, current: current, total: total, isCompact: false)
+
+            Spacer(minLength: 4)
+
+            // 宽列展示独立 - / 适配 / + 缩放按钮组
+            HStack(spacing: 4) {
+                Button {
+                    coordinator.adjustPDFZoom(by: -DuoPDFWorkbenchPolicy.zoomStep)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                        .font(.system(size: 12, weight: .bold))
+                        .frame(width: side, height: side)
+                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("缩小")
+
+                Button {
+                    coordinator.resetPDFAutoScale()
+                } label: {
+                    Text(coordinator.pdfAutoScales ? "适配" : "\(zoomPercent)%")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(coordinator.pdfAutoScales ? tint : .secondary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: side)
+                        .background(
+                            coordinator.pdfAutoScales ? tint.opacity(0.12) : Color.platformControlBackground.opacity(0.65),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重置缩放适配页面")
+
+                Button {
+                    coordinator.adjustPDFZoom(by: DuoPDFWorkbenchPolicy.zoomStep)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 12, weight: .bold))
+                        .frame(width: side, height: side)
+                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("放大")
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func compactPageAndZoomRow(side: CGFloat, current: Int, total: Int, zoomPercent: Int) -> some View {
+        HStack(spacing: 6) {
+            pageNavigationControls(side: side, current: current, total: total, isCompact: true)
+
+            Spacer(minLength: 4)
+
+            // 窄半屏（< 360pt，如 7.6" 竖屏 323pt）收敛为单颗 44pt 缩放百分比 Menu
+            Menu {
+                Button {
+                    coordinator.adjustPDFZoom(by: DuoPDFWorkbenchPolicy.zoomStep)
+                } label: {
+                    Label("放大 (+20%)", systemImage: "plus.magnifyingglass")
+                }
+
+                Button {
+                    coordinator.adjustPDFZoom(by: -DuoPDFWorkbenchPolicy.zoomStep)
+                } label: {
+                    Label("缩小 (-20%)", systemImage: "minus.magnifyingglass")
+                }
+
+                Divider()
+
+                Button {
+                    coordinator.resetPDFAutoScale()
+                } label: {
+                    if coordinator.pdfAutoScales {
+                        Label("适配页面宽度", systemImage: "checkmark")
+                    } else {
+                        Label("适配页面宽度", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+
+                ForEach(Self.zoomPresets, id: \.self) { preset in
+                    let pct = Int((preset * 100).rounded())
+                    let isSelected = !coordinator.pdfAutoScales && abs(coordinator.pdfZoomScale - preset) < 0.03
+                    Button {
+                        coordinator.setPDFZoomScale(preset)
+                    } label: {
+                        if isSelected {
+                            Label("\(pct)%", systemImage: "checkmark")
+                        } else {
+                            Text("\(pct)%")
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(coordinator.pdfAutoScales ? "适配" : "\(zoomPercent)%")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                }
+                .foregroundStyle(coordinator.pdfAutoScales ? tint : .primary)
+                .padding(.horizontal, 10)
+                .frame(minWidth: side, minHeight: side)
+                .background(
+                    coordinator.pdfAutoScales ? tint.opacity(0.12) : Color.platformControlBackground.opacity(0.65),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            #else
+            .buttonStyle(.plain)
+            #endif
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("缩放选项，当前\(coordinator.pdfAutoScales ? "适配页面" : "\(zoomPercent)%")")
+            .accessibilityIdentifier("kown.pdfCompactZoomMenu")
+        }
+    }
+
+    @ViewBuilder
+    private func pageNavigationControls(side: CGFloat, current: Int, total: Int, isCompact: Bool) -> some View {
+        Button {
+            coordinator.stepPDFPage(by: -1)
+        } label: {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 13, weight: .bold))
+                .frame(width: side, height: side)
+                .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(current <= 1)
+        .accessibilityLabel("上一页")
+        .accessibilityIdentifier("kown.pdfPrevPage")
+
+        Button {
+            pageJumpInput = "\(current)"
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                showJumpField.toggle()
+            }
+            isJumpFieldFocused = showJumpField
+        } label: {
+            Text(isCompact ? "\(current) / \(total)" : "第 \(current) / \(total) 页")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, isCompact ? 8 : 10)
+                .frame(minHeight: side)
+                .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: !isCompact, vertical: false)
+        .accessibilityLabel("跳转页码，当前第 \(current) 页，共 \(total) 页")
+        .accessibilityIdentifier("kown.pdfPageIndicator")
+
+        Button {
+            coordinator.stepPDFPage(by: 1)
+        } label: {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .bold))
+                .frame(width: side, height: side)
+                .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(current >= total)
+        .accessibilityLabel("下一页")
+        .accessibilityIdentifier("kown.pdfNextPage")
     }
 
     // MARK: - 引用当前页 / 选中文本追问栏
@@ -603,6 +1009,7 @@ struct PDFWorkbenchView: View {
                     Text(hasSelection ? "将选中文本引用到输入框追问" : "将第 \(current) 页引用到输入框追问")
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Spacer(minLength: 4)
                     Image(systemName: "arrow.up.left.circle.fill")
                         .font(.callout)
@@ -656,7 +1063,7 @@ struct PDFWorkbenchView: View {
                         .foregroundStyle(.secondary)
                     ForEach(availablePDFs) { doc in
                         Button {
-                            detectedPageCount = nil
+                            detectedPageCount = cachedDocuments[doc.url].map { max(1, $0.pageCount) }
                             coordinator.selectPDF(doc)
                         } label: {
                             HStack(spacing: 8) {
@@ -698,6 +1105,65 @@ struct PDFWorkbenchView: View {
         .background(Color.platformControlBackground.opacity(0.35))
     }
 
+    // MARK: - 后台异步加载与缓存管理
+
+    private func loadActivePDFIfNeeded() async {
+        guard let activePDF = coordinator.activePDF else {
+            loadError = nil
+            isLoadingDocument = false
+            return
+        }
+        let targetURL = activePDF.url
+        loadError = nil
+
+        if let existing = cachedDocuments[targetURL] {
+            syncLoadedPageCount(max(1, existing.pageCount), for: activePDF)
+            isLoadingDocument = false
+            return
+        }
+
+        isLoadingDocument = true
+        let loaded = await DuoPDFDocumentLoader.load(url: targetURL)
+        guard !Task.isCancelled, coordinator.activePDF?.url == targetURL else { return }
+        isLoadingDocument = false
+
+        if loaded.isLocked {
+            loadError = "该 PDF 受口令加密保护，无法直接阅读"
+            return
+        }
+        guard let doc = loaded.document else {
+            loadError = "无法加载该 PDF 文件，请确认文件存在且未损坏"
+            return
+        }
+        cacheDocument(doc, for: targetURL)
+        syncLoadedPageCount(loaded.pageCount, for: activePDF)
+    }
+
+    private func cacheDocument(_ doc: PDFDocument, for url: URL) {
+        cachedDocuments[url] = doc
+        cachedDocumentOrder.removeAll { $0 == url }
+        cachedDocumentOrder.insert(url, at: 0)
+        while cachedDocumentOrder.count > Self.maxCachedDocuments {
+            let evicted = cachedDocumentOrder.removeLast()
+            cachedDocuments.removeValue(forKey: evicted)
+        }
+    }
+
+    private func syncLoadedPageCount(_ total: Int, for activePDF: DuoPDFDocumentTarget) {
+        let safeTotal = max(1, total)
+        detectedPageCount = safeTotal
+        if coordinator.activePDF?.url == activePDF.url, activePDF.totalPages != safeTotal {
+            let updated = DuoPDFDocumentTarget(
+                id: activePDF.id,
+                title: activePDF.title,
+                url: activePDF.url,
+                totalPages: safeTotal
+            )
+            coordinator.activePDF = updated
+        }
+        coordinator.setPDFPage(coordinator.currentPDFPage, totalPages: safeTotal)
+    }
+
     // MARK: - 动作辅助
 
     private func commitPageJump() {
@@ -705,6 +1171,7 @@ struct PDFWorkbenchView: View {
         if let parsed = Int(trimmed) {
             coordinator.setPDFPage(parsed, totalPages: effectiveTotalPages)
         }
+        isJumpFieldFocused = false
         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
             showJumpField = false
         }
@@ -713,9 +1180,10 @@ struct PDFWorkbenchView: View {
     private func insertQuote(from pdf: DuoPDFDocumentTarget, page: Int) {
         let selected = coordinator.pdfSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         var pageExcerpt: String? = nil
-        if selected.isEmpty, let doc = PDFDocument(url: pdf.url) {
-            let clamped = DuoFoldEscalationPlanner.clampedPDFPage(page, pageCount: doc.pageCount)
-            pageExcerpt = doc.page(at: clamped - 1)?.string
+        // 直接从内存已缓存的 PDFDocument 提取文本，严禁在主线程重新读盘构造 PDFDocument。
+        if selected.isEmpty, let cachedDoc = cachedDocuments[pdf.url] {
+            let clamped = DuoFoldEscalationPlanner.clampedPDFPage(page, pageCount: cachedDoc.pageCount)
+            pageExcerpt = cachedDoc.page(at: clamped - 1)?.string
         }
         viewModel.insertPDFQuoteIntoComposer(
             documentTitle: pdf.title,
@@ -733,35 +1201,25 @@ struct PDFWorkbenchView: View {
             importError = error.localizedDescription
         case .success(let urls):
             guard let sourceURL = urls.first else { return }
-            let accessed = sourceURL.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { sourceURL.stopAccessingSecurityScopedResource() }
-            }
-            do {
-                let cacheDir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("kown-pdf-workbench", isDirectory: true)
-                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                let cachedURL = cacheDir.appendingPathComponent("\(UUID().uuidString)-\(sourceURL.lastPathComponent)")
-                let data = try Data(contentsOf: sourceURL)
-                try data.write(to: cachedURL, options: .atomic)
-
-                guard let doc = PDFDocument(url: cachedURL) else {
-                    importError = "无法解析该 PDF 文件"
-                    return
+            isLoadingDocument = true
+            Task { @MainActor in
+                defer { isLoadingDocument = false }
+                do {
+                    let imported = try await DuoPDFDocumentLoader.importAndParse(from: sourceURL)
+                    if imported.isLocked {
+                        importError = "该 PDF 受口令加密保护，无法直接阅读"
+                        return
+                    }
+                    guard let doc = imported.document else {
+                        importError = "无法解析该 PDF 文件"
+                        return
+                    }
+                    cacheDocument(doc, for: imported.target.url)
+                    detectedPageCount = imported.target.totalPages
+                    coordinator.selectPDF(imported.target, page: 1)
+                } catch {
+                    importError = "读取 PDF 失败：\(error.localizedDescription)"
                 }
-                if doc.isLocked {
-                    importError = "该 PDF 受口令加密保护，无法直接阅读"
-                    return
-                }
-                let target = DuoPDFDocumentTarget(
-                    title: sourceURL.lastPathComponent,
-                    url: cachedURL,
-                    totalPages: max(1, doc.pageCount)
-                )
-                detectedPageCount = max(1, doc.pageCount)
-                coordinator.selectPDF(target, page: 1)
-            } catch {
-                importError = "读取 PDF 失败：\(error.localizedDescription)"
             }
         }
     }
