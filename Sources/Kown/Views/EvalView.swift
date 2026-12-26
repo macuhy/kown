@@ -7,20 +7,30 @@ import UIKit
 
 /// Settings → 「评测台」tab。
 ///
-/// 评测台(回归 / Eval harness):保存一组「问题 + 期望关键词」,在选定的模型上逐个重跑,
-/// 把实际输出与期望并排比对、出简易合否。用于在模型版本更新后检测「漂移」。
-///
-/// 自包含:评测集编辑 + 模型选择 + 运行 / 取消 + 结果矩阵 + CSV / Markdown 导出全在本文件,
-/// 不与其它批量执行功能耦合。
+/// 评测台(回归 / Eval harness + Prompt A/B Playground):
+/// - 支持多断言（关键词包含 / AND / OR / 正则 / JSON Schema / LLM-as-a-Judge 1-10 分语义 Rubric）；
+/// - 支持多版本 Prompt 变体横评（`providers × variants` 并发矩阵）与逐格 Token / 成本 / 耗时统计；
+/// - 内置历史运行快照（`EvalRunHistoryStore`）切换与「对比上次基线（高亮 `↑ 提升 / ↓ 退化`）」回归漂移分析。
 struct EvalView: View {
     @Bindable var viewModel: AppViewModel
 
     @State private var store = EvalSuiteStore()
     @State private var runner = EvalRunner()
+    @State private var historyStore = EvalRunHistoryStore()
 
     @State private var selectedSuiteID: UUID?
     /// 勾选参与运行的模型(provider id)。
     @State private var selectedProviderIDs: Set<UUID> = []
+    /// LLM-as-a-Judge 裁判模型 ID（nil 表示自动选首个可用非 CLI 模型）。
+    @State private var judgeProviderID: UUID?
+    /// 当前检视的历史快照 ID（nil = 显示本次实时/最新运行）。
+    @State private var viewingHistoryRunID: UUID?
+    /// 是否开启基线漂移对比。
+    @State private var compareWithBaseline: Bool = true
+    /// 指定用于对比的基线快照 ID（nil = 自动对比「上次基线」）。
+    @State private var selectedBaselineRunID: UUID?
+    /// 是否展开 Prompt A/B 变体编辑区。
+    @State private var showVariantsEditor: Bool = false
 
     #if os(iOS)
     @State private var shareSheet: EvalShareSheetPayload?
@@ -49,6 +59,18 @@ struct EvalView: View {
         }
     }
 
+    /// 可作 LLM-as-a-Judge 的非 CLI 模型。
+    private var judgeCandidates: [ProviderConfig] {
+        evalProviders.filter { !$0.kind.isCLI }
+    }
+
+    private var selectedJudgeProvider: ProviderConfig? {
+        if let id = judgeProviderID, let found = judgeCandidates.first(where: { $0.id == id }) {
+            return found
+        }
+        return judgeCandidates.first(where: \.isChair) ?? judgeCandidates.first
+    }
+
     private var selectedSuite: EvalSuite? {
         guard let id = selectedSuiteID else { return store.suites.first }
         return store.suites.first(where: { $0.id == id }) ?? store.suites.first
@@ -58,15 +80,56 @@ struct EvalView: View {
         evalProviders.filter { selectedProviderIDs.contains($0.id) }
     }
 
+    private func suiteHistoryRuns(_ suite: EvalSuite) -> [EvalRunSnapshot] {
+        historyStore.runs(forSuite: suite.id)
+    }
+
+    /// 当前界面正在展示的快照（若是历史回看则取指定历史；否则取 runner 最新完成快照）。
+    private func displayedSnapshot(for suite: EvalSuite) -> EvalRunSnapshot? {
+        if let runID = viewingHistoryRunID,
+           let hist = suiteHistoryRuns(suite).first(where: { $0.id == runID }) {
+            return hist
+        }
+        if runner.totalCount > 0, !runner.isRunning, let snap = runner.lastSnapshot {
+            return snap
+        }
+        if runner.totalCount == 0 {
+            return suiteHistoryRuns(suite).first
+        }
+        return nil
+    }
+
+    /// 供漂移对比使用的基线快照（默认取早于当前快照的最近一次记录）。
+    private func baselineSnapshot(for suite: EvalSuite, current: EvalRunSnapshot?) -> EvalRunSnapshot? {
+        guard compareWithBaseline, let current else { return nil }
+        let all = suiteHistoryRuns(suite)
+        if let customID = selectedBaselineRunID,
+           customID != current.id,
+           let custom = all.first(where: { $0.id == customID }) {
+            return custom
+        }
+        return historyStore.previousBaseline(for: current)
+    }
+
+    private func activeBaselineDiff(for suite: EvalSuite) -> EvalBaselineDiff? {
+        guard let current = displayedSnapshot(for: suite),
+              let baseline = baselineSnapshot(for: suite, current: current) else { return nil }
+        return EvalBaselineDiff.compare(current: current, baseline: baseline)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 suitePicker
                 if let suite = selectedSuite {
                     casesEditor(suite)
-                    modelSelector
+                    promptVariantsSection(suite)
+                    modelSelector(suite)
                     runControls(suite)
-                    if runner.totalCount > 0 {
+                    if !suiteHistoryRuns(suite).isEmpty {
+                        historyAndBaselineBar(suite)
+                    }
+                    if runner.isRunning || runner.totalCount > 0 || displayedSnapshot(for: suite) != nil {
                         resultMatrix(suite)
                     }
                 } else {
@@ -74,7 +137,7 @@ struct EvalView: View {
                 }
             }
             .padding(isCompact ? 14 : 20)
-            .frame(maxWidth: 1040, alignment: .topLeading)
+            .frame(maxWidth: 1080, alignment: .topLeading)
         }
         #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
@@ -83,6 +146,12 @@ struct EvalView: View {
             if selectedSuiteID == nil { selectedSuiteID = store.suites.first?.id }
             if selectedProviderIDs.isEmpty {
                 selectedProviderIDs = Set(evalProviders.map(\.id))
+            }
+            if judgeProviderID == nil {
+                judgeProviderID = selectedJudgeProvider?.id
+            }
+            if let suite = selectedSuite, !suite.promptVariants.isEmpty {
+                showVariantsEditor = true
             }
         }
         #if os(iOS)
@@ -124,9 +193,9 @@ struct EvalView: View {
 
     private var suitePickerCopy: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("评测集")
+            Text("评测台 · Prompt A/B 与回归矩阵")
                 .font(.headline)
-            Text("保存一组「问题 + 期望关键词」,在多个模型上重跑,检测版本更新后的回归漂移。")
+            Text("支持多断言（关键词 AND/OR、正则、JSON Schema、AI 语义 Rubric）、多版本 Prompt 变体横评，以及历史基线漂移对比。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -137,6 +206,8 @@ struct EvalView: View {
         Button {
             let suite = store.addSuite()
             selectedSuiteID = suite.id
+            viewingHistoryRunID = nil
+            selectedBaselineRunID = nil
             runner.clear()
         } label: {
             Label("新建评测集", systemImage: "plus")
@@ -216,8 +287,11 @@ struct EvalView: View {
 
     private func deleteSuiteButton(_ suite: EvalSuite) -> some View {
         Button(role: .destructive) {
+            historyStore.clearSuite(suite.id)
             store.removeSuite(suite.id)
             selectedSuiteID = store.suites.first?.id
+            viewingHistoryRunID = nil
+            selectedBaselineRunID = nil
             runner.clear()
         } label: {
             Label("删除评测集", systemImage: "trash")
@@ -247,14 +321,27 @@ struct EvalView: View {
             TextField("题目 / Prompt", text: bindingForPrompt(suite: suite, caseID: evalCase.id), axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...4)
+
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    expectedField(suite: suite, caseID: evalCase.id)
+                    assertionKindPicker(suite: suite, evalCase: evalCase)
+                        .frame(width: 145)
+                    expectedField(suite: suite, evalCase: evalCase)
+                    if evalCase.assertionKind == .llmJudge {
+                        rubricThresholdPicker(suite: suite, caseID: evalCase.id)
+                            .frame(width: 96)
+                    }
                     noteField(suite: suite, caseID: evalCase.id)
-                        .frame(maxWidth: 200)
+                        .frame(maxWidth: 160)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    expectedField(suite: suite, caseID: evalCase.id)
+                    HStack(spacing: 8) {
+                        assertionKindPicker(suite: suite, evalCase: evalCase)
+                        if evalCase.assertionKind == .llmJudge {
+                            rubricThresholdPicker(suite: suite, caseID: evalCase.id)
+                        }
+                    }
+                    expectedField(suite: suite, evalCase: evalCase)
                     noteField(suite: suite, caseID: evalCase.id)
                 }
             }
@@ -262,8 +349,28 @@ struct EvalView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func expectedField(suite: EvalSuite, caseID: UUID) -> some View {
-        TextField("期望关键词(留空=不判合否)", text: bindingForExpected(suite: suite, caseID: caseID))
+    private func assertionKindPicker(suite: EvalSuite, evalCase: EvalCase) -> some View {
+        Picker("断言类型", selection: bindingForAssertionKind(suite: suite, caseID: evalCase.id)) {
+            ForEach(EvalAssertionKind.allCases) { kind in
+                Text(kind.displayName).tag(kind)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+    }
+
+    private func rubricThresholdPicker(suite: EvalSuite, caseID: UUID) -> some View {
+        Picker("通过门槛", selection: bindingForRubricMinScore(suite: suite, caseID: caseID)) {
+            ForEach(1...10, id: \.self) { score in
+                Text("≥ \(score) 分").tag(score)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+    }
+
+    private func expectedField(suite: EvalSuite, evalCase: EvalCase) -> some View {
+        TextField(evalCase.assertionKind.placeholder, text: bindingForExpected(suite: suite, caseID: evalCase.id))
             .textFieldStyle(.roundedBorder)
     }
 
@@ -296,6 +403,9 @@ struct EvalView: View {
         let selected = selectedSuite?.id == suite.id
         return Button {
             selectedSuiteID = suite.id
+            viewingHistoryRunID = nil
+            selectedBaselineRunID = nil
+            showVariantsEditor = !suite.promptVariants.isEmpty
             runner.clear()
         } label: {
             HStack(spacing: 6) {
@@ -355,9 +465,138 @@ struct EvalView: View {
         )
     }
 
+    private func bindingForAssertionKind(suite: EvalSuite, caseID: UUID) -> Binding<EvalAssertionKind> {
+        Binding(
+            get: { suite.cases.first(where: { $0.id == caseID })?.assertionKind ?? .keywordContains },
+            set: { newValue in
+                guard var c = suite.cases.first(where: { $0.id == caseID }) else { return }
+                c.assertionKind = newValue
+                store.updateCase(c, inSuite: suite.id)
+            }
+        )
+    }
+
+    private func bindingForRubricMinScore(suite: EvalSuite, caseID: UUID) -> Binding<Int> {
+        Binding(
+            get: { suite.cases.first(where: { $0.id == caseID })?.rubricMinScore ?? 7 },
+            set: { newValue in
+                guard var c = suite.cases.first(where: { $0.id == caseID }) else { return }
+                c.rubricMinScore = newValue
+                store.updateCase(c, inSuite: suite.id)
+            }
+        )
+    }
+
+    // MARK: - Prompt A/B Playground 变体编辑
+
+    private func promptVariantsSection(_ suite: EvalSuite) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button {
+                    showVariantsEditor.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showVariantsEditor ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.bold))
+                        Text("Prompt A/B 变体")
+                            .font(.headline)
+                        Text(suite.promptVariants.isEmpty ? "默认单版本" : "\(suite.promptVariants.count) 个变体横评")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(suite.promptVariants.isEmpty ? .secondary : tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background((suite.promptVariants.isEmpty ? Color.secondary : tint).opacity(0.12), in: Capsule())
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Button {
+                    showVariantsEditor = true
+                    store.addVariant(toSuite: suite.id)
+                } label: {
+                    Label("新增变体", systemImage: "plus")
+                }
+                .font(.caption)
+                .buttonStyle(.bordered)
+            }
+
+            if showVariantsEditor {
+                Text("添加 2 个及以上 Prompt 变体（不同 System Prompt 或含 `{{prompt}}` 模板）即可在同一模型上自动展开 A/B 横评矩阵。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if suite.promptVariants.isEmpty {
+                    Text("当前未配置变体，评测时直接发送原始题目。")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(suite.promptVariants) { variant in
+                        variantRow(suite: suite, variant: variant)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        }
+    }
+
+    private func variantRow(suite: EvalSuite, variant: PromptVariant) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TextField("变体名称（如 版本 A · 严谨版）", text: Binding(
+                    get: { suite.promptVariants.first(where: { $0.id == variant.id })?.name ?? "" },
+                    set: { newValue in
+                        guard var v = suite.promptVariants.first(where: { $0.id == variant.id }) else { return }
+                        v.name = newValue
+                        store.updateVariant(v, inSuite: suite.id)
+                    }
+                ))
+                .textFieldStyle(.roundedBorder)
+
+                Button(role: .destructive) {
+                    store.removeVariant(variant.id, fromSuite: suite.id)
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.red.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("删除 Prompt 变体")
+            }
+
+            TextField("System Prompt（可选）", text: Binding(
+                get: { suite.promptVariants.first(where: { $0.id == variant.id })?.systemPrompt ?? "" },
+                set: { newValue in
+                    guard var v = suite.promptVariants.first(where: { $0.id == variant.id }) else { return }
+                    v.systemPrompt = newValue
+                    store.updateVariant(v, inSuite: suite.id)
+                }
+            ), axis: .vertical)
+            .textFieldStyle(.roundedBorder)
+            .lineLimit(1...3)
+
+            TextField("Prompt 包装模板（可选，用 {{prompt}} 注入题目）", text: Binding(
+                get: { suite.promptVariants.first(where: { $0.id == variant.id })?.promptTemplate ?? "" },
+                set: { newValue in
+                    guard var v = suite.promptVariants.first(where: { $0.id == variant.id }) else { return }
+                    v.promptTemplate = newValue
+                    store.updateVariant(v, inSuite: suite.id)
+                }
+            ), axis: .vertical)
+            .textFieldStyle(.roundedBorder)
+            .lineLimit(1...3)
+        }
+        .padding(10)
+        .background(Color.platformControlBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
     // MARK: - 模型选择
 
-    private var modelSelector: some View {
+    private func modelSelector(_ suite: EvalSuite) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("参与模型")
@@ -386,6 +625,27 @@ struct EvalView: View {
                         providerToggle(cfg)
                     }
                 }
+            }
+
+            if suite.requiresLLMJudge && !judgeCandidates.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(tint)
+                    Text("语义评分裁判模型")
+                        .font(.caption.weight(.semibold))
+                    Picker("语义评分裁判模型", selection: Binding(
+                        get: { selectedJudgeProvider?.id },
+                        set: { judgeProviderID = $0 }
+                    )) {
+                        ForEach(judgeCandidates) { cfg in
+                            Text("\(cfg.displayName) · \(cfg.model)").tag(UUID?.some(cfg.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    Spacer()
+                }
+                .padding(.top, 4)
             }
         }
     }
@@ -445,14 +705,14 @@ struct EvalView: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
                         runButton(suite)
-                        if runner.totalCount > 0 {
+                        if displayedSnapshot(for: suite) != nil || runner.totalCount > 0 {
                             exportResultsMenu(suite)
                         }
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         runButton(suite)
                             .frame(maxWidth: isCompact ? .infinity : nil)
-                        if runner.totalCount > 0 {
+                        if displayedSnapshot(for: suite) != nil || runner.totalCount > 0 {
                             exportResultsMenu(suite)
                                 .frame(maxWidth: isCompact ? .infinity : nil)
                         }
@@ -485,9 +745,20 @@ struct EvalView: View {
 
     private func runButton(_ suite: EvalSuite) -> some View {
         Button {
-            runner.run(cases: suite.cases, providers: chosenProviders)
+            viewingHistoryRunID = nil
+            runner.run(
+                cases: suite.cases,
+                providers: chosenProviders,
+                variants: suite.promptVariants,
+                judgeProvider: selectedJudgeProvider,
+                suiteID: suite.id,
+                suiteName: suite.name
+            ) { snapshot in
+                historyStore.record(snapshot)
+                viewingHistoryRunID = snapshot.id
+            }
         } label: {
-            Label("运行评测", systemImage: "play.fill")
+            Label(suite.promptVariants.isEmpty ? "运行评测" : "并发运行 A/B 评测", systemImage: "play.fill")
                 .frame(maxWidth: isCompact ? .infinity : nil)
         }
         .buttonStyle(.borderedProminent)
@@ -495,7 +766,7 @@ struct EvalView: View {
         .disabled(chosenProviders.isEmpty || suite.cases.allSatisfy {
             $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         })
-        .accessibilityHint("使用当前评测集和已选择模型运行回归评测")
+        .accessibilityHint("使用当前评测集、断言配置和已选择模型并发运行回归评测")
     }
 
     private func exportResultsMenu(_ suite: EvalSuite) -> some View {
@@ -512,19 +783,234 @@ struct EvalView: View {
         .accessibilityHint("将当前评测结果导出为 CSV 或 Markdown")
     }
 
+    // MARK: - 历史记录切换 & 基线漂移对比栏
+
+    private func historyAndBaselineBar(_ suite: EvalSuite) -> some View {
+        let runs = suiteHistoryRuns(suite)
+        let activeSnap = displayedSnapshot(for: suite)
+        let diff = activeBaselineDiff(for: suite)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    historyRunPicker(runs: runs, activeSnap: activeSnap)
+                    Spacer()
+                    baselineComparisonControls(runs: runs, activeSnap: activeSnap)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    historyRunPicker(runs: runs, activeSnap: activeSnap)
+                    baselineComparisonControls(runs: runs, activeSnap: activeSnap)
+                }
+            }
+
+            if let diff {
+                HStack(spacing: 10) {
+                    driftCounterPill(text: "↑ \(diff.improvedCount) 提升", color: .green)
+                    driftCounterPill(text: "↓ \(diff.regressedCount) 退化", color: .red)
+                    driftCounterPill(text: "— \(diff.unchangedCount) 持平", color: .secondary)
+
+                    let deltaPct = Int((diff.passRateDelta * 100).rounded())
+                    if deltaPct != 0 {
+                        Text("通过率 \(deltaPct > 0 ? "+\(deltaPct)" : "\(deltaPct)")%")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(deltaPct > 0 ? .green : .red)
+                    }
+                    if abs(diff.costDeltaUSD) >= 0.0001 {
+                        Text(String(format: "成本 %@%.4f$", diff.costDeltaUSD > 0 ? "+" : "", diff.costDeltaUSD))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        }
+    }
+
+    private func historyRunPicker(runs: [EvalRunSnapshot], activeSnap: EvalRunSnapshot?) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock.arrow.circlepath")
+                .foregroundStyle(tint)
+            Text("历史快照")
+                .font(.caption.weight(.semibold))
+            Picker("历史快照", selection: Binding(
+                get: { viewingHistoryRunID ?? activeSnap?.id },
+                set: { viewingHistoryRunID = $0 }
+            )) {
+                ForEach(runs) { snap in
+                    let summary = snap.overallPassSummary
+                    let scorePart = summary.judged > 0 ? " · \(summary.pass)/\(summary.judged)" : ""
+                    Text("\(snap.formattedTimestamp)\(scorePart)").tag(UUID?.some(snap.id))
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+        }
+    }
+
+    private func baselineComparisonControls(runs: [EvalRunSnapshot], activeSnap: EvalRunSnapshot?) -> some View {
+        HStack(spacing: 8) {
+            Toggle("对比基线", isOn: $compareWithBaseline)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.caption)
+                .disabled(runs.count < 2)
+
+            if compareWithBaseline, runs.count >= 2, let activeID = activeSnap?.id {
+                let candidates = runs.filter { $0.id != activeID }
+                Picker("基线版本", selection: $selectedBaselineRunID) {
+                    Text("上次基线").tag(UUID?.none)
+                    ForEach(candidates) { snap in
+                        Text(snap.formattedTimestamp).tag(UUID?.some(snap.id))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+        }
+    }
+
+    private func driftCounterPill(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.bold))
+            .monospacedDigit()
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
     // MARK: - 结果矩阵
 
-    private func resultMatrix(_: EvalSuite) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("结果矩阵")
-                .font(.headline)
+    /// 供矩阵统一渲染的抽象列视图模型（实时运行与历史回看共用同一套布局）。
+    private struct DisplayColumn: Identifiable {
+        let columnKey: String
+        let providerID: UUID
+        let variantID: UUID?
+        let title: String
+        let subtitle: String
+        let stats: EvalColumnStats
+        var id: String { columnKey }
+    }
 
-            resultSummaryStrip
+    /// 供矩阵统一渲染的抽象格子视图模型。
+    private struct DisplayCell {
+        let cellKey: String
+        let phase: EvalRunner.CellPhase
+        let output: String
+        let errorText: String?
+        let elapsed: TimeInterval
+        let totalTokens: Int
+        let estimatedCostUSD: Double?
+        let rubricScore: Int?
+        let rubricRationale: String?
+        let assertionDetails: [EvalAssertionOutcome]
+    }
+
+    private func displayCases(for suite: EvalSuite) -> [EvalCase] {
+        if runner.isRunning || (viewingHistoryRunID == nil && !runner.runCases.isEmpty) {
+            return runner.runCases
+        }
+        return displayedSnapshot(for: suite)?.cases ?? runner.runCases
+    }
+
+    private func displayColumns(for suite: EvalSuite) -> [DisplayColumn] {
+        if runner.isRunning || (viewingHistoryRunID == nil && !runner.runColumns.isEmpty) {
+            return runner.runColumns.map { col in
+                DisplayColumn(
+                    columnKey: col.columnKey,
+                    providerID: col.provider.id,
+                    variantID: col.variant?.id,
+                    title: col.displayTitle,
+                    subtitle: col.provider.model,
+                    stats: runner.stats(for: col.provider.id, variantID: col.variant?.id)
+                )
+            }
+        }
+        if let snap = displayedSnapshot(for: suite) {
+            return snap.columns.map { col in
+                DisplayColumn(
+                    columnKey: col.columnKey,
+                    providerID: col.providerID,
+                    variantID: col.variantID,
+                    title: col.displayTitle,
+                    subtitle: col.model,
+                    stats: snap.stats(for: col)
+                )
+            }
+        }
+        return []
+    }
+
+    private func displayCell(for suite: EvalSuite, caseID: UUID, column: DisplayColumn) -> DisplayCell? {
+        let key = EvalRunner.cellKey(caseID: caseID, providerID: column.providerID, variantID: column.variantID)
+        if runner.isRunning || (viewingHistoryRunID == nil && !runner.cells.isEmpty) {
+            guard let cell = runner.cell(caseID: caseID, providerID: column.providerID, variantID: column.variantID) else { return nil }
+            return DisplayCell(
+                cellKey: key,
+                phase: cell.phase,
+                output: cell.output,
+                errorText: cell.errorText,
+                elapsed: cell.elapsed,
+                totalTokens: cell.totalTokens,
+                estimatedCostUSD: cell.estimatedCostUSD,
+                rubricScore: cell.rubricScore,
+                rubricRationale: cell.rubricRationale,
+                assertionDetails: cell.assertionDetails
+            )
+        }
+        guard let snap = displayedSnapshot(for: suite),
+              let c = snap.cell(caseID: caseID, providerID: column.providerID, variantID: column.variantID) else { return nil }
+        let phase: EvalRunner.CellPhase
+        switch c.status {
+        case .passed:          phase = .done(pass: true)
+        case .failedAssertion: phase = .done(pass: false)
+        case .unjudged:        phase = .done(pass: nil)
+        case .error:           phase = .failed
+        }
+        return DisplayCell(
+            cellKey: key,
+            phase: phase,
+            output: c.output,
+            errorText: c.errorText,
+            elapsed: c.elapsed,
+            totalTokens: c.totalTokens,
+            estimatedCostUSD: c.estimatedCostUSD,
+            rubricScore: c.rubricScore,
+            rubricRationale: c.rubricRationale,
+            assertionDetails: c.assertionDetails
+        )
+    }
+
+    private func resultMatrix(_ suite: EvalSuite) -> some View {
+        let cols = displayColumns(for: suite)
+        let cases = displayCases(for: suite)
+        let diff = activeBaselineDiff(for: suite)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("结果矩阵")
+                    .font(.headline)
+                if let snap = displayedSnapshot(for: suite), !runner.isRunning {
+                    Text(snap.formattedTimestamp)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            resultSummaryStrip(columns: cols)
 
             if isCompact {
-                compactResultCards
+                compactResultCards(suite: suite, cases: cases, columns: cols, diff: diff)
             } else {
-                matrixResultTable
+                matrixResultTable(suite: suite, cases: cases, columns: cols, diff: diff)
             }
         }
         .padding(16)
@@ -535,89 +1021,145 @@ struct EvalView: View {
         }
     }
 
-    private var resultSummaryStrip: some View {
+    private func resultSummaryStrip(columns: [DisplayColumn]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                ForEach(runner.runProviders) { p in
-                    let s = runner.score(for: p.id)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(p.displayName)
+                ForEach(columns) { col in
+                    let s = col.stats
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(col.title)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text(s.judged > 0 ? "\(s.pass)/\(s.judged) 通过" : "无判定")
-                            .font(.caption2)
-                            .foregroundStyle(s.judged > 0 && s.pass == s.judged ? .green : .secondary)
-                            .monospacedDigit()
+                        HStack(spacing: 6) {
+                            Text(s.judged > 0 ? "\(s.pass)/\(s.judged) 通过" : "无判定")
+                                .font(.caption2)
+                                .foregroundStyle(s.judged > 0 && s.pass == s.judged ? .green : .secondary)
+                                .monospacedDigit()
+                            if let avgRubric = s.averageRubricScore {
+                                Text(String(format: "均分 %.1f", avgRubric))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(tint)
+                                    .monospacedDigit()
+                            }
+                        }
+                        if s.totalTokens > 0 || s.averageElapsed > 0 {
+                            Text(summaryMetaText(s))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .frame(minWidth: 120, alignment: .leading)
+                    .frame(minWidth: 145, alignment: .leading)
                     .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
         }
     }
 
-    private var matrixResultTable: some View {
+    private func summaryMetaText(_ stats: EvalColumnStats) -> String {
+        var parts: [String] = []
+        if stats.averageElapsed > 0 {
+            parts.append(String(format: "均 %.1fs", stats.averageElapsed))
+        }
+        if stats.totalTokens > 0 {
+            parts.append("\(stats.totalTokens) tok")
+        }
+        if let cost = stats.totalCostUSD, cost > 0 {
+            parts.append(String(format: "$%.4f", cost))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func matrixResultTable(
+        suite: EvalSuite,
+        cases: [EvalCase],
+        columns: [DisplayColumn],
+        diff: EvalBaselineDiff?
+    ) -> some View {
         ScrollView(.horizontal, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
-                    matrixCellFrame { Text("题目").font(.caption.weight(.bold)) }
-                        .frame(width: 220)
-                    ForEach(runner.runProviders) { p in
+                    matrixCellFrame { Text("题目与断言").font(.caption.weight(.bold)) }
+                        .frame(width: 230)
+                    ForEach(columns) { col in
                         matrixCellFrame {
-                            Text(p.displayName)
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(col.title)
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(col.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
-                        .frame(width: 160)
+                        .frame(width: 190)
                     }
                 }
                 Divider()
-                ForEach(runner.runCases) { c in
+                ForEach(cases) { c in
                     HStack(spacing: 0) {
                         matrixCellFrame {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(c.prompt)
                                     .font(.caption)
                                     .lineLimit(2)
                                 if !c.expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Text("期望: \(c.expected)")
+                                    Text("\(c.assertionKind.displayName): \(c.expected)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                             }
                         }
-                        .frame(width: 220)
-                        ForEach(runner.runProviders) { p in
-                            matrixCellFrame { resultCell(caseID: c.id, providerID: p.id) }
-                                .frame(width: 160)
+                        .frame(width: 230)
+                        ForEach(columns) { col in
+                            let cell = displayCell(for: suite, caseID: c.id, column: col)
+                            let cellDiff = cell.flatMap { diff?.cellDiffs[$0.cellKey] }
+                            matrixCellFrame {
+                                resultCell(cell: cell, diff: cellDiff)
+                            }
+                            .frame(width: 190)
+                            .background(driftHighlightBackground(cellDiff?.drift))
                         }
                     }
                     Divider()
                 }
             }
         }
-        .frame(maxHeight: 420)
+        .frame(maxHeight: 460)
     }
 
-    private var compactResultCards: some View {
+    private func compactResultCards(
+        suite: EvalSuite,
+        cases: [EvalCase],
+        columns: [DisplayColumn],
+        diff: EvalBaselineDiff?
+    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("按题目分组查看,每张卡片展示模型状态、输出和耗时。")
+            Text("按题目分组查看，每张卡片展示模型/变体状态、AI 语义分、漂移标记、成本与耗时。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            ForEach(Array(runner.runCases.enumerated()), id: \.element.id) { index, evalCase in
-                compactCaseResultGroup(index: index, evalCase: evalCase)
+            ForEach(Array(cases.enumerated()), id: \.element.id) { index, evalCase in
+                compactCaseResultGroup(suite: suite, index: index, evalCase: evalCase, columns: columns, diff: diff)
             }
         }
     }
 
-    private func compactCaseResultGroup(index: Int, evalCase: EvalCase) -> some View {
+    private func compactCaseResultGroup(
+        suite: EvalSuite,
+        index: Int,
+        evalCase: EvalCase,
+        columns: [DisplayColumn],
+        diff: EvalBaselineDiff?
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("第 \(index + 1) 题")
@@ -627,8 +1169,8 @@ struct EvalView: View {
                     .padding(.vertical, 3)
                     .background(tint.opacity(0.12), in: Capsule())
 
-                Text(caseProgressText(evalCase))
-                    .font(.caption2.monospacedDigit())
+                Text(evalCase.assertionKind.displayName)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }
@@ -638,12 +1180,12 @@ struct EvalView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if !evalCase.expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Label("期望: \(evalCase.expected)", systemImage: "target")
+                Label("\(evalCase.assertionKind.displayName): \(evalCase.expected)", systemImage: "target")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Label("未设置期望关键词,仅记录输出", systemImage: "doc.text.magnifyingglass")
+                Label("未设置断言规则，仅记录输出", systemImage: "doc.text.magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -656,8 +1198,10 @@ struct EvalView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(runner.runProviders) { provider in
-                    compactProviderResultCard(evalCase: evalCase, provider: provider)
+                ForEach(columns) { col in
+                    let cell = displayCell(for: suite, caseID: evalCase.id, column: col)
+                    let cellDiff = cell.flatMap { diff?.cellDiffs[$0.cellKey] }
+                    compactProviderResultCard(column: col, cell: cell, diff: cellDiff)
                 }
             }
         }
@@ -669,26 +1213,34 @@ struct EvalView: View {
         }
     }
 
-    private func compactProviderResultCard(evalCase: EvalCase, provider: ProviderConfig) -> some View {
-        let cell = runner.cell(caseID: evalCase.id, providerID: provider.id)
-        return VStack(alignment: .leading, spacing: 8) {
+    private func compactProviderResultCard(
+        column: DisplayColumn,
+        cell: DisplayCell?,
+        diff: EvalCellDiff?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(provider.displayName)
+                    Text(column.title)
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(provider.model)
+                    Text(column.subtitle)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 6)
-                if let cell {
-                    cellBadge(cell.phase)
-                } else {
-                    label("未开始", "clock", .secondary)
+                HStack(spacing: 4) {
+                    if let drift = diff?.drift, drift == .improved || drift == .regressed {
+                        driftBadge(drift, scoreDelta: diff?.scoreDelta)
+                    }
+                    if let cell {
+                        cellBadge(cell.phase)
+                    } else {
+                        label("未开始", "clock", .secondary)
+                    }
                 }
             }
 
@@ -701,17 +1253,34 @@ struct EvalView: View {
             }
         }
         .padding(10)
-        .background(phaseBackground(cell), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(phaseBackground(cell?.phase, drift: diff?.drift), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(phaseBorder(cell), lineWidth: 1)
+                .strokeBorder(phaseBorder(cell?.phase, drift: diff?.drift), lineWidth: 1)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(provider.displayName) 评测结果")
+        .accessibilityLabel("\(column.title) 评测结果")
     }
 
     @ViewBuilder
-    private func compactCellBody(_ cell: EvalRunner.Cell) -> some View {
+    private func compactCellBody(_ cell: DisplayCell) -> some View {
+        if let score = cell.rubricScore {
+            HStack(spacing: 6) {
+                Text("AI 评分 \(score)/10")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(tint.opacity(0.12), in: Capsule())
+                if let rationale = cell.rubricRationale, !rationale.isEmpty {
+                    Text(rationale)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+
         if case .failed = cell.phase {
             resultOutputBlock(title: "错误", text: cell.errorText ?? "失败", titleColor: .red, bodyColor: .red)
         } else if !cell.output.isEmpty {
@@ -722,11 +1291,20 @@ struct EvalView: View {
                 .foregroundStyle(.secondary)
         }
 
-        if cell.elapsed > 0 {
-            Label(String(format: "耗时 %.1fs", cell.elapsed), systemImage: "timer")
+        let meta = cellMetaLine(cell)
+        if !meta.isEmpty {
+            Label(meta, systemImage: "timer")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.tertiary)
         }
+    }
+
+    private func cellMetaLine(_ cell: DisplayCell) -> String {
+        var parts: [String] = []
+        if cell.elapsed > 0 { parts.append(String(format: "%.1fs", cell.elapsed)) }
+        if cell.totalTokens > 0 { parts.append("\(cell.totalTokens) tok") }
+        if let cost = cell.estimatedCostUSD, cost > 0 { parts.append(String(format: "$%.4f", cost)) }
+        return parts.joined(separator: " · ")
     }
 
     private func resultOutputBlock(title: String, text: String, titleColor: Color, bodyColor: Color) -> some View {
@@ -752,20 +1330,19 @@ struct EvalView: View {
         }
     }
 
-    private func caseProgressText(_ evalCase: EvalCase) -> String {
-        let cells = runner.runProviders.compactMap { runner.cell(caseID: evalCase.id, providerID: $0.id) }
-        let done = cells.filter { cell in
-            switch cell.phase {
-            case .done, .failed: return true
-            case .pending, .running: return false
-            }
-        }.count
-        return "\(done)/\(runner.runProviders.count)"
+    private func driftHighlightBackground(_ drift: EvalCellDrift?) -> Color {
+        switch drift {
+        case .improved:  return Color.green.opacity(0.07)
+        case .regressed: return Color.red.opacity(0.08)
+        default:         return Color.clear
+        }
     }
 
-    private func phaseBackground(_ cell: EvalRunner.Cell?) -> Color {
-        guard let cell else { return Color.secondary.opacity(0.05) }
-        switch cell.phase {
+    private func phaseBackground(_ phase: EvalRunner.CellPhase?, drift: EvalCellDrift?) -> Color {
+        if drift == .improved { return Color.green.opacity(0.09) }
+        if drift == .regressed { return Color.red.opacity(0.10) }
+        guard let phase else { return Color.secondary.opacity(0.05) }
+        switch phase {
         case .done(let pass):
             if let pass { return (pass ? Color.green : Color.red).opacity(0.08) }
             return tint.opacity(0.07)
@@ -778,9 +1355,11 @@ struct EvalView: View {
         }
     }
 
-    private func phaseBorder(_ cell: EvalRunner.Cell?) -> Color {
-        guard let cell else { return Color.primary.opacity(0.06) }
-        switch cell.phase {
+    private func phaseBorder(_ phase: EvalRunner.CellPhase?, drift: EvalCellDrift?) -> Color {
+        if drift == .improved { return Color.green.opacity(0.35) }
+        if drift == .regressed { return Color.red.opacity(0.38) }
+        guard let phase else { return Color.primary.opacity(0.06) }
+        switch phase {
         case .done(let pass):
             if let pass { return (pass ? Color.green : Color.red).opacity(0.22) }
             return tint.opacity(0.18)
@@ -801,10 +1380,24 @@ struct EvalView: View {
     }
 
     @ViewBuilder
-    private func resultCell(caseID: UUID, providerID: UUID) -> some View {
-        if let cell = runner.cell(caseID: caseID, providerID: providerID) {
+    private func resultCell(cell: DisplayCell?, diff: EvalCellDiff?) -> some View {
+        if let cell {
             VStack(alignment: .leading, spacing: 4) {
-                cellBadge(cell.phase)
+                HStack(spacing: 4) {
+                    cellBadge(cell.phase)
+                    if let score = cell.rubricScore {
+                        Text("\(score)/10")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(tint.opacity(0.12), in: Capsule())
+                    }
+                    if let drift = diff?.drift, drift == .improved || drift == .regressed {
+                        driftBadge(drift, scoreDelta: diff?.scoreDelta)
+                    }
+                }
                 if case .failed = cell.phase {
                     Text(cell.errorText ?? "失败")
                         .font(.caption2)
@@ -817,8 +1410,15 @@ struct EvalView: View {
                         .lineLimit(3)
                         .textSelection(.enabled)
                 }
-                if cell.elapsed > 0 {
-                    Text(String(format: "%.1fs", cell.elapsed))
+                if let detail = cell.assertionDetails.first?.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                let meta = cellMetaLine(cell)
+                if !meta.isEmpty {
+                    Text(meta)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
@@ -826,6 +1426,22 @@ struct EvalView: View {
         } else {
             Text("—").foregroundStyle(.tertiary)
         }
+    }
+
+    private func driftBadge(_ drift: EvalCellDrift, scoreDelta: Int?) -> some View {
+        let color: Color = drift == .improved ? .green : .red
+        let text: String = {
+            if let d = scoreDelta, d != 0 {
+                return "\(drift.badgeText) (\(d > 0 ? "+\(d)" : "\(d)"))"
+            }
+            return drift.badgeText
+        }()
+        return Text(text)
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.14), in: Capsule())
     }
 
     @ViewBuilder
@@ -895,21 +1511,33 @@ struct EvalView: View {
     }
 
     private func buildCSV(_ suite: EvalSuite) -> String {
+        let cols = displayColumns(for: suite)
+        let cases = displayCases(for: suite)
+        let diff = activeBaselineDiff(for: suite)
         var rows: [String] = []
-        var header = ["题目", "期望"]
-        for p in runner.runProviders { header.append("\(p.displayName) 合否"); header.append("\(p.displayName) 输出") }
+        var header = ["题目", "断言类型", "期望规则"]
+        for col in cols {
+            header.append("\(col.title) 合否")
+            header.append("\(col.title) Rubric分")
+            header.append("\(col.title) 基线漂移")
+            header.append("\(col.title) Token")
+            header.append("\(col.title) 输出")
+        }
         rows.append(header.map(csvField).joined(separator: ","))
-        for c in runner.runCases {
-            var cols = [c.prompt, c.expected]
-            for p in runner.runProviders {
-                if let cell = runner.cell(caseID: c.id, providerID: p.id) {
-                    cols.append(phaseText(cell.phase))
-                    cols.append(cell.errorText ?? cell.output)
+        for c in cases {
+            var line = [c.prompt, c.assertionKind.displayName, c.expected]
+            for col in cols {
+                if let cell = displayCell(for: suite, caseID: c.id, column: col) {
+                    line.append(phaseText(cell.phase))
+                    line.append(cell.rubricScore.map { "\($0)/10" } ?? "")
+                    line.append(diff?.cellDiffs[cell.cellKey]?.drift.badgeText ?? "")
+                    line.append(cell.totalTokens > 0 ? "\(cell.totalTokens)" : "")
+                    line.append(cell.errorText ?? cell.output)
                 } else {
-                    cols.append("—"); cols.append("")
+                    line.append(contentsOf: ["—", "", "", "", ""])
                 }
             }
-            rows.append(cols.map(csvField).joined(separator: ","))
+            rows.append(line.map(csvField).joined(separator: ","))
         }
         return rows.joined(separator: "\n")
     }
@@ -920,32 +1548,47 @@ struct EvalView: View {
     }
 
     private func buildMarkdown(_ suite: EvalSuite) -> String {
+        let cols = displayColumns(for: suite)
+        let cases = displayCases(for: suite)
+        let diff = activeBaselineDiff(for: suite)
+
         var out = "# 评测台报告 · \(suite.name)\n\n"
-        out += "- 模型: \(runner.runProviders.map(\.displayName).joined(separator: ", "))\n"
-        out += "- 题目数: \(runner.runCases.count)\n\n"
+        out += "- 模型 / 变体: \(cols.map(\.title).joined(separator: ", "))\n"
+        out += "- 题目数: \(cases.count)\n"
+        if let diff {
+            out += "- 基线漂移: ↑ \(diff.improvedCount) 提升 / ↓ \(diff.regressedCount) 退化 / — \(diff.unchangedCount) 持平\n"
+        }
+        out += "\n"
 
         // 汇总
-        out += "## 合否汇总\n\n"
-        out += "| 模型 | 通过 / 判定 |\n|---|---|\n"
-        for p in runner.runProviders {
-            let s = runner.score(for: p.id)
-            out += "| \(p.displayName) | \(s.judged > 0 ? "\(s.pass)/\(s.judged)" : "无判定") |\n"
+        out += "## 合否与成本汇总\n\n"
+        out += "| 模型 / 变体 | 通过 / 判定 | AI 均分 | Token | 预估成本 |\n|---|---|---|---|---|\n"
+        for col in cols {
+            let s = col.stats
+            let passCol = s.judged > 0 ? "\(s.pass)/\(s.judged)" : "无判定"
+            let rubricCol = s.averageRubricScore.map { String(format: "%.1f/10", $0) } ?? "—"
+            let tokCol = s.totalTokens > 0 ? "\(s.totalTokens)" : "—"
+            let costCol = s.totalCostUSD.map { String(format: "$%.4f", $0) } ?? "—"
+            out += "| \(col.title) | \(passCol) | \(rubricCol) | \(tokCol) | \(costCol) |\n"
         }
         out += "\n"
 
         // 逐题
-        for (i, c) in runner.runCases.enumerated() {
+        for (i, c) in cases.enumerated() {
             out += "## 第 \(i + 1) 题\n\n"
             out += "**题目**: \(c.prompt)\n\n"
             if !c.expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                out += "**期望关键词**: \(c.expected)\n\n"
+                out += "**断言（\(c.assertionKind.displayName)）**: \(c.expected)\n\n"
             }
-            for p in runner.runProviders {
-                out += "### \(p.displayName)\n\n"
+            for col in cols {
+                out += "### \(col.title)\n\n"
 
-                if let cell = runner.cell(caseID: c.id, providerID: p.id) {
+                if let cell = displayCell(for: suite, caseID: c.id, column: col) {
                     out += "- 合否: \(phaseText(cell.phase))"
-                    if cell.elapsed > 0 { out += String(format: " · %.1fs", cell.elapsed) }
+                    if let score = cell.rubricScore { out += " · AI 评分 \(score)/10" }
+                    if let drift = diff?.cellDiffs[cell.cellKey]?.drift { out += " · \(drift.badgeText)" }
+                    let meta = cellMetaLine(cell)
+                    if !meta.isEmpty { out += " · \(meta)" }
                     out += "\n\n"
 
                     if let err = cell.errorText {

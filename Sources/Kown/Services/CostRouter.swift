@@ -194,4 +194,38 @@ enum CostRouter {
         guard let n = Int(digits), (1...10).contains(n) else { return nil }
         return n
     }
+
+    // MARK: - 跨厂商路由辅助（与 CrossVendorRouter 共享成本/速度先验）
+
+    /// 估算模型单位成本（输入 + 输出 每百万 Token 美元之和）。
+    /// 本地模型（Apple FM / Ollama）按 0 计算；未录入公开单价的模型按档位给保守代理值，便于跨厂商归一化比较。
+    static func estimatedUnitPriceUSD(for config: ProviderConfig) -> Double {
+        if config.kind.isAppleFM || config.vendor == "ollama" {
+            return 0.0
+        }
+        if let price = ProviderModelCatalog.price(forModel: config.model, providerKind: config.kind) {
+            return price.inputPerMTok + price.outputPerMTok
+        }
+        switch ModelTier.heuristic(config.model) {
+        case .budget:   return 1.0
+        case .balanced: return 10.0
+        case .flagship: return 35.0
+        }
+    }
+
+    /// 跨厂商路由桥接入口：将单厂商 `CostRouter` 扩展到跨全部已启用非 CLI 厂商。
+    @MainActor
+    static func routeAcrossVendors(
+        prompt: String,
+        candidates: [ProviderConfig],
+        strategy: RoutingStrategy = .balanced,
+        healthReports: [UUID: ModelHealthReport] = [:]
+    ) -> CrossVendorRouter.Decision? {
+        CrossVendorRouter.selectBest(
+            prompt: prompt,
+            candidates: candidates,
+            strategy: strategy,
+            healthReports: healthReports
+        )
+    }
 }
