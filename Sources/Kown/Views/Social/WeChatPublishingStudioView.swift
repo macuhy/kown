@@ -179,6 +179,7 @@ struct WeChatPublishingStudioView: View {
     // 统一状态反馈条
     @State private var statusMessage: String?
     @State private var statusIsError = false
+    @State private var containerWidth: CGFloat = 0
 
     private let sourceTurn: Turn?
     private let sourceMode: ConversationMode
@@ -286,7 +287,7 @@ struct WeChatPublishingStudioView: View {
     // MARK: - 主视图体（浅栈）
 
     var body: some View {
-        VStack(spacing: 0) {
+        let base = VStack(spacing: 0) {
             studioTopBar
             Divider()
             activeTabContent
@@ -295,36 +296,72 @@ struct WeChatPublishingStudioView: View {
             }
         }
         .background(Color.platformWindowBackground)
-        .kownEraseToAnyView()
-        .fileImporter(
-            isPresented: $showImageImporter,
-            allowedContentTypes: [.image],
-            allowsMultipleSelection: false
-        ) { result in
-            handleImportedImage(result)
-        }
-        .onAppear {
-            if sliceResult == nil {
-                generateDefaultPosterAndSlice()
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 120, abs(containerWidth - width) > 2 {
+                containerWidth = width
             }
         }
         .kownEraseToAnyView()
+
+        let sized: AnyView = {
+            #if os(macOS)
+            return base
+                .frame(
+                    minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                    idealWidth: SocialStudioSheetChromeSpec.macWorkshopIdealSize.width,
+                    minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                    idealHeight: SocialStudioSheetChromeSpec.macWorkshopIdealSize.height
+                )
+                .kownEraseToAnyView()
+            #else
+            return base
+            #endif
+        }()
+
+        return sized
+            .fileImporter(
+                isPresented: $showImageImporter,
+                allowedContentTypes: [.image],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImportedImage(result)
+            }
+            .onAppear {
+                if sliceResult == nil {
+                    generateDefaultPosterAndSlice()
+                }
+            }
+            .kownEraseToAnyView()
     }
 
     // MARK: - 顶栏导航与双模式 Tab 切换
 
+    private var isCompactHeader: Bool {
+        SocialStudioSheetChromeSpec.usesCompactHeader(
+            posture: duoContext.posture,
+            containerWidth: containerWidth
+        )
+    }
+
+    private var usesSplitWorkspace: Bool {
+        WeChatStudioLayoutMetrics.usesSplitTwoColumn(for: duoContext)
+            && SocialStudioSheetChromeSpec.usesDualPane(posture: duoContext.posture, containerWidth: containerWidth)
+    }
+
     private var studioTopBar: some View {
-        let isOuter = duoContext.isOuterCompact
-        return VStack(spacing: isOuter ? 8 : 0) {
+        let isCompact = isCompactHeader
+        return VStack(spacing: isCompact ? 8 : 0) {
             HStack(spacing: 10) {
                 titleCluster
                 Spacer(minLength: 6)
-                if !isOuter {
+                if !isCompact {
                     tabPickerControl
                 }
                 closeButton
             }
-            if isOuter {
+            if isCompact {
                 tabPickerControl
             }
         }
@@ -369,9 +406,14 @@ struct WeChatPublishingStudioView: View {
         } label: {
             Text("完成")
                 .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 4)
+                .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
+        .fixedSize()
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("完成并关闭微信生态发布工坊")
         .kownEraseToAnyView()
     }
 
@@ -393,7 +435,7 @@ struct WeChatPublishingStudioView: View {
     // MARK: - Tab 1: 公众号排版仿真预览
 
     private var officialAccountWorkspace: some View {
-        let usesSplit = WeChatStudioLayoutMetrics.usesSplitTwoColumn(for: duoContext)
+        let usesSplit = usesSplitWorkspace
         let gutter = WeChatStudioLayoutMetrics.hingeSafeGutter(for: duoContext)
 
         return Group {
@@ -402,6 +444,7 @@ struct WeChatPublishingStudioView: View {
                     ScrollView {
                         officialAccountControlsColumn
                     }
+                    .kownSocialScrollKeyboardDismiss()
                     .frame(maxWidth: .infinity)
                     .kownEraseToAnyView()
 
@@ -420,6 +463,7 @@ struct WeChatPublishingStudioView: View {
                     }
                     .padding(duoContext.contentHorizontalInset)
                 }
+                .kownSocialScrollKeyboardDismiss()
             }
         }
         .kownEraseToAnyView()
@@ -530,6 +574,7 @@ struct WeChatPublishingStudioView: View {
                 .frame(minHeight: 150, maxHeight: 220)
                 .padding(6)
                 .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8))
+                .kownSocialTextEditorKeyboardAccessory()
         }
         .padding(12)
         .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md))
@@ -612,7 +657,7 @@ struct WeChatPublishingStudioView: View {
     // MARK: - Tab 2: 朋友圈防折叠文案 + 九宫格切图工坊
 
     private var momentsWorkshopWorkspace: some View {
-        let usesSplit = WeChatStudioLayoutMetrics.usesSplitTwoColumn(for: duoContext)
+        let usesSplit = usesSplitWorkspace
         let gutter = WeChatStudioLayoutMetrics.hingeSafeGutter(for: duoContext)
 
         return Group {
@@ -621,6 +666,7 @@ struct WeChatPublishingStudioView: View {
                     ScrollView {
                         momentsCopyEditorColumn
                     }
+                    .kownSocialScrollKeyboardDismiss()
                     .frame(maxWidth: .infinity)
                     .kownEraseToAnyView()
 
@@ -639,6 +685,7 @@ struct WeChatPublishingStudioView: View {
                     }
                     .padding(duoContext.contentHorizontalInset)
                 }
+                .kownSocialScrollKeyboardDismiss()
             }
         }
         .kownEraseToAnyView()
@@ -693,6 +740,7 @@ struct WeChatPublishingStudioView: View {
                 .frame(minHeight: 130, maxHeight: 190)
                 .padding(6)
                 .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8))
+                .kownSocialTextEditorKeyboardAccessory()
         }
         .padding(12)
         .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: KownTheme.Radius.md))

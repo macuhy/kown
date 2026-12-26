@@ -20,11 +20,12 @@ enum SocialHotTopicRadarLayout {
         }
     }
 
-    /// 双栏模式下左侧热点列表占总可用宽度的比例。
+    /// 双栏模式下左侧热点列表占总可用宽度的比例：
+    /// 7.6" 内屏采用对称 0.50 分配，保证 24pt 中央折痕安全槽精准落于物理铰链之上。
     static func leftPaneWidthRatio(for context: iPhoneDuoLayoutContext) -> CGFloat {
         switch context.posture {
         case .outerCompact:  return 1.0
-        case .innerUnfolded: return 0.44
+        case .innerUnfolded: return 0.50
         case .desktopWide:   return 0.40
         }
     }
@@ -87,6 +88,7 @@ struct SocialHotTopicRadarView: View {
     let webSearchConfig: WebSearchConfig
     /// 一键将选定选题与四维大纲送入主对话多模型议会深聊的回调。
     let onLaunchInCouncil: ((String) -> Void)?
+    let onClose: (() -> Void)?
 
     @Environment(\.duoLayoutContext) private var duoContext
     @Environment(\.dismiss) private var dismiss
@@ -106,6 +108,7 @@ struct SocialHotTopicRadarView: View {
     @State private var isStorming: Bool = false
     @State private var showingCompactDetail: Bool = false
     @State private var toastMessage: String?
+    @State private var containerWidth: CGFloat = 0
 
     @MainActor
     init(
@@ -114,13 +117,15 @@ struct SocialHotTopicRadarView: View {
         providers: [ProviderConfig] = [],
         webSearchConfig: WebSearchConfig = .defaultConfig,
         initialTopics: [SocialTopicBrief] = [],
-        onLaunchInCouncil: ((String) -> Void)? = nil
+        onLaunchInCouncil: ((String) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self.service = service
         self.bookmarkStore = bookmarkStore
         self.providers = providers
         self.webSearchConfig = webSearchConfig
         self.onLaunchInCouncil = onLaunchInCouncil
+        self.onClose = onClose
         _radarTopics = State(initialValue: initialTopics)
         _bookmarkedTopics = State(initialValue: bookmarkStore.items)
         _selectedTopicID = State(initialValue: initialTopics.first?.id ?? bookmarkStore.items.first?.id)
@@ -131,14 +136,16 @@ struct SocialHotTopicRadarView: View {
         viewModel: AppViewModel,
         service: SocialHotTopicRadarService = .shared,
         bookmarkStore: SocialTopicBookmarkStore = .shared,
-        onLaunchInCouncil: ((String) -> Void)? = nil
+        onLaunchInCouncil: ((String) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self.init(
             service: service,
             bookmarkStore: bookmarkStore,
             providers: viewModel.providers,
             webSearchConfig: viewModel.webSearchConfig,
-            onLaunchInCouncil: onLaunchInCouncil
+            onLaunchInCouncil: onLaunchInCouncil,
+            onClose: onClose
         )
     }
 
@@ -167,6 +174,14 @@ struct SocialHotTopicRadarView: View {
 
     private var usesDualPane: Bool {
         SocialHotTopicRadarLayout.usesDualPaneComparison(for: duoContext)
+            && SocialStudioSheetChromeSpec.usesDualPane(posture: duoContext.posture, containerWidth: containerWidth)
+    }
+
+    private var isCompactHeader: Bool {
+        SocialStudioSheetChromeSpec.usesCompactHeader(
+            posture: duoContext.posture,
+            containerWidth: containerWidth
+        )
     }
 
     // MARK: - 主体视图树（AnyView 浅栈隔离）
@@ -180,9 +195,31 @@ struct SocialHotTopicRadarView: View {
             mainWorkspaceBody
         }
         .background(backdropLayer)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 120, abs(containerWidth - width) > 2 {
+                containerWidth = width
+            }
+        }
         .kownEraseToAnyView()
 
-        return root
+        let sized: AnyView = {
+            #if os(macOS)
+            return root
+                .frame(
+                    minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                    idealWidth: SocialStudioSheetChromeSpec.macWorkshopIdealSize.width,
+                    minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                    idealHeight: SocialStudioSheetChromeSpec.macWorkshopIdealSize.height
+                )
+                .kownEraseToAnyView()
+            #else
+            return root
+            #endif
+        }()
+
+        return sized
             .overlay(alignment: .bottom) { toastBannerOverlay }
             .task {
                 if radarTopics.isEmpty {
@@ -201,6 +238,7 @@ struct SocialHotTopicRadarView: View {
                 Text("社媒热点雷达")
                     .font(.headline.weight(.black))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
                 Text(duoContext.isOuterCompact ? "5.4\" 紧凑单列 · 四维风暴" : "多引擎聚合 · 四维切入 · 议会深聊")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -209,24 +247,36 @@ struct SocialHotTopicRadarView: View {
         }
         .kownEraseToAnyView()
 
-        let rightGroup = HStack(spacing: 8) {
-            tabTogglePill
-            rescanHeaderButton
-            #if os(macOS)
-            closeButton
-            #endif
-        }
-        .kownEraseToAnyView()
+        let content: AnyView = {
+            if isCompactHeader {
+                return VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        leftGroup
+                        Spacer(minLength: 6)
+                        rescanHeaderButton
+                        closeButton
+                    }
+                    tabTogglePill
+                }
+                .kownEraseToAnyView()
+            }
+            return HStack(spacing: 10) {
+                leftGroup
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    tabTogglePill
+                    rescanHeaderButton
+                    closeButton
+                }
+            }
+            .kownEraseToAnyView()
+        }()
 
-        return HStack(spacing: 10) {
-            leftGroup
-            Spacer(minLength: 8)
-            rightGroup
-        }
-        .padding(.horizontal, duoContext.contentHorizontalInset)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .kownEraseToAnyView()
+        return content
+            .padding(.horizontal, duoContext.contentHorizontalInset)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial)
+            .kownEraseToAnyView()
     }
 
     private var headerIconBadge: AnyView {
@@ -297,17 +347,23 @@ struct SocialHotTopicRadarView: View {
     }
 
     private var closeButton: AnyView {
-        Button {
-            dismiss()
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        return Button {
+            if let onClose {
+                onClose()
+            } else {
+                dismiss()
+            }
         } label: {
             Image(systemName: "xmark")
                 .font(.caption.weight(.black))
                 .foregroundStyle(.secondary)
-                .frame(width: 30, height: 30)
+                .frame(width: side, height: side)
                 .background(Color.platformControlBackground.opacity(0.65), in: Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("关闭")
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("关闭社媒热点雷达")
         .kownEraseToAnyView()
     }
 

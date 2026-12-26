@@ -297,6 +297,7 @@ struct ShortVideoTeleprompterView: View {
 
     @Environment(\.duoLayoutContext) private var duoContext
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
 
     private let accentTint = Color(red: 0.93, green: 0.42, blue: 0.24)
 
@@ -329,10 +330,32 @@ struct ShortVideoTeleprompterView: View {
         self.init(project: generated, sourceInput: source, onClose: onClose)
     }
 
+    private func closeWorkshop() {
+        cleanupTasks()
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
-        rootContainer
+        let base = rootContainer
             .onDisappear { cleanupTasks() }
             .kownEraseToAnyView()
+
+        #if os(macOS)
+        return base
+            .frame(
+                minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                idealWidth: SocialStudioSheetChromeSpec.macWorkshopIdealSize.width,
+                minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                idealHeight: SocialStudioSheetChromeSpec.macWorkshopIdealSize.height
+            )
+            .kownEraseToAnyView()
+        #else
+        return base
+        #endif
     }
 
     private var rootContainer: AnyView {
@@ -377,13 +400,11 @@ struct ShortVideoTeleprompterView: View {
     }
 
     private var topPrimaryRow: AnyView {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             modeSwitcherControl
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
             durationBudgetBadge
-            if let onClose {
-                closeButton(action: onClose)
-            }
+            closeButton(action: closeWorkshop)
         }
         .kownEraseToAnyView()
     }
@@ -403,8 +424,9 @@ struct ShortVideoTeleprompterView: View {
         let active = workbenchMode == mode
         let label = Label(mode.displayName, systemImage: mode.symbol)
             .font(.caption.weight(.semibold))
+            .lineLimit(1)
             .foregroundStyle(active ? Color.white : Color.primary)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, duoContext.isOuterCompact ? 9 : 12)
             .padding(.vertical, 7)
             .kownEraseToAnyView()
 
@@ -444,14 +466,16 @@ struct ShortVideoTeleprompterView: View {
     }
 
     private func closeButton(action: @escaping () -> Void) -> AnyView {
-        Button(action: action) {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        return Button(action: action) {
             Image(systemName: "xmark")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
-                .frame(width: 30, height: 30)
+                .frame(width: side, height: side)
                 .background(Color.primary.opacity(0.07), in: Circle())
         }
         .buttonStyle(.plain)
+        .keyboardShortcut(.cancelAction)
         .accessibilityLabel("关闭短视频工坊")
         .kownEraseToAnyView()
     }
@@ -651,7 +675,7 @@ struct ShortVideoTeleprompterView: View {
             .padding(.horizontal, duoContext.contentHorizontalInset)
             .padding(.vertical, 14)
         }
-        .kownEraseToAnyView()
+        .kownSocialScrollKeyboardDismiss()
     }
 
     private var streamingPreviewCard: AnyView {
@@ -1298,10 +1322,12 @@ struct ShortVideoTeleprompterView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
                     .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("返回分镜脚本")
         }
         .kownEraseToAnyView()
 
@@ -1425,10 +1451,12 @@ struct ShortVideoTeleprompterView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
                     .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("返回分镜脚本")
 
             Text("镜 \(playback.activeShotIndex(in: project.shots) + 1)/\(max(1, project.shots.count)) · \(ShortVideoShot.formatPreciseClock(playback.elapsedSeconds)) / \(ShortVideoShot.formatPreciseClock(project.totalDurationSeconds))")
                 .font(.system(.caption, design: .monospaced).weight(.semibold))

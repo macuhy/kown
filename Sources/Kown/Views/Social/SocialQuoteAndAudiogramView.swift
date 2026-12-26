@@ -1284,7 +1284,12 @@ struct SocialQuoteAndAudiogramView: View {
 
         #if os(macOS)
         return base
-            .frame(minWidth: 880, idealWidth: 1020, minHeight: 680, idealHeight: 780)
+            .frame(
+                minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                idealWidth: 1020,
+                minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                idealHeight: 780
+            )
             .kownEraseToAnyView()
         #else
         return base
@@ -1300,24 +1305,33 @@ struct SocialQuoteAndAudiogramView: View {
     // MARK: - 顶部标题栏
 
     private var studioHeader: AnyView {
-        HStack(spacing: 12) {
+        let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        return HStack(spacing: 10) {
             headerIconBadge
             headerTitleStack
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
             if layoutPolicy.isSplitLayout {
                 studioTabPicker
                     .frame(maxWidth: 320)
                     .kownEraseToAnyView()
             }
-            Button("完成") {
+            Button {
                 exportTask?.cancel()
                 dismiss()
+            } label: {
+                Text("完成")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: btnHeight)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
+            .fixedSize()
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("完成并关闭金句画报与声波短视频工坊")
             .kownEraseToAnyView()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
         .kownEraseToAnyView()
@@ -1346,6 +1360,7 @@ struct SocialQuoteAndAudiogramView: View {
             Text("金句画报 & 声波短视频工坊")
                 .font(.system(.headline, design: .rounded).weight(.bold))
                 .lineLimit(1)
+                .minimumScaleFactor(0.84)
             Text("5 款画报模板 · 3× PNG · 1080p MP4 · 播客 Show Notes")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1412,6 +1427,7 @@ struct SocialQuoteAndAudiogramView: View {
                 .padding(16)
                 .kownEraseToAnyView()
         }
+        .kownSocialScrollKeyboardDismiss()
         .background(Color.platformWindowBackground)
         .kownEraseToAnyView()
 
@@ -1782,11 +1798,12 @@ struct SocialQuoteAndAudiogramView: View {
                 .frame(minHeight: 74, maxHeight: 112)
                 .padding(6)
                 .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .kownEraseToAnyView()
                 .overlay {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(KownTheme.hairline, lineWidth: 1)
                 }
-                .kownEraseToAnyView()
+                .kownSocialTextEditorKeyboardAccessory()
 
             HStack(spacing: 8) {
                 TextField("发言者 / 主播", text: $editableSpeaker)
@@ -1959,23 +1976,36 @@ struct SocialQuoteAndAudiogramView: View {
     // MARK: - 底部导出操作栏
 
     private var studioFooterBar: AnyView {
-        HStack(spacing: 10) {
+        let statusView: AnyView = {
             if let message = feedbackMessage {
-                Label(message, systemImage: feedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                return Label(message, systemImage: feedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(feedbackIsError ? Color.red : Color.green)
-                    .lineLimit(1)
-            } else {
-                Text(activeTab == .audiogramVideo ? "输出标准 H.264 + AAC MP4，直发抖音/视频号/小红书/X" : "3× 超清 PNG 无损输出")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .kownEraseToAnyView()
             }
+            return Text(activeTab == .audiogramVideo ? "输出标准 H.264 + AAC MP4，直发抖音/视频号/小红书/X" : "3× 超清 PNG 无损输出")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .kownEraseToAnyView()
+        }()
 
-            Spacer(minLength: 8)
-            footerActionButtons
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                statusView
+                Spacer(minLength: 8)
+                footerActionButtons
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                statusView
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    footerActionButtons
+                }
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
         .kownEraseToAnyView()

@@ -1150,7 +1150,12 @@ struct SocialCarouselStudioView: View {
     private func applyPlatformChrome(to view: AnyView) -> AnyView {
         #if os(macOS)
         return view
-            .frame(minWidth: 900, idealWidth: 1080, minHeight: 700, idealHeight: 800)
+            .frame(
+                minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
+                idealWidth: 1040,
+                minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
+                idealHeight: 780
+            )
             .kownEraseToAnyView()
         #else
         return view
@@ -1164,7 +1169,10 @@ struct SocialCarouselStudioView: View {
 
     private var headerBar: some View {
         let metrics = layoutMetrics
-        return HStack(spacing: 10) {
+        let compact = metrics.showsCompactHeader
+            || SocialStudioSheetChromeSpec.usesCompactHeader(posture: duoContext.posture, containerWidth: containerWidth)
+        let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        return HStack(spacing: 8) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(SocialCarouselThemePalette.palette(for: deck.theme).accent)
@@ -1175,9 +1183,10 @@ struct SocialCarouselStudioView: View {
             .frame(width: 32, height: 32)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(metrics.showsCompactHeader ? "轮播图文工坊" : "小红书 / IG 多页爆款图文工坊")
+                Text(compact ? "轮播图文工坊" : "小红书 / IG 多页爆款图文工坊")
                     .font(.system(.headline, design: .rounded).weight(.bold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
                 Text("\(deck.aspectRatio.shortLabel) · \(deck.aspectRatio.resolutionBadge) · 共 \(deck.slides.count) 页")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -1186,7 +1195,7 @@ struct SocialCarouselStudioView: View {
 
             Spacer(minLength: 6)
 
-            if !metrics.showsCompactHeader && request.turns.count > 1 {
+            if !compact && request.turns.count > 1 {
                 Picker("选择轮次", selection: $selectedTurnID) {
                     ForEach(Array(request.turns.enumerated()), id: \.element.id) { idx, turn in
                         Text("第 \(idx + 1) 轮 · \(String(turn.prompt.prefix(10)))")
@@ -1200,20 +1209,29 @@ struct SocialCarouselStudioView: View {
             Button {
                 regenerateCurrentSource()
             } label: {
-                Label(metrics.showsCompactHeader ? "重拆" : "一键重拆", systemImage: "wand.and.stars")
+                Label(compact ? "重拆" : "一键重拆", systemImage: "wand.and.stars")
                     .font(.caption.weight(.semibold))
+                    .frame(minHeight: btnHeight)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize()
 
-            Button("完成") {
+            Button {
                 dismiss()
+            } label: {
+                Text("完成")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: btnHeight)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
+            .fixedSize()
             .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("完成并关闭轮播图文工坊")
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
         .kownEraseToAnyView()
@@ -1246,7 +1264,7 @@ struct SocialCarouselStudioView: View {
                     }
                     .padding(.top, 10)
                 }
-                .kownEraseToAnyView()
+                .kownSocialScrollKeyboardDismiss()
             )
 
         case .innerDualPane:
@@ -2054,11 +2072,12 @@ private struct SocialCarouselSlideEditorPanel: View {
                     .frame(minHeight: 74, maxHeight: 112)
                     .padding(6)
                     .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .kownEraseToAnyView()
                     .overlay {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
                     }
-                    .kownEraseToAnyView()
+                    .kownSocialTextEditorKeyboardAccessory()
             }
 
             inlineField("荧光笔重点金句", placeholder: "将渲染荧光笔下划线高亮", text: $slide.highlightQuote)
@@ -2384,11 +2403,12 @@ private struct SocialCarouselCaptionEditorPanel: View {
                     .frame(minHeight: 110, maxHeight: 160)
                     .padding(6)
                     .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .kownEraseToAnyView()
                     .overlay {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
                     }
-                    .kownEraseToAnyView()
+                    .kownSocialTextEditorKeyboardAccessory()
             }
 
             hashtagsSection
