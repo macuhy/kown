@@ -59,9 +59,9 @@ enum MarkdownLayoutMetrics {
             return ("公式 · LaTeX", true)
         case "swift":
             return ("Swift", false)
-        case "py", "python":
+        case "py", "python", "python3":
             return ("Python", false)
-        case "js", "javascript":
+        case "js", "javascript", "node", "nodejs":
             return ("JavaScript", false)
         case "ts", "typescript":
             return ("TypeScript", false)
@@ -69,6 +69,10 @@ enum MarkdownLayoutMetrics {
             return ("Shell", false)
         case "json":
             return ("JSON", false)
+        case "chart", "chartjson", "chart-json":
+            return ("交互图表", false)
+        case "csv", "tsv":
+            return ("CSV 表格", false)
         case "sql":
             return ("SQL", false)
         case "yml", "yaml":
@@ -89,6 +93,77 @@ enum MarkdownLayoutMetrics {
             return ("Rust", false)
         default:
             return (key.count <= 4 ? key.uppercased() : key.capitalized, false)
+        }
+    }
+}
+
+// MARK: - 预扫描围栏代码块与 Environment 传递
+
+/// 从 Markdown 源码预扫描出的单个围栏代码块（通过 SwiftUI Environment 传递给 `KownTextualCodeBlockStyle`）。
+struct MarkdownFencedBlock: Identifiable, Equatable, Hashable, Sendable {
+    let index: Int
+    let language: String?
+    let code: String
+    let isFormula: Bool
+    let isClosed: Bool
+
+    var id: Int { index }
+}
+
+private struct MarkdownFencedBlocksKey: EnvironmentKey {
+    static let defaultValue: [MarkdownFencedBlock] = []
+}
+
+extension EnvironmentValues {
+    var markdownFencedBlocks: [MarkdownFencedBlock] {
+        get { self[MarkdownFencedBlocksKey.self] }
+        set { self[MarkdownFencedBlocksKey.self] = newValue }
+    }
+}
+
+/// 纯函数匹配器：在预扫描的 `[MarkdownFencedBlock]` 中精准定位当前 `KownTextualCodeBlock` 对应的原始源码。
+enum MarkdownFencedBlockMatcher {
+    static func match(
+        languageHint: String?,
+        extractedContent: String?,
+        in blocks: [MarkdownFencedBlock]
+    ) -> MarkdownFencedBlock? {
+        let normalizedHint = normalizeHint(languageHint)
+
+        // 1) 若能读到 Textual 渲染文本，先做精确内容匹配（支持同语言多代码块 100% 区分）
+        if let raw = extractedContent {
+            let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exact = blocks.first(where: {
+                $0.code.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedRaw
+                && (normalizedHint == nil || normalizeHint($0.language) == normalizedHint)
+            }) {
+                return exact
+            }
+            if let exactAnyLang = blocks.first(where: {
+                $0.code.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedRaw
+            }) {
+                return exactAnyLang
+            }
+        }
+
+        // 2) 回退按语言标签匹配首个对应块
+        if let normalizedHint {
+            if let byLang = blocks.first(where: { normalizeHint($0.language) == normalizedHint }) {
+                return byLang
+            }
+        }
+        return blocks.first
+    }
+
+    private static func normalizeHint(_ hint: String?) -> String? {
+        guard let raw = hint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else { return nil }
+        let token = raw.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," }).first.map(String.init) ?? raw
+        switch token {
+        case "py", "python3": return "python"
+        case "js", "node", "nodejs": return "javascript"
+        case "tex", "math", "formula": return "latex"
+        default: return token
         }
     }
 }
@@ -190,7 +265,7 @@ private struct CitationMemoKey: Hashable {
 /// - **streaming=true**: 渲染**节流快照**的 markdown(每 ~200ms 取一次 text),把"每 chunk 重 parse
 ///   整段"(O(N²))降为按时间节流;未闭合代码围栏临时补全;流式期间不开 textSelection 更轻;超长(>6000 字)退回 raw。
 /// - **finished**: 走 Textual 的 SwiftUI 原生 `StructuredText` 管线,保留代码块/表格/列表视觉,
-///   同时避免 MarkdownUI/cmark 的重解析和复杂 View 树拖慢长会话滚动。
+///   同时通过 Environment 传递预扫描代码块以支持「一键运行 ▶」与原生数学公式排版。
 struct MarkdownText: View {
     let text: String
     var streaming: Bool = false
@@ -220,7 +295,7 @@ struct MarkdownText: View {
         } else {
             // 完成态允许系统文本选择:纯文本路径可跨段拖选,块级 Markdown 路径也能选中
             // 代码/表格/标题里的片段;流式分支仍关闭,避免每个 chunk 触发选择层重布局。
-            // stylizeMathForDisplayCached 走记忆版:静态历史卡的 body 被反复求值时不再重跑数学正则。
+            // stylizeMathForDisplayCached 走记忆版:静态历史卡的 body 被反复求值时不再重跑数学词法扫描。
             MarkdownRenderView(
                 source: MD.stylizeMathForDisplayCached(text),
                 selectable: allowSelection,
@@ -240,9 +315,6 @@ private struct StreamingMarkdownText: View {
     /// 节流快照:每 ~200ms 取一次 text,把"每 chunk 重 parse 整段"(O(N²))降为按时间节流。
     @State private var snapshot: String = ""
     /// 对 snapshot 做完 stylizeMathForDisplay+balancedFences 的结果,**只在快照更新时**(onAppear/onReceive)算一次。
-    /// 关键:body 会因父级/兄弟卡片(Council 多列)重渲染而被反复求值;若每次 body 都重跑这条
-    /// 转换链(stylizeMath 2 条正则 + balancedFences 整段扫描),N 路并发时主线程被烧满。
-    /// 缓存后 body 只读结果,转换频率被钉在节流 tick 上。
     @State private var styledSnapshot: String = ""
     private let tick = Timer.publish(every: 0.20, on: .main, in: .common).autoconnect()
 
@@ -254,7 +326,6 @@ private struct StreamingMarkdownText: View {
                     .equatable()
             } else {
                 // 节流快照 + 数学样式 + 补全未闭合代码围栏;不开 textSelection 更轻。
-                // styledSnapshot 为空仅出现在 onAppear 之前的首帧,退化为即时计算一次。
                 MarkdownRenderView(
                     source: styledSnapshot.isEmpty ? MD.balancedFences(MD.stylizeMathForDisplay(src)) : styledSnapshot,
                     selectable: false,
@@ -316,6 +387,68 @@ enum MD {
         return idx < text.endIndex
     }
 
+    /// 预扫描 Markdown 文本中的全部围栏代码块（支持 ```` ``` ```` 与 `~~~`），
+    /// 供 `KownTextualCodeBlockStyle` 通过 Environment 获取源码以支持「一键运行 ▶」、原生公式排版与交互图表预览。
+    static func extractFencedBlocks(from markdown: String) -> [MarkdownFencedBlock] {
+        guard markdown.contains("```") || markdown.contains("~~~") else { return [] }
+        var blocks: [MarkdownFencedBlock] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 3
+        var currentLanguage: String?
+        var buffer: [Substring] = []
+
+        for rawLine in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if !inFence {
+                if let first = trimmed.first, first == "`" || first == "~" {
+                    let count = trimmed.prefix(while: { $0 == first }).count
+                    if count >= 3 {
+                        let info = String(trimmed.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+                        let lang = info.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," }).first.map(String.init)
+                        inFence = true
+                        fenceChar = first
+                        fenceLen = count
+                        currentLanguage = lang?.isEmpty == true ? nil : lang
+                        buffer = []
+                        continue
+                    }
+                }
+            } else {
+                let count = trimmed.prefix(while: { $0 == fenceChar }).count
+                if count >= fenceLen && trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty {
+                    let code = buffer.map(String.init).joined(separator: "\n")
+                    let isFormula = MarkdownLayoutMetrics.normalizedCodeBadge(currentLanguage).isFormula
+                    blocks.append(MarkdownFencedBlock(
+                        index: blocks.count,
+                        language: currentLanguage,
+                        code: code,
+                        isFormula: isFormula,
+                        isClosed: true
+                    ))
+                    inFence = false
+                    currentLanguage = nil
+                    buffer = []
+                } else {
+                    buffer.append(rawLine)
+                }
+            }
+        }
+
+        if inFence {
+            let code = buffer.map(String.init).joined(separator: "\n")
+            let isFormula = MarkdownLayoutMetrics.normalizedCodeBadge(currentLanguage).isFormula
+            blocks.append(MarkdownFencedBlock(
+                index: blocks.count,
+                language: currentLanguage,
+                code: code,
+                isFormula: isFormula,
+                isClosed: false
+            ))
+        }
+        return blocks
+    }
+
     @ViewBuilder
     static func rawText(_ s: String, selectable: Bool, isNarrow: Bool = false) -> some View {
         Text(s)
@@ -329,7 +462,9 @@ enum MD {
     /// `selectable` 只在完成态开启;流式期间关闭,避免高频刷新时选择层反复重布局。
     @ViewBuilder
     static func rendered(for src: String, selectable: Bool, isNarrow: Bool = false) -> some View {
-        let view = StructuredText(markdown: linkifiedMarkdownCached(src))
+        let prepared = linkifiedMarkdownCached(src)
+        let fencedBlocks = extractFencedBlocks(from: prepared)
+        let view = StructuredText(markdown: prepared)
             .textual.structuredTextStyle(.gitHub)
             .textual.inlineStyle(kownInlineStyle)
             .textual.paragraphStyle(KownParagraphStyle(isNarrow: isNarrow))
@@ -344,6 +479,7 @@ enum MD {
                 )
             )
             .textual.overflowMode(.scroll)
+            .environment(\.markdownFencedBlocks, fencedBlocks)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         if selectable {
@@ -356,6 +492,7 @@ enum MD {
     /// 分享图/PDF 使用同一原生 Markdown 管线,但关闭横向滚动并隐藏交互按钮,避免导出图片被长代码行撑宽。
     @ViewBuilder
     static func renderedForExport(_ src: String) -> some View {
+        let fencedBlocks = extractFencedBlocks(from: src)
         StructuredText(markdown: src)
             .textual.structuredTextStyle(.gitHub)
             .textual.inlineStyle(kownInlineStyle)
@@ -366,6 +503,7 @@ enum MD {
             .textual.tableCellStyle(KownTableCellStyle(isNarrow: true))
             .textual.mathProperties(MathProperties(fontScale: 1.06, textAlignment: .center))
             .textual.overflowMode(.wrap)
+            .environment(\.markdownFencedBlocks, fencedBlocks)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -401,8 +539,6 @@ enum MD {
 
     /// 裸链接补 markdown 语法的记忆版,供 Textual 解析前使用。
     /// 只处理无代码块/表格/任务列表的轻量正文,避免误改代码块里的 URL。
-    /// 结果直接作为正文渲染,哈希碰撞不可接受,故用原文做 key(String 为 COW,key 只持引用);
-    /// 到 128 条清空封顶。
     private static var linkifiedMarkdownMemo: [String: String] = [:]
 
     private static func linkifiedMarkdownCached(_ s: String) -> String {
@@ -420,35 +556,20 @@ enum MD {
         return fences % 2 == 1 ? s + "\n```" : s
     }
 
-    // 正则编译一次缓存(之前每次渲染都 new 一个 NSRegularExpression,切换会话时成百上千个卡一起编译很卡)。
-    private static let mathBlockRe = try? NSRegularExpression(pattern: #"\$\$([\s\S]+?)\$\$"#)
-    private static let mathInlineRe = try? NSRegularExpression(pattern: #"\$([^\$\n]*[\\^_{}][^\$\n]*)\$"#)
-
-    /// 数学公式(`$...$` / `$$...$$`)→ 等宽样式(块=代码块,行内=行内 code),可复制。
-    /// 行内仅当内含 LaTeX 字符(`\ ^ _ { }`)才转,避免把「$5」这类货币误判成公式。
+    /// 数学公式（`$$...$$` / `\[...\]` / `$...$` / `\(...\)`）→ 等宽样式(块=代码块,行内=行内 code),可复制。
+    /// 使用单遍词法扫描器：严格跳过代码围栏与行内代码，并避免把「$5」这类货币误判成公式。
     static func stylizeMath(_ s: String) -> String {
-        guard s.contains("$") else { return s }
-        var out = replaceCapture(s, mathBlockRe) { "\n```\n\($0)\n```\n" }
-        out = replaceCapture(out, mathInlineRe) { "`\($0)`" }
-        return out
+        MathDelimiterLexer.transform(s, blockFenceTag: "", trimBlock: false)
     }
 
-    /// 展示增强版数学公式预处理：将块级 `$$...$$` 标记为 `latex` 围栏并清理首尾空行，
-    /// 使 `KownTextualCodeBlock` 以专用公式卡片（带横向滚动与一键复制公式）呈现，
-    /// 同时完整保留货币 `$5` 不误判与既有 `stylizeMath` 接口兼容。
+    /// 展示增强版数学公式预处理：将块级 `$$...$$` 与 `\[...\]` 标记为 `latex` 围栏并清理首尾空行，
+    /// 使 `KownTextualCodeBlock` 以原生 `MathFormulaView`（支持点击一键复制原始 LaTeX）呈现，
+    /// 同时完整跳过代码围栏、保留货币 `$5` 不误判，并与既有 `stylizeMath` / `DuoResponseCardUITests` 100% 兼容。
     static func stylizeMathForDisplay(_ s: String) -> String {
-        guard s.contains("$") else { return s }
-        var out = replaceCapture(s, mathBlockRe) { raw in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "\n```latex\n\(trimmed)\n```\n"
-        }
-        out = replaceCapture(out, mathInlineRe) { "`\($0)`" }
-        return out
+        MathDelimiterLexer.transform(s, blockFenceTag: "latex", trimBlock: true)
     }
 
-    /// stylizeMath 记忆表 + 记忆版入口:**仅完成态**走这里(MarkdownText 静态分支),同一段
-    /// 不变的历史回答只跑一次数学正则。流式快照每 tick 都在变,缓存只会冲掉历史卡条目,
-    /// 仍走 `commitSnapshot` 里的即时计算。key 同样用原文本身,命中即等价。
+    /// stylizeMath 记忆表 + 记忆版入口:**仅完成态**走这里(MarkdownText 静态分支)。
     private static var stylizeMathMemo: [String: String] = [:]
     private static var stylizeMathDisplayMemo: [String: String] = [:]
 
@@ -483,9 +604,7 @@ enum MD {
         return result
     }
 
-    /// hasBlockLevelExtras 记忆表:Textual 解析前判断是否能安全 linkify(跑最多 5 条正则整段扫描),
-    /// 完成卡折叠/展开会一帧内把所有可见卡重渲一遍 → 同一段文本被反复扫。按内容 hash 记忆最近结果。
-    /// 哈希碰撞最坏只让某次渲染走错 inline/block 分支一帧,可接受;到 128 条清空封顶,防无限增长。
+    /// hasBlockLevelExtras 记忆表
     private static var blockExtrasMemo: [Int: Bool] = [:]
 
     /// 含代码块 / 表格 / 任务列表时不做裸 URL linkify,避免误改 block 内源码。
@@ -663,8 +782,8 @@ private struct KownTableCellStyle: StructuredText.TableCellStyle {
     }
 }
 
-/// Textual 代码块/公式块样式:独立顶栏承载语言标识与复制按钮，彻底避免 Duo 窄列下悬浮按钮遮挡首行代码；
-/// LaTeX 公式块采用高对比公式衬底与更大字号，横向可顺滑滚动。
+/// Textual 代码块/公式块样式:独立顶栏承载语言标识、一键运行 ▶、交互预览与复制按钮；
+/// LaTeX 公式块采用原生 `MathFormulaView` 排版并支持一键复制原始 LaTeX。
 private struct KownTextualCodeBlockStyle: StructuredText.CodeBlockStyle {
     let isNarrow: Bool
     var interactive: Bool = true
@@ -682,8 +801,15 @@ private struct KownTextualCodeBlock: View {
     let configuration: StructuredText.CodeBlockStyleConfiguration
     let isNarrow: Bool
     let interactive: Bool
+
     @State private var copied = false
+    @State private var showFormulaSource = false
+    @State private var showDataPreview = true
+    /// 复活的孤岛组件：每个可运行代码块独立持有一个 `CodeRunController`，仅局部重渲当前块。
+    @State private var runController = CodeRunController()
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.markdownFencedBlocks) private var fencedBlocks
 
     private var isDark: Bool { colorScheme == .dark }
     private var badgeInfo: (label: String, isFormula: Bool) {
@@ -692,42 +818,81 @@ private struct KownTextualCodeBlock: View {
     private var isFormula: Bool { badgeInfo.isFormula }
     private var containerCorner: CGFloat { isNarrow ? 11 : 12 }
 
+    /// 解析当前代码块的真实源码文本（优先结合 Textual 反射片段与 Environment 预扫描围栏列表）。
+    private var resolvedCode: String? {
+        let extracted = Self.extractCodeText(from: configuration.codeBlock)
+        if let matched = MarkdownFencedBlockMatcher.match(
+            languageHint: configuration.languageHint,
+            extractedContent: extracted,
+            in: fencedBlocks
+        ) {
+            return matched.code
+        }
+        return extracted
+    }
+
+    private var runnableLang: String? {
+        guard interactive, !isFormula, resolvedCode != nil else { return nil }
+        return runnableLanguage(forFence: configuration.languageHint)
+    }
+
+    private var extendedDataKind: ExtendedArtifactKind? {
+        guard !isFormula, let source = resolvedCode else { return nil }
+        return ArtifactBlock.detectExtendedKind(languageHint: configuration.languageHint, source: source)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if interactive || configuration.languageHint != nil {
-                headerBar
-                Rectangle()
-                    .fill(
-                        isFormula
-                            ? Color.accentColor.opacity(isDark ? 0.22 : 0.14)
-                            : Color.primary.opacity(isDark ? 0.10 : 0.08)
-                    )
-                    .frame(height: 1)
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                if interactive || configuration.languageHint != nil {
+                    headerBar
+                    Rectangle()
+                        .fill(
+                            isFormula
+                                ? Color.accentColor.opacity(isDark ? 0.22 : 0.14)
+                                : Color.primary.opacity(isDark ? 0.10 : 0.08)
+                        )
+                        .frame(height: 1)
+                }
+
+                if isFormula, let latex = resolvedCode, !latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !showFormulaSource {
+                    MathFormulaView(latex: latex, isNarrow: isNarrow, interactive: interactive)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                } else if let dataKind = extendedDataKind, let dataSource = resolvedCode, showDataPreview {
+                    InteractiveDataPreviewView(kind: dataKind, source: dataSource)
+                        .padding(isNarrow ? 8 : 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Overflow {
+                        configuration.label
+                            .textual.lineSpacing(.fontScaled(isFormula ? 0.30 : 0.24))
+                            .textual.fontScale(MarkdownLayoutMetrics.codeFontScale(isNarrow: isNarrow, isFormula: isFormula))
+                            .monospaced()
+                            .padding(.horizontal, isNarrow ? 10 : 12)
+                            .padding(.vertical, isFormula ? 12 : 10)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .background(containerFill)
+            .clipShape(RoundedRectangle(cornerRadius: containerCorner, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: containerCorner, style: .continuous)
+                    .strokeBorder(containerStroke, lineWidth: 1)
             }
 
-            Overflow {
-                configuration.label
-                    .textual.lineSpacing(.fontScaled(isFormula ? 0.30 : 0.24))
-                    .textual.fontScale(MarkdownLayoutMetrics.codeFontScale(isNarrow: isNarrow, isFormula: isFormula))
-                    .monospaced()
-                    .padding(.horizontal, isNarrow ? 10 : 12)
-                    .padding(.vertical, isFormula ? 12 : 10)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            // 在代码块下方内联展开 CodeRunResultPanel（含实时运行状态、stdout/stderr、产物预览与「让 AI 修复」）
+            if interactive, let lang = runnableLang, let code = resolvedCode, runController.phase != .idle {
+                CodeRunResultPanel(controller: runController, language: lang, code: code)
             }
-        }
-        .background(containerFill)
-        .clipShape(RoundedRectangle(cornerRadius: containerCorner, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: containerCorner, style: .continuous)
-                .strokeBorder(containerStroke, lineWidth: 1)
         }
         .textual.blockSpacing(.fontScaled(top: 0.55, bottom: 0.65))
     }
 
     private var headerBar: some View {
         HStack(spacing: 6) {
-            Image(systemName: isFormula ? "function" : "chevron.left.forwardslash.chevron.right")
+            Image(systemName: isFormula ? "function" : (extendedDataKind?.symbol ?? "chevron.left.forwardslash.chevron.right"))
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(isFormula ? Color.accentColor : Color.secondary)
 
@@ -737,6 +902,28 @@ private struct KownTextualCodeBlock: View {
                 .lineLimit(1)
 
             Spacer(minLength: 6)
+
+            if interactive, isFormula, resolvedCode != nil {
+                togglePillButton(
+                    title: showFormulaSource ? "渲染" : "源码",
+                    icon: showFormulaSource ? "function" : "curlybraces"
+                ) {
+                    withAnimation(.easeInOut(duration: 0.14)) { showFormulaSource.toggle() }
+                }
+            }
+
+            if interactive, extendedDataKind != nil {
+                togglePillButton(
+                    title: showDataPreview ? "源码" : "预览",
+                    icon: showDataPreview ? "doc.plaintext" : "chart.bar.xaxis"
+                ) {
+                    withAnimation(.easeInOut(duration: 0.14)) { showDataPreview.toggle() }
+                }
+            }
+
+            if interactive, let lang = runnableLang, let code = resolvedCode {
+                runButton(language: lang, code: code)
+            }
 
             if interactive {
                 copyButton
@@ -749,6 +936,54 @@ private struct KownTextualCodeBlock: View {
                 ? Color.accentColor.opacity(isDark ? 0.12 : 0.07)
                 : Color.primary.opacity(isDark ? 0.065 : 0.04)
         )
+    }
+
+    private func togglePillButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(Color.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .frame(minHeight: isNarrow ? 30 : 24)
+            .background(Color.secondary.opacity(isDark ? 0.16 : 0.09), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func runButton(language: String, code: String) -> some View {
+        let isRunning = runController.phase == .running
+        return Button {
+            if isRunning {
+                runController.cancel()
+            } else {
+                runController.run(language: language, code: code)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isRunning ? "stop.fill" : "play.fill")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(isRunning ? "停止" : "运行")
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(isRunning ? Color.orange : Color.accentColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(minHeight: isNarrow ? 30 : 24)
+            .background(
+                (isRunning ? Color.orange : Color.accentColor).opacity(isDark ? 0.20 : 0.12),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(isRunning ? "停止运行" : "在本地沙箱运行代码")
+        .accessibilityLabel(isRunning ? "停止运行" : "运行代码")
     }
 
     private var containerFill: Color {
@@ -768,7 +1003,11 @@ private struct KownTextualCodeBlock: View {
     private var copyButton: some View {
         let copyTitle = copied ? "已复制" : (isFormula ? "复制公式" : "复制")
         return Button {
-            configuration.codeBlock.copyToPasteboard()
+            if isFormula, let rawLatex = resolvedCode {
+                Platform.copyText(rawLatex)
+            } else {
+                configuration.codeBlock.copyToPasteboard()
+            }
             withAnimation(.easeInOut(duration: 0.15)) { copied = true }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.2))
@@ -794,6 +1033,19 @@ private struct KownTextualCodeBlock: View {
         .buttonStyle(.plain)
         .help(copied ? "已复制" : (isFormula ? "复制公式" : "复制代码"))
         .accessibilityLabel(copyTitle)
+    }
+
+    /// 零副作用提取 Textual `CodeBlockProxy` 的源码文本，用于与 Environment 预扫描围栏列表精确匹配。
+    private static func extractCodeText(from proxy: StructuredText.CodeBlockProxy) -> String? {
+        for child in Mirror(reflecting: proxy).children {
+            if let sub = child.value as? AttributedSubstring {
+                return String(sub.characters)
+            }
+            if let str = child.value as? AttributedString {
+                return String(str.characters)
+            }
+        }
+        return nil
     }
 }
 

@@ -8,15 +8,32 @@ struct WebSearchSettingsView: View {
     @State private var lastError: String?
     @State private var lastSuccess: String?
     @State private var testing: Bool = false
+    /// 供切换引擎后刷新当前引擎是否已保存 Key 的 UI 状态。
+    @State private var keyRevision: Int = 0
 
     private let tint = Color(red: 0.16, green: 0.48, blue: 0.94)
     private let secondaryTint = Color(red: 0.08, green: 0.70, blue: 0.78)
+
+    private var activeEngine: WebSearchEngine {
+        viewModel.webSearchConfig.engine
+    }
+
+    private var activeEngineHasKey: Bool {
+        _ = keyRevision
+        return WebSearchKey.hasKey(for: activeEngine)
+    }
+
+    private var activeEngineReady: Bool {
+        _ = keyRevision
+        return WebSearchKey.isEngineReady(activeEngine, config: viewModel.webSearchConfig)
+    }
 
     var body: some View {
         #if os(iOS)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 heroCard
+                engineCard
                 configCard
                 keyCard
                 statusBar
@@ -31,6 +48,7 @@ struct WebSearchSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 heroCard
+                engineCard
                 configCard
                 keyCard
                 statusBar
@@ -47,44 +65,44 @@ struct WebSearchSettingsView: View {
         mobileHeroCard
         #else
         let enabled = viewModel.webSearchConfig.enabled
-        let keyReady = viewModel.hasWebSearchKey
+        let ready = WebSearchKey.isReady(config: viewModel.webSearchConfig)
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 16) {
                 iconTile("globe", tint: tint, secondary: secondaryTint)
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
-                        Text("Web Search · Firecrawl")
+                        Text("Web Search · \(activeEngine.shortName)")
                             .font(.system(.title2, design: .rounded).weight(.bold))
                         statusBadge(enabled ? "已启用" : "未启用",
                                     icon: enabled ? "checkmark.seal.fill" : "power",
                                     color: enabled ? .green : .secondary)
                     }
-                    Text("配置 Firecrawl 后,在输入栏点亮 🌐 即可让模型按需调用 `web_search` 工具。仅在 OpenAI 兼容 / Anthropic / Gemini 三类 provider 上生效。")
+                    Text("支持 Firecrawl、Tavily、Exa、Brave Search 与自建免费 SearXNG，并支持主备自动故障回退。开启联网后同时暴露 `web_search` 与 `fetch_url` 网页精读工具（内置私网 SSRF 拦截与本机 HTML→Markdown 降级）。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                statusBadge(keyReady ? "Key 已保存" : "等待 Key",
-                            icon: keyReady ? "key.fill" : "key.slash",
-                            color: keyReady ? .green : .orange)
+                statusBadge(ready ? (activeEngine.requiresAPIKey ? "凭证就绪" : "零 Key 就绪") : "等待配置",
+                            icon: ready ? "checkmark.shield.fill" : "key.slash",
+                            color: ready ? .green : .orange)
             }
 
             BalancedMetricLayout(minimumItemWidth: 150, spacing: 12) {
-                metricTile(title: "Base URL",
-                           value: shortBaseURL,
-                           detail: "Firecrawl endpoint",
-                           icon: "link",
+                metricTile(title: "主引擎",
+                           value: activeEngine.shortName,
+                           detail: shortBaseURL,
+                           icon: activeEngine.symbol,
                            color: tint)
-                metricTile(title: "结果上限",
-                           value: "\(viewModel.webSearchConfig.resultLimit)",
-                           detail: "建议 5-15 条",
-                           icon: "number.circle.fill",
+                metricTile(title: "故障回退",
+                           value: viewModel.webSearchConfig.fallbackEngine?.shortName ?? "未启用",
+                           detail: "主引擎报错时自动切换",
+                           icon: "arrow.triangle.branch",
                            color: secondaryTint)
-                metricTile(title: "默认联网",
-                           value: viewModel.alwaysEnableWebSearch ? "开启" : "手动",
-                           detail: "新会话自动点亮 🌐",
-                           icon: "bolt.fill",
+                metricTile(title: "结果上限",
+                           value: "\(viewModel.webSearchConfig.resultLimit) 条",
+                           detail: viewModel.alwaysEnableWebSearch ? "新会话默认点亮 🌐" : "手动开关 🌐",
+                           icon: "number.circle.fill",
                            color: viewModel.alwaysEnableWebSearch ? .orange : .secondary)
             }
         }
@@ -102,7 +120,7 @@ struct WebSearchSettingsView: View {
     #if os(iOS)
     private var mobileHeroCard: some View {
         let enabled = viewModel.webSearchConfig.enabled
-        let keyReady = viewModel.hasWebSearchKey
+        let ready = WebSearchKey.isReady(config: viewModel.webSearchConfig)
         return VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .center, spacing: 10) {
                 compactIconTile("globe", tint: tint, secondary: secondaryTint)
@@ -112,7 +130,7 @@ struct WebSearchSettingsView: View {
                         .font(.headline.weight(.bold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                    Text("Firecrawl · web_search")
+                    Text("\(activeEngine.shortName) · web_search + fetch_url")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -125,33 +143,33 @@ struct WebSearchSettingsView: View {
                             color: enabled ? .green : .secondary)
             }
 
-            Text("配置 Firecrawl 后,点亮输入栏的 🌐,模型就能按需联网搜索。")
+            Text("支持多搜索引擎与主备故障回退，并附带 `fetch_url` 网页精读能力。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(spacing: 7) {
-                compactMetricRow(title: "Base URL",
-                                 value: shortBaseURL,
-                                 detail: "Firecrawl endpoint",
-                                 icon: "link",
+                compactMetricRow(title: "主引擎",
+                                 value: activeEngine.shortName,
+                                 detail: shortBaseURL,
+                                 icon: activeEngine.symbol,
                                  color: tint)
+                compactMetricRow(title: "故障回退",
+                                 value: viewModel.webSearchConfig.fallbackEngine?.shortName ?? "未启用",
+                                 detail: "主引擎失败自动切备用",
+                                 icon: "arrow.triangle.branch",
+                                 color: secondaryTint)
                 compactMetricRow(title: "结果上限",
                                  value: "\(viewModel.webSearchConfig.resultLimit)",
                                  detail: "建议 5-15 条",
                                  icon: "number.circle.fill",
-                                 color: secondaryTint)
-                compactMetricRow(title: "默认联网",
-                                 value: viewModel.alwaysEnableWebSearch ? "开启" : "手动",
-                                 detail: "新会话是否自动点亮 🌐",
-                                 icon: "bolt.fill",
-                                 color: viewModel.alwaysEnableWebSearch ? .orange : .secondary)
+                                 color: .orange)
             }
 
-            statusBadge(keyReady ? "Key 已保存" : "等待 Key",
-                        icon: keyReady ? "key.fill" : "key.slash",
-                        color: keyReady ? .green : .orange)
+            statusBadge(ready ? "已就绪" : "等待配置",
+                        icon: ready ? "checkmark.shield.fill" : "key.slash",
+                        color: ready ? .green : .orange)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -164,17 +182,80 @@ struct WebSearchSettingsView: View {
     }
     #endif
 
+    // MARK: - 多搜索引擎切换与故障回退卡片
+
+    private var engineCard: some View {
+        cardShell(tint: tint) {
+            VStack(alignment: .leading, spacing: 14) {
+                sectionHeader("搜索引擎与故障回退", subtitle: "自由切换主引擎，并可配置一台备用引擎在主引擎限流/报错时自动接管。", icon: "network", color: tint)
+
+                fieldRow(title: "主搜索引擎", detail: activeEngine.requiresAPIKey ? "需要对应引擎 API Key" : "自建免 Key 免费使用") {
+                    Picker("主搜索引擎", selection: Binding(
+                        get: { viewModel.webSearchConfig.engine },
+                        set: { newEngine in
+                            viewModel.webSearchConfig.engine = newEngine
+                            if viewModel.webSearchConfig.fallbackEngine == newEngine {
+                                viewModel.webSearchConfig.fallbackEngine = nil
+                            }
+                            viewModel.saveWebSearchConfig()
+                            viewModel.refreshHasWebSearchKey()
+                            apiKey = ""
+                            keyDirty = false
+                            keyRevision += 1
+                            lastError = nil
+                            lastSuccess = nil
+                        }
+                    )) {
+                        ForEach(WebSearchEngine.allCases) { eng in
+                            Label(eng.displayName, systemImage: eng.symbol).tag(eng)
+                        }
+                    }
+                    #if os(macOS)
+                    .pickerStyle(.menu)
+                    #endif
+                }
+
+                fieldRow(title: "备用引擎（故障回退）", detail: "主引擎超时/429/5xx 时自动切到此引擎") {
+                    Picker("备用引擎", selection: Binding<WebSearchEngine?>(
+                        get: { viewModel.webSearchConfig.fallbackEngine },
+                        set: { newFallback in
+                            viewModel.webSearchConfig.fallbackEngine = newFallback
+                            viewModel.saveWebSearchConfig()
+                            viewModel.refreshHasWebSearchKey()
+                            keyRevision += 1
+                        }
+                    )) {
+                        Text("不启用回退").tag(WebSearchEngine?.none)
+                        ForEach(WebSearchEngine.allCases.filter { $0 != activeEngine }) { eng in
+                            let readyMark = WebSearchKey.isEngineReady(eng, config: viewModel.webSearchConfig) ? " ✓" : ""
+                            Text("\(eng.displayName)\(readyMark)").tag(WebSearchEngine?.some(eng))
+                        }
+                    }
+                    #if os(macOS)
+                    .pickerStyle(.menu)
+                    #endif
+                }
+            }
+        }
+    }
+
     private var configCard: some View {
         cardShell(tint: tint) {
             VStack(alignment: .leading, spacing: 16) {
-                sectionHeader("搜索行为", subtitle: "控制工具是否可用,以及新会话是否默认打开联网搜索。", icon: "slider.horizontal.3", color: tint)
+                sectionHeader("搜索行为", subtitle: "控制工具是否可用，以及新会话是否默认打开联网搜索与 fetch_url 精读。", icon: "slider.horizontal.3", color: tint)
 
                 Toggle(isOn: Binding(
                     get: { viewModel.webSearchConfig.enabled },
-                    set: { viewModel.webSearchConfig.enabled = $0; viewModel.saveWebSearchConfig() }
+                    set: {
+                        viewModel.webSearchConfig.enabled = $0
+                        viewModel.saveWebSearchConfig()
+                        viewModel.refreshHasWebSearchKey()
+                    }
                 )) {
-                    toggleText(title: "启用 Web Search",
-                               detail: viewModel.webSearchConfig.enabled ? "输入栏中的 🌐 可以调用 Firecrawl 搜索。" : "关闭后输入栏不会启用 web_search 工具。")
+                    toggleText(title: "启用 Web Search + fetch_url",
+                               detail: viewModel.webSearchConfig.enabled
+                                   ? "输入栏中的 🌐 会同时暴露 web_search（多引擎）与 fetch_url（网页精读）。"
+                                   : "关闭后输入栏不会启用联网搜索工具。")
                 }
                 .toggleStyle(.switch)
 
@@ -185,31 +266,38 @@ struct WebSearchSettingsView: View {
                     set: { viewModel.alwaysEnableWebSearch = $0 }
                 )) {
                     toggleText(title: "新会话默认开启网络搜索",
-                               detail: "启动 / 切换会话时自动点亮 🌐,无需每次手动开。手动关只对当次有效。")
+                               detail: "启动 / 切换会话时自动点亮 🌐，无需每次手动开。手动关只对当次有效。")
                 }
                 .toggleStyle(.switch)
                 .disabled(!viewModel.canEnableWebSearch)
 
                 VStack(alignment: .leading, spacing: 14) {
-                    fieldRow(title: "Base URL", detail: "自建 Firecrawl 或官方服务地址。") {
-                        TextField("https://api.firecrawl.dev", text: Binding(
-                            get: { viewModel.webSearchConfig.baseURL },
-                            set: { viewModel.webSearchConfig.baseURL = $0 }
+                    fieldRow(title: "\(activeEngine.shortName) Base URL", detail: "默认 \(activeEngine.defaultBaseURL)") {
+                        TextField(activeEngine.defaultBaseURL, text: Binding(
+                            get: { viewModel.webSearchConfig.resolvedBaseURL(for: activeEngine) },
+                            set: {
+                                viewModel.webSearchConfig.setBaseURL($0, for: activeEngine)
+                                viewModel.saveWebSearchConfig()
+                                viewModel.refreshHasWebSearchKey()
+                            }
                         ))
                         .textFieldStyle(.roundedBorder)
-                        .font(.callout)
-                        .onSubmit { viewModel.saveWebSearchConfig() }
+                        .font(.callout.monospaced())
+                        .onSubmit {
+                            viewModel.saveWebSearchConfig()
+                            viewModel.refreshHasWebSearchKey()
+                        }
                     }
 
-                    fieldRow(title: "Result Limit", detail: "1-100,Firecrawl 上限。条数越多花的 credit 越多。") {
+                    fieldRow(title: "Result Limit", detail: "每次检索返回条数（建议 5-15 条）。") {
                         HStack(spacing: 10) {
                             Stepper(value: Binding(
                                 get: { viewModel.webSearchConfig.resultLimit },
                                 set: {
-                                    viewModel.webSearchConfig.resultLimit = max(1, min($0, 100))
+                                    viewModel.webSearchConfig.resultLimit = max(1, min($0, 50))
                                     viewModel.saveWebSearchConfig()
                                 }
-                            ), in: 1...100) {
+                            ), in: 1...50) {
                                 Text("\(viewModel.webSearchConfig.resultLimit) 条")
                                     .font(.callout.weight(.semibold))
                                     .monospacedDigit()
@@ -227,10 +315,19 @@ struct WebSearchSettingsView: View {
         cardShell(tint: secondaryTint) {
             VStack(alignment: .leading, spacing: 15) {
                 HStack(alignment: .center, spacing: 10) {
-                    sectionHeader("Firecrawl API Key", subtitle: "Key 存在本机 secret store;留空保存不会覆盖已保存的 Key。", icon: "key.fill", color: secondaryTint)
+                    sectionHeader(
+                        "\(activeEngine.shortName) API Key",
+                        subtitle: activeEngine.requiresAPIKey
+                            ? "各引擎 Key 独立存放在本机 secret store；留空保存不会覆盖已保存的 Key。"
+                            : "SearXNG 默认无需 API Key；若你的自建实例配置了 Bearer 鉴权可在此填写。",
+                        icon: "key.fill",
+                        color: secondaryTint
+                    )
                     Spacer(minLength: 0)
-                    if viewModel.hasWebSearchKey && !keyDirty && apiKey.isEmpty {
+                    if activeEngineHasKey && !keyDirty && apiKey.isEmpty {
                         statusBadge("已保存", icon: "checkmark.circle.fill", color: .green)
+                    } else if !activeEngine.requiresAPIKey && activeEngineReady {
+                        statusBadge("免 Key 可用", icon: "checkmark.seal.fill", color: .green)
                     }
                 }
 
@@ -249,7 +346,7 @@ struct WebSearchSettingsView: View {
                     Image(systemName: "info.circle.fill")
                         .foregroundStyle(secondaryTint)
                         .padding(.top, 1)
-                    Text("到 firecrawl.dev 注册账号后,在 Dashboard → API Keys 里复制 fc- 开头的 key。")
+                    Text(activeEngine.keyHint)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -259,9 +356,12 @@ struct WebSearchSettingsView: View {
     }
 
     private var keyField: some View {
-        SecureField(viewModel.hasWebSearchKey ? "已保存 (留空表示不变)" : "fc-...", text: $apiKey)
-            .textFieldStyle(.roundedBorder)
-            .onChange(of: apiKey) { _, newValue in keyDirty = !newValue.isEmpty }
+        SecureField(
+            activeEngineHasKey ? "已保存 (留空表示不变)" : activeEngine.keyPlaceholder,
+            text: $apiKey
+        )
+        .textFieldStyle(.roundedBorder)
+        .onChange(of: apiKey) { _, newValue in keyDirty = !newValue.isEmpty }
     }
 
     private var keyButtons: some View {
@@ -311,7 +411,7 @@ struct WebSearchSettingsView: View {
                     Text("测试中")
                 }
             } else {
-                Label("测试", systemImage: "bolt.horizontal.circle")
+                Label("测试连通", systemImage: "bolt.horizontal.circle")
             }
         }
         .controlSize(.small)
@@ -321,18 +421,24 @@ struct WebSearchSettingsView: View {
 
     @ViewBuilder
     private var clearKeyButton: some View {
-        if viewModel.hasWebSearchKey {
+        if activeEngineHasKey {
             Button(role: .destructive) {
-                viewModel.clearWebSearchKey()
+                if activeEngine == .firecrawl {
+                    viewModel.clearWebSearchKey()
+                } else {
+                    WebSearchKey.delete(for: activeEngine)
+                }
+                viewModel.refreshHasWebSearchKey()
+                keyRevision += 1
                 apiKey = ""
                 keyDirty = false
-                flash(success: "Key 已清除")
+                flash(success: "\(activeEngine.shortName) Key 已清除")
             } label: {
                 Label("清除", systemImage: "trash")
             }
             .controlSize(.small)
             .buttonStyle(.bordered)
-            .help("清除已保存的 Key")
+            .help("清除当前引擎已保存的 Key")
         }
     }
 
@@ -368,7 +474,8 @@ struct WebSearchSettingsView: View {
     #endif
 
     private var shortBaseURL: String {
-        let raw = viewModel.webSearchConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = viewModel.webSearchConfig.resolvedBaseURL(for: activeEngine)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "未设置" }
         return raw
             .replacingOccurrences(of: "https://", with: "")
@@ -617,15 +724,25 @@ struct WebSearchSettingsView: View {
     // MARK: - Actions
 
     private var canTest: Bool {
-        !testing && (!apiKey.isEmpty || viewModel.hasWebSearchKey)
+        guard !testing else { return false }
+        if !activeEngine.requiresAPIKey {
+            return !viewModel.webSearchConfig.resolvedBaseURL(for: activeEngine).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !apiKey.isEmpty || activeEngineHasKey
     }
 
     private func saveKey() {
         do {
-            try viewModel.setWebSearchKey(apiKey)
+            if activeEngine == .firecrawl {
+                try viewModel.setWebSearchKey(apiKey)
+            } else {
+                try WebSearchKey.save(apiKey, for: activeEngine)
+                viewModel.refreshHasWebSearchKey()
+            }
+            keyRevision += 1
             apiKey = ""
             keyDirty = false
-            flash(success: "Firecrawl Key 已保存")
+            flash(success: "\(activeEngine.shortName) Key 已保存")
         } catch {
             flash(error: "保存失败: \(error.localizedDescription)")
         }
@@ -636,31 +753,35 @@ struct WebSearchSettingsView: View {
         lastSuccess = nil
         testing = true
 
-        let resolvedKey: String
+        let engine = activeEngine
         do {
             if !apiKey.isEmpty {
-                try viewModel.setWebSearchKey(apiKey)
-                resolvedKey = apiKey
+                if engine == .firecrawl {
+                    try viewModel.setWebSearchKey(apiKey)
+                } else {
+                    try WebSearchKey.save(apiKey, for: engine)
+                    viewModel.refreshHasWebSearchKey()
+                }
+                keyRevision += 1
                 apiKey = ""
                 keyDirty = false
-            } else {
-                resolvedKey = try WebSearchKey.load()
             }
         } catch {
             testing = false
-            flash(error: "读取 Key 失败: \(error.localizedDescription)")
+            flash(error: "保存 Key 失败: \(error.localizedDescription)")
             return
         }
 
-        let baseURL = viewModel.webSearchConfig.baseURL
+        let cfg = viewModel.webSearchConfig
+        let keys = WebSearchKey.loadAllKeys()
         Task { @MainActor in
             do {
-                let client = FirecrawlClient(baseURL: baseURL, apiKey: resolvedKey)
-                let hits = try await client.search(query: "hello world", limit: 1)
+                let client = MultiSearchClient(config: cfg, apiKeys: keys)
+                let hits = try await client.searchSingle(engine: engine, query: "hello world", limit: 1)
                 if let first = hits.first {
-                    flash(success: "连接成功 · \"\(first.title.prefix(48))\"")
+                    flash(success: "\(engine.shortName) 连接成功 · \"\(first.title.prefix(48))\"")
                 } else {
-                    flash(success: "连接成功 · 0 条结果")
+                    flash(success: "\(engine.shortName) 连接成功 · 0 条结果")
                 }
             } catch {
                 flash(error: error.localizedDescription)

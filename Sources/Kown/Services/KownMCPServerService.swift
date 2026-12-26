@@ -20,6 +20,9 @@ enum KownMCPServerService {
 
     static var dataDir: URL { Platform.syncedDataDir }
 
+    /// 供单测校验内置 MCP server 脚本内容。
+    static var generatedServerScript: String { serverScript }
+
     static func installOrUpdate() throws -> URL {
         let script = serverScript
         try script.data(using: .utf8)?.write(to: scriptURL, options: .atomic)
@@ -62,9 +65,14 @@ enum KownMCPServerService {
         const fs = require('fs');
         const path = require('path');
         const os = require('os');
+        const crypto = require('crypto');
 
         const dataDir = process.env.KOWN_DATA_DIR || path.join(os.homedir(), '.kown');
         const convDir = path.join(dataDir, 'conversations');
+        const knowledgeFile = path.join(dataDir, 'knowledge', 'folders.json');
+        const memoriesFile = path.join(dataDir, 'memories.json');
+        const APPLE_REF_EPOCH_SECONDS = 978307200; // 2001-01-01T00:00:00Z
+        const MAX_MEMORIES = 200;
 
         function send(id, result) {
           if (id === undefined || id === null) return;
@@ -78,6 +86,14 @@ enum KownMCPServerService {
 
         function readJSON(file, fallback) {
           try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+        }
+
+        function writeJSONAtomic(file, obj) {
+          const dir = path.dirname(file);
+          fs.mkdirSync(dir, { recursive: true });
+          const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+          fs.renameSync(tmp, file);
         }
 
         function conversations(limit = 100) {
@@ -96,7 +112,12 @@ enum KownMCPServerService {
         }
 
         function memories() {
-          return readJSON(path.join(dataDir, 'memories.json'), []);
+          return readJSON(memoriesFile, []);
+        }
+
+        function knowledgeFolders() {
+          const list = readJSON(knowledgeFile, []);
+          return Array.isArray(list) ? list : [];
         }
 
         function convText(c) {
@@ -144,6 +165,101 @@ enum KownMCPServerService {
           return hits.length ? hits.join('\n') : 'No matching memories.';
         }
 
+        function tokenize(str) {
+          const lower = String(str || '').toLowerCase();
+          const tokens = lower.split(/[\s,.;:!?/\\()[\]{}"'`，。！？、；：（）【】]+/).filter(Boolean);
+          return Array.from(new Set(tokens));
+        }
+
+        function searchKnowledge(args) {
+          const query = String(args.query || '').trim();
+          const folderFilter = String(args.folder || '').trim().toLowerCase();
+          const limit = Math.max(1, Math.min(Number(args.limit || 6), 20));
+          const folders = knowledgeFolders().filter(f =>
+            !folderFilter || String(f.name || '').toLowerCase().includes(folderFilter)
+          );
+          if (!folders.length) return 'No knowledge folders found.';
+
+          const qLower = query.toLowerCase();
+          const terms = tokenize(query);
+          const scored = [];
+
+          for (const folder of folders) {
+            for (const doc of (folder.docs || [])) {
+              const chunks = Array.isArray(doc.chunks) && doc.chunks.length > 0
+                ? doc.chunks.map(ch => ({ text: String(ch.text || ''), page: ch.page }))
+                : [{ text: String(doc.text || ''), page: null }];
+
+              for (const ch of chunks) {
+                const hay = `${folder.name || ''} ${doc.name || ''} ${ch.text}`.toLowerCase();
+                let score = 0;
+                if (!qLower) {
+                  score = 1;
+                } else {
+                  if (hay.includes(qLower)) score += 5;
+                  for (const term of terms) {
+                    if (hay.includes(term)) score += 2;
+                  }
+                }
+                if (score > 0) {
+                  scored.push({
+                    score,
+                    folder: folder.name || '(untitled)',
+                    doc: doc.name || '(doc)',
+                    page: ch.page,
+                    excerpt: ch.text.trim().slice(0, 600)
+                  });
+                }
+              }
+            }
+          }
+
+          scored.sort((a, b) => b.score - a.score);
+          const top = scored.slice(0, limit);
+          if (!top.length) return 'No matching knowledge entries.';
+          return top.map((h, i) => {
+            const pageLabel = h.page ? ` (p.${h.page})` : '';
+            return `[${i + 1}] ${h.folder} / ${h.doc}${pageLabel}\n${h.excerpt}`;
+          }).join('\n\n---\n\n');
+        }
+
+        function addMemory(args) {
+          const text = String(args.text || '').trim();
+          if (!text) return 'Error: memory text cannot be empty.';
+          const tags = Array.isArray(args.tags)
+            ? args.tags.map(t => String(t).trim()).filter(Boolean)
+            : [];
+          const pinned = Boolean(args.pinned);
+
+          const list = memories();
+          const norm = s => String(s || '').trim().toLowerCase();
+          if (list.some(m => norm(m.text) === norm(text))) {
+            return `Memory already exists: ${text}`;
+          }
+
+          const newItem = {
+            id: crypto.randomUUID().toUpperCase(),
+            text,
+            createdAt: (Date.now() / 1000) - APPLE_REF_EPOCH_SECONDS,
+            tags,
+            pinned
+          };
+          list.unshift(newItem);
+
+          // 保持与 MemoryStore 一致的 200 条上限：淘汰最旧的非置顶项。
+          while (list.length > MAX_MEMORIES) {
+            let dropIdx = -1;
+            for (let i = list.length - 1; i >= 0; i--) {
+              if (!list[i].pinned) { dropIdx = i; break; }
+            }
+            if (dropIdx === -1) break;
+            list.splice(dropIdx, 1);
+          }
+
+          writeJSONAtomic(memoriesFile, list);
+          return `Saved memory (${newItem.id}): ${text}`;
+        }
+
         const tools = [
           {
             name: 'kown_search_conversations',
@@ -159,6 +275,32 @@ enum KownMCPServerService {
             name: 'kown_search_memories',
             description: 'Search Kown long-term memories.',
             inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] }
+          },
+          {
+            name: 'kown_search_knowledge',
+            description: 'Search Kown local RAG knowledge base folders and document chunks.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                query: { type: 'string', description: 'Keywords or phrase to search in the local RAG knowledge base.' },
+                folder: { type: 'string', description: 'Optional knowledge folder name filter.' },
+                limit: { type: 'number', description: 'Max snippets to return (default 6, max 20).' }
+              },
+              required: ['query']
+            }
+          },
+          {
+            name: 'kown_add_memory',
+            description: 'Save a new long-term memory entry into Kown from an external IDE or agent.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                text: { type: 'string', description: 'Concise fact, preference, or decision to remember.' },
+                tags: { type: 'array', items: { type: 'string' }, description: 'Optional lightweight tags.' },
+                pinned: { type: 'boolean', description: 'Whether to pin this memory so it is never evicted.' }
+              },
+              required: ['text']
+            }
           }
         ];
 
@@ -166,6 +308,8 @@ enum KownMCPServerService {
           if (name === 'kown_search_conversations') return searchConversations(args || {});
           if (name === 'kown_get_conversation') return getConversation(args || {});
           if (name === 'kown_search_memories') return searchMemories(args || {});
+          if (name === 'kown_search_knowledge') return searchKnowledge(args || {});
+          if (name === 'kown_add_memory') return addMemory(args || {});
           return `Unknown tool: ${name}`;
         }
 
@@ -173,7 +317,7 @@ enum KownMCPServerService {
           const { id, method, params } = msg;
           try {
             if (method === 'initialize') {
-              send(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'Kown MCP', version: '0.1.0' } });
+              send(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'Kown MCP', version: '0.2.0' } });
             } else if (method === 'notifications/initialized') {
               return;
             } else if (method === 'tools/list') {
@@ -182,12 +326,22 @@ enum KownMCPServerService {
               const text = callTool(params && params.name, params && params.arguments);
               send(id, { content: [{ type: 'text', text }], isError: false });
             } else if (method === 'resources/list') {
-              const resources = conversations(20).map(c => ({ uri: `kown://conversation/${c.id}`, name: c.title || c.id, mimeType: 'text/markdown' }));
-              send(id, { resources });
+              const convRes = conversations(20).map(c => ({ uri: `kown://conversation/${c.id}`, name: c.title || c.id, mimeType: 'text/markdown' }));
+              const kbRes = knowledgeFolders().map(f => ({ uri: `kown://knowledge/${f.id}`, name: `Knowledge: ${f.name || f.id}`, mimeType: 'text/plain' }));
+              send(id, { resources: convRes.concat(kbRes) });
             } else if (method === 'resources/read') {
               const uri = String(params && params.uri || '');
-              const idPart = uri.split('/').pop();
-              send(id, { contents: [{ uri, mimeType: 'text/markdown', text: getConversation({ id: idPart }) }] });
+              if (uri.startsWith('kown://knowledge/')) {
+                const fid = uri.slice('kown://knowledge/'.length);
+                const folder = knowledgeFolders().find(f => String(f.id) === fid);
+                const body = folder
+                  ? (folder.docs || []).map(d => `# ${d.name}\n\n${d.text || ''}`).join('\n\n---\n\n')
+                  : 'Knowledge folder not found.';
+                send(id, { contents: [{ uri, mimeType: 'text/plain', text: body }] });
+              } else {
+                const idPart = uri.split('/').pop();
+                send(id, { contents: [{ uri, mimeType: 'text/markdown', text: getConversation({ id: idPart }) }] });
+              }
             } else {
               sendError(id, `Unsupported method: ${method}`, -32601);
             }
