@@ -297,6 +297,64 @@ enum DuoComposerDockMetrics {
             hasKnowledgeInOverflow
         ].filter { $0 }.count
     }
+
+    /// 附件芯片文件名最大展示宽度：紧凑外屏防撑宽，内屏与桌面展示更完整文件名。
+    static func attachmentTitleMaxWidth(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return 104
+        case .outerCompact:
+            return 124
+        case .innerExpanded:
+            return 164
+        case .desktop:
+            return 172
+        }
+    }
+
+    /// 附件缩略图 / 类型图标边长。
+    static func attachmentThumbSide(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return 30
+        case .outerCompact:
+            return 34
+        case .innerExpanded:
+            return 36
+        case .desktop:
+            return 32
+        }
+    }
+
+    /// 窄屏下发送受阻提示条是否纵向堆叠（文字在上、按钮在下），避免窄栏按钮挤压提示语成多行。
+    static func stacksSendBlockedBanner(rowWidth: CGFloat, mode: DuoDockSurfaceMode) -> Bool {
+        guard mode != .desktop else { return false }
+        if rowWidth > 0 {
+            return rowWidth < 380
+        }
+        return mode == .outerCompact || mode == .outerShortLandscape
+    }
+
+    /// 润色建议内联卡片滚动区最大高度：按外屏矮横屏 / 外屏竖屏 / 内屏展开分级。
+    static func improvePreviewMaxHeight(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 76 : 98
+        case .outerCompact:
+            return isKeyboardCompact ? 104 : 138
+        case .innerExpanded:
+            return isKeyboardCompact ? 132 : 176
+        case .desktop:
+            return 168
+        }
+    }
+
+    /// Prompt Enhancer 对比弹窗是否改用上下堆叠（Duo 外屏及窄分栏上下对比，宽屏左右对照）。
+    static func stacksPromptEnhancerColumns(isCompactHorizontal: Bool, availableWidth: CGFloat) -> Bool {
+        if isCompactHorizontal { return true }
+        guard availableWidth.isFinite, availableWidth > 0 else { return false }
+        return availableWidth < 560
+    }
 }
 
 /// 输入栏纯辅助:附件类型、发送禁用原因、workspace 展示名。不碰 UI,方便单测。
@@ -332,6 +390,65 @@ enum ComposerSupport {
         // 与输入栏拖拽识别用同一组后缀,避免依赖 View 上的 MainActor 静态属性。
         let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif"]
         return imageExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// 附件字节数的紧凑可读格式化（小于 1KB 显示精确 B，避免原先 `byteCount / 1024` 出现 `0KB`）。
+    static func formattedByteCount(_ byteCount: Int) -> String {
+        guard byteCount > 0 else { return "0 B" }
+        if byteCount < 1024 {
+            return "\(byteCount) B"
+        }
+        let kb = Double(byteCount) / 1024.0
+        if kb < 10 {
+            return String(format: "%.1f KB", kb)
+        }
+        if byteCount < 1024 * 1024 {
+            return "\(Int(kb.rounded())) KB"
+        }
+        let mb = Double(byteCount) / (1024.0 * 1024.0)
+        return String(format: "%.1f MB", mb)
+    }
+
+    /// 按文件后缀选择语义化图标（代码 / 结构化数据 / Markdown / 普通文本）。
+    static func attachmentFileSymbol(fileName: String) -> String {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let codeExtensions: Set<String> = [
+            "swift", "py", "js", "ts", "tsx", "jsx", "go", "rs", "c", "cpp", "cc",
+            "h", "hpp", "m", "mm", "java", "kt", "rb", "sh", "zsh", "bash", "sql", "html", "css"
+        ]
+        if codeExtensions.contains(ext) {
+            return "chevron.left.forwardslash.chevron.right"
+        }
+        let dataExtensions: Set<String> = ["json", "yaml", "yml", "toml", "xml", "plist", "csv"]
+        if dataExtensions.contains(ext) {
+            return "curlybraces"
+        }
+        if ext == "md" || ext == "markdown" {
+            return "doc.richtext"
+        }
+        return "doc.text"
+    }
+
+    /// PDF 页数标签文案。
+    static func attachmentPDFBadgeText(pageCount: Int) -> String {
+        pageCount > 0 ? "\(pageCount) 页" : "PDF"
+    }
+
+    /// 图片分辨率标签文案。
+    static func attachmentImageBadgeText(pixelWidth: Int, pixelHeight: Int) -> String {
+        (pixelWidth > 0 && pixelHeight > 0) ? "\(pixelWidth)×\(pixelHeight)" : "图片"
+    }
+
+    /// 提示词润色前后的字数变化摘要；未生成有效润色文本时返回 nil。
+    static func promptComparisonSummary(original: String, improved: String?) -> String? {
+        guard let improved else { return nil }
+        let cleanImproved = improved.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanImproved.isEmpty else { return nil }
+        let origCount = original.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let impCount = cleanImproved.count
+        let delta = impCount - origCount
+        let deltaText = delta > 0 ? "+\(delta)" : "\(delta)"
+        return "\(origCount) → \(impCount) 字 (\(deltaText))"
     }
 }
 
@@ -1714,50 +1831,119 @@ struct InputBarView: View {
         return v.isEmpty ? "自动互译(中⇄英)" : v
     }
 
-    /// 润色结果的内联预览(带「采用」「却下」按钮)、运行中指示与错误提示。
+    /// 润色结果的内联对比预览(带原提问对照、「采用润色」「却下」按钮)、运行中指示与错误提示。
     @ViewBuilder
     private var promptImprovePreview: some View {
         if let err = viewModel.promptImproveError {
             HStack(spacing: 8) {
-                Label(err, systemImage: "exclamationmark.triangle.fill")
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                    .frame(width: 26, height: 26)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(err)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     viewModel.dismissImprovement()
                 } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                        .frame(width: currentDockMode == .desktop ? 24 : 44, height: currentDockMode == .desktop ? 24 : 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DuoComposerPressStyle())
                 .help("关闭")
+                .accessibilityLabel("关闭润色错误提示")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.leading, 10)
+            .padding(.trailing, currentDockMode == .desktop ? 10 : 4)
+            .padding(.vertical, currentDockMode == .desktop ? 8 : 4)
             .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.20), lineWidth: 1)
+                    .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
             }
         } else if viewModel.improvingPrompt || viewModel.promptImprovement != nil {
+            let trimmedOriginal = viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = ComposerSupport.promptComparisonSummary(
+                original: viewModel.prompt,
+                improved: viewModel.promptImprovement
+            )
+            let previewMaxHeight = DuoComposerDockMetrics.improvePreviewMaxHeight(
+                for: currentDockMode,
+                isKeyboardCompact: isKeyboardCompactLayout
+            )
+            let canAccept = !viewModel.improvingPrompt
+                && !(viewModel.promptImprovement?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "wand.and.rays")
-                        .font(.caption.weight(.bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(Color.purple)
-                    Text("润色建议")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
-                    if viewModel.improvingPrompt {
-                        ProgressView().controlSize(.small)
+                        .frame(width: 24, height: 24)
+                        .background(Color.purple.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text("润色建议")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                            if viewModel.improvingPrompt {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("生成中")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.purple)
+                                }
+                            } else if let summary {
+                                Text(summary)
+                                    .font(.caption2.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.purple)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.12), in: Capsule())
+                            }
+                        }
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button {
                         viewModel.dismissImprovement()
                     } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
+                            .frame(width: currentDockMode == .desktop ? 26 : 44, height: currentDockMode == .desktop ? 26 : 44)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DuoComposerPressStyle())
                     .help("却下(不采用)")
+                    .accessibilityLabel("关闭润色建议")
+                }
+
+                // 窄屏下将原提问压缩为紧凑对照条，方便直接比较润色前后差异。
+                if !trimmedOriginal.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("原文")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        Text(trimmedOriginal)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 ScrollView {
@@ -1765,11 +1951,57 @@ struct InputBarView: View {
                          ? (viewModel.promptImprovement ?? "")
                          : "正在润色…")
                         .font(.callout)
+                        .foregroundStyle(viewModel.promptImprovement?.isEmpty == false ? .primary : .secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
                 }
-                .frame(maxHeight: 160)
+                .frame(maxHeight: previewMaxHeight)
+                .background(Color.platformTextBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.purple.opacity(0.18), lineWidth: 1)
+                }
 
+                #if os(iOS)
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.dismissImprovement()
+                    } label: {
+                        Text("却下")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+                            .frame(minHeight: DuoComposerDockMetrics.minimumIOSTapTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(DuoComposerPressStyle())
+
+                    Button {
+                        viewModel.acceptImprovedPrompt()
+                        inputFocused = true // pragma: allowlist secret
+                    } label: {
+                        Label("采用润色", systemImage: "checkmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .background(
+                                canAccept
+                                    ? LinearGradient(colors: [Color.purple, Color.indigo], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                    : LinearGradient(colors: [Color.secondary.opacity(0.28), Color.secondary.opacity(0.20)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                in: Capsule()
+                            )
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(canAccept ? 0.24 : 0.08), lineWidth: 1))
+                            .frame(minHeight: DuoComposerDockMetrics.minimumIOSTapTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(DuoComposerPressStyle())
+                    .disabled(!canAccept)
+                }
+                #else
                 HStack(spacing: 8) {
                     Spacer()
                     Button("却下") {
@@ -1782,16 +2014,30 @@ struct InputBarView: View {
                         inputFocused = true // pragma: allowlist secret
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.purple)
                     .controlSize(.small)
-                    .disabled(viewModel.improvingPrompt
-                              || (viewModel.promptImprovement?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) // pragma: allowlist secret
+                    .disabled(!canAccept)
+                }
+                #endif
+            }
+            .padding(11)
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.purple.opacity(0.10), Color.indigo.opacity(0.03), Color.clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
                 }
             }
-            .padding(12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.purple.opacity(0.20), lineWidth: 1)
+                    .strokeBorder(Color.purple.opacity(0.24), lineWidth: 1)
             }
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
@@ -1932,75 +2178,148 @@ struct InputBarView: View {
     private var attachmentsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                if viewModel.attachments.count > 1 {
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("\(viewModel.attachments.count)")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.055), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                    .accessibilityLabel("已添加 \(viewModel.attachments.count) 个附件")
+                }
                 ForEach(viewModel.attachments) { att in
                     attachmentChip(att)
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
             }
-            .padding(.vertical, 1)
+            .padding(.vertical, 2)
         }
+        .animation(.spring(response: 0.25, dampingFraction: 0.82), value: viewModel.attachments.count)
     }
 
     @ViewBuilder
     private func attachmentChip(_ att: Attachment) -> some View {
+        let thumbSide = DuoComposerDockMetrics.attachmentThumbSide(for: currentDockMode)
         switch att {
         case .file(let f):
-            chipShell(label: f.name, detail: "\(f.byteCount / 1024)KB", id: f.id, color: .blue) {
-                chipIconBox("doc.text", color: .blue)
+            let symbol = ComposerSupport.attachmentFileSymbol(fileName: f.name)
+            let detail = ComposerSupport.formattedByteCount(f.byteCount)
+            chipShell(label: f.name, detail: detail, kindLabel: "文件", id: f.id, color: .blue) {
+                chipIconBox(symbol, color: .blue, side: thumbSide)
             }
         case .pdf(let p):
-            chipShell(label: p.name, detail: "\(p.pageCount) 页", id: p.id, color: .red) {
-                chipIconBox("doc.richtext", color: .red)
+            let detail = ComposerSupport.attachmentPDFBadgeText(pageCount: p.pageCount)
+            chipShell(label: p.name, detail: detail, kindLabel: "PDF", id: p.id, color: .red) {
+                chipIconBox("doc.richtext.fill", color: .red, side: thumbSide)
             }
         case .image(let i):
-            // 图片附件:展示真实缩略图(粘贴 / 拖入 / 选取都走这里),不再只显示图标 + 名称。
-            chipShell(label: i.name, detail: "\(i.pixelWidth)×\(i.pixelHeight)", id: i.id, color: .purple) {
-                AttachmentImageThumb(payload: i)
+            // 图片附件:展示真实缩略图(粘贴 / 拖入 / 选取都走这里),带圆角微边与分辨率胶囊。
+            let detail = ComposerSupport.attachmentImageBadgeText(pixelWidth: i.pixelWidth, pixelHeight: i.pixelHeight)
+            chipShell(label: i.name, detail: detail, kindLabel: "图片", id: i.id, color: .purple) {
+                AttachmentImageThumb(payload: i, side: thumbSide)
             }
         }
     }
 
-    /// 文件附件用的彩色图标方块(图片附件改用真实缩略图,见 AttachmentImageThumb)。
-    private func chipIconBox(_ icon: String, color: Color) -> some View {
+    /// 文件/PDF 附件用的彩色图标方块(图片附件改用真实缩略图,见 AttachmentImageThumb)。
+    private func chipIconBox(_ icon: String, color: Color, side: CGFloat) -> some View {
         Image(systemName: icon)
-            .font(.caption.weight(.bold))
+            .font(.system(size: 13, weight: .bold))
             .foregroundStyle(color)
-            .frame(width: 30, height: 30)
-            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .frame(width: side, height: side)
+            .background {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [color.opacity(0.18), color.opacity(0.09)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(color.opacity(0.24), lineWidth: 1)
+            }
     }
 
     private func chipShell<Leading: View>(
         label: String,
         detail: String,
+        kindLabel: String,
         id: UUID,
         color: Color,
         @ViewBuilder leading: () -> Leading
     ) -> some View {
-        HStack(spacing: 6) {
+        let titleMaxWidth = DuoComposerDockMetrics.attachmentTitleMaxWidth(for: currentDockMode)
+        let cornerRadius: CGFloat = 13
+        return HStack(spacing: 8) {
             leading()
-            Text(label)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-            Text(detail)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: titleMaxWidth, alignment: .leading)
+                HStack(spacing: 4) {
+                    Text(detail)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(color.opacity(0.12), in: Capsule())
+                }
+            }
             Button {
-                viewModel.removeAttachment(id)
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                    viewModel.removeAttachment(id)
+                }
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
                     #if os(iOS)
-                    // 附件的移除按钮点击范围补到 44 点。
+                    // 附件一键移除按钮保持 44pt 等效触控热区，卡片本身仍保持紧凑高度。
                     .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    #else
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
                     #endif
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DuoComposerPressStyle())
+            .help("移除附件 \(label)")
+            .accessibilityLabel("移除\(kindLabel)附件 \(label)")
         }
         .padding(.leading, 6)
-        .padding(.trailing, 9)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(color.opacity(0.24), lineWidth: 1))
+        .padding(.trailing, currentDockMode == .desktop ? 8 : 2)
+        .padding(.vertical, currentDockMode == .desktop ? 5 : 2)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [color.opacity(0.08), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(color.opacity(0.26), lineWidth: 1)
+        }
     }
 
     private var placeholder: String {
@@ -2724,29 +3043,109 @@ struct InputBarView: View {
     }
 
     /// 输入栏旁的禁用发送说明,Council / Debate 也能看见,并可跳到设置打开模型。
+    /// 窄屏（如 Duo 外屏或分栏窄列）自动改为上下排版，防止文案与「去设置」按钮互相挤压。
     private func sendBlockedBanner(_ reason: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Label(reason, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.orange)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("kown.sendBlockedReason")
-            if let onOpenSettings {
-                Button("去设置", action: onOpenSettings)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("去设置打开模型")
+        #if os(iOS)
+        let shouldStack = DuoComposerDockMetrics.stacksSendBlockedBanner(
+            rowWidth: toolRowWidth,
+            mode: currentDockMode
+        )
+        #else
+        let shouldStack = false
+        #endif
+        return Group {
+            if shouldStack {
+                VStack(alignment: .leading, spacing: 8) {
+                    sendBlockedMessageRow(reason)
+                    if let onOpenSettings {
+                        sendBlockedSettingsCTA(fullWidth: true, action: onOpenSettings)
+                    }
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        sendBlockedMessageRow(reason)
+                        if let onOpenSettings {
+                            sendBlockedSettingsCTA(fullWidth: false, action: onOpenSettings)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        sendBlockedMessageRow(reason)
+                        if let onOpenSettings {
+                            sendBlockedSettingsCTA(fullWidth: true, action: onOpenSettings)
+                        }
+                    }
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.orange.opacity(0.14), Color.orange.opacity(0.06)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.20), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(reason)
+    }
+
+    private func sendBlockedMessageRow(_ reason: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.orange)
+                .frame(width: 26, height: 26)
+                .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(reason)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("kown.sendBlockedReason")
+        }
+    }
+
+    private func sendBlockedSettingsCTA(fullWidth: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 11, weight: .bold))
+                Text(fullWidth ? "去设置打开模型" : "去设置")
+                    .font(.caption.weight(.bold))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: currentDockMode == .desktop ? 28 : 36)
+            .background(
+                LinearGradient(
+                    colors: [Color.orange, Color(red: 0.90, green: 0.44, blue: 0.14)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.26), lineWidth: 1))
+            .frame(minHeight: currentDockMode == .desktop ? 28 : DuoComposerDockMetrics.minimumIOSTapTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(DuoComposerPressStyle())
+        .fixedSize(horizontal: !fullWidth, vertical: true)
+        .accessibilityLabel("去设置打开模型")
     }
 
     private var sendButtonSize: CGFloat {
@@ -2992,7 +3391,12 @@ private struct AttachmentImageThumb: View {
             }
         }
         .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+        }
+        .shadow(color: Color.purple.opacity(0.14), radius: 3, x: 0, y: 1)
         .task(id: payload.id) {
             guard image == nil,
                   let data = Data(base64Encoded: payload.base64) else { return }
@@ -3006,34 +3410,47 @@ private struct AttachmentImageThumb: View {
 private struct PromptEnhancerSheet: View {
     @Bindable var viewModel: AppViewModel
     @Binding var isPresented: Bool
-    /// 只看横向 size class,不看设备型号或朝向:compact 上下叠,regular 左右对照。
+    /// 只看横向 size class 与实测宽度:Duo 外屏及窄分栏上下对比，内屏宽窗及桌面左右对照。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var measuredWidth: CGFloat = 0
+
+    private var stacksColumns: Bool {
+        DuoComposerDockMetrics.stacksPromptEnhancerColumns(
+            isCompactHorizontal: horizontalSizeClass == .compact,
+            availableWidth: measuredWidth
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            // compact(Duo 外屏 / 普通 iPhone)把「原问题」「改写后」上下排列;
-            // regular 宽度继续左右对照。size class 未知时保持原来的并排。
-            if horizontalSizeClass == .compact {
-                VStack(alignment: .leading, spacing: 0) {
-                    column(title: "原问题", text: viewModel.enhancerOriginal ?? "")
-                    Divider()
+            if stacksColumns {
+                VStack(alignment: .leading, spacing: 10) {
+                    column(title: "原问题", text: viewModel.enhancerOriginal ?? "", accent: .secondary)
                     column(title: "改写后", text: viewModel.enhancerOutput,
+                           accent: .purple,
                            streaming: viewModel.enhancerRunning,
                            error: viewModel.enhancerError)
                 }
+                .padding(12)
             } else {
-                HStack(alignment: .top, spacing: 0) {
-                    column(title: "原问题", text: viewModel.enhancerOriginal ?? "")
-                    Divider()
+                HStack(alignment: .top, spacing: 12) {
+                    column(title: "原问题", text: viewModel.enhancerOriginal ?? "", accent: .secondary)
                     column(title: "改写后", text: viewModel.enhancerOutput,
+                           accent: .purple,
                            streaming: viewModel.enhancerRunning,
                            error: viewModel.enhancerError)
                 }
+                .padding(14)
             }
             Divider()
             footer
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            measuredWidth = width
         }
         #if os(iOS)
         // iOS sheet 吃满当前可用尺寸,避免再受桌面 minWidth 约束。
@@ -3044,28 +3461,57 @@ private struct PromptEnhancerSheet: View {
     private var header: some View {
         HStack(spacing: 8) {
             Image(systemName: "wand.and.stars")
+                .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.purple)
-            Text("Prompt Enhancer")
-                .font(.headline)
-            if let p = viewModel.enhancerProvider {
-                Text("· \(p.displayName)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .background(Color.purple.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Prompt Enhancer")
+                    .font(.headline)
+                    .lineLimit(1)
+                if let p = viewModel.enhancerProvider {
+                    Text(p.displayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            Spacer()
+            Spacer(minLength: 8)
             if viewModel.enhancerRunning {
                 ProgressView().controlSize(.small)
+            } else if let summary = ComposerSupport.promptComparisonSummary(
+                original: viewModel.enhancerOriginal ?? "",
+                improved: viewModel.enhancerOutput
+            ) {
+                Text(summary)
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.purple)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.purple.opacity(0.12), in: Capsule())
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
 
-    private func column(title: String, text: String, streaming: Bool = false, error: String? = nil) -> some View {
+    private func column(title: String, text: String, accent: Color, streaming: Bool = false, error: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text(title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
+                Spacer()
+                let charCount = text.trimmingCharacters(in: .whitespacesAndNewlines).count
+                if charCount > 0 {
+                    Text("\(charCount) 字")
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+            }
             ScrollView {
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -3073,27 +3519,39 @@ private struct PromptEnhancerSheet: View {
                         .font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text(text.isEmpty && streaming ? "..." : text)
+                    Text(text.isEmpty && streaming ? "正在改写…" : text)
                         .font(.callout)
+                        .foregroundStyle(text.isEmpty && streaming ? .secondary : .primary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .padding(16)
+        .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.platformTextBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(accent.opacity(accent == .purple ? 0.24 : 0.12), lineWidth: 1)
+        }
     }
 
     private var footer: some View {
-        HStack {
+        HStack(spacing: 10) {
             Button("取消") {
                 viewModel.cancelEnhancer()
                 isPresented = false
             }
             .keyboardShortcut(.escape, modifiers: [])
+            #if os(iOS)
+            .frame(minHeight: DuoComposerDockMetrics.minimumIOSTapTarget)
+            #endif
             Spacer()
             if viewModel.enhancerRunning {
                 Button("停止") { viewModel.cancelEnhancer() }
+                    #if os(iOS)
+                    .frame(minHeight: DuoComposerDockMetrics.minimumIOSTapTarget)
+                    #endif
             }
             Button("用这个改写") {
                 viewModel.acceptEnhancedPrompt()
@@ -3101,8 +3559,13 @@ private struct PromptEnhancerSheet: View {
             }
             .keyboardShortcut(.return, modifiers: .command)
             .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            #if os(iOS)
+            .controlSize(.regular)
+            #endif
             .disabled(viewModel.enhancerOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.enhancerRunning)
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }
