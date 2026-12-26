@@ -200,4 +200,57 @@ final class DuoComposerUITests: XCTestCase {
             DuoComposerDockMetrics.improvePreviewMaxHeight(for: .innerExpanded, isKeyboardCompact: false)
         )
     }
+
+    // MARK: - Round 16: ActiveProviderBar 边线对齐与胶囊交互逻辑
+
+    func testActiveProviderBarStrictlyAlignsWithInputDockEdges() {
+        for mode in [DuoDockSurfaceMode.outerShortLandscape, .outerCompact, .innerExpanded, .desktop] {
+            XCTAssertEqual(
+                ActiveProviderBarLayout.outerHorizontalInset(for: mode),
+                DuoComposerDockMetrics.outerHorizontalInset(for: mode),
+                "ActiveProviderBar 左右边距必须与 InputBarView 严格一致"
+            )
+            XCTAssertEqual(
+                ActiveProviderBarLayout.contentMaxWidth(for: mode),
+                DuoComposerDockMetrics.contentMaxWidth(for: mode),
+                "ActiveProviderBar 最大宽度必须与 InputBarView 严格一致"
+            )
+        }
+    }
+
+    func testActiveProviderBarModeSwitchingAndSubtitles() {
+        // Direct / Compare / Translate 支持点击切换；Structured / Tournament 只读展示参赛池
+        XCTAssertTrue(ActiveProviderBarLayout.allowsQuickSwitching(for: .direct))
+        XCTAssertTrue(ActiveProviderBarLayout.allowsQuickSwitching(for: .compare))
+        XCTAssertTrue(ActiveProviderBarLayout.allowsQuickSwitching(for: .translate))
+        XCTAssertFalse(ActiveProviderBarLayout.allowsQuickSwitching(for: .structured))
+        XCTAssertFalse(ActiveProviderBarLayout.allowsQuickSwitching(for: .tournament))
+
+        // 内屏与桌面展示模型副标题，外屏保持紧凑单行
+        XCTAssertFalse(ActiveProviderBarLayout.showsModelSubtitle(for: .outerCompact))
+        XCTAssertFalse(ActiveProviderBarLayout.showsModelSubtitle(for: .outerShortLandscape))
+        XCTAssertTrue(ActiveProviderBarLayout.showsModelSubtitle(for: .innerExpanded))
+        XCTAssertTrue(ActiveProviderBarLayout.showsModelSubtitle(for: .desktop))
+
+        // iOS 正常态快捷操作按钮保持 ≥44pt 热区
+        XCTAssertEqual(ActiveProviderBarLayout.actionHitTargetHeight(for: .outerCompact), 44)
+        XCTAssertEqual(ActiveProviderBarLayout.actionHitTargetHeight(for: .innerExpanded), 44)
+    }
+
+    func testCompactModelSlugAndCompareSlotTags() {
+        XCTAssertEqual(ActiveProviderBarLayout.compactModelSlug("models/gemini-2.5-pro"), "gemini-2.5-pro")
+        XCTAssertEqual(
+            ActiveProviderBarLayout.compactModelSlug("accounts/fireworks/models/deepseek-v3"),
+            "deepseek-v3"
+        )
+        let truncated = ActiveProviderBarLayout.compactModelSlug("claude-3-7-sonnet-20250219-extended-thinking", maxCharacters: 20)
+        XCTAssertEqual(truncated.count, 20)
+        XCTAssertTrue(truncated.hasSuffix("…"))
+
+        // Compare 模式两模型显示 A / B 槽位标签，单模型或非 Compare 模式不显示
+        XCTAssertEqual(ActiveProviderBarLayout.compareSlotTag(index: 0, total: 2, mode: .compare), "A")
+        XCTAssertEqual(ActiveProviderBarLayout.compareSlotTag(index: 1, total: 2, mode: .compare), "B")
+        XCTAssertNil(ActiveProviderBarLayout.compareSlotTag(index: 0, total: 1, mode: .compare))
+        XCTAssertNil(ActiveProviderBarLayout.compareSlotTag(index: 0, total: 2, mode: .tournament))
+    }
 }

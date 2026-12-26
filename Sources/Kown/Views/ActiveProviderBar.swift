@@ -1,4 +1,85 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+/// 模型快捷条（ActiveProviderBar）纯布局与展示策略，保证在 iPhone Duo 内外屏下与下方输入坞严格对齐。
+enum ActiveProviderBarLayout {
+    /// 左右外边距与 `InputBarView` 走同一套 `DuoComposerDockMetrics`，确保左右边线零像素错位。
+    static func outerHorizontalInset(for mode: DuoDockSurfaceMode) -> CGFloat {
+        DuoComposerDockMetrics.outerHorizontalInset(for: mode)
+    }
+
+    /// 最大内容宽度与 `InputBarView` 完全一致（内屏 760pt，外屏与桌面铺满）。
+    static func contentMaxWidth(for mode: DuoDockSurfaceMode) -> CGFloat? {
+        DuoComposerDockMetrics.contentMaxWidth(for: mode)
+    }
+
+    /// 快捷条卡片圆角，与输入坞圆角同心协调。
+    static func cardCornerRadius(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape: return 15
+        case .outerCompact: return 17
+        case .innerExpanded: return 19
+        case .desktop: return 18
+        }
+    }
+
+    /// 模型名称展示宽度上限。
+    static func providerNameMaxWidth(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape: return 112
+        case .outerCompact: return 134
+        case .innerExpanded: return 176
+        case .desktop: return 196
+        }
+    }
+
+    /// 内屏展开与桌面端在胶囊内展示紧凑模型 ID 副标题；外屏保持单行轻巧。
+    static func showsModelSubtitle(for mode: DuoDockSurfaceMode) -> Bool {
+        mode == .innerExpanded || mode == .desktop
+    }
+
+    /// 快捷切换按钮与配置引导按钮的等效点击高度。
+    static func actionHitTargetHeight(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape: return 36
+        case .outerCompact, .innerExpanded: return DuoComposerDockMetrics.minimumIOSTapTarget
+        case .desktop: return 30
+        }
+    }
+
+    /// Direct / Compare / Translate 允许直接点击模型胶囊或右侧按钮切换；Structured / Tournament 只读展示参赛池。
+    static func allowsQuickSwitching(for mode: ConversationMode) -> Bool {
+        switch mode {
+        case .direct, .compare, .translate:
+            return true
+        case .structured, .tournament, .council, .debate:
+            return false
+        }
+    }
+
+    /// 精简冗长模型路径前缀（如 `models/`、`accounts/.../models/`），提升窄屏胶囊可读性。
+    static func compactModelSlug(_ model: String, maxCharacters: Int = 26) -> String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let leaf: String
+        if let last = trimmed.split(separator: "/").last, !last.isEmpty {
+            leaf = String(last)
+        } else {
+            leaf = trimmed
+        }
+        guard leaf.count > maxCharacters, maxCharacters > 8 else { return leaf }
+        return String(leaf.prefix(maxCharacters - 1)) + "…"
+    }
+
+    /// Compare 模式下多模型胶囊的槽位标记（A / B），方便对应下方双栏回答。
+    static func compareSlotTag(index: Int, total: Int, mode: ConversationMode) -> String? {
+        guard mode == .compare, total >= 2 else { return nil }
+        let labels = ["A", "B", "C", "D"]
+        return index >= 0 && index < labels.count ? labels[index] : "\(index + 1)"
+    }
+}
 
 /// Direct / Compare 显示当前选中的 provider,点击可改;Structured / Tournament 只读展示参赛池。
 /// Council / Debate 隐藏(用各自的模式内配置,不需要在输入栏上方再选)。
@@ -12,27 +93,32 @@ struct ActiveProviderBar: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
+    /// 切换模型后短暂高亮新选中的胶囊，提供清晰视觉反馈。
+    @State private var lastSwitchedProviderID: UUID?
 
     var body: some View {
         let mode = viewModel.currentMode
+        let dockMode = currentDockMode
         if mode == .council || mode == .debate {
             EmptyView()
         } else {
-            content(mode: mode)
+            content(mode: mode, dockMode: dockMode)
+                .frame(maxWidth: ActiveProviderBarLayout.contentMaxWidth(for: dockMode) ?? .infinity)
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, outerHorizontalPadding)
                 // 矮窗口少留上下边距，模型条不要把第二条示例提问挤进输入坞。
                 .padding(.vertical, compactChrome ? 2 : outerVerticalPadding)
                 .background {
                     // 模型条底色和下面的输入坞走同一条左右边线，避免这一条比卡片更宽。
                     ZStack(alignment: .bottom) {
-                        Rectangle().fill(.thinMaterial)
+                        Rectangle().fill(.ultraThinMaterial)
                         LinearGradient(
-                            colors: [mode.kownTint.opacity(0.07), mode.kownSecondaryTint.opacity(0.035), Color.clear],
+                            colors: [mode.kownTint.opacity(0.06), mode.kownSecondaryTint.opacity(0.025), Color.clear],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                         Rectangle()
-                            .fill(Color.primary.opacity(0.08))
+                            .fill(Color.primary.opacity(0.07))
                             .frame(height: 1)
                     }
                     .padding(.horizontal, outerHorizontalPadding)
@@ -41,33 +127,38 @@ struct ActiveProviderBar: View {
     }
 
     @ViewBuilder
-    private func content(mode: ConversationMode) -> some View {
+    private func content(mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
+        let cardRadius = ActiveProviderBarLayout.cardCornerRadius(for: dockMode)
+        let chipsKey = chipProviders().map { "\($0.id.uuidString):\($0.model)" }.joined(separator: ",")
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 12) {
-                label(mode)
-                Spacer(minLength: 12)
-                chips(mode)
-                trailingAction(mode)
+            HStack(alignment: .center, spacing: 10) {
+                label(mode, dockMode: dockMode)
+                Spacer(minLength: 8)
+                chips(mode, dockMode: dockMode)
+                trailingAction(mode, dockMode: dockMode)
             }
             VStack(alignment: .leading, spacing: compactStackSpacing) {
-                HStack {
-                    label(mode)
+                HStack(alignment: .center, spacing: 8) {
+                    label(mode, dockMode: dockMode)
                     Spacer(minLength: 8)
-                    trailingAction(mode)
+                    trailingAction(mode, dockMode: dockMode)
                 }
-                chips(mode)
+                chips(mode, dockMode: dockMode)
             }
         }
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: chipsKey)
         .padding(.horizontal, contentHorizontalPadding)
         .padding(.vertical, compactChrome ? 4 : contentVerticalPadding)
         .background {
             ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
                     .fill(.regularMaterial)
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                    .fill(Color.platformTextBackground.opacity(dockMode == .innerExpanded ? 0.36 : 0.28))
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [mode.kownTint.opacity(0.12), mode.kownSecondaryTint.opacity(0.05), Color.clear],
+                            colors: [mode.kownTint.opacity(0.11), mode.kownSecondaryTint.opacity(0.045), Color.clear],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -75,21 +166,41 @@ struct ActiveProviderBar: View {
             }
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(mode.kownTint.opacity(0.20), lineWidth: 1)
+            RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [mode.kownTint.opacity(0.28), mode.kownSecondaryTint.opacity(0.14)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
         }
+        .shadow(
+            color: mode.kownTint.opacity(dockMode == .innerExpanded ? 0.09 : 0.05),
+            radius: dockMode == .innerExpanded ? 10 : 6,
+            x: 0,
+            y: 3
+        )
     }
 
-    private func label(_ mode: ConversationMode) -> some View {
-        HStack(spacing: 9) {
+    private func label(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
+        HStack(spacing: 8) {
             Image(systemName: mode.symbol)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(mode.kownTint)
+                .font(.system(size: compactChrome ? 11 : 13, weight: .bold))
+                .foregroundStyle(.white)
                 .frame(width: compactChrome ? 22 : 28, height: compactChrome ? 22 : 28)
-                .background(mode.kownTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(
+                    LinearGradient(
+                        colors: [mode.kownTint, mode.kownSecondaryTint],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: compactChrome ? 7 : 9, style: .continuous)
+                )
                 .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(mode.kownTint.opacity(0.20), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: compactChrome ? 7 : 9, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.26), lineWidth: 1)
                 }
             VStack(alignment: .leading, spacing: 1) {
                 Text(labelTitle(for: mode))
@@ -97,11 +208,12 @@ struct ActiveProviderBar: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                #if !os(iOS)
-                Text(labelSubtitle(for: mode))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                #endif
+                if dockMode == .desktop {
+                    Text(labelSubtitle(for: mode))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .fixedSize(horizontal: labelFixedHorizontal, vertical: false)
@@ -109,114 +221,260 @@ struct ActiveProviderBar: View {
     }
 
     @ViewBuilder
-    private func chips(_ mode: ConversationMode) -> some View {
+    private func chips(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
         // 只展示本轮真正会回答的模型(Direct = 1,Compare = ≤2,Structured/Tournament = 自动参赛池)。
-        // Direct/Compare 的增删 / 换模型走右侧菜单,Structured/Tournament 只读避免误以为能切换。
+        // Direct/Compare/Translate 允许直接点胶囊或右侧按钮换模型;Structured/Tournament 只读展示参赛池。
         let chipList = chipProviders()
         if chipList.isEmpty {
-            statusChip("无可用模型", icon: "exclamationmark.triangle.fill", tint: .orange)
+            emptyModelStatusChip(mode: mode, dockMode: dockMode)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(chipList) { cfg in
-                        providerChip(cfg)
+                    ForEach(Array(chipList.enumerated()), id: \.element.id) { index, cfg in
+                        let slotTag = ActiveProviderBarLayout.compareSlotTag(
+                            index: index,
+                            total: chipList.count,
+                            mode: mode
+                        )
+                        if ActiveProviderBarLayout.allowsQuickSwitching(for: mode) {
+                            Menu {
+                                providerPickerMenuContent(mode: mode)
+                            } label: {
+                                providerChip(
+                                    cfg,
+                                    dockMode: dockMode,
+                                    slotTag: slotTag,
+                                    interactive: true
+                                )
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .buttonStyle(ProviderBarPressStyle())
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        } else {
+                            providerChip(
+                                cfg,
+                                dockMode: dockMode,
+                                slotTag: slotTag,
+                                interactive: false
+                            )
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        }
                     }
                 }
                 .padding(.vertical, 1)
             }
-            .frame(maxWidth: 520)
+            .frame(maxWidth: dockMode == .desktop ? 520 : .infinity, alignment: .leading)
         }
     }
 
     @ViewBuilder
-    private func trailingAction(_ mode: ConversationMode) -> some View {
+    private func trailingAction(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
         if chipProviders().isEmpty, let onOpenSettings {
-            configureModelButton(mode: mode, action: onOpenSettings)
+            configureModelButton(mode: mode, dockMode: dockMode, action: onOpenSettings)
         } else {
-            picker(mode)
+            picker(mode, dockMode: dockMode)
         }
     }
 
-    private func configureModelButton(mode: ConversationMode, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
+    /// 无可用模型时的醒目引导胶囊，与右侧「配置模型」主按钮形成清晰的视觉动线。
+    private func emptyModelStatusChip(mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.orange)
+                .frame(width: 22, height: 22)
+                .background(Color.orange.opacity(0.16), in: Circle())
+            VStack(alignment: .leading, spacing: 1) {
+                Text("尚未启用模型")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if dockMode == .innerExpanded || dockMode == .desktop {
+                    Text("启用任意模型后即可发起\(labelTitle(for: mode).replacingOccurrences(of: "模型", with: ""))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 11)
+        .padding(.vertical, compactChrome ? 3 : 5)
+        .background {
+            Capsule(style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.orange.opacity(0.16), Color.orange.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        }
+        .overlay {
+            Capsule(style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("尚未启用模型")
+    }
+
+    private func configureModelButton(
+        mode: ConversationMode,
+        dockMode: DuoDockSurfaceMode,
+        action: @escaping () -> Void
+    ) -> some View {
+        let hitHeight = ActiveProviderBarLayout.actionHitTargetHeight(for: dockMode)
+        return Button {
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            action()
+        } label: {
+            HStack(spacing: 5) {
                 Image(systemName: "gearshape.fill")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                 Text("配置模型")
                     .font(.caption.weight(.bold))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10, weight: .bold))
             }
             .foregroundStyle(Color.white)
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(mode.kownTint, in: Capsule())
+            .padding(.vertical, compactChrome ? 5 : 7)
+            .background(
+                LinearGradient(
+                    colors: [mode.kownTint, mode.kownSecondaryTint],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
+            )
             .overlay {
-                Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
             }
+            .shadow(color: mode.kownTint.opacity(0.26), radius: 7, x: 0, y: 3)
+            .frame(minHeight: hitHeight)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ProviderBarPressStyle())
         .fixedSize()
         .help("打开设置并配置可用模型")
         .accessibilityLabel("配置模型")
     }
 
-    /// chip 列表 = 本轮真正会回答的模型(Direct 1 个 / Compare ≤2 个)。
-    /// 之前还把其余 enabled 的也一并列出「随手停用」,但在 Direct/Compare 下会让人误以为
-    /// 没选中的模型也参与回答 → 困惑。选择交给右侧菜单,这里只反映实际参与的模型。
+    /// chip 列表 = 本轮真正会回答的模型(Direct 1 个 / Compare ≤2 个 / Structured & Tournament 参赛池)。
     private func chipProviders() -> [ProviderConfig] {
         viewModel.providersForCurrentSend().panel
     }
 
-    private func statusChip(_ text: String, icon: String, tint: Color) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.caption.weight(.bold))
-            Text(text)
-                .font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(tint.opacity(0.12), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 1)
-        }
-    }
-
-    /// 参与本轮回答的模型 chip(纯展示)。增删 / 换模型走右侧菜单。
-    private func providerChip(_ cfg: ProviderConfig) -> some View {
+    /// 参与本轮回答的模型胶囊：强化厂商主题色徽章与边界辨识度，Direct/Compare/Translate 支持直点切换。
+    private func providerChip(
+        _ cfg: ProviderConfig,
+        dockMode: DuoDockSurfaceMode,
+        slotTag: String?,
+        interactive: Bool
+    ) -> some View {
         let tint = cfg.kownTint
-        return HStack(spacing: 8) {
-            Image(systemName: cfg.kownSymbol)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(tint)
-                .frame(width: 26, height: 26)
-                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        let isHighlighted = lastSwitchedProviderID == cfg.id
+        let showModelSlug = ActiveProviderBarLayout.showsModelSubtitle(for: dockMode)
+        let compactSlug = ActiveProviderBarLayout.compactModelSlug(cfg.model)
+        let iconSize: CGFloat = compactChrome ? 22 : 26
+        let cornerRadius: CGFloat = compactChrome ? 7 : 9
+
+        return HStack(spacing: 7) {
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [tint, tint.opacity(0.76)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: cfg.kownSymbol)
+                    .font(.system(size: compactChrome ? 10 : 11, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: iconSize, height: iconSize)
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+            }
+            .shadow(color: tint.opacity(0.24), radius: 4, x: 0, y: 1.5)
+
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
+                    if let slotTag {
+                        Text(slotTag)
+                            .font(.system(size: 9, weight: .black, design: .rounded))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(tint.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
+                    }
                     Text(cfg.displayName)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Color.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: providerNameMaxWidth, alignment: .leading)
+                        .frame(maxWidth: ActiveProviderBarLayout.providerNameMaxWidth(for: dockMode), alignment: .leading)
                     if cfg.isChair { roleBadge("主席", icon: "crown.fill", tint: chairTint) }
                     if cfg.isSummary { roleBadge("总结", icon: "list.bullet.rectangle.fill", tint: summaryTint) }
                 }
-                #if !os(iOS)
-                Text(cfg.model)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                #endif
+                if showModelSlug, !compactSlug.isEmpty {
+                    Text(compactSlug)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if interactive && dockMode != .outerShortLandscape {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(tint.opacity(0.72))
             }
         }
-        .padding(.leading, 6)
+        .padding(.leading, 5)
         .padding(.trailing, chipTrailingPadding)
-        .padding(.vertical, chipVerticalPadding)
-        .background { Capsule().fill(tint.opacity(0.10)) }
-        .overlay { Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1) }
+        .padding(.vertical, compactChrome ? 3 : chipVerticalPadding)
+        .background {
+            ZStack {
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial)
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                tint.opacity(isHighlighted ? 0.24 : 0.16),
+                                tint.opacity(isHighlighted ? 0.12 : 0.07)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        }
+        .overlay {
+            Capsule(style: .continuous)
+                .strokeBorder(
+                    tint.opacity(isHighlighted ? 0.62 : 0.34),
+                    lineWidth: isHighlighted ? 1.5 : 1
+                )
+        }
+        .shadow(
+            color: tint.opacity(isHighlighted ? 0.22 : 0.08),
+            radius: isHighlighted ? 8 : 3,
+            x: 0,
+            y: isHighlighted ? 3 : 1
+        )
+        .scaleEffect(isHighlighted ? 1.02 : 1.0)
+        .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHighlighted)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(cfg.displayName), \(cfg.model)")
+        .accessibilityHint(interactive ? "点击切换模型" : "")
     }
 
     /// Chair / Summary 角色小徽标 — 紧凑 capsule,跟 chip 内文对齐。
@@ -237,60 +495,85 @@ struct ActiveProviderBar: View {
     }
 
     @ViewBuilder
-    private func picker(_ mode: ConversationMode) -> some View {
+    private func providerPickerMenuContent(mode: ConversationMode) -> some View {
+        let enabled = viewModel.providers.filter(\.enabled)
+        let selected = currentSelectedChoices(mode: mode)
+        if enabled.isEmpty {
+            Text("没有启用的 provider — 去设置启用一个")
+        } else {
+            ForEach(enabled) { cfg in
+                providerMenuItem(cfg: cfg, mode: mode, selected: selected)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func picker(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
         if mode == .structured || mode == .tournament {
-            readOnlyPickerLabel(mode)
+            readOnlyPickerLabel(mode, dockMode: dockMode)
         } else {
             let enabled = viewModel.providers.filter(\.enabled)
-            let selected = currentSelectedChoices(mode: mode)
+            let hitHeight = ActiveProviderBarLayout.actionHitTargetHeight(for: dockMode)
             Menu {
-                if enabled.isEmpty {
-                    Text("没有启用的 provider — 去设置启用一个")
-                } else {
-                    ForEach(enabled) { cfg in
-                        providerMenuItem(cfg: cfg, mode: mode, selected: selected)
-                    }
-                }
+                providerPickerMenuContent(mode: mode)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(mode == .compare ? "选择 ≤2" : "切换模型")
                         .font(.caption.weight(.bold))
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .bold))
                 }
                 .foregroundStyle(enabled.isEmpty ? Color.secondary : mode.kownTint)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background((enabled.isEmpty ? Color.secondary : mode.kownTint).opacity(0.11), in: Capsule())
+                .padding(.horizontal, 11)
+                .padding(.vertical, compactChrome ? 5 : 7)
+                .background(
+                    (enabled.isEmpty ? Color.secondary : mode.kownTint).opacity(0.13),
+                    in: Capsule()
+                )
                 .overlay {
-                    Capsule().strokeBorder((enabled.isEmpty ? Color.secondary : mode.kownTint).opacity(0.22), lineWidth: 1)
+                    Capsule().strokeBorder(
+                        (enabled.isEmpty ? Color.secondary : mode.kownTint).opacity(0.28),
+                        lineWidth: 1
+                    )
                 }
+                .frame(minHeight: hitHeight)
+                .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .buttonStyle(ProviderBarPressStyle())
             .fixedSize()
             .disabled(enabled.isEmpty)
         }
     }
 
-    private func readOnlyPickerLabel(_ mode: ConversationMode) -> some View {
+    private func readOnlyPickerLabel(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
         let enabledCount = chipProviders().count
         let text = mode == .structured ? "自动选择" : "参赛池"
         let detail = enabledCount > 0 ? "\(enabledCount) 个" : "无可用"
-        return HStack(spacing: 6) {
-            Image(systemName: enabledCount > 0 ? "lock.fill" : "exclamationmark.triangle.fill")
+        let tint = enabledCount > 0 ? mode.kownTint : Color.orange
+        let iconName = enabledCount > 0
+            ? (mode == .tournament ? "trophy.fill" : "lock.fill")
+            : "exclamationmark.triangle.fill"
+        return HStack(spacing: 5) {
+            Image(systemName: iconName)
                 .font(.system(size: 10, weight: .bold))
             Text(text)
                 .font(.caption.weight(.bold))
             Text(detail)
-                .font(.caption2.weight(.semibold))
+                .font(.caption2.weight(.bold))
                 .monospacedDigit()
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(tint.opacity(0.16), in: Capsule())
         }
-        .foregroundStyle(enabledCount > 0 ? mode.kownTint : Color.orange)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background((enabledCount > 0 ? mode.kownTint : Color.orange).opacity(0.11), in: Capsule())
+        .foregroundStyle(tint)
+        .padding(.leading, 10)
+        .padding(.trailing, 7)
+        .padding(.vertical, compactChrome ? 4 : 6)
+        .background(tint.opacity(0.12), in: Capsule())
         .overlay {
-            Capsule().strokeBorder((enabledCount > 0 ? mode.kownTint : Color.orange).opacity(0.22), lineWidth: 1)
+            Capsule().strokeBorder(tint.opacity(0.26), lineWidth: 1)
         }
         .fixedSize()
         .accessibilityLabel(readOnlyAccessibilityLabel(for: mode, enabledCount: enabledCount))
@@ -331,22 +614,33 @@ struct ActiveProviderBar: View {
         }
     }
 
-    private var outerHorizontalPadding: CGFloat {
+    private var currentDockMode: DuoDockSurfaceMode {
         #if os(iOS)
-        return AdaptiveLayoutPolicy.phoneContentHorizontalInset(
-            compactChrome: AdaptiveLayoutPolicy.usesCompactPhoneChrome(
-                horizontal: horizontalSizeClass,
-                vertical: verticalSizeClass
-            )
+        let usesCompactPhone = AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+            horizontal: horizontalSizeClass,
+            vertical: verticalSizeClass
+        )
+        return DuoComposerDockMetrics.surfaceMode(
+            isIOS: true,
+            usesCompactPhoneChrome: usesCompactPhone,
+            compactChrome: compactChrome
         )
         #else
-        return 14
+        return DuoComposerDockMetrics.surfaceMode(
+            isIOS: false,
+            usesCompactPhoneChrome: false,
+            compactChrome: compactChrome
+        )
         #endif
+    }
+
+    private var outerHorizontalPadding: CGFloat {
+        ActiveProviderBarLayout.outerHorizontalInset(for: currentDockMode)
     }
 
     private var outerVerticalPadding: CGFloat {
         #if os(iOS)
-        return 5
+        return currentDockMode == .innerExpanded ? 6 : 5
         #else
         return 9
         #endif
@@ -354,7 +648,7 @@ struct ActiveProviderBar: View {
 
     private var contentHorizontalPadding: CGFloat {
         #if os(iOS)
-        return 10
+        return currentDockMode == .innerExpanded ? 12 : 10
         #else
         return 12
         #endif
@@ -362,7 +656,7 @@ struct ActiveProviderBar: View {
 
     private var contentVerticalPadding: CGFloat {
         #if os(iOS)
-        return 7
+        return currentDockMode == .innerExpanded ? 8 : 6
         #else
         return 10
         #endif
@@ -378,15 +672,15 @@ struct ActiveProviderBar: View {
 
     private var chipTrailingPadding: CGFloat {
         #if os(iOS)
-        return 8
+        return 9
         #else
-        return 10
+        return 11
         #endif
     }
 
     private var chipVerticalPadding: CGFloat {
         #if os(iOS)
-        return 4
+        return 5
         #else
         return 6
         #endif
@@ -397,14 +691,6 @@ struct ActiveProviderBar: View {
         return false
         #else
         return true // pragma: allowlist secret
-        #endif
-    }
-
-    private var providerNameMaxWidth: CGFloat {
-        #if os(iOS)
-        return 132
-        #else
-        return 190
         #endif
     }
 
@@ -433,14 +719,20 @@ struct ActiveProviderBar: View {
             ? "\(cfg.displayName) · \(model)"
             : model
         return Button {
-            switch mode {
-            case .direct, .translate:
-                viewModel.setDirectChoice(providerID: cfg.id, model: model)
-            case .compare:
-                viewModel.toggleCompareChoice(providerID: cfg.id, model: model)
-            case .council, .debate, .structured, .tournament:
-                break
+            #if os(iOS)
+            UISelectionFeedbackGenerator().selectionChanged()
+            #endif
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                switch mode {
+                case .direct, .translate:
+                    viewModel.setDirectChoice(providerID: cfg.id, model: model)
+                case .compare:
+                    viewModel.toggleCompareChoice(providerID: cfg.id, model: model)
+                case .council, .debate, .structured, .tournament:
+                    break
+                }
             }
+            triggerSwitchFeedback(for: cfg.id)
         } label: {
             if isPicked {
                 Label(label, systemImage: "checkmark")
@@ -483,4 +775,24 @@ struct ActiveProviderBar: View {
     /// Summary 角色徽标色(青/绿系,呼应 Council 主色)。
     private var summaryTint: Color { Color(red: 0.10, green: 0.62, blue: 0.55) }
 
+    /// 模型切换后的短暂高亮反馈，0.45s 后自然回落。
+    private func triggerSwitchFeedback(for providerID: UUID) {
+        lastSwitchedProviderID = providerID
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            if lastSwitchedProviderID == providerID {
+                lastSwitchedProviderID = nil
+            }
+        }
+    }
+}
+
+/// 模型快捷条点击微缩反馈样式，提供清晰的拇指按压质感。
+private struct ProviderBarPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.86 : 1.0)
+            .animation(.spring(response: 0.20, dampingFraction: 0.74), value: configuration.isPressed)
+    }
 }
