@@ -676,6 +676,91 @@ enum TurnFold {
     }
 }
 
+/// 展开为完整「看对比」多模型长文视图后，固定展示在轮次顶部的紧凑返回条：
+/// 左侧保留一句速览结论摘要，右侧提供一键「收起为一眼看结论」胶囊，支持随时丝滑切回 2×2 速览卡。
+struct TurnGlanceCollapseBar: View {
+    let summary: String
+    let hasDisagreement: Bool
+    var onCollapseToGlance: () -> Void
+
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+
+    private var isCompact: Bool {
+        #if os(iOS)
+        return AdaptiveLayoutPolicy.stacksResponsePanels(
+            horizontal: hSizeClass,
+            columnWidth: chatColumnWidth
+        )
+        #else
+        return chatColumnWidth > 0 && chatColumnWidth < 520
+        #endif
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                summaryBadge
+                Spacer(minLength: 8)
+                collapsePill
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                summaryBadge
+                collapsePill
+            }
+        }
+        .padding(.horizontal, isCompact ? 11 : 13)
+        .padding(.vertical, isCompact ? 8 : 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(InlineGlancePalette.bannerAmber.opacity(0.14))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(InlineGlancePalette.bannerAmber.opacity(0.38), lineWidth: 1)
+        }
+    }
+
+    private var summaryBadge: some View {
+        HStack(spacing: 7) {
+            Image(systemName: hasDisagreement ? "bolt.horizontal.circle.fill" : "checkmark.seal.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(InlineGlancePalette.bannerAmber)
+            Text(summary)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(isCompact ? 2 : 1)
+                .truncationMode(.tail)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var collapsePill: some View {
+        Button {
+            onCollapseToGlance()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "rectangle.grid.2x2.fill")
+                    .font(.system(size: 10, weight: .bold))
+                Text("收起为一眼看结论")
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(InlineGlancePalette.inkPrimary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .frame(minHeight: TapTarget.chipHeight ?? 28)
+            .background(InlineGlancePalette.bannerAmber, in: Capsule(style: .continuous))
+            .contentShape(Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(FooterChipButtonStyle())
+        .accessibilityLabel("收起为一眼看结论")
+        .accessibilityIdentifier("kown.glance.collapseToGlance")
+    }
+}
+
 /// Compare / Council 等模式中「多列模型面板」与「跨栏全宽综合/裁判卡」之间的视觉收束分隔线。
 struct FullWidthConvergenceDivider: View {
     let label: String

@@ -21,6 +21,12 @@ struct CompareTurnsView: View {
     @State private var collapsedTurns: Set<UUID> = []
     /// 每轮的「标准卡片 / 差异洞察 / 摘录拼装」视图切换态。
     @State private var turnViewModes: [UUID: TurnComparisonViewMode] = [:]
+    /// 对话内默认以「一眼看结论」速览预览卡呈现（每轮可独立点击展开/收起）。
+    @AppStorage(InlineGlanceTogglePolicy.defaultGlanceStorageKey) private var defaultGlanceMode: Bool = true
+    /// 速览卡视角：模型短名 vs 匿名 `AI A/B/C/D`。
+    @AppStorage(InlineGlanceTogglePolicy.anonymousNamesStorageKey) private var glanceAnonymousNames: Bool = false
+    /// 单轮手动展开/收起覆写态（true = 速览卡，false = 展开看对比全文）。
+    @State private var glanceOverrides: [UUID: Bool] = [:]
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
@@ -62,26 +68,68 @@ struct CompareTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let panelCount = min(2, turn.orderedPanelConfigs.count)
+        let glanceData = InlineGlanceBuilder.build(turn: turn, maxPanels: 2)
+        let showsGlance = !isCollapsed && InlineGlanceTogglePolicy.showsGlancePreview(
+            for: turn.id,
+            eligible: glanceData != nil,
+            defaultGlanceMode: defaultGlanceMode,
+            overrides: glanceOverrides
+        )
         let statusTag: String? = (turn.compareVerdict != nil || turn.chairConfig != nil) ? "已裁决" : nil
-        return ModeTurnCard(
-            title: ConversationMode.compare.turnCardTitle,
-            subtitle: isCollapsed ? TurnFold.preview(turn) : "双模型并排对照，裁判给出结论",
-            icon: "rectangle.split.2x1.fill",
-            tint: compareTint,
-            collapsed: isCollapsed,
-            summaryMeta: TurnFold.summaryMeta(
-                panelCount: panelCount,
-                imageCount: turn.images?.count ?? 0,
-                badge: statusTag
-            ),
-            onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
-        ) {
-            PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
-                         onFork: { viewModel.forkConversation(fromTurnID: turn.id) },
-                         onEdit: onEditTurn.map { f in { f(turn.id) } },
-                         onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
-                         onExportReport: onExportTurn.map { f in { f(turn.id) } },
-                         onShareImage: onShareTurn.map { f in { f(turn.id) } })
+        return Group {
+            if showsGlance, let glanceData {
+                InlineGlanceCardView(
+                    data: glanceData,
+                    useAnonymousNames: $glanceAnonymousNames,
+                    isAskAgainDisabled: viewModel.isRunning,
+                    onExpandCompare: {
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                            InlineGlanceTogglePolicy.expandToCompare(turnID: turn.id, in: &glanceOverrides)
+                        }
+                    },
+                    onAskAgain: { reaskTurn(turn) },
+                    onSharePoster: { shareTurnPoster(turn) },
+                    onEditTurn: onEditTurn.map { f in { f(turn.id) } },
+                    onFoldTurn: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                            TurnFold.toggle(turn.id, in: &collapsedTurns)
+                        }
+                    }
+                )
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.985, anchor: .top)),
+                    removal: .opacity
+                ))
+            } else {
+                ModeTurnCard(
+                    title: ConversationMode.compare.turnCardTitle,
+                    subtitle: isCollapsed ? TurnFold.preview(turn) : "双模型并排对照，裁判给出结论",
+                    icon: "rectangle.split.2x1.fill",
+                    tint: compareTint,
+                    collapsed: isCollapsed,
+                    summaryMeta: TurnFold.summaryMeta(
+                        panelCount: panelCount,
+                        imageCount: turn.images?.count ?? 0,
+                        badge: statusTag
+                    ),
+                    onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
+                ) {
+                    if let glanceData {
+                        TurnGlanceCollapseBar(
+                            summary: glanceData.compactBannerSummary(anonymous: glanceAnonymousNames),
+                            hasDisagreement: glanceData.hasDisagreement
+                        ) {
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                                InlineGlanceTogglePolicy.collapseToGlance(turnID: turn.id, in: &glanceOverrides)
+                            }
+                        }
+                    }
+                    PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
+                                 onFork: { viewModel.forkConversation(fromTurnID: turn.id) },
+                                 onEdit: onEditTurn.map { f in { f(turn.id) } },
+                                 onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
+                                 onExportReport: onExportTurn.map { f in { f(turn.id) } },
+                                 onShareImage: onShareTurn.map { f in { f(turn.id) } })
             let nonEmptyCount = turn.orderedPanelConfigs.prefix(2).filter { cfg in
                 !(turn.responses[cfg.id.uuidString] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }.count
@@ -184,6 +232,34 @@ struct CompareTurnsView: View {
                 )
             }
             TurnSourcesStrip(turn: turn)
+                }
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .move(edge: .top)),
+                    removal: .opacity
+                ))
+            }
+        }
+        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: showsGlance)
+    }
+
+    private func reaskTurn(_ turn: Turn) {
+        let trimmed = turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !viewModel.isRunning else { return }
+        if !viewModel.providersForCurrentSend().panel.isEmpty {
+            viewModel.prompt = trimmed
+            viewModel.send()
+        } else if let onEditTurn {
+            onEditTurn(turn.id)
+        } else {
+            viewModel.prefillFollowUpPrompt(trimmed)
+        }
+    }
+
+    private func shareTurnPoster(_ turn: Turn) {
+        if let onShareTurn {
+            onShareTurn(turn.id)
+        } else {
+            AnswerImageExporter.copyTurnToClipboard(turn: turn, mode: .compare)
         }
     }
 
