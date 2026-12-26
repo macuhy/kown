@@ -1002,3 +1002,1219 @@ enum SocialQuotePosterRenderer {
         return mutableData as Data
     }
 }
+
+
+// MARK: - 金句画报与动态声波预览导出工坊（适配 iPhone Duo 双屏 + macOS 宽屏 + 严格 AnyView 浅栈）
+
+/// 工坊工作模式页签。
+enum SocialQuoteStudioTab: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case quotePoster
+    case audiogramVideo
+    case showNotes
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .quotePoster:    return "金句画报"
+        case .audiogramVideo: return "声波短视频"
+        case .showNotes:      return "Show Notes"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .quotePoster:    return "photo.artframe"
+        case .audiogramVideo: return "waveform.badge.mic"
+        case .showNotes:      return "list.bullet.rectangle.portrait"
+        }
+    }
+}
+
+/// iPhone Duo 形态自适应布局策略（纯逻辑结构体，便于单测验证外屏/内屏折痕避让/桌面宽屏）。
+struct SocialQuoteStudioLayoutPolicy: Equatable, Sendable {
+    let posture: DuoDisplayPosture
+    let isSplitLayout: Bool
+    let hingeGutter: CGFloat
+    let inspectorWidth: CGFloat?
+    let minimumControlHeight: CGFloat
+    let stageHorizontalPadding: CGFloat
+
+    static func resolve(for context: iPhoneDuoLayoutContext) -> SocialQuoteStudioLayoutPolicy {
+        switch context.posture {
+        case .outerCompact:
+            return SocialQuoteStudioLayoutPolicy(
+                posture: .outerCompact,
+                isSplitLayout: false,
+                hingeGutter: 0,
+                inspectorWidth: nil,
+                minimumControlHeight: iPhoneDuoChromeMetrics.minimumTouchTarget,
+                stageHorizontalPadding: 14
+            )
+        case .innerUnfolded:
+            return SocialQuoteStudioLayoutPolicy(
+                posture: .innerUnfolded,
+                isSplitLayout: true,
+                hingeGutter: iPhoneDuoSpec.innerHingeSafeGutter,
+                inspectorWidth: nil,
+                minimumControlHeight: iPhoneDuoChromeMetrics.minimumTouchTarget,
+                stageHorizontalPadding: 16
+            )
+        case .desktopWide:
+            return SocialQuoteStudioLayoutPolicy(
+                posture: .desktopWide,
+                isSplitLayout: true,
+                hingeGutter: 16,
+                inspectorWidth: 388,
+                minimumControlHeight: 32,
+                stageHorizontalPadding: 20
+            )
+        }
+    }
+}
+
+/// 金句画报与 1080p MP4 动态声波短视频工坊主视图。
+struct SocialQuoteAndAudiogramView: View {
+    private let initialExtraction: SocialQuoteExtractionResult
+    private let sourceAudioURL: URL?
+    private let sourceTimedLines: [PodcastTimedLine]
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoLayout
+
+    @State private var activeTab: SocialQuoteStudioTab = .quotePoster
+    @State private var highlights: [SocialQuoteHighlight]
+    @State private var contrastingPairs: [SocialContrastingQuotePair]
+    @State private var selectedHighlightID: UUID?
+    @State private var selectedPairID: UUID?
+
+    @State private var editableQuoteText: String
+    @State private var editableSpeaker: String
+    @State private var editableContextTitle: String
+    @State private var selectedStyle: SocialQuotePosterStyle
+    @State private var selectedAspectRatio: SocialQuoteAspectRatio
+    @State private var showTimestamp = true
+    @State private var showWatermark = true
+
+    // 动态声波视频参数与导出任务状态
+    @State private var resolution: SocialAudiogramResolution = .fullHD1080p
+    @State private var videoDurationSeconds: Double = 8.0
+    @State private var isAnimatingPreview = true
+    @State private var previewWaveformEnvelope: [Float] = []
+    @State private var isExportingMP4 = false
+    @State private var exportProgress: SocialAudiogramProgress?
+    @State private var exportTask: Task<Void, Never>?
+    @State private var lastExportedMP4URL: URL?
+
+    // Show Notes 状态
+    @State private var showNotesPlatform: SocialShowNotesPlatform = .xiaoyuzhou
+
+    // 预览舞台自适应与反馈
+    @State private var previewStageWidth: CGFloat = 400
+    @State private var feedbackMessage: String?
+    @State private var feedbackIsError = false
+
+    #if os(iOS)
+    @State private var shareSheetPayload: SocialShareActivityPayload?
+    #endif
+
+    // MARK: - 多种便捷初始化入口
+
+    init(
+        extraction: SocialQuoteExtractionResult,
+        audioURL: URL? = nil,
+        timedLines: [PodcastTimedLine] = [],
+        initialTab: SocialQuoteStudioTab = .quotePoster
+    ) {
+        self.initialExtraction = extraction
+        self.sourceAudioURL = audioURL
+        self.sourceTimedLines = timedLines
+
+        let firstQuote = extraction.highlights.first ?? SocialQuoteHighlight(
+            text: "真正决定长期胜负的，从来不是短期噪音，而是可复利的判断力。",
+            speaker: "Kown AI",
+            contextTitle: extraction.contextTitle.isEmpty ? "高光金句" : extraction.contextTitle,
+            score: 88,
+            tags: [.insight]
+        )
+        let list = extraction.highlights.isEmpty ? [firstQuote] : extraction.highlights
+        let firstPair = extraction.contrastingPairs.first
+        let defaultStyle: SocialQuotePosterStyle = (extraction.sourceKind == .debate && firstPair != nil)
+            ? .dualAIDialogue
+            : .vinylRecord
+        let defaultRatio: SocialQuoteAspectRatio = (initialTab == .audiogramVideo)
+            ? .vertical9x16
+            : .portrait3x4
+
+        _activeTab = State(initialValue: initialTab)
+        _highlights = State(initialValue: list)
+        _contrastingPairs = State(initialValue: extraction.contrastingPairs)
+        _selectedHighlightID = State(initialValue: firstQuote.id)
+        _selectedPairID = State(initialValue: firstPair?.id)
+        _editableQuoteText = State(initialValue: firstQuote.text)
+        _editableSpeaker = State(initialValue: firstQuote.speaker)
+        _editableContextTitle = State(initialValue: firstQuote.contextTitle)
+        _selectedStyle = State(initialValue: defaultStyle)
+        _selectedAspectRatio = State(initialValue: defaultRatio)
+        _previewWaveformEnvelope = State(
+            initialValue: SocialAudiogramExporter.synthesizedSpeechEnvelope(
+                buckets: 64,
+                seedText: firstQuote.text
+            )
+        )
+    }
+
+    init(turn: Turn, mode: ConversationMode, conversationTitle: String = "") {
+        let extraction = SocialQuoteExtractor.extract(from: turn, mode: mode, conversationTitle: conversationTitle)
+        self.init(extraction: extraction)
+    }
+
+    init(conversation: Conversation) {
+        let extraction = SocialQuoteExtractor.extract(from: conversation)
+        self.init(extraction: extraction)
+    }
+
+    init(episode: PodcastEpisode, initialTab: SocialQuoteStudioTab = .audiogramVideo) {
+        let extraction = SocialQuoteExtractor.extract(from: episode)
+        let audioURL = PodcastStudioService.audioURL(for: episode)
+        let existingURL = FileManager.default.fileExists(atPath: audioURL.path) ? audioURL : nil
+        self.init(
+            extraction: extraction,
+            audioURL: existingURL,
+            timedLines: episode.timedLines,
+            initialTab: initialTab
+        )
+    }
+
+    init(text: String, speaker: String = "Kown AI", contextTitle: String = "深度金句") {
+        let extraction = SocialQuoteExtractor.extract(from: text, speaker: speaker, contextTitle: contextTitle)
+        self.init(extraction: extraction)
+    }
+
+    // MARK: - 衍生计算属性
+
+    private var layoutPolicy: SocialQuoteStudioLayoutPolicy {
+        SocialQuoteStudioLayoutPolicy.resolve(for: duoLayout)
+    }
+
+    private var activeQuote: SocialQuoteHighlight {
+        var base = highlights.first(where: { $0.id == selectedHighlightID }) ?? highlights[0]
+        let trimmedText = editableQuoteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSpeaker = editableSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContext = editableContextTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedText.isEmpty { base.text = trimmedText }
+        if !trimmedSpeaker.isEmpty { base.speaker = trimmedSpeaker }
+        base.contextTitle = trimmedContext
+        return base
+    }
+
+    private var activePair: SocialContrastingQuotePair? {
+        contrastingPairs.first(where: { $0.id == selectedPairID }) ?? contrastingPairs.first
+    }
+
+    private var currentPosterPayload: SocialQuotePosterPayload {
+        SocialQuotePosterPayload(
+            quote: activeQuote,
+            contrastingPair: activePair,
+            style: selectedStyle,
+            aspectRatio: selectedAspectRatio,
+            showTimestamp: showTimestamp,
+            showWatermark: showWatermark
+        )
+    }
+
+    private var currentShowNotesDocument: SocialShowNotesDocument {
+        SocialShowNotesGenerator.generate(
+            title: editableContextTitle.isEmpty ? initialExtraction.contextTitle : editableContextTitle,
+            summary: initialExtraction.summary,
+            chapters: initialExtraction.suggestedChapters,
+            highlights: highlights,
+            platform: showNotesPlatform
+        )
+    }
+
+    private var currentAudiogramConfig: SocialAudiogramConfig {
+        let clipStart = activeQuote.timestampStart ?? 0
+        let subtitles = sourceTimedLines.isEmpty
+            ? []
+            : SocialAudiogramExporter.buildSubtitles(
+                from: sourceTimedLines,
+                clipStart: clipStart,
+                duration: videoDurationSeconds
+            )
+        return SocialAudiogramConfig(
+            quote: activeQuote,
+            contrastingPair: activePair,
+            subtitles: subtitles,
+            style: selectedStyle,
+            aspectRatio: selectedAspectRatio,
+            resolution: resolution,
+            fps: 30,
+            durationSeconds: videoDurationSeconds,
+            clipStartSeconds: clipStart,
+            clipEndSeconds: clipStart + videoDurationSeconds,
+            audioURL: sourceAudioURL,
+            barCount: 32,
+            showWatermark: showWatermark
+        )
+    }
+
+    // MARK: - 主视图树（严格 ≤5 修饰符 + AnyView 浅栈边界）
+
+    var body: some View {
+        rootContainer
+            .task(id: sourceAudioURL) {
+                await refreshWaveformEnvelope()
+            }
+            .onDisappear {
+                exportTask?.cancel()
+            }
+            .kownEraseToAnyView()
+    }
+
+    private var rootContainer: AnyView {
+        let base = VStack(spacing: 0) {
+            studioHeader
+            Divider()
+            mainContentBody
+            Divider()
+            studioFooterBar
+        }
+        .kownEraseToAnyView()
+
+        #if os(macOS)
+        return base
+            .frame(minWidth: 880, idealWidth: 1020, minHeight: 680, idealHeight: 780)
+            .kownEraseToAnyView()
+        #else
+        return base
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .sheet(item: $shareSheetPayload) { item in
+                SocialShareActivitySheet(activityItems: item.items)
+            }
+            .kownEraseToAnyView()
+        #endif
+    }
+
+    // MARK: - 顶部标题栏
+
+    private var studioHeader: AnyView {
+        HStack(spacing: 12) {
+            headerIconBadge
+            headerTitleStack
+            Spacer(minLength: 8)
+            if layoutPolicy.isSplitLayout {
+                studioTabPicker
+                    .frame(maxWidth: 320)
+                    .kownEraseToAnyView()
+            }
+            Button("完成") {
+                exportTask?.cancel()
+                dismiss()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .kownEraseToAnyView()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var headerIconBadge: AnyView {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(red: 0.90, green: 0.44, blue: 0.24), Color(red: 0.54, green: 0.22, blue: 0.72)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Image(systemName: "waveform.and.magnifyingglass")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 34, height: 34)
+        .kownEraseToAnyView()
+    }
+
+    private var headerTitleStack: AnyView {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("金句画报 & 声波短视频工坊")
+                .font(.system(.headline, design: .rounded).weight(.bold))
+                .lineLimit(1)
+            Text("5 款画报模板 · 3× PNG · 1080p MP4 · 播客 Show Notes")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var studioTabPicker: AnyView {
+        Picker("工坊模式", selection: $activeTab) {
+            ForEach(SocialQuoteStudioTab.allCases) { tab in
+                Label(tab.displayName, systemImage: tab.symbol).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 主体区域（Duo 7.6" 双栏避让折痕 / 桌面双栏 / 5.4" 外屏单列）
+
+    private var mainContentBody: AnyView {
+        let policy = layoutPolicy
+        if activeTab == .showNotes {
+            return showNotesWorkbench.kownEraseToAnyView()
+        }
+        if policy.isSplitLayout {
+            return splitWorkbench(policy: policy).kownEraseToAnyView()
+        }
+        return compactSingleColumnWorkbench.kownEraseToAnyView()
+    }
+
+    private func splitWorkbench(policy: SocialQuoteStudioLayoutPolicy) -> AnyView {
+        HStack(spacing: 0) {
+            previewStagePane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .kownEraseToAnyView()
+
+            if policy.posture == .innerUnfolded {
+                hingeGutterSpacer(width: policy.hingeGutter)
+            } else {
+                Divider()
+            }
+
+            inspectorScrollPane(width: policy.inspectorWidth)
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func hingeGutterSpacer(width: CGFloat) -> AnyView {
+        ZStack {
+            Color.platformWindowBackground
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 1)
+        }
+        .frame(width: width)
+        .kownEraseToAnyView()
+    }
+
+    private func inspectorScrollPane(width: CGFloat?) -> AnyView {
+        let scroll = ScrollView {
+            inspectorControlsContent
+                .padding(16)
+                .kownEraseToAnyView()
+        }
+        .background(Color.platformWindowBackground)
+        .kownEraseToAnyView()
+
+        if let fixedWidth = width {
+            return scroll.frame(width: fixedWidth).kownEraseToAnyView()
+        }
+        return scroll.frame(maxWidth: .infinity, maxHeight: .infinity).kownEraseToAnyView()
+    }
+
+    private var compactSingleColumnWorkbench: AnyView {
+        ScrollView {
+            VStack(spacing: 14) {
+                studioTabPicker
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .kownEraseToAnyView()
+                previewStageCard
+                inspectorControlsContent
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 16)
+                    .kownEraseToAnyView()
+            }
+            .kownEraseToAnyView()
+        }
+        .background(Color.platformWindowBackground)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 左侧实时预览舞台（支持静态画报 + 动态声波 TimelineView 动画预览）
+
+    private var previewStagePane: AnyView {
+        ScrollView {
+            previewStageCard
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+                .kownEraseToAnyView()
+        }
+        .background(stageGradientBackground)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 120, abs(previewStageWidth - newWidth) > 1 {
+                previewStageWidth = newWidth
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var stageGradientBackground: AnyView {
+        LinearGradient(
+            colors: [
+                Color.primary.opacity(0.03),
+                Color(red: 0.24, green: 0.32, blue: 0.56).opacity(0.06)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .kownEraseToAnyView()
+    }
+
+    private var previewStageCard: AnyView {
+        VStack(spacing: 12) {
+            previewStageBadgeRow
+            liveFittedPosterPreview
+            if activeTab == .audiogramVideo {
+                audiogramPreviewTransportBar
+            }
+        }
+        .padding(.horizontal, layoutPolicy.stageHorizontalPadding)
+        .kownEraseToAnyView()
+    }
+
+    private var previewStageBadgeRow: AnyView {
+        HStack(spacing: 8) {
+            Label(selectedStyle.displayName, systemImage: selectedStyle.symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Spacer()
+            let resTag = activeTab == .audiogramVideo
+                ? "\(resolution.shortEdgePixels)p MP4 · \(selectedAspectRatio.shortBadge)"
+                : "3× PNG · \(selectedAspectRatio.shortBadge)"
+            Text(resTag)
+                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var liveFittedPosterPreview: AnyView {
+        let payload = currentPosterPayload
+        let canvasSize = payload.aspectRatio.canvasPointSize
+        let maxW = max(240, min(420, previewStageWidth - 36))
+        let maxH: CGFloat = duoLayout.isOuterCompact ? 420 : 540
+        let scale = min(1.0, min(maxW / canvasSize.width, maxH / canvasSize.height))
+        let isAnimated = activeTab == .audiogramVideo && isAnimatingPreview
+
+        return TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isAnimated)) { timeline in
+            let elapsed = isAnimated
+                ? timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: max(1.0, videoDurationSeconds))
+                : 0.0
+            let bars: [Float]? = activeTab == .audiogramVideo
+                ? SocialAudiogramExporter.animatedBarLevels(
+                    envelope: previewWaveformEnvelope,
+                    at: elapsed,
+                    duration: videoDurationSeconds,
+                    barCount: 28
+                )
+                : nil
+            SocialQuotePosterCanvasView(
+                payload: payload,
+                animationPhase: elapsed,
+                liveWaveformSamples: bars
+            )
+            .scaleEffect(scale, anchor: .topLeading)
+            .frame(width: canvasSize.width * scale, height: canvasSize.height * scale, alignment: .topLeading)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
+            .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var audiogramPreviewTransportBar: AnyView {
+        HStack(spacing: 10) {
+            Button {
+                isAnimatingPreview.toggle()
+            } label: {
+                Label(
+                    isAnimatingPreview ? "暂停声波动画" : "播放声波动画",
+                    systemImage: isAnimatingPreview ? "pause.circle.fill" : "play.circle.fill"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .kownEraseToAnyView()
+
+            Spacer()
+
+            Label(
+                sourceAudioURL != nil ? "已挂载播客本地音轨" : "静音演示轨（可直接出片）",
+                systemImage: sourceAudioURL != nil ? "waveform" : "speaker.slash"
+            )
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.platformControlBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 右侧控制与编辑面板
+
+    private var inspectorControlsContent: AnyView {
+        VStack(alignment: .leading, spacing: 18) {
+            quoteSelectorSection
+            if !contrastingPairs.isEmpty {
+                contrastingPairSection
+            }
+            styleSelectorSection
+            aspectRatioSection
+            inlineQuoteEditorSection
+            if activeTab == .audiogramVideo {
+                audiogramExportSettingsSection
+            }
+            posterOptionsSection
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var quoteSelectorSection: AnyView {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("精选高光金句（\(highlights.count) 条）", symbol: "sparkles")
+            ForEach(Array(highlights.enumerated()), id: \.element.id) { idx, item in
+                quotePickRow(index: idx, item: item)
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func quotePickRow(index: Int, item: SocialQuoteHighlight) -> AnyView {
+        let isSelected = item.id == selectedHighlightID
+        return Button {
+            selectHighlight(item)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("#\(index + 1) \(item.speaker)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    if let tag = item.tags.first {
+                        Text(tag.displayName)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(Int(item.score.rounded())) 分")
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(item.text)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: layoutPolicy.minimumControlHeight, alignment: .leading)
+            .background(
+                (isSelected ? Color.accentColor.opacity(0.12) : Color.platformControlBackground.opacity(0.65)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.65) : KownTheme.hairline, lineWidth: 1)
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    private var contrastingPairSection: AnyView {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("对立观点交锋对（适配「双AI对话」）", symbol: "bolt.horizontal.fill")
+            ForEach(contrastingPairs) { pair in
+                let isSelected = pair.id == selectedPairID && selectedStyle == .dualAIDialogue
+                Button {
+                    selectedPairID = pair.id
+                    selectedStyle = .dualAIDialogue
+                    showFeedback("已切换至对立金句对：\(pair.leftQuote.speaker) vs \(pair.rightQuote.speaker)", isError: false)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(pair.summaryHook)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(pair.leftQuote.speaker) ↔ \(pair.rightQuote.speaker) · 张力 \(Int(pair.tensionScore.rounded()))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, minHeight: layoutPolicy.minimumControlHeight, alignment: .leading)
+                    .background(
+                        (isSelected ? Color.orange.opacity(0.14) : Color.platformControlBackground.opacity(0.55)),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .kownEraseToAnyView()
+                }
+                .buttonStyle(.plain)
+                .kownEraseToAnyView()
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var styleSelectorSection: AnyView {
+        let columns = [GridItem(.adaptive(minimum: 100), spacing: 8)]
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("画报 & 视频视觉模板（5 款）", symbol: "paintpalette.fill")
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(SocialQuotePosterStyle.allCases) { style in
+                    styleOptionButton(style)
+                }
+            }
+            .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func styleOptionButton(_ style: SocialQuotePosterStyle) -> AnyView {
+        let selected = style == selectedStyle
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                selectedStyle = style
+            }
+        } label: {
+            VStack(spacing: 5) {
+                Image(systemName: style.symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                Text(style.displayName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: layoutPolicy.minimumControlHeight)
+            .background(
+                (selected ? Color.accentColor.opacity(0.14) : Color.platformControlBackground.opacity(0.60)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor : KownTheme.hairline, lineWidth: selected ? 1.4 : 0.8)
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    private var aspectRatioSection: AnyView {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("画幅比例（1:1 / 3:4 / 9:16）", symbol: "aspectratio.fill")
+            HStack(spacing: 8) {
+                ForEach(SocialQuoteAspectRatio.allCases) { ratio in
+                    ratioOptionButton(ratio)
+                }
+            }
+            .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private func ratioOptionButton(_ ratio: SocialQuoteAspectRatio) -> AnyView {
+        let selected = ratio == selectedAspectRatio
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                selectedAspectRatio = ratio
+            }
+        } label: {
+            VStack(spacing: 2) {
+                Text(ratio.shortBadge)
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                Text(ratio.displayName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: layoutPolicy.minimumControlHeight)
+            .background(
+                (selected ? Color.accentColor.opacity(0.14) : Color.platformControlBackground.opacity(0.60)),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor : KownTheme.hairline, lineWidth: selected ? 1.4 : 0.8)
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    private var inlineQuoteEditorSection: AnyView {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionHeader("金句精修（即时同步画布）", symbol: "pencil.line")
+                Spacer()
+                Button("恢复原文") {
+                    if let current = highlights.first(where: { $0.id == selectedHighlightID }) {
+                        selectHighlight(current)
+                    }
+                }
+                .font(.caption2.weight(.semibold))
+                .buttonStyle(.borderless)
+            }
+            TextEditor(text: $editableQuoteText)
+                .font(.callout)
+                .frame(minHeight: 74, maxHeight: 112)
+                .padding(6)
+                .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(KownTheme.hairline, lineWidth: 1)
+                }
+                .kownEraseToAnyView()
+
+            HStack(spacing: 8) {
+                TextField("发言者 / 主播", text: $editableSpeaker)
+                    .textFieldStyle(.roundedBorder)
+                TextField("主题 / 节目名", text: $editableContextTitle)
+                    .textFieldStyle(.roundedBorder)
+            }
+            .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var audiogramExportSettingsSection: AnyView {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("1080p MP4 声波合成参数", symbol: "film.stack")
+
+            Picker("导出清晰度", selection: $resolution) {
+                Text("1080p 高清").tag(SocialAudiogramResolution.fullHD1080p)
+                Text("720p 快速").tag(SocialAudiogramResolution.hd720p)
+            }
+            .pickerStyle(.segmented)
+            .kownEraseToAnyView()
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("视频时长")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text("\(Int(videoDurationSeconds.rounded())) 秒 · 30 fps")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $videoDurationSeconds, in: 3...30, step: 1)
+                    .disabled(isExportingMP4)
+            }
+            .kownEraseToAnyView()
+
+            if isExportingMP4, let progress = exportProgress {
+                mp4ExportProgressCard(progress)
+            }
+        }
+        .padding(12)
+        .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private func mp4ExportProgressCard(_ progress: SocialAudiogramProgress) -> AnyView {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(progress.phase.displayName)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(Int((progress.fractionCompleted * 100).rounded()))%")
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+            }
+            ProgressView(value: progress.fractionCompleted, total: 1.0)
+                .progressViewStyle(.linear)
+            HStack {
+                Text("已渲染 \(progress.renderedFrames) / \(progress.totalFrames) 帧")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("取消导出", role: .destructive) {
+                    cancelMP4Export()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .kownEraseToAnyView()
+    }
+
+    private var posterOptionsSection: AnyView {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("显示时间戳角标", isOn: $showTimestamp)
+                .font(.caption)
+            Toggle("显示 Kown 工坊水印", isOn: $showWatermark)
+                .font(.caption)
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - Show Notes 独立工作区（小宇宙 / Apple Podcasts / Markdown）
+
+    private var showNotesWorkbench: AnyView {
+        let doc = currentShowNotesDocument
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if !layoutPolicy.isSplitLayout {
+                    studioTabPicker
+                }
+                HStack(spacing: 10) {
+                    ForEach(SocialShowNotesPlatform.allCases) { platform in
+                        showNotesPlatformButton(platform)
+                    }
+                }
+                .kownEraseToAnyView()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        sectionHeader("已生成 \(doc.platform.displayName) Show Notes（含 \(doc.chapters.count) 个章节时间戳）", symbol: doc.platform.symbol)
+                        Spacer()
+                        Button {
+                            Platform.copyText(doc.formattedText)
+                            showFeedback("已复制 \(doc.platform.displayName) Show Notes 到剪贴板", isError: false)
+                        } label: {
+                            Label("一键复制全文", systemImage: "doc.on.doc")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    Text(doc.formattedText)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(14)
+                        .kownEraseToAnyView()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(KownTheme.hairline, lineWidth: 1)
+                        }
+                        .kownEraseToAnyView()
+                }
+                .kownEraseToAnyView()
+            }
+            .padding(16)
+            .kownEraseToAnyView()
+        }
+        .background(Color.platformWindowBackground)
+        .kownEraseToAnyView()
+    }
+
+    private func showNotesPlatformButton(_ platform: SocialShowNotesPlatform) -> AnyView {
+        let selected = platform == showNotesPlatform
+        return Button {
+            showNotesPlatform = platform
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(platform.displayName, systemImage: platform.symbol)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                Text(platform.shortSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: layoutPolicy.minimumControlHeight, alignment: .leading)
+            .background(
+                (selected ? Color.accentColor.opacity(0.14) : Color.platformControlBackground.opacity(0.60)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor : KownTheme.hairline, lineWidth: selected ? 1.4 : 0.8)
+            }
+            .kownEraseToAnyView()
+        }
+        .buttonStyle(.plain)
+        .kownEraseToAnyView()
+    }
+
+    // MARK: - 底部导出操作栏
+
+    private var studioFooterBar: AnyView {
+        HStack(spacing: 10) {
+            if let message = feedbackMessage {
+                Label(message, systemImage: feedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(feedbackIsError ? Color.red : Color.green)
+                    .lineLimit(1)
+            } else {
+                Text(activeTab == .audiogramVideo ? "输出标准 H.264 + AAC MP4，直发抖音/视频号/小红书/X" : "3× 超清 PNG 无损输出")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+            footerActionButtons
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .kownEraseToAnyView()
+    }
+
+    private var footerActionButtons: AnyView {
+        switch activeTab {
+        case .quotePoster:
+            return HStack(spacing: 8) {
+                Button {
+                    copyPosterPNG()
+                } label: {
+                    Label("复制 3× PNG", systemImage: "doc.on.doc.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    exportPosterPNG()
+                } label: {
+                    Label("导出高清画报", systemImage: "square.and.arrow.down.fill")
+                        .font(.subheadline.weight(.bold))
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .kownEraseToAnyView()
+
+        case .audiogramVideo:
+            return HStack(spacing: 8) {
+                if isExportingMP4 {
+                    Button("取消合成", role: .destructive) {
+                        cancelMP4Export()
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    if let url = lastExportedMP4URL, FileManager.default.fileExists(atPath: url.path) {
+                        Button {
+                            revealOrShareURL(url)
+                        } label: {
+                            Label("查看成片", systemImage: "play.rectangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button {
+                        startMP4Export()
+                    } label: {
+                        Label("合成 \(resolution.shortEdgePixels)p MP4", systemImage: "film.fill")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .kownEraseToAnyView()
+
+        case .showNotes:
+            return Button {
+                Platform.copyText(currentShowNotesDocument.formattedText)
+                showFeedback("已复制 Show Notes 到剪贴板", isError: false)
+            } label: {
+                Label("复制 Show Notes", systemImage: "doc.on.doc.fill")
+                    .font(.subheadline.weight(.bold))
+            }
+            .buttonStyle(.borderedProminent)
+            .kownEraseToAnyView()
+        }
+    }
+
+    // MARK: - 交互与导出实现
+
+    private func selectHighlight(_ item: SocialQuoteHighlight) {
+        selectedHighlightID = item.id
+        editableQuoteText = item.text
+        editableSpeaker = item.speaker
+        editableContextTitle = item.contextTitle
+        if sourceAudioURL == nil {
+            previewWaveformEnvelope = SocialAudiogramExporter.synthesizedSpeechEnvelope(
+                buckets: 64,
+                seedText: item.text
+            )
+        }
+    }
+
+    private func refreshWaveformEnvelope() async {
+        let clipStart = activeQuote.timestampStart ?? 0
+        let env = await SocialAudiogramExporter.extractWaveformEnvelope(
+            from: sourceAudioURL,
+            startTime: clipStart,
+            duration: videoDurationSeconds,
+            sampleBuckets: 64
+        )
+        previewWaveformEnvelope = env
+    }
+
+    private func copyPosterPNG() {
+        let ok = SocialQuotePosterRenderer.copyToClipboard(payload: currentPosterPayload)
+        showFeedback(
+            ok ? "已复制 3× 高清金句画报到剪贴板" : "画报渲染失败，请重试",
+            isError: !ok
+        )
+    }
+
+    private func exportPosterPNG() {
+        let payload = currentPosterPayload
+        #if os(macOS)
+        guard let output = SocialQuotePosterRenderer.renderPNG(payload: payload) else {
+            showFeedback("画报渲染失败，无法保存", isError: true)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = SocialQuotePosterRenderer.suggestedFileName(for: payload)
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try output.pngData.write(to: url, options: .atomic)
+                showFeedback("已保存 3× 画报（\(output.pixelWidth)×\(output.pixelHeight)px）", isError: false)
+            } catch {
+                showFeedback("保存失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+        #else
+        guard let fileURL = SocialQuotePosterRenderer.writeTemporaryPNG(payload: payload) else {
+            showFeedback("画报渲染失败，无法调用分享", isError: true)
+            return
+        }
+        var items: [Any] = [fileURL]
+        if let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) {
+            items = [image, fileURL]
+        }
+        shareSheetPayload = SocialShareActivityPayload(items: items)
+        #endif
+    }
+
+    private func startMP4Export() {
+        guard !isExportingMP4 else { return }
+        let config = currentAudiogramConfig
+        let fileName = SocialAudiogramExporter.suggestedFileName(for: config)
+
+        #if os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.nameFieldStringValue = fileName
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let targetURL = panel.url else { return }
+            runMP4ExportTask(config: config, targetURL: targetURL)
+        }
+        #else
+        let targetURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        runMP4ExportTask(config: config, targetURL: targetURL)
+        #endif
+    }
+
+    private func runMP4ExportTask(config: SocialAudiogramConfig, targetURL: URL) {
+        isExportingMP4 = true
+        exportProgress = SocialAudiogramProgress(phase: .preparingAudio, fractionCompleted: 0.02, renderedFrames: 0, totalFrames: 1)
+        feedbackMessage = nil
+
+        exportTask?.cancel()
+        exportTask = Task {
+            do {
+                let result = try await SocialAudiogramExporter.export(
+                    config: config,
+                    outputURL: targetURL
+                ) { progress in
+                    Task { @MainActor in
+                        self.exportProgress = progress
+                    }
+                }
+                await MainActor.run {
+                    self.isExportingMP4 = false
+                    self.exportProgress = nil
+                    self.lastExportedMP4URL = result.outputURL
+                    let kb = max(1, result.fileSizeBytes / 1024)
+                    self.showFeedback(
+                        "MP4 合成完成（\(result.pixelWidth)×\(result.pixelHeight) · \(kb) KB）",
+                        isError: false
+                    )
+                    #if os(iOS)
+                    self.shareSheetPayload = SocialShareActivityPayload(items: [result.outputURL])
+                    #endif
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.isExportingMP4 = false
+                    self.exportProgress = nil
+                    self.showFeedback("已取消 MP4 声波视频合成", isError: false)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isExportingMP4 = false
+                    self.exportProgress = nil
+                    self.showFeedback("MP4 合成失败：\(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
+    private func cancelMP4Export() {
+        exportTask?.cancel()
+        exportTask = nil
+    }
+
+    private func revealOrShareURL(_ url: URL) {
+        #if os(macOS)
+        Platform.revealInExplorer(url)
+        #else
+        shareSheetPayload = SocialShareActivityPayload(items: [url])
+        #endif
+    }
+
+    private func showFeedback(_ message: String, isError: Bool) {
+        feedbackMessage = message
+        feedbackIsError = isError
+    }
+
+    private func sectionHeader(_ title: String, symbol: String) -> AnyView {
+        Label(title, systemImage: symbol)
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.secondary)
+            .kownEraseToAnyView()
+    }
+}
+
+#if os(iOS)
+private struct SocialShareActivityPayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
+private struct SocialShareActivitySheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif
