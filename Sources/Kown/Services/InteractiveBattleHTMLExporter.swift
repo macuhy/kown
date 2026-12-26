@@ -1,5 +1,37 @@
 import Foundation
 
+/// 单家参赛模型的轻量入参（供 2~4 模型全阵容盲测快速导出）。
+struct BattleModelEntry: Identifiable, Equatable, Sendable {
+    let id: String
+    var displayName: String
+    var modelName: String
+    var responseText: String
+    /// 该模型本轮响应耗时（毫秒，可选；揭晓后随身份一并展示）。
+    var latencyMs: Int?
+    /// 可选 token 用量。
+    var tokenUsage: TurnTokenUsage?
+    /// 可选自定义匿名代号（如 `"A"`、`"B"`、`"C"`、`"D"`）。
+    var slotCode: String?
+
+    init(
+        id: String = UUID().uuidString,
+        displayName: String,
+        modelName: String = "",
+        responseText: String,
+        latencyMs: Int? = nil,
+        tokenUsage: TurnTokenUsage? = nil,
+        slotCode: String? = nil
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.modelName = modelName
+        self.responseText = responseText
+        self.latencyMs = latencyMs
+        self.tokenUsage = tokenUsage
+        self.slotCode = slotCode
+    }
+}
+
 /// 互动对战分享页导出选项。
 struct InteractiveBattleExportOptions: Equatable, Sendable {
     /// 默认打开即进入「盲测猜模型模式」：先隐去真实模型名阅读投票，再点击一键揭晓。
@@ -12,19 +44,35 @@ struct InteractiveBattleExportOptions: Equatable, Sendable {
     var includeBracket: Bool
     /// 可选自定义社媒预览卡元数据（未传时自动基于脱敏后的会话生成完整 OpenGraph / Twitter Card）。
     var shareMetadata: SocialShareMetadata?
+    /// 是否在每轮顶部展示匿名版「一眼看结论」核心观点摘要（≥2 模型时生效）。
+    var showGlanceSummary: Bool
+    /// 可选各模型响应耗时（毫秒，key 为 providerID）。
+    var modelLatenciesMs: [String: Int]
+    /// 可选外部预精炼的「一眼看结论」摘要（key 为 Turn.id）。
+    var glanceSummariesByTurnID: [UUID: GlanceVerdictSummary]
+    /// 访客点击投票后是否自动流畅翻转揭晓全部模型真实身份、耗时指标与礼花动效。
+    var autoRevealOnVote: Bool
 
     init(
         startInBlindMode: Bool = true,
         sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions,
         includeScores: Bool = true,
         includeBracket: Bool = true,
-        shareMetadata: SocialShareMetadata? = nil
+        shareMetadata: SocialShareMetadata? = nil,
+        showGlanceSummary: Bool = true,
+        modelLatenciesMs: [String: Int] = [:],
+        glanceSummariesByTurnID: [UUID: GlanceVerdictSummary] = [:],
+        autoRevealOnVote: Bool = true
     ) {
         self.startInBlindMode = startInBlindMode
         self.sanitization = sanitization
         self.includeScores = includeScores
         self.includeBracket = includeBracket
         self.shareMetadata = shareMetadata
+        self.showGlanceSummary = showGlanceSummary
+        self.modelLatenciesMs = modelLatenciesMs
+        self.glanceSummariesByTurnID = glanceSummariesByTurnID
+        self.autoRevealOnVote = autoRevealOnVote
     }
 }
 
@@ -93,6 +141,17 @@ enum InteractiveBattleHTMLExporter {
 
         let initialBodyClass = options.startInBlindMode ? "blind-active" : "revealed-active"
         let safeScript = MiniMarkdown.safeInlineScript(javascript)
+        let blindLineupBadge: String
+        if uniqueModels.count == 4 {
+            blindLineupBadge = "<span class=\"lineup-badge\">🎭 四个 AI 盲猜谁是谁</span>"
+        } else if uniqueModels.count >= 2 {
+            blindLineupBadge = "<span class=\"lineup-badge\">🎭 \(uniqueModels.count) 个 AI 盲猜谁是谁</span>"
+        } else {
+            blindLineupBadge = ""
+        }
+        let heroSubtitleText = uniqueModels.count >= 2
+            ? "单文件离线互动对战页 · \(uniqueModels.count) 家模型匿名同台盲测，投出你的一票即刻翻转揭晓真实身份与耗时指标。"
+            : "单文件离线互动对战页 · 先盲测阅读并投出你的一票，再点击揭晓模型真实身份与评分。"
         let html = """
         <!DOCTYPE html>
         <html lang="zh-CN">
@@ -107,17 +166,19 @@ enum InteractiveBattleHTMLExporter {
         \(css)
         </style>
         </head>
-        <body class="\(initialBodyClass)" data-mode="\(MiniMarkdown.escapeAttribute(safeConv.mode.rawValue))" data-blind-default="\(options.startInBlindMode ? "true" : "false")">
+        <body class="\(initialBodyClass)" data-mode="\(MiniMarkdown.escapeAttribute(safeConv.mode.rawValue))" data-blind-default="\(options.startInBlindMode ? "true" : "false")" data-auto-reveal="\(options.autoRevealOnVote ? "true" : "false")" data-model-count="\(uniqueModels.count)">
+        <canvas id="kown-confetti-canvas" class="confetti-canvas" aria-hidden="true"></canvas>
         <header class="hero">
           <div class="hero-inner">
             <div class="badge-row">
               <span class="mode-badge">\(MiniMarkdown.escape(safeConv.mode.localizedDisplayName)) · \(MiniMarkdown.escape(safeConv.mode.displayName))</span>
+              \(blindLineupBadge)
               <span class="meta-badge">\(safeConv.turns.count) 轮对战</span>
               <span class="meta-badge">\(uniqueModels.count) 个参赛模型</span>
               <span class="safeshare-badge">\(MiniMarkdown.escape(report.summaryText))</span>
             </div>
             <h1>\(MiniMarkdown.escape(title))</h1>
-            <p class="hero-subtitle">单文件离线互动对战页 · 先盲测阅读并投出你的一票，再点击揭晓模型真实身份与评分。</p>
+            <p class="hero-subtitle">\(heroSubtitleText)</p>
             <div class="toolbar">
               <button type="button" id="toggle-blind-btn" class="btn btn-primary" data-action="toggle-blind">
                 \(options.startInBlindMode ? "🔓 揭晓模型身份" : "🎭 切回盲测猜模型模式")
@@ -161,6 +222,61 @@ enum InteractiveBattleHTMLExporter {
         export(conversation: conversation, options: options).html
     }
 
+    /// 2~4（及更多）模型全阵容匿名盲测对战页快捷导出入口（向下兼容双模型对比）。
+    static func exportLineup(
+        title: String,
+        prompt: String,
+        entries: [BattleModelEntry],
+        mode: ConversationMode = .compare,
+        verdictWinnerID: String? = nil,
+        verdictRationale: String? = nil,
+        options: InteractiveBattleExportOptions = InteractiveBattleExportOptions()
+    ) -> InteractiveBattleExportResult {
+        var responses: [String: String] = [:]
+        var snapshot: [String: ProviderConfig] = [:]
+        var tokenUsage: [String: TurnTokenUsage] = [:]
+        var panelOrder: [String] = []
+        var mergedOptions = options
+
+        for entry in entries {
+            let pid = entry.id
+            panelOrder.append(pid)
+            responses[pid] = entry.responseText
+            let uuid = UUID(uuidString: pid) ?? UUID()
+            snapshot[pid] = ProviderConfig(
+                id: uuid,
+                displayName: entry.displayName,
+                kind: .openAICompatible,
+                model: entry.modelName
+            )
+            if let usage = entry.tokenUsage {
+                tokenUsage[pid] = usage
+            }
+            if let latency = entry.latencyMs, latency > 0 {
+                mergedOptions.modelLatenciesMs[pid] = latency
+            }
+        }
+
+        let verdict: CompareVerdict? = verdictWinnerID.map { winnerID in
+            CompareVerdict(
+                winnerProviderID: winnerID,
+                rationale: verdictRationale ?? ""
+            )
+        }
+
+        let turn = Turn(
+            prompt: prompt,
+            systemPrompt: "",
+            responses: responses,
+            providerSnapshot: snapshot,
+            panelOrder: panelOrder,
+            tokenUsage: tokenUsage.isEmpty ? nil : tokenUsage,
+            compareVerdict: verdict
+        )
+        let conv = Conversation(title: title, mode: mode, turns: [turn])
+        return export(conversation: conv, options: mergedOptions)
+    }
+
     // MARK: - Turn Rendering
 
     private static func renderTurnSection(
@@ -171,17 +287,40 @@ enum InteractiveBattleHTMLExporter {
     ) -> String {
         let ids = orderedIDs(turn)
         let aliases = aliasMap(for: ids)
+        let slotCodes = slotCodeMap(for: ids)
+        let fastestPID = fastestProviderID(in: ids, latencies: options.modelLatenciesMs)
+        let winnerPID = resolvedTurnWinnerID(turn: turn)
+        let winnerRealName = winnerPID.map { modelDisplayName($0, in: turn) } ?? ""
+        let winnerAliasName = winnerPID.flatMap { aliases[$0] } ?? ""
 
         var html = """
-        <section class="turn-card" data-turn-index="\(turnIndex)">
+        <section class="turn-card" data-turn-index="\(turnIndex)" data-roster-count="\(ids.count)" data-judge-winner-real="\(MiniMarkdown.escapeAttribute(winnerRealName))" data-judge-winner-alias="\(MiniMarkdown.escapeAttribute(winnerAliasName))">
           <div class="turn-header">
             <span class="turn-pill">第 \(turnIndex + 1) 轮</span>
             <span class="turn-mode">\(MiniMarkdown.escape(mode.localizedDisplayName))</span>
+            \(ids.count >= 2 ? "<span class=\"roster-pill\">\(ids.count) 模型同台盲测</span>" : "")
           </div>
           <div class="prompt-box">
             <div class="prompt-label">提问</div>
             <div class="prompt-body">\(MiniMarkdown.toHTML(turn.prompt.isEmpty ? "_(空提问)_" : turn.prompt))</div>
           </div>
+        """
+
+        // 顶部可选：匿名版「一眼看结论」核心观点摘要（≥2 模型有回答时展示）
+        if options.showGlanceSummary, ids.count >= 2,
+           let glance = resolveGlanceSummary(for: turn, ids: ids, options: options) {
+            html += renderGlanceSummary(
+                glance: glance,
+                turn: turn,
+                ids: ids,
+                aliases: aliases,
+                startBlind: options.startInBlindMode
+            )
+        }
+
+        // 投票揭晓提示条（访客投票翻转揭晓后由 JS 填充展示）
+        html += """
+          <div class="reveal-banner" data-reveal-banner="\(turnIndex)" hidden></div>
         """
 
         // Tabs bar (visible in tab layout)
@@ -199,29 +338,44 @@ enum InteractiveBattleHTMLExporter {
             }
             html += "</div>\n"
 
-            // Response cards grid
-            html += "<div class=\"battle-grid\" data-layout-target>\n"
+            // Response cards grid (2~4 模型全阵容自适应布局)
+            let gridRosterClass = ids.count >= 2 && ids.count <= 4 ? " battle-grid-\(ids.count)" : ""
+            html += "<div class=\"battle-grid\(gridRosterClass)\" data-layout-target data-roster-count=\"\(ids.count)\">\n"
             for (idx, pid) in ids.enumerated() {
                 let realName = modelDisplayName(pid, in: turn)
                 let alias = aliases[pid] ?? "模型 \(idx + 1)"
+                let slot = slotCodes[pid] ?? "\(idx + 1)"
                 let modelSlug = turn.providerSnapshot[pid]?.model ?? ""
                 let bodyText = turn.errors[pid].flatMap { $0.isEmpty ? nil : "> 错误: \($0)" }
                     ?? turn.responses[pid]
                     ?? "_(无回答)_"
                 let isWinner = isTurnWinner(pid: pid, turn: turn)
                 let activeClass = idx == 0 ? " tab-active" : ""
+                let latencyMs = options.modelLatenciesMs[pid]
+                let latencyLabel = latencyMs.map { formatLatency($0) } ?? ""
+                let isFastest = (fastestPID == pid && latencyMs != nil)
+                let metricsHTML = renderModelMetrics(
+                    responseText: turn.responses[pid] ?? "",
+                    latencyMs: latencyMs,
+                    isFastest: isFastest,
+                    usage: turn.tokenUsage?[pid]
+                )
 
                 html += """
-                  <article class="model-card\(activeClass)" id="turn-\(turnIndex)-model-\(idx)" data-turn="\(turnIndex)" data-model-index="\(idx)" data-winner="\(isWinner ? "true" : "false")">
+                  <article class="model-card\(activeClass)" id="turn-\(turnIndex)-model-\(idx)" data-turn="\(turnIndex)" data-model-index="\(idx)" data-slot="\(MiniMarkdown.escapeAttribute(slot))" data-winner="\(isWinner ? "true" : "false")" data-latency="\(MiniMarkdown.escapeAttribute(latencyLabel))">
                     <div class="model-card-head">
-                      <div>
+                      <div class="model-identity">
                         <h3 class="model-title">
+                          <span class="slot-badge">\(MiniMarkdown.escape(slot))</span>
                           <span class="model-name" data-real="\(MiniMarkdown.escapeAttribute(realName))" data-alias="\(MiniMarkdown.escapeAttribute(alias))">\(MiniMarkdown.escape(options.startInBlindMode ? alias : realName))</span>
                           \(isWinner ? "<span class=\"winner-badge reveal-only\">🏆 裁判胜出</span>" : "")
                         </h3>
-                        <div class="model-sub reveal-only">\(MiniMarkdown.escape(modelSlug))</div>
+                        <div class="model-meta-line reveal-only">
+                          \(modelSlug.isEmpty ? "" : "<span class=\"model-sub\">\(MiniMarkdown.escape(modelSlug))</span>")
+                          \(metricsHTML)
+                        </div>
                       </div>
-                      <button type="button" class="vote-btn" data-vote-turn="\(turnIndex)" data-vote-alias="\(MiniMarkdown.escapeAttribute(alias))" data-vote-real="\(MiniMarkdown.escapeAttribute(realName))">
+                      <button type="button" class="vote-btn" data-vote-turn="\(turnIndex)" data-vote-alias="\(MiniMarkdown.escapeAttribute(alias))" data-vote-real="\(MiniMarkdown.escapeAttribute(realName))" data-vote-slot="\(MiniMarkdown.escapeAttribute(slot))" data-vote-latency="\(MiniMarkdown.escapeAttribute(latencyLabel))">
                         👍 投它一票
                       </button>
                     </div>
@@ -446,6 +600,133 @@ enum InteractiveBattleHTMLExporter {
         return html
     }
 
+    // MARK: - Glance Summary & Metrics Rendering
+
+    private static func resolveGlanceSummary(
+        for turn: Turn,
+        ids: [String],
+        options: InteractiveBattleExportOptions
+    ) -> GlanceVerdictSummary? {
+        if var external = options.glanceSummariesByTurnID[turn.id], !external.cards.isEmpty {
+            if options.sanitization.enabled {
+                external.consensusHeadline = ExportSanitizer.sanitize(external.consensusHeadline, options: options.sanitization).text
+                if let div = external.divergenceSubtitle {
+                    external.divergenceSubtitle = ExportSanitizer.sanitize(div, options: options.sanitization).text
+                }
+                external.cards = external.cards.map { card in
+                    var c = card
+                    c.heroVerdict = ExportSanitizer.sanitize(c.heroVerdict, options: options.sanitization).text
+                    c.oneLineReason = ExportSanitizer.sanitize(c.oneLineReason, options: options.sanitization).text
+                    return c
+                }
+            }
+            return external
+        }
+
+        let entries: [GlanceResponseEntry] = ids.enumerated().compactMap { idx, pid in
+            let text = (turn.responses[pid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let real = modelDisplayName(pid, in: turn)
+            let modelName = turn.providerSnapshot[pid]?.model ?? ""
+            let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            let slot = idx < letters.count ? String(letters[idx]) : "\(idx + 1)"
+            return GlanceResponseEntry(
+                id: UUID(uuidString: pid) ?? UUID(),
+                providerName: real,
+                modelName: modelName,
+                responseText: text,
+                slotCode: slot
+            )
+        }
+        guard entries.count >= 2 else { return nil }
+        return GlanceVerdictExtractor.extractInstant(
+            turnID: turn.id,
+            prompt: turn.prompt,
+            entries: entries,
+            anonymizeLabels: true
+        )
+    }
+
+    private static func renderGlanceSummary(
+        glance: GlanceVerdictSummary,
+        turn: Turn,
+        ids: [String],
+        aliases: [String: String],
+        startBlind: Bool
+    ) -> String {
+        let count = glance.cards.count
+        let gridClass = (count >= 2 && count <= 4) ? " glance-grid-\(count)" : ""
+        let divergenceHTML: String
+        if let div = glance.divergenceSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !div.isEmpty {
+            divergenceHTML = "<span class=\"glance-divergence\">⚡ \(MiniMarkdown.escape(div))</span>"
+        } else {
+            divergenceHTML = ""
+        }
+
+        var html = """
+        <div class="glance-board" data-glance-count="\(count)">
+          <div class="glance-head">
+            <span class="glance-tag">⚡ 一眼看结论 · 匿名速览</span>
+            <strong class="glance-headline">\(MiniMarkdown.escape(glance.consensusHeadline))</strong>
+            \(divergenceHTML)
+          </div>
+          <div class="glance-grid\(gridClass)">
+        """
+
+        for (idx, card) in glance.cards.enumerated() {
+            let pid = idx < ids.count ? ids[idx] : nil
+            let realName = pid.map { modelDisplayName($0, in: turn) } ?? (card.providerName.isEmpty ? card.displayLabel : card.providerName)
+            let alias = pid.flatMap { aliases[$0] } ?? "模型 \(card.slotCode)"
+            let dissentClass = card.isMinorityDissent ? " minority" : ""
+            html += """
+            <div class="glance-card\(dissentClass)" data-slot="\(MiniMarkdown.escapeAttribute(card.slotCode))">
+              <div class="glance-card-top">
+                <span class="model-name" data-real="\(MiniMarkdown.escapeAttribute(realName))" data-alias="\(MiniMarkdown.escapeAttribute(alias))">\(MiniMarkdown.escape(startBlind ? alias : realName))</span>
+                \(card.isMinorityDissent ? "<span class=\"dissent-pill\">少数派</span>" : "")
+              </div>
+              <div class="glance-verdict">\(MiniMarkdown.escape(card.heroVerdict))</div>
+              <div class="glance-reason">\(MiniMarkdown.escape(card.oneLineReason))</div>
+            </div>
+            """
+        }
+
+        html += """
+          </div>
+        </div>
+        """
+        return html
+    }
+
+    private static func renderModelMetrics(
+        responseText: String,
+        latencyMs: Int?,
+        isFastest: Bool,
+        usage: TurnTokenUsage?
+    ) -> String {
+        var chips: [String] = []
+        if let ms = latencyMs, ms > 0 {
+            let fastTag = isFastest ? " · 最快" : ""
+            chips.append("<span class=\"metric-pill\(isFastest ? " metric-fast" : "")\">⏱️ \(MiniMarkdown.escape(formatLatency(ms)))\(fastTag)</span>")
+        }
+        if let usage, (usage.output > 0 || usage.input > 0) {
+            let outCount = usage.output > 0 ? usage.output : usage.input
+            chips.append("<span class=\"metric-pill\">🔢 \(outCount) tok</span>")
+        }
+        let trimmedLen = responseText.trimmingCharacters(in: .whitespacesAndNewlines).count
+        if trimmedLen > 0 {
+            chips.append("<span class=\"metric-pill\">📝 \(trimmedLen) 字</span>")
+        }
+        return chips.joined(separator: "")
+    }
+
+    static func formatLatency(_ ms: Int) -> String {
+        if ms < 1000 {
+            return "\(ms)ms"
+        }
+        let sec = Double(ms) / 1000.0
+        return String(format: "%.2fs", sec)
+    }
+
     // MARK: - Helpers
 
     private static func orderedIDs(_ turn: Turn) -> [String] {
@@ -453,14 +734,45 @@ enum InteractiveBattleHTMLExporter {
         return Array(turn.responses.keys).sorted()
     }
 
-    private static func aliasMap(for ids: [String]) -> [String: String] {
+    private static func slotCodeMap(for ids: [String]) -> [String: String] {
         let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
         var map: [String: String] = [:]
         for (idx, pid) in ids.enumerated() {
-            let suffix = idx < letters.count ? String(letters[idx]) : "\(idx + 1)"
-            map[pid] = "模型 \(suffix)"
+            map[pid] = idx < letters.count ? String(letters[idx]) : "\(idx + 1)"
         }
         return map
+    }
+
+    private static func aliasMap(for ids: [String]) -> [String: String] {
+        let codes = slotCodeMap(for: ids)
+        var map: [String: String] = [:]
+        for pid in ids {
+            map[pid] = "模型 \(codes[pid] ?? "?")"
+        }
+        return map
+    }
+
+    private static func fastestProviderID(in ids: [String], latencies: [String: Int]) -> String? {
+        var best: (id: String, ms: Int)?
+        for pid in ids {
+            guard let ms = latencies[pid], ms > 0 else { continue }
+            if best == nil || ms < best!.ms {
+                best = (pid, ms)
+            }
+        }
+        return best?.id
+    }
+
+    private static func resolvedTurnWinnerID(turn: Turn) -> String? {
+        if let winner = turn.compareVerdict?.winnerProviderID { return winner }
+        if let champ = turn.tournamentRounds?.sorted(by: { $0.index < $1.index }).last?.matches.last?.winnerProviderID {
+            return champ
+        }
+        if let votes = turn.councilVotes,
+           let top = votes.scores.max(by: { $0.value.total < $1.value.total }) {
+            return top.key
+        }
+        return nil
     }
 
     private static func modelDisplayName(_ pid: String, in turn: Turn) -> String {
@@ -529,12 +841,17 @@ enum InteractiveBattleHTMLExporter {
     .hero-inner, .container { max-width: 1180px; margin: 0 auto; }
     .container { padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 24px; }
     .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-    .mode-badge, .meta-badge, .safeshare-badge {
+    .mode-badge, .lineup-badge, .meta-badge, .safeshare-badge {
       font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
     }
     .mode-badge { background: var(--accent); color: #fff; }
+    .lineup-badge { background: linear-gradient(135deg, #7c3aed, #ec4899); color: #fff; }
     .meta-badge { background: var(--surface); border: 1px solid var(--border); color: var(--muted); }
     .safeshare-badge { background: var(--win-soft); color: var(--win); }
+    .confetti-canvas {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      pointer-events: none; z-index: 9999;
+    }
     h1 { margin: 4px 0 6px; font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
     .hero-subtitle { margin: 0 0 16px; color: var(--muted); font-size: 14px; }
     .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -550,11 +867,69 @@ enum InteractiveBattleHTMLExporter {
       background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
       padding: 20px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 16px;
     }
-    .turn-header { display: flex; align-items: center; gap: 8px; }
+    .turn-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .turn-pill { background: var(--accent-soft); color: var(--accent); font-weight: 800; font-size: 12px; padding: 3px 10px; border-radius: 999px; }
     .turn-mode { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .roster-pill { font-size: 11px; font-weight: 700; color: #7c3aed; background: rgba(124, 58, 237, 0.12); padding: 2px 9px; border-radius: 999px; }
     .prompt-box { background: var(--surface-soft); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; }
     .prompt-label { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 4px; }
+    .glance-board {
+      background: linear-gradient(135deg, rgba(37,99,235,0.06), rgba(124,58,237,0.06));
+      border: 1px solid var(--border); border-radius: 16px; padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .glance-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .glance-tag {
+      font-size: 11px; font-weight: 800; padding: 3px 9px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .glance-headline { font-size: 16px; font-weight: 800; letter-spacing: -0.01em; }
+    .glance-divergence {
+      font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 999px;
+      background: rgba(245, 158, 11, 0.15); color: #b45309;
+    }
+    @media (prefers-color-scheme: dark) {
+      .glance-divergence { color: #fbbf24; }
+    }
+    .glance-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .glance-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .glance-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .glance-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .glance-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 13px;
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 4px;
+      transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s ease;
+    }
+    .glance-card.minority {
+      background: rgba(254, 243, 199, 0.65); border-color: rgba(245, 158, 11, 0.45);
+    }
+    @media (prefers-color-scheme: dark) {
+      .glance-card.minority { background: rgba(245, 158, 11, 0.14); border-color: rgba(251, 191, 36, 0.35); }
+    }
+    .glance-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 800; color: var(--muted); }
+    .dissent-pill { font-size: 10px; font-weight: 800; padding: 1px 7px; border-radius: 999px; background: rgba(245, 158, 11, 0.2); color: #b45309; }
+    @media (prefers-color-scheme: dark) { .dissent-pill { color: #fbbf24; } }
+    .glance-verdict { font-size: 20px; font-weight: 900; letter-spacing: -0.02em; line-height: 1.25; }
+    .glance-reason { font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .reveal-banner {
+      background: linear-gradient(135deg, var(--win-soft), var(--accent-soft));
+      border: 1px solid var(--win); color: var(--text);
+      border-radius: 14px; padding: 12px 16px; font-size: 14px; font-weight: 700;
+      animation: bannerPop 0.35s ease;
+    }
+    @keyframes bannerPop {
+      from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes cardFlipReveal {
+      0% { transform: perspective(900px) rotateY(0deg) scale(1); }
+      45% { transform: perspective(900px) rotateY(14deg) scale(0.985); }
+      100% { transform: perspective(900px) rotateY(0deg) scale(1); }
+    }
+    .flip-revealing { animation: cardFlipReveal 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+    @media (prefers-reduced-motion: reduce) {
+      .flip-revealing, .reveal-banner { animation: none !important; }
+    }
     .tab-strip { display: none; flex-wrap: wrap; gap: 8px; }
     body.layout-tabs .tab-strip { display: flex; }
     .tab-btn {
@@ -563,17 +938,40 @@ enum InteractiveBattleHTMLExporter {
     }
     .tab-btn.active { background: var(--accent); color: #fff; border-color: transparent; }
     .battle-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    .battle-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .battle-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .battle-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    @media (max-width: 760px) {
+      .battle-grid-2, .battle-grid-3, .battle-grid-4,
+      .glance-grid-2, .glance-grid-3, .glance-grid-4 {
+        grid-template-columns: 1fr;
+      }
+    }
     body.layout-tabs .battle-grid { display: block; }
     body.layout-tabs .model-card { display: none; }
     body.layout-tabs .model-card.tab-active { display: block; }
     .model-card {
       background: var(--surface-soft); border: 1px solid var(--border); border-radius: 16px;
       padding: 16px; display: flex; flex-direction: column; gap: 10px;
+      transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.35s ease;
     }
     .model-card.voted { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
     .model-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .model-identity { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
     .model-title { margin: 0; font-size: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .slot-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 22px; height: 22px; border-radius: 7px; font-size: 12px; font-weight: 800;
+      background: var(--accent-soft); color: var(--accent); flex-shrink: 0;
+    }
+    .model-meta-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .model-sub { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .metric-pill {
+      font-size: 11px; font-weight: 700; color: var(--muted);
+      background: var(--surface); border: 1px solid var(--border);
+      padding: 1px 7px; border-radius: 999px;
+    }
+    .metric-fast { color: var(--win); background: var(--win-soft); border-color: transparent; }
     .winner-badge { font-size: 11px; background: var(--win-soft); color: var(--win); padding: 2px 8px; border-radius: 999px; }
     .vote-btn {
       border: 1px solid var(--border); background: var(--surface); color: var(--text);
@@ -620,9 +1018,105 @@ enum InteractiveBattleHTMLExporter {
     private static let javascript = """
     (function() {
       let blindMode = document.body.classList.contains('blind-active');
+      const autoRevealOnVote = document.body.dataset.autoReveal !== 'false';
       const votes = {};
 
-      function updateModelLabels() {
+      function triggerFlipAnimation() {
+        document.querySelectorAll('.model-card, .glance-card').forEach(el => {
+          el.classList.remove('flip-revealing');
+          void el.offsetWidth;
+          el.classList.add('flip-revealing');
+        });
+      }
+
+      function launchConfetti() {
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        const canvas = document.getElementById('kown-confetti-canvas');
+        if (!canvas || !canvas.getContext) return;
+        const ctx = canvas.getContext('2d');
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const colors = ['#2563eb', '#7c3aed', '#ec4899', '#10b981', '#f59e0b', '#06b6d4'];
+        const particles = [];
+        for (let i = 0; i < 84; i++) {
+          const angle = (Math.random() * Math.PI) - Math.PI;
+          const speed = 5 + Math.random() * 9;
+          particles.push({
+            x: width * (0.2 + Math.random() * 0.6),
+            y: height * 0.25 + (Math.random() * 40 - 20),
+            vx: Math.cos(angle) * speed + (Math.random() - 0.5) * 6,
+            vy: -Math.abs(Math.sin(angle) * speed) - 2,
+            size: 5 + Math.random() * 6,
+            color: colors[i % colors.length],
+            rot: Math.random() * Math.PI * 2,
+            vrot: (Math.random() - 0.5) * 0.25,
+            life: 1
+          });
+        }
+
+        let frame = 0;
+        function step() {
+          frame++;
+          ctx.clearRect(0, 0, width, height);
+          let alive = false;
+          for (const p of particles) {
+            if (p.life <= 0) continue;
+            p.x += p.vx;
+            p.y += p.vy;
+            p.vy += 0.28;
+            p.vx *= 0.99;
+            p.rot += p.vrot;
+            p.life -= 0.014;
+            if (p.life > 0 && p.y < height + 30) {
+              alive = true;
+              ctx.save();
+              ctx.globalAlpha = Math.max(0, p.life);
+              ctx.translate(p.x, p.y);
+              ctx.rotate(p.rot);
+              ctx.fillStyle = p.color;
+              ctx.fillRect(-p.size / 2, -p.size * 0.3, p.size, p.size * 0.6);
+              ctx.restore();
+            }
+          }
+          if (alive && frame < 110) {
+            requestAnimationFrame(step);
+          } else {
+            ctx.clearRect(0, 0, width, height);
+          }
+        }
+        requestAnimationFrame(step);
+      }
+
+      function updateRevealBanners() {
+        document.querySelectorAll('.turn-card').forEach(section => {
+          const turnIdx = section.dataset.turnIndex;
+          const banner = section.querySelector('[data-reveal-banner]');
+          if (!banner) return;
+          const v = votes[turnIdx];
+          if (!v || blindMode) {
+            banner.hidden = true;
+            banner.textContent = '';
+            return;
+          }
+          const judgeWinner = section.dataset.judgeWinnerReal || '';
+          const latencyNote = v.latency ? (' · 耗时 ' + v.latency) : '';
+          let msg = '🎉 身份已揭晓！你盲选的「' + v.alias + '」真身是 ' + v.real + latencyNote;
+          if (judgeWinner) {
+            msg += (judgeWinner === v.real)
+              ? ' · 🎯 与裁判判定英雄所见略同！'
+              : (' · ⚖️ 裁判选了 ' + judgeWinner + '，你眼光很独到！');
+          }
+          banner.textContent = msg;
+          banner.hidden = false;
+        });
+      }
+
+      function updateModelLabels(animate) {
         document.querySelectorAll('.model-name').forEach(el => {
           el.textContent = blindMode ? (el.dataset.alias || el.dataset.real) : (el.dataset.real || el.dataset.alias);
         });
@@ -632,6 +1126,11 @@ enum InteractiveBattleHTMLExporter {
         }
         document.body.classList.toggle('blind-active', blindMode);
         document.body.classList.toggle('revealed-active', !blindMode);
+        if (animate && !blindMode) {
+          triggerFlipAnimation();
+          launchConfetti();
+        }
+        updateRevealBanners();
         updateVoteSummary();
       }
 
@@ -653,8 +1152,9 @@ enum InteractiveBattleHTMLExporter {
       const toggleBtn = document.getElementById('toggle-blind-btn');
       if (toggleBtn) {
         toggleBtn.addEventListener('click', () => {
+          const wasBlind = blindMode;
           blindMode = !blindMode;
-          updateModelLabels();
+          updateModelLabels(wasBlind && !blindMode);
         });
       }
 
@@ -683,7 +1183,12 @@ enum InteractiveBattleHTMLExporter {
           const turn = btn.dataset.voteTurn;
           const section = btn.closest('.turn-card');
           if (!section) return;
-          votes[turn] = { alias: btn.dataset.voteAlias, real: btn.dataset.voteReal };
+          votes[turn] = {
+            alias: btn.dataset.voteAlias,
+            real: btn.dataset.voteReal,
+            slot: btn.dataset.voteSlot || '',
+            latency: btn.dataset.voteLatency || ''
+          };
           section.querySelectorAll('.vote-btn').forEach(b => {
             const isSel = b === btn;
             b.classList.toggle('voted', isSel);
@@ -692,11 +1197,17 @@ enum InteractiveBattleHTMLExporter {
           section.querySelectorAll('.model-card').forEach(card => {
             card.classList.toggle('voted', card.contains(btn));
           });
-          updateVoteSummary();
+          if (blindMode && autoRevealOnVote) {
+            blindMode = false;
+            updateModelLabels(true);
+          } else {
+            updateRevealBanners();
+            updateVoteSummary();
+          }
         });
       });
 
-      updateModelLabels();
+      updateModelLabels(false);
     })();
     """
 }
