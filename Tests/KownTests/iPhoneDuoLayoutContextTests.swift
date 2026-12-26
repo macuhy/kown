@@ -161,4 +161,44 @@ final class iPhoneDuoLayoutContextTests: XCTestCase {
         XCTAssertEqual(iPhoneDuoChromeMetrics.findControlButtonSide, 28)
         #endif
     }
+
+    func testModeTabPaginationKeepsActiveModeVisibleAcrossWidthChanges() {
+        // 激活第 7 个模式（index 6）时，若容量仅 4，自动滚动窗口到起点 3（显示 3..6）。
+        XCTAssertEqual(
+            DuoModeTabPagination.adjustedStartIndex(currentStart: 0, activeIndex: 6, capacity: 4, totalCount: 7),
+            3
+        )
+        // 激活模式已在可见窗口内（1..<5 包含 2），保持原起点避免抖动。
+        XCTAssertEqual(
+            DuoModeTabPagination.adjustedStartIndex(currentStart: 1, activeIndex: 2, capacity: 4, totalCount: 7),
+            1
+        )
+        // 激活模式落在窗口左侧外时，自动回卷。
+        XCTAssertEqual(
+            DuoModeTabPagination.adjustedStartIndex(currentStart: 3, activeIndex: 0, capacity: 4, totalCount: 7),
+            0
+        )
+        // 侧栏收起或展开宽屏能放下全部 7 个模式时，复位起点为 0。
+        XCTAssertEqual(
+            DuoModeTabPagination.adjustedStartIndex(currentStart: 3, activeIndex: 6, capacity: 7, totalCount: 7),
+            0
+        )
+
+        let startState = DuoModeTabPagination.indicatorState(startIndex: 0, capacity: 4, totalCount: 7)
+        XCTAssertFalse(startState.canGoBack)
+        XCTAssertTrue(startState.canGoForward)
+        XCTAssertEqual(startState.pageIndex, 0)
+        XCTAssertEqual(startState.pageCount, 2)
+
+        let endState = DuoModeTabPagination.indicatorState(startIndex: 3, capacity: 4, totalCount: 7)
+        XCTAssertTrue(endState.canGoBack)
+        XCTAssertFalse(endState.canGoForward)
+        XCTAssertEqual(endState.pageIndex, 1)
+        XCTAssertEqual(endState.pageCount, 2)
+
+        let fullState = DuoModeTabPagination.indicatorState(startIndex: 0, capacity: 7, totalCount: 7)
+        XCTAssertFalse(fullState.canGoBack)
+        XCTAssertFalse(fullState.canGoForward)
+        XCTAssertEqual(fullState.pageCount, 1)
+    }
 }
