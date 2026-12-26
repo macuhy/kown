@@ -11,6 +11,8 @@ struct RootView: View {
     @State private var rootWindowSize: CGSize = .zero
     /// 记录内屏分栏下用户偏好的侧栏展开状态，确保外屏↔内屏折展往返时不丢失用户习惯。
     @State private var rememberedInnerSidebarVisible = true
+    /// Duo 折痕双栏 Studio 工作台与外屏展开一键升舱协调器。
+    @State private var duoWorkbench = DuoWorkbenchCoordinator.shared
     // [MeetingNotes] 录音/会议转写工具 sheet 开关。
     @State private var showMeetingNotes = false
     // [VoiceJournal] 语音随手记 sheet 开关(跨平台)。
@@ -80,13 +82,13 @@ struct RootView: View {
         )
     }
 
-    /// 分栏但窗口不够宽时，Artifacts 仍走 sheet；够宽时交给 inspector，避免两边同时弹出。
+    /// 分栏但窗口不够宽且未启用 Duo 双栏 Studio 时，Artifacts 仍走 sheet；避免与双栏 Studio / inspector 冲突。
     private var artifactSheetPresented: Binding<Bool> {
         Binding(
-            get: { viewModel.showArtifactPanel && !usesArtifactInspector },
+            get: { viewModel.showArtifactPanel && !usesArtifactInspector && !usesDuoSplitWorkbench },
             set: { isPresented in
                 if !isPresented {
-                    viewModel.showArtifactPanel = false
+                    duoWorkbench.closeWorkbench(on: viewModel)
                 }
             }
         )
@@ -125,7 +127,46 @@ struct RootView: View {
             get: { viewModel.showArtifactPanel && usesArtifactInspector },
             set: { isPresented in
                 if !isPresented {
-                    viewModel.showArtifactPanel = false
+                    duoWorkbench.closeWorkbench(on: viewModel)
+                }
+            }
+        )
+    }
+    #endif
+
+    /// 用于判定 Duo 折痕双栏 Studio 的有效窗口宽度。
+    private var duoWorkbenchEffectiveWidth: CGFloat {
+        #if os(iOS)
+        let measured = duoPreviewMode == .auto
+            ? availableWindowWidth
+            : (duoPreviewMode.simulatedViewportSize?.width ?? availableWindowWidth)
+        return measured > 0 ? measured : duoLayoutContext.containerSize.width
+        #else
+        return duoLayoutContext.containerSize.width
+        #endif
+    }
+
+    /// 是否处于 iPhone Duo 7.6" 内屏「折痕双栏 Studio」条件（内屏展开态且可用宽 ≥ 640pt）。
+    private var usesDuoSplitWorkbench: Bool {
+        AdaptiveLayoutPolicy.usesDuoSplitWorkbench(
+            posture: duoLayoutContext.posture,
+            availableWidth: duoWorkbenchEffectiveWidth
+        )
+    }
+
+    /// Duo 折痕双栏 Studio 当前是否处于展开激活状态。
+    private var duoWorkbenchActive: Bool {
+        usesDuoSplitWorkbench && viewModel.showArtifactPanel
+    }
+
+    #if os(macOS)
+    /// macOS 在宽屏下继续用系统 `.inspector`，切到 Duo 内屏预览/窄宽内屏态时改走中央折痕双栏 Studio。
+    private var desktopInspectorPresented: Binding<Bool> {
+        Binding(
+            get: { viewModel.showArtifactPanel && !usesDuoSplitWorkbench },
+            set: { isPresented in
+                if !isPresented {
+                    duoWorkbench.closeWorkbench(on: viewModel)
                 }
             }
         )
@@ -188,6 +229,16 @@ struct RootView: View {
         }
         .duoLayoutContext(duoLayoutContext)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: duoLayoutContext.posture)
+        .onChange(of: duoWorkbenchActive) { _, isActive in
+            if isActive && columnVisibility != .detailOnly {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    columnVisibility = .detailOnly
+                }
+            }
+        }
+        .onChange(of: duoLayoutContext.posture) { oldPosture, newPosture in
+            handleDuoPostureChange(from: oldPosture, to: newPosture)
+        }
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
         } action: { size in
@@ -213,14 +264,16 @@ struct RootView: View {
             windowSafeAreaTrailing = insets.trailing
             refreshSplitLandscapeLeadingBalance()
         }
-        // 折展连续性：切进内屏时若外屏正开着会话抽屉，无缝承接为内嵌侧栏；否则尊重上次内屏侧栏偏好。
-        // 折叠回外屏时记住内屏侧栏状态，所有工具弹窗仍驻留在最外层不被打断。
+        // 折展连续性：切进内屏时若外屏正开着会话抽屉，无缝承接为内嵌侧栏；若待恢复工作台则自动收起侧栏。
+        // 折叠回外屏时记住内屏侧栏状态，工作台收纳为顶栏胶囊，所有工具弹窗仍驻留在最外层不被打断。
         .onChange(of: usesSplitNavigation) { _, isSplit in
             let transition = DuoFoldContinuityTransition.resolve(
                 movingToSplit: isSplit,
                 wasShowingConversationsSheet: showConversations,
                 wasShowingInlineSidebar: columnVisibility != .detailOnly,
-                rememberedInnerSidebarVisible: rememberedInnerSidebarVisible
+                rememberedInnerSidebarVisible: rememberedInnerSidebarVisible,
+                wasWorkbenchActive: viewModel.showArtifactPanel,
+                wasWorkbenchCollapsedToPill: duoWorkbench.isCollapsedToPill
             )
             rememberedInnerSidebarVisible = transition.rememberedInnerSidebarVisible
             showConversations = transition.showConversationsSheet
@@ -254,11 +307,18 @@ struct RootView: View {
                 showSettings = true // pragma: allowlist secret
             })
         } detail: {
-            MainContentView(viewModel: viewModel, showSettings: $showSettings)
+            desktopDetailArea
+                #if os(macOS)
+                .inspector(isPresented: desktopInspectorPresented) {
+                    DuoWorkbenchHostView(viewModel: viewModel, coordinator: duoWorkbench)
+                        .inspectorColumnWidth(min: 300, ideal: 440, max: 760)
+                }
+                #else
                 .inspector(isPresented: $viewModel.showArtifactPanel) {
-                    ArtifactPreviewPanel(viewModel: viewModel)
+                    DuoWorkbenchHostView(viewModel: viewModel, coordinator: duoWorkbench)
                         .inspectorColumnWidth(min: 300, ideal: 420, max: 720)
                 }
+                #endif
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -322,6 +382,65 @@ struct RootView: View {
         }
     }
 
+    // MARK: - Duo 折展姿态与双栏工作台编排
+
+    @ViewBuilder
+    private var desktopDetailArea: some View {
+        if duoWorkbenchActive {
+            let paneWidths = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                totalWidth: duoWorkbenchEffectiveWidth,
+                hingeGutter: duoLayoutContext.hingeGutter
+            )
+            HStack(spacing: 0) {
+                MainContentView(viewModel: viewModel, showSettings: $showSettings)
+                    .frame(width: paneWidths.chatWidth > 0 ? paneWidths.chatWidth : nil)
+                    .frame(maxWidth: paneWidths.chatWidth > 0 ? nil : .infinity)
+                DuoHingeGutterDivider(width: duoLayoutContext.hingeGutter)
+                DuoWorkbenchHostView(
+                    viewModel: viewModel,
+                    coordinator: duoWorkbench,
+                    onClose: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            duoWorkbench.closeWorkbench(on: viewModel)
+                        }
+                    }
+                )
+                .frame(width: paneWidths.workbenchWidth > 0 ? paneWidths.workbenchWidth : nil)
+                .frame(maxWidth: paneWidths.workbenchWidth > 0 ? nil : .infinity)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+            .animation(.spring(response: 0.30, dampingFraction: 0.86), value: duoWorkbenchActive)
+        } else {
+            MainContentView(viewModel: viewModel, showSettings: $showSettings)
+        }
+    }
+
+    private func handleDuoPostureChange(from oldPosture: DuoDisplayPosture, to newPosture: DuoDisplayPosture) {
+        guard oldPosture != newPosture else { return }
+
+        if newPosture == .outerCompact {
+            // 折叠回 5.4" 外屏：若工作台正在显示，自动收纳为顶栏可恢复胶囊（记住 Tab 与 PDF 页码），不弹 Sheet 盖死对话。
+            if viewModel.showArtifactPanel {
+                duoWorkbench.collapseToOuterPill(on: viewModel)
+            }
+            duoWorkbench.clearEscalationBanner()
+            return
+        }
+
+        if DuoDisplayPosture.isFoldEscalationTransition(from: oldPosture, to: newPosture) {
+            // 从 5.4" 外屏物理展开到 7.6" 内屏：
+            // 1. 若折叠前收纳了工作台胶囊，立即恢复双栏 Studio 与上次页码，并自动收起左侧会话侧栏。
+            if duoWorkbench.isCollapsedToPill {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    duoWorkbench.restoreFromOuterPill(on: viewModel)
+                    columnVisibility = .detailOnly
+                }
+            }
+            // 2. 评估是否滑出「外屏速查一键升舱」胶囊横幅（Direct 模式 + 最近一轮已完成或刚提问）。
+            viewModel.evaluateFoldEscalationOnUnfold(coordinator: duoWorkbench)
+        }
+    }
+
     // [VoiceJournal] 语音随手记 sheet 内容(两端共用主体,平台各自包装)。
     private var voiceJournalSheet: some View {
         NavigationStack {
@@ -377,15 +496,18 @@ struct RootView: View {
     #endif
 
     #if os(iOS)
-    /// 外屏单栏和内屏并排共用这一套结构，只有左侧会话栏会随窗口宽度出现或收起。
+    /// 外屏单栏和内屏并排共用这一套结构，只有左侧会话栏或右侧 Duo Studio 工作台会随窗口形态出现或收起。
     /// 对话页始终是同一个视图。折叠、展开和旋转时，编辑到一半的文字、已经打开的弹窗和滚动位置都会留下。
     private var iOSSharedBody: some View {
-        let effectiveWidth = duoPreviewMode == .auto
-            ? availableWindowWidth
-            : (duoPreviewMode.simulatedViewportSize?.width ?? availableWindowWidth)
+        let effectiveWidth = duoWorkbenchEffectiveWidth
         let sidebarWidth = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: effectiveWidth)
+        let showSidebar = usesSplitNavigation && manualSidebarVisible && !duoWorkbenchActive
+        let paneWidths = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+            totalWidth: effectiveWidth,
+            hingeGutter: duoLayoutContext.hingeGutter
+        )
         return HStack(spacing: 0) {
-            if usesSplitNavigation && manualSidebarVisible {
+            if showSidebar {
                 NavigationStack {
                     SidebarView(
                         viewModel: viewModel,
@@ -418,13 +540,20 @@ struct RootView: View {
                     onOpenVoiceJournal: {
                         showVoiceJournal = true // pragma: allowlist secret
                     },
-                    // 只有分栏时才有侧栏开关。单栏改用会话列表按钮。
+                    // 只有分栏时才有侧栏开关。单栏改用会话列表按钮；工作台激活时点开侧栏自动收起工作台避免三列挤扁。
                     onToggleSidebar: usesSplitNavigation ? {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                            if columnVisibility == .detailOnly {
+                                if duoWorkbenchActive {
+                                    duoWorkbench.closeWorkbench(on: viewModel)
+                                }
+                                columnVisibility = .all
+                            } else {
+                                columnVisibility = .detailOnly
+                            }
                         }
                     } : nil,
-                    sidebarVisible: columnVisibility != .detailOnly,
+                    sidebarVisible: showSidebar,
                     onOpenConversations: {
                         showConversations = true // pragma: allowlist secret
                     }
@@ -434,8 +563,27 @@ struct RootView: View {
                 .toolbar(.hidden, for: .navigationBar)
                 .toolbarBackground(.hidden, for: .navigationBar)
             }
+            .frame(width: duoWorkbenchActive && paneWidths.chatWidth > 0 ? paneWidths.chatWidth : nil)
+            .frame(maxWidth: duoWorkbenchActive && paneWidths.chatWidth > 0 ? nil : .infinity)
+
+            if duoWorkbenchActive {
+                DuoHingeGutterDivider(width: duoLayoutContext.hingeGutter)
+                DuoWorkbenchHostView(
+                    viewModel: viewModel,
+                    coordinator: duoWorkbench,
+                    onClose: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            duoWorkbench.closeWorkbench(on: viewModel)
+                        }
+                    }
+                )
+                .frame(width: paneWidths.workbenchWidth > 0 ? paneWidths.workbenchWidth : nil)
+                .frame(maxWidth: paneWidths.workbenchWidth > 0 ? nil : .infinity)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
         }
-        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: manualSidebarVisible)
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showSidebar)
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: duoWorkbenchActive)
         // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(usesSplitNavigation ? "kown.layout.split" : "kown.layout.compact")
@@ -496,12 +644,16 @@ struct RootView: View {
         }) { sheet in
             sidebarSheetContent(sheet)
         }
-        // 窗口不够宽时，Artifacts 与紧凑布局一样用整页 sheet，样式保持一致。
+        // 窗口不够宽且未启用 Duo 双栏 Studio 时，工作台（Canvas / PDF）走整页 sheet，样式保持一致。
         .sheet(isPresented: artifactSheetPresented) {
-            ArtifactPreviewPanel(viewModel: viewModel)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
+            DuoWorkbenchHostView(
+                viewModel: viewModel,
+                coordinator: duoWorkbench,
+                onClose: { duoWorkbench.closeWorkbench(on: viewModel) }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(viewModel: viewModel)
@@ -605,8 +757,12 @@ struct RootView: View {
             }
         )
         .inspector(isPresented: artifactInspectorPresented) {
-            ArtifactPreviewPanel(viewModel: viewModel)
-                .inspectorColumnWidth(min: 280, ideal: 360, max: 520)
+            DuoWorkbenchHostView(
+                viewModel: viewModel,
+                coordinator: duoWorkbench,
+                onClose: { duoWorkbench.closeWorkbench(on: viewModel) }
+            )
+            .inspectorColumnWidth(min: 280, ideal: 380, max: 540)
         }
         // 分栏标题收进导航栏，不再用大标题把模式栏压到搜索框下面。
         .navigationBarTitleDisplayMode(.inline)

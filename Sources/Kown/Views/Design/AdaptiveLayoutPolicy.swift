@@ -91,6 +91,22 @@ enum AdaptiveLayoutPolicy {
         usesSplitNavigation && availableWidth >= artifactInspectorMinimumWidth
     }
 
+    /// iPhone Duo 内屏「折痕双栏 Studio」（左对话 + 右画布/PDF）所需的最小窗口宽度。
+    /// 7.6" 内屏竖屏约 669pt、横屏约 951pt；激活工作台时自动收起左侧会话侧栏，两列围绕 24pt 中央折痕槽并排展示。
+    static let duoSplitWorkbenchMinimumWidth: CGFloat = 640
+
+    /// 是否启用 iPhone Duo 内屏「折痕双栏 Studio」（左对话列 + 中央折痕槽 + 右侧工作台列）。
+    /// - 仅在 `.innerUnfolded` 内屏展开态且可用宽度 ≥ 640pt 时启用；
+    /// - 外屏 `.outerCompact` 继续收纳为顶栏胶囊/整页 sheet，桌面宽屏 `.desktopWide` 继续走系统 `.inspector`。
+    static func usesDuoSplitWorkbench(
+        posture: DuoDisplayPosture,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard posture == .innerUnfolded else { return false }
+        guard availableWidth.isFinite, availableWidth >= duoSplitWorkbenchMinimumWidth else { return false }
+        return true
+    }
+
     /// 系统 NavigationSplitView 开始稳定并排的最小窗口宽度。
     /// iPhone Duo 内屏竖屏约 669 点，系统会把侧栏叠在对话上并裁掉左侧文字；横屏约 951 点才会并排。
     /// 阈值只看可用宽度，不看设备型号或朝向。
