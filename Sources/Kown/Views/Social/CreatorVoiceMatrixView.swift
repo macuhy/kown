@@ -58,6 +58,11 @@ final class CreatorVoiceMatrixViewModel {
     var draftSamples: [String] = ["", "", ""]
     var draftAvoidPhrasesText: String = ""
 
+    /// `.kownvoice` 语感包导入弹窗状态
+    var showImportVoiceSheet: Bool = false
+    var importVoiceJSONText: String = ""
+    var importVoiceError: String? = nil
+
     @ObservationIgnored private var runningTask: Task<Void, Never>?
 
     init(
@@ -265,6 +270,43 @@ final class CreatorVoiceMatrixViewModel {
     var trainerPreviewMetrics: VoiceFingerprintMetrics {
         VoiceFingerprintExtractor.extract(from: draftSamples)
     }
+
+    /// 导出当前选中语感档案为脱敏 `.kownvoice` JSON 并复制到剪贴板。
+    @discardableResult
+    func exportSelectedProfileAsKownVoiceJSON() -> String? {
+        let options = safeShareEnabled ? ExportSanitizer.defaultOptions : .disabled
+        do {
+            let (json, report) = try selectedProfile.exportKownVoiceJSONString(sanitization: options)
+            Platform.copyText(json)
+            statusBanner = "已复制「\(selectedProfile.name).kownvoice」配置 · \(report.summaryText)"
+            return json
+        } catch {
+            statusBanner = "导出 .kownvoice 失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// 从粘贴的 `.kownvoice` JSON 字符串导入语感档案并立即生效。
+    @discardableResult
+    func importKownVoiceFromText(_ rawJSON: String? = nil) -> CreatorVoiceProfile? {
+        let input = (rawJSON ?? importVoiceJSONText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else {
+            importVoiceError = "请先粘贴 .kownvoice JSON 配置内容"
+            return nil
+        }
+        do {
+            let imported = try store.importKownVoiceJSONString(input)
+            importVoiceError = nil
+            importVoiceJSONText = ""
+            showImportVoiceSheet = false
+            refreshSourceDiagnosis()
+            statusBanner = "已导入语感包「\(imported.name)」· \(imported.metrics.styleDigest)"
+            return imported
+        } catch {
+            importVoiceError = error.localizedDescription
+            return nil
+        }
+    }
 }
 
 // MARK: - 颜色辅助（按自然度评分与平台语义着色）
@@ -343,6 +385,10 @@ struct CreatorVoiceMatrixView: View {
         .background(Color.platformWindowBackground)
         .sheet(isPresented: $vm.showCustomTrainer) {
             VoiceSampleTrainerSheet(vm: vm)
+                .kownEraseToAnyView()
+        }
+        .sheet(isPresented: $vm.showImportVoiceSheet) {
+            KownVoiceImportSheet(vm: vm)
                 .kownEraseToAnyView()
         }
         .kownEraseToAnyView()
@@ -558,17 +604,36 @@ private struct VoicePresetSelectorCard: View {
     }
 
     private var headerRow: AnyView {
-        HStack {
+        HStack(spacing: 6) {
             Label("创作者语感库", systemImage: "person.wave.2")
                 .font(.subheadline.weight(.semibold))
             Spacer()
             Button {
-                vm.showCustomTrainer = true
+                _ = vm.exportSelectedProfileAsKownVoiceJSON()
             } label: {
-                Label("克隆新语感", systemImage: "plus.circle.fill")
-                    .font(.caption.weight(.semibold))
+                Label("导出", systemImage: "square.and.arrow.up")
+                    .font(.caption2.weight(.medium))
             }
             .buttonStyle(.bordered)
+            .kownEraseToAnyView()
+
+            Button {
+                vm.importVoiceError = nil
+                vm.showImportVoiceSheet = true
+            } label: {
+                Label("导入", systemImage: "square.and.arrow.down")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .kownEraseToAnyView()
+
+            Button {
+                vm.showCustomTrainer = true
+            } label: {
+                Label("克隆", systemImage: "plus.circle.fill")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
             .kownEraseToAnyView()
         }
         .kownEraseToAnyView()
@@ -1075,6 +1140,55 @@ private struct VoiceSampleTrainerSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(Color.platformControlBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .kownEraseToAnyView()
+    }
+}
+
+
+// MARK: - .kownvoice 语感包导入弹窗
+
+private struct KownVoiceImportSheet: View {
+    @Bindable var vm: CreatorVoiceMatrixViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("粘贴 `.kownvoice` JSON 语感配置文件，一键导入为本地个人 IP 语感档案：")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                TextEditor(text: $vm.importVoiceJSONText)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(minHeight: 200)
+                    .padding(6)
+                    .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .kownEraseToAnyView()
+
+                if let error = vm.importVoiceError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("导入 .kownvoice 语感包")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入语感包") {
+                        if vm.importKownVoiceFromText() != nil {
+                            dismiss()
+                        }
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 400, minHeight: 340)
         .kownEraseToAnyView()
     }
 }

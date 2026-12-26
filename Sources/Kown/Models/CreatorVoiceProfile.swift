@@ -750,7 +750,7 @@ struct CreatorVoiceProfile: Identifiable, Codable, Equatable, Hashable, Sendable
 /// 创作者语感指纹本地持久化仓库。
 ///
 /// 默认存盘于 Application Support/Kown/creator_voice_profiles.json，
-/// 支持注入自定义 `storeURL` 便于单元测试隔离；绝不依赖 `Bundle.module`。
+/// 支持注入自定义 `storeURL` 便于单元测试隔离；仅使用标准文件系统目录与 `Bundle.main`。
 @Observable
 @MainActor
 final class CreatorVoiceProfileStore {
@@ -879,5 +879,228 @@ final class CreatorVoiceProfileStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(profiles) else { return }
         try? data.write(to: storeURL, options: .atomic)
+    }
+}
+
+
+// MARK: - .kownvoice 语感包 JSON 脱敏导入与导出
+
+/// 可分享的 `.kownvoice` 创作者语感指纹 JSON 配置文件。
+///
+/// 导出时默认经 `ExportSanitizer` 自动脱敏代表作样本中的手机号、邮箱、人名与密钥，
+/// 导入时分配全新本地 UUID 并兼容缺少预计算 `metrics` 的手写/旧版配置。
+struct KownVoicePackage: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
+    static let fileExtension = "kownvoice"
+
+    var schemaVersion: Int
+    var exportedAt: Date
+    var name: String
+    var icon: String
+    var tagline: String
+    var personaSummary: String
+    var samples: [String]
+    var metrics: VoiceFingerprintMetrics?
+    var customCatchphrases: [String]
+    var avoidPhrases: [String]
+    var toneTags: [String]
+
+    init(
+        schemaVersion: Int = KownVoicePackage.currentSchemaVersion,
+        exportedAt: Date = Date(),
+        name: String,
+        icon: String = "🎙️",
+        tagline: String = "",
+        personaSummary: String = "",
+        samples: [String] = [],
+        metrics: VoiceFingerprintMetrics? = nil,
+        customCatchphrases: [String] = [],
+        avoidPhrases: [String] = [],
+        toneTags: [String] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.exportedAt = exportedAt
+        self.name = name
+        self.icon = icon
+        self.tagline = tagline
+        self.personaSummary = personaSummary
+        self.samples = VoiceFingerprintExtractor.normalizedSamples(samples)
+        self.metrics = metrics
+        self.customCatchphrases = customCatchphrases
+        self.avoidPhrases = avoidPhrases
+        self.toneTags = toneTags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        self.exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        self.name = try c.decode(String.self, forKey: .name)
+        self.icon = try c.decodeIfPresent(String.self, forKey: .icon) ?? "🎙️"
+        self.tagline = try c.decodeIfPresent(String.self, forKey: .tagline) ?? ""
+        self.personaSummary = try c.decodeIfPresent(String.self, forKey: .personaSummary) ?? ""
+        let rawSamples = try c.decodeIfPresent([String].self, forKey: .samples) ?? []
+        self.samples = VoiceFingerprintExtractor.normalizedSamples(rawSamples)
+        self.metrics = try c.decodeIfPresent(VoiceFingerprintMetrics.self, forKey: .metrics)
+        self.customCatchphrases = try c.decodeIfPresent([String].self, forKey: .customCatchphrases) ?? []
+        self.avoidPhrases = try c.decodeIfPresent([String].self, forKey: .avoidPhrases) ?? []
+        self.toneTags = try c.decodeIfPresent([String].self, forKey: .toneTags) ?? []
+    }
+}
+
+/// `.kownvoice` 语感包导入/导出错误。
+enum KownVoicePackageError: Error, LocalizedError, Equatable, Sendable {
+    case invalidData
+    case emptyName
+    case unsupportedSchemaVersion(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidData:
+            return "无效的 .kownvoice 语感包 JSON 格式"
+        case .emptyName:
+            return ".kownvoice 语感包缺少有效的名称"
+        case .unsupportedSchemaVersion(let version):
+            return "暂不支持的 .kownvoice 版本号：v\(version)"
+        }
+    }
+}
+
+extension CreatorVoiceProfile {
+
+    /// 构造脱敏 `.kownvoice` 分享包（默认经 `ExportSanitizer` 脱敏样本与描述中的 PII/密钥）。
+    func exportKownVoicePackage(
+        sanitization: ExportSanitizationOptions = .safeDefault
+    ) -> (package: KownVoicePackage, report: ExportSanitizationReport) {
+        var aggregate = sanitization.enabled ? ExportSanitizationReport.clean : ExportSanitizationReport.bypassed
+
+        func clean(_ input: String) -> String {
+            guard !input.isEmpty else { return input }
+            let result = ExportSanitizer.sanitize(input, options: sanitization)
+            aggregate.merge(result.report)
+            return result.text
+        }
+
+        let cleanedSamples = samples.map { clean($0) }
+        let recomputedMetrics = cleanedSamples.isEmpty
+            ? metrics
+            : VoiceFingerprintExtractor.extract(from: cleanedSamples)
+
+        let package = KownVoicePackage(
+            name: clean(name),
+            icon: icon,
+            tagline: clean(tagline),
+            personaSummary: clean(personaSummary),
+            samples: cleanedSamples,
+            metrics: recomputedMetrics,
+            customCatchphrases: customCatchphrases.map { clean($0) },
+            avoidPhrases: avoidPhrases.map { clean($0) },
+            toneTags: toneTags.map { clean($0) }
+        )
+        return (package, aggregate)
+    }
+
+    /// 导出为格式化 `.kownvoice` JSON `Data` 与脱敏报告。
+    func exportKownVoiceJSONWithReport(
+        sanitization: ExportSanitizationOptions = .safeDefault
+    ) throws -> (data: Data, report: ExportSanitizationReport) {
+        let (pkg, report) = exportKownVoicePackage(sanitization: sanitization)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(pkg)
+        return (data, report)
+    }
+
+    /// 导出为 `.kownvoice` JSON `Data`。
+    func exportKownVoiceJSON(
+        sanitization: ExportSanitizationOptions = .safeDefault
+    ) throws -> Data {
+        try exportKownVoiceJSONWithReport(sanitization: sanitization).data
+    }
+
+    /// 导出为 UTF-8 `.kownvoice` JSON 文本，便于剪贴板分享或文件保存。
+    func exportKownVoiceJSONString(
+        sanitization: ExportSanitizationOptions = .safeDefault
+    ) throws -> (json: String, report: ExportSanitizationReport) {
+        let (data, report) = try exportKownVoiceJSONWithReport(sanitization: sanitization)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw KownVoicePackageError.invalidData
+        }
+        return (str, report)
+    }
+
+    /// 从 `.kownvoice` JSON `Data` 导入为全新 UUID 的本地 `CreatorVoiceProfile`。
+    static func importKownVoiceJSON(_ data: Data) throws -> CreatorVoiceProfile {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let pkg = try? decoder.decode(KownVoicePackage.self, from: data) else {
+            throw KownVoicePackageError.invalidData
+        }
+        if pkg.schemaVersion > KownVoicePackage.currentSchemaVersion || pkg.schemaVersion <= 0 {
+            throw KownVoicePackageError.unsupportedSchemaVersion(pkg.schemaVersion)
+        }
+        let cleanedName = pkg.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedName.isEmpty else {
+            throw KownVoicePackageError.emptyName
+        }
+
+        let normalizedSamples = VoiceFingerprintExtractor.normalizedSamples(pkg.samples)
+        let resolvedMetrics = pkg.metrics ?? VoiceFingerprintExtractor.extract(from: normalizedSamples)
+
+        return CreatorVoiceProfile(
+            id: UUID(),
+            name: cleanedName,
+            icon: pkg.icon.isEmpty ? "🎙️" : pkg.icon,
+            tagline: pkg.tagline,
+            personaSummary: pkg.personaSummary,
+            samples: normalizedSamples,
+            metrics: resolvedMetrics,
+            customCatchphrases: pkg.customCatchphrases,
+            avoidPhrases: pkg.avoidPhrases,
+            toneTags: pkg.toneTags,
+            isBuiltInPreset: false
+        )
+    }
+
+    /// 从 `.kownvoice` JSON 字符串导入本地 `CreatorVoiceProfile`。
+    static func importKownVoiceJSONString(_ jsonString: String) throws -> CreatorVoiceProfile {
+        guard let data = jsonString.data(using: .utf8) else {
+            throw KownVoicePackageError.invalidData
+        }
+        return try importKownVoiceJSON(data)
+    }
+}
+
+extension CreatorVoiceProfileStore {
+
+    /// 导出指定语感档案为脱敏 `.kownvoice` JSON `Data`。
+    func exportKownVoiceJSON(
+        for profileID: UUID,
+        sanitization: ExportSanitizationOptions = .safeDefault
+    ) throws -> (data: Data, report: ExportSanitizationReport) {
+        guard let target = profile(id: profileID) else {
+            throw KownVoicePackageError.invalidData
+        }
+        return try target.exportKownVoiceJSONWithReport(sanitization: sanitization)
+    }
+
+    /// 导入 `.kownvoice` JSON 并立即持久化且选中该语感档案。
+    @discardableResult
+    func importKownVoiceJSON(_ data: Data) throws -> CreatorVoiceProfile {
+        let imported = try CreatorVoiceProfile.importKownVoiceJSON(data)
+        profiles.insert(imported, at: 0)
+        selectedProfileID = imported.id
+        save()
+        return imported
+    }
+
+    /// 从 JSON 字符串导入 `.kownvoice` 语感档案。
+    @discardableResult
+    func importKownVoiceJSONString(_ jsonString: String) throws -> CreatorVoiceProfile {
+        guard let data = jsonString.data(using: .utf8) else {
+            throw KownVoicePackageError.invalidData
+        }
+        return try importKownVoiceJSON(data)
     }
 }
