@@ -1,4 +1,11 @@
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // MARK: - 6 款杂志级社媒轮播视觉主题配色与排版规范
 
@@ -1623,25 +1630,108 @@ struct SocialCarouselStudioView: View {
     }
 
     private func copyFormattedCaption() {
-        let resolved = resolvedOutput.deck
-        let postText = resolved.caption.formattedPostText
-        guard !postText.isEmpty else {
+        let result = SocialCarouselExporter.copyCaptionToClipboard(deck: deck)
+        guard !result.copiedText.isEmpty else {
             showFeedback("当前种草文案为空，请先输入内容", isError: true)
             return
         }
-        Platform.copyText(postText)
-        let suffix = deck.sanitizePII ? "（已通过 SafeShare 隐私校验）" : ""
-        showFeedback("已复制爆款标题 + Emoji 正文 + \(resolved.caption.normalizedHashtags.count) 个标签\(suffix)", isError: false)
+        let suffix = result.report.sanitizationEnabled ? "（已通过 SafeShare 隐私校验）" : ""
+        let count = resolvedOutput.deck.caption.normalizedHashtags.count
+        showFeedback("已复制爆款标题 + Emoji 正文 + \(count) 个标签\(suffix)", isError: false)
     }
 
-    // Round 5 将在此处接入完整的 3× ImageRenderer 批量 PNG 导出与剪贴板写入实现
     private func performCopyCurrentSlideAction() {
-        showFeedback("3× 单页 PNG 渲染导出将在 Round 5 接入", isError: false)
+        isExporting = true
+        exportProgressText = "正在渲染当前页 3× 高清 PNG…"
+        let ok = SocialCarouselExporter.copySlideToClipboard(deck: deck, pageIndex: safeSlideIndex)
+        isExporting = false
+        exportProgressText = ""
+        if ok {
+            let badge = deck.pageBadge(at: safeSlideIndex)
+            showFeedback("已复制第 \(badge) 页 3× 高清 PNG（\(deck.aspectRatio.resolutionBadge)）到剪贴板", isError: false)
+        } else {
+            showFeedback("当前页 3× PNG 渲染失败，请重试", isError: true)
+        }
     }
 
     private func performBatchExportAction() {
-        showFeedback("3× 批量 PNG 渲染导出将在 Round 5 接入", isError: false)
+        guard !deck.slides.isEmpty else { return }
+        #if os(macOS)
+        exportBatchToFolderOnMac()
+        #else
+        shareBatchOnIOS()
+        #endif
     }
+
+    #if os(macOS)
+    private func exportBatchToFolderOnMac() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "导出到此处"
+        panel.message = "选择保存整套 \(deck.slides.count) 张 3× 高清 PNG 与种草文案的目录"
+        panel.begin { response in
+            guard response == .OK, let parentURL = panel.url else { return }
+            let snapshotDeck = deck
+            Task { @MainActor in
+                isExporting = true
+                exportProgressText = "准备批量渲染 3× PNG…"
+                do {
+                    let artifact = try await SocialCarouselExporter.exportDeckToDirectory(
+                        deck: snapshotDeck,
+                        parentDirectoryURL: parentURL,
+                        createSubfolder: true,
+                        includeCaptionFile: true,
+                        onProgress: { current, total in
+                            exportProgressText = "正在渲染 \(current)/\(total) 张（3× \(snapshotDeck.aspectRatio.resolutionBadge)）…"
+                        }
+                    )
+                    isExporting = false
+                    exportProgressText = ""
+                    Platform.revealInExplorer(artifact.directoryURL)
+                    showFeedback(
+                        "已批量导出 \(artifact.imageURLs.count) 张 3× 高清 PNG + 种草文案到「\(artifact.directoryURL.lastPathComponent)」",
+                        isError: false
+                    )
+                } catch {
+                    isExporting = false
+                    exportProgressText = ""
+                    showFeedback("批量导出失败：\(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+    #else
+    private func shareBatchOnIOS() {
+        let snapshotDeck = deck
+        Task { @MainActor in
+            isExporting = true
+            exportProgressText = "准备批量渲染 3× PNG…"
+            do {
+                let artifact = try await SocialCarouselExporter.prepareTemporaryShareArtifacts(
+                    deck: snapshotDeck,
+                    onProgress: { current, total in
+                        exportProgressText = "正在渲染 \(current)/\(total) 张（3× \(snapshotDeck.aspectRatio.resolutionBadge)）…"
+                    }
+                )
+                isExporting = false
+                exportProgressText = ""
+                var items: [Any] = artifact.imageURLs
+                let captionText = snapshotDeck.resolvedForExport().deck.caption.formattedPostText
+                if !captionText.isEmpty {
+                    items.append(captionText)
+                }
+                shareActivityItems = SocialCarouselSharePayload(items: items)
+                showFeedback("已渲染 \(artifact.imageURLs.count) 张 3× 高清 PNG，可批量保存相册或分享", isError: false)
+            } catch {
+                isExporting = false
+                exportProgressText = ""
+                showFeedback("批量渲染失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+    #endif
 
     private func showFeedback(_ message: String, isError: Bool) {
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -2421,3 +2511,289 @@ private struct SocialCarouselActivitySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 #endif
+
+
+// MARK: - 3× 批量高清 PNG 渲染与跨平台导出器 (SocialCarouselExporter)
+
+/// 使用 `@MainActor ImageRenderer`（默认 `scale = 3.0`）将整套小红书 / Instagram 轮播卡片
+/// 渲染为精确像素尺寸的高清 PNG，并支持批量导出到文件夹、写入系统剪贴板、系统多图分享与一键复制种草文案。
+enum SocialCarouselExporter {
+    static let defaultExportScale: CGFloat = SocialCarouselAspectRatio.standardExportScale
+
+    /// 单张卡片渲染产出。
+    struct RenderedSlidePNG: Sendable {
+        let pageIndex: Int
+        let fileName: String
+        let pngData: Data
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let appliedScale: CGFloat
+    }
+
+    /// 整套轮播图批量渲染结果。
+    struct BatchRenderResult: Sendable {
+        let slides: [RenderedSlidePNG]
+        let captionText: String
+        let sanitizationReport: ExportSanitizationReport
+    }
+
+    /// 落盘导出产物清单（含多张编号 PNG 与配套种草文案 `.txt`）。
+    struct BatchExportArtifact: Sendable {
+        let directoryURL: URL
+        let imageURLs: [URL]
+        let captionFileURL: URL?
+        let sanitizationReport: ExportSanitizationReport
+    }
+
+    enum ExportError: Error, LocalizedError {
+        case emptyDeck
+        case renderFailed(pageIndex: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyDeck:
+                return "当前轮播图为空，无法导出"
+            case .renderFailed(let pageIndex):
+                return "第 \(pageIndex + 1) 页 3× PNG 渲染失败"
+            }
+        }
+    }
+
+    /// 渲染单张轮播卡片为 3× 高清 PNG（严格对齐平台目标像素，如 1242×1656 / 1080×1350 / 1080×1080）。
+    @MainActor
+    static func renderSlidePNG(
+        slide: SocialCarouselSlide,
+        pageIndex: Int,
+        totalPages: Int,
+        aspectRatio: SocialCarouselAspectRatio,
+        theme: SocialCarouselTheme,
+        author: SocialCarouselAuthorSignature,
+        fileName: String,
+        scale: CGFloat = defaultExportScale
+    ) -> RenderedSlidePNG? {
+        let targetScale = scale.isFinite && scale > 0 ? scale : defaultExportScale
+        let canvas = SocialCarouselSlideCanvasView(
+            slide: slide,
+            pageIndex: pageIndex,
+            totalPages: totalPages,
+            aspectRatio: aspectRatio,
+            theme: theme,
+            author: author
+        )
+        let renderer = ImageRenderer(content: canvas)
+        renderer.proposedSize = ProposedViewSize(aspectRatio.pointSize)
+        renderer.scale = targetScale
+
+        guard let cgImage = renderer.cgImage,
+              let pngData = encodePNG(cgImage) else {
+            return nil
+        }
+
+        return RenderedSlidePNG(
+            pageIndex: pageIndex,
+            fileName: fileName,
+            pngData: pngData,
+            pixelWidth: cgImage.width,
+            pixelHeight: cgImage.height,
+            appliedScale: targetScale
+        )
+    }
+
+    /// 批量渲染整套轮播图（自动执行 SafeShare 隐私脱敏，并在每页之间 `Task.yield()` 保持主线程流畅响应）。
+    @MainActor
+    static func renderDeck(
+        deck: SocialCarouselDeck,
+        sanitizationOptions: ExportSanitizationOptions = .safeDefault,
+        scale: CGFloat = defaultExportScale,
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil
+    ) async throws -> BatchRenderResult {
+        guard !deck.slides.isEmpty else {
+            throw ExportError.emptyDeck
+        }
+        let resolved = deck.resolvedForExport(sanitizationOptions: sanitizationOptions)
+        let cleanDeck = resolved.deck
+        let total = cleanDeck.slides.count
+        var outputs: [RenderedSlidePNG] = []
+        outputs.reserveCapacity(total)
+
+        for (index, slide) in cleanDeck.slides.enumerated() {
+            if index > 0 {
+                await Task.yield()
+            }
+            onProgress?(index + 1, total)
+            let fileName = cleanDeck.suggestedSlideFileName(at: index)
+            guard let rendered = renderSlidePNG(
+                slide: slide,
+                pageIndex: index,
+                totalPages: total,
+                aspectRatio: cleanDeck.aspectRatio,
+                theme: cleanDeck.theme,
+                author: cleanDeck.author,
+                fileName: fileName,
+                scale: scale
+            ) else {
+                throw ExportError.renderFailed(pageIndex: index)
+            }
+            outputs.append(rendered)
+        }
+
+        return BatchRenderResult(
+            slides: outputs,
+            captionText: cleanDeck.caption.formattedPostText,
+            sanitizationReport: resolved.report
+        )
+    }
+
+    /// 将整套轮播图批量导出到目标目录（自动写入编号 3× PNG 序列与可选 `种草文案.txt`）。
+    @MainActor
+    static func exportDeckToDirectory(
+        deck: SocialCarouselDeck,
+        parentDirectoryURL: URL,
+        createSubfolder: Bool = true,
+        includeCaptionFile: Bool = true,
+        sanitizationOptions: ExportSanitizationOptions = .safeDefault,
+        scale: CGFloat = defaultExportScale,
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil
+    ) async throws -> BatchExportArtifact {
+        let batch = try await renderDeck(
+            deck: deck,
+            sanitizationOptions: sanitizationOptions,
+            scale: scale,
+            onProgress: onProgress
+        )
+
+        let destinationDir: URL
+        if createSubfolder {
+            destinationDir = parentDirectoryURL.appendingPathComponent(
+                deck.suggestedFolderName,
+                isDirectory: true
+            )
+        } else {
+            destinationDir = parentDirectoryURL
+        }
+
+        try FileManager.default.createDirectory(
+            at: destinationDir,
+            withIntermediateDirectories: true
+        )
+
+        var imageURLs: [URL] = []
+        imageURLs.reserveCapacity(batch.slides.count)
+        for rendered in batch.slides {
+            let fileURL = destinationDir.appendingPathComponent(rendered.fileName)
+            try rendered.pngData.write(to: fileURL, options: .atomic)
+            imageURLs.append(fileURL)
+        }
+
+        var captionURL: URL?
+        if includeCaptionFile && !batch.captionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let target = destinationDir.appendingPathComponent("种草文案.txt")
+            try batch.captionText.write(to: target, atomically: true, encoding: .utf8)
+            captionURL = target
+        }
+
+        return BatchExportArtifact(
+            directoryURL: destinationDir,
+            imageURLs: imageURLs,
+            captionFileURL: captionURL,
+            sanitizationReport: batch.sanitizationReport
+        )
+    }
+
+    /// 写入临时导出目录，供 iOS `UIActivityViewController` 批量系统分享或一键存图使用。
+    @MainActor
+    static func prepareTemporaryShareArtifacts(
+        deck: SocialCarouselDeck,
+        sanitizationOptions: ExportSanitizationOptions = .safeDefault,
+        scale: CGFloat = defaultExportScale,
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil
+    ) async throws -> BatchExportArtifact {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KownCarousel-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        return try await exportDeckToDirectory(
+            deck: deck,
+            parentDirectoryURL: tempRoot,
+            createSubfolder: false,
+            includeCaptionFile: true,
+            sanitizationOptions: sanitizationOptions,
+            scale: scale,
+            onProgress: onProgress
+        )
+    }
+
+    /// 渲染指定页为 3× 高清 PNG 并直接复制到系统剪贴板。
+    @discardableResult
+    @MainActor
+    static func copySlideToClipboard(
+        deck: SocialCarouselDeck,
+        pageIndex: Int,
+        sanitizationOptions: ExportSanitizationOptions = .safeDefault,
+        scale: CGFloat = defaultExportScale
+    ) -> Bool {
+        let resolved = deck.resolvedForExport(sanitizationOptions: sanitizationOptions).deck
+        guard resolved.slides.indices.contains(pageIndex) else { return false }
+        guard let output = renderSlidePNG(
+            slide: resolved.slides[pageIndex],
+            pageIndex: pageIndex,
+            totalPages: resolved.slides.count,
+            aspectRatio: resolved.aspectRatio,
+            theme: resolved.theme,
+            author: resolved.author,
+            fileName: resolved.suggestedSlideFileName(at: pageIndex),
+            scale: scale
+        ) else {
+            return false
+        }
+
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(output.pngData, forType: .png)
+        if let nsImage = NSImage(data: output.pngData), let tiff = nsImage.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+        if pb.writeObjects([item]) {
+            return true
+        }
+        if let nsImage = NSImage(data: output.pngData) {
+            return pb.writeObjects([nsImage])
+        }
+        return false
+        #else
+        guard let uiImage = UIImage(data: output.pngData) else { return false }
+        UIPasteboard.general.image = uiImage
+        return true
+        #endif
+    }
+
+    /// 经过 SafeShare 隐私校验后，一键复制完整种草文案（爆款标题 + Emoji 正文 + `#话题标签`）到剪贴板。
+    @discardableResult
+    @MainActor
+    static func copyCaptionToClipboard(
+        deck: SocialCarouselDeck,
+        sanitizationOptions: ExportSanitizationOptions = .safeDefault
+    ) -> (copiedText: String, report: ExportSanitizationReport) {
+        let resolved = deck.resolvedForExport(sanitizationOptions: sanitizationOptions)
+        let text = resolved.deck.caption.formattedPostText
+        if !text.isEmpty {
+            Platform.copyText(text)
+        }
+        return (text, resolved.report)
+    }
+
+    private static func encodePNG(_ cgImage: CGImage) -> Data? {
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return mutableData as Data
+    }
+}
