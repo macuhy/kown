@@ -1,0 +1,780 @@
+import SwiftUI
+
+/// Compare / Council 历史轮次的视图切换模式:标准原卡 / 差异洞察 / 摘录拼装。
+enum TurnComparisonViewMode: String, CaseIterable, Hashable {
+    case standard
+    case diffInsights
+    case clipAndStitch
+
+    var title: String {
+        switch self {
+        case .standard:      return "标准卡片"
+        case .diffInsights:  return "差异洞察"
+        case .clipAndStitch: return "摘录拼装"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .standard:      return "rectangle.split.2x1"
+        case .diffInsights:  return "sparkles.rectangle.stack"
+        case .clipAndStitch: return "scissors.badge.ellipsis"
+        }
+    }
+}
+
+/// 轮次顶部的「标准卡片 / 差异洞察 / 摘录拼装」分段切换条(Compare & Council 共用)。
+struct TurnDiffModePicker: View {
+    @Binding var mode: TurnComparisonViewMode
+    let clipCount: Int
+    let tint: Color
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(TurnComparisonViewMode.allCases, id: \.self) { item in
+                    let selected = mode == item
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { mode = item }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: item.systemImage)
+                                .font(.caption2.weight(.bold))
+                            Text(item.title)
+                                .font(.caption2.weight(.bold))
+                            if item == .clipAndStitch, clipCount > 0 {
+                                Text("\(clipCount)")
+                                    .font(.caption2.weight(.heavy).monospacedDigit())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        selected ? Color.white.opacity(0.24) : tint.opacity(0.18),
+                                        in: Capsule()
+                                    )
+                            }
+                        }
+                        .foregroundStyle(selected ? Color.white : .secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background {
+                            if selected {
+                                Capsule().fill(tint)
+                            }
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(Color.secondary.opacity(0.10), in: Capsule())
+        }
+    }
+}
+
+/// 回答语义级差异洞察 + 摘录勾选工作区(Compare & Council 共用)。
+struct TurnDiffAndClipWorkspace: View {
+    @Bindable var viewModel: AppViewModel
+    let turn: Turn
+    let mode: TurnComparisonViewMode
+    let maxModels: Int?
+    let tint: Color
+
+    @State private var filterKind: AnswerDiffEngine.SegmentKind? = nil
+
+    private var modelAnswers: [AnswerDiffEngine.ModelAnswer] {
+        let configs = maxModels.map { Array(turn.orderedPanelConfigs.prefix($0)) } ?? turn.orderedPanelConfigs
+        return configs.compactMap { cfg in
+            let key = cfg.id.uuidString
+            let text = (turn.responses[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return AnswerDiffEngine.ModelAnswer(id: key, name: cfg.displayName, text: text)
+        }
+    }
+
+    var body: some View {
+        let analysis = AnswerDiffEngine.analyze(modelAnswers)
+        VStack(alignment: .leading, spacing: 12) {
+            if mode == .diffInsights {
+                diffSummaryHeader(analysis)
+            } else {
+                clipInstructionHeader
+            }
+
+            if analysis.groups.isEmpty {
+                Text("当前轮次暂无可分析的多模型回答。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(analysis.groups) { group in
+                        modelGroupCard(group)
+                    }
+                }
+            }
+
+            ClipAndStitchBarView(viewModel: viewModel, turnID: turn.id, tint: tint)
+        }
+    }
+
+    private func diffSummaryHeader(_ analysis: AnswerDiffEngine.AnalysisResult) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label("语义差异高亮", systemImage: "sparkles.rectangle.stack")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                Spacer(minLength: 4)
+                Text("共 \(analysis.totalSegments) 段")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    filterPill(title: "全部 (\(analysis.totalSegments))", kind: nil, color: tint)
+                    filterPill(title: "多数共识 (\(analysis.consensusCount))", kind: .consensus, color: kindColor(.consensus))
+                    filterPill(title: "独家补充 (\(analysis.uniqueCount))", kind: .unique, color: kindColor(.unique))
+                    filterPill(title: "潜在冲突 (\(analysis.conflictCount))", kind: .conflict, color: kindColor(.conflict))
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(tint.opacity(0.18), lineWidth: 1)
+        }
+    }
+
+    private var clipInstructionHeader: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "scissors")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+            Text("勾选不同模型回答中满意的段落或代码块加入下方摘录篮，支持排序、直接拼接或 AI 锁定润色。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func filterPill(title: String, kind: AnswerDiffEngine.SegmentKind?, color: Color) -> some View {
+        let selected = filterKind == kind
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) { filterKind = kind }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(selected ? Color.white : color)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(selected ? color : color.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func modelGroupCard(_ group: AnswerDiffEngine.ModelSegmentGroup) -> some View {
+        let visibleSegments = group.segments.filter { seg in
+            guard mode == .diffInsights, let filterKind else { return true }
+            return seg.kind == filterKind
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(group.modelName)
+                    .font(.caption.weight(.heavy))
+                    .foregroundStyle(.primary)
+                Text("\(visibleSegments.count) 段")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+
+            if visibleSegments.isEmpty {
+                Text("当前筛选条件下该模型无对应片段。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.vertical, 4)
+            } else {
+                ForEach(visibleSegments) { seg in
+                    segmentRow(seg)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
+
+    private func segmentRow(_ seg: AnswerDiffEngine.AnnotatedSegment) -> some View {
+        let clipped = viewModel.isClipped(segmentID: seg.id, in: turn.id)
+        let color = kindColor(seg.kind)
+
+        return HStack(alignment: .top, spacing: 10) {
+            // 左侧色条(差异洞察按共识/独家/冲突着色;摘录模式下选中即高亮)。
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(clipped ? tint : color)
+                .frame(width: 3.5)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Label(seg.kind.label, systemImage: kindIcon(seg.kind))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(color.opacity(0.13), in: Capsule())
+
+                    if seg.isCodeBlock {
+                        Label("代码块", systemImage: "chevron.left.forwardslash.chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.10), in: Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            viewModel.toggleClip(segment: seg, in: turn.id)
+                        }
+                    } label: {
+                        Label(clipped ? "已摘录" : "加入摘录",
+                              systemImage: clipped ? "checkmark.circle.fill" : "plus.circle")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(clipped ? Color.white : tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(clipped ? tint : tint.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if seg.isCodeBlock {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(seg.text)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(8)
+                    .background(Color.platformTextBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    Text(seg.text)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if mode == .diffInsights, !seg.detailNote.isEmpty {
+                    Text(seg.detailNote)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            (clipped ? tint.opacity(0.08) : color.opacity(0.06)),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(clipped ? tint.opacity(0.40) : color.opacity(0.18), lineWidth: clipped ? 1.2 : 0.8)
+        }
+    }
+
+    private func kindColor(_ kind: AnswerDiffEngine.SegmentKind) -> Color {
+        switch kind {
+        case .consensus: return Color(red: 0.16, green: 0.62, blue: 0.40)
+        case .unique:    return Color(red: 0.20, green: 0.50, blue: 0.88)
+        case .conflict:  return Color(red: 0.88, green: 0.46, blue: 0.14)
+        }
+    }
+
+    private func kindIcon(_ kind: AnswerDiffEngine.SegmentKind) -> String {
+        switch kind {
+        case .consensus: return "checkmark.seal.fill"
+        case .unique:    return "sparkle"
+        case .conflict:  return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+/// 人机协同「摘录拼装终稿（Clip & Stitch）」交互篮与润色终稿展示卡。
+struct ClipAndStitchBarView: View {
+    @Bindable var viewModel: AppViewModel
+    let turnID: UUID
+    var tint: Color = Color(red: 0.20, green: 0.56, blue: 0.78)
+
+    @State private var expanded = true
+    @State private var copiedDirect = false
+    @State private var copiedStitched = false
+
+    var body: some View {
+        let clips = viewModel.clips(for: turnID)
+        let isStitching = viewModel.isStitchingClips(turnID: turnID)
+        let stitched = viewModel.stitchedDraft(for: turnID)
+        let stitchError = viewModel.stitchError(for: turnID)
+
+        if !clips.isEmpty || stitched != nil || stitchError != nil {
+            VStack(alignment: .leading, spacing: 10) {
+                header(clipCount: clips.count)
+
+                if expanded {
+                    if !clips.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(clips.enumerated()), id: \.element.id) { idx, clip in
+                                clipRow(index: idx, total: clips.count, clip: clip)
+                            }
+                        }
+
+                        actionRow(clipCount: clips.count, isStitching: isStitching)
+                    }
+
+                    if let stitchError {
+                        Label(stitchError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let stitched {
+                        stitchedResultCard(stitched)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(LinearGradient(colors: [tint.opacity(0.10), .clear],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+            }
+        }
+    }
+
+    private func header(clipCount: Int) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "scissors.badge.ellipsis")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                    Text("摘录拼装篮 (\(clipCount))")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if clipCount > 0 {
+                Button("清空") {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        viewModel.clearClips(for: turnID)
+                    }
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func clipRow(index: Int, total: Int, clip: ClippedSnippet) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text("\(index + 1)")
+                .font(.caption2.weight(.heavy).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 18, height: 18)
+                .background(tint, in: Circle())
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(clip.modelName)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tint)
+                    if clip.isCodeBlock {
+                        Text("代码块")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(clip.text)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        viewModel.moveClip(in: turnID, from: index, offset: -1)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.caption2.weight(.bold))
+                        .frame(width: 22, height: 22)
+                        .background(Color.secondary.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0)
+                .opacity(index == 0 ? 0.35 : 1)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        viewModel.moveClip(in: turnID, from: index, offset: 1)
+                    }
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.caption2.weight(.bold))
+                        .frame(width: 22, height: 22)
+                        .background(Color.secondary.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(index == total - 1)
+                .opacity(index == total - 1 ? 0.35 : 1)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        viewModel.removeClip(id: clip.id, in: turnID)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.secondary.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(9)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
+    private func actionRow(clipCount: Int, isStitching: Bool) -> some View {
+        WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
+            Button {
+                let merged = viewModel.directStitchedMarkdown(for: turnID)
+                Platform.copyText(merged)
+                withAnimation(.easeInOut(duration: 0.16)) { copiedDirect = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    withAnimation(.easeInOut(duration: 0.16)) { copiedDirect = false }
+                }
+            } label: {
+                Label(copiedDirect ? "已拼接复制" : "直接拼接复制",
+                      systemImage: copiedDirect ? "checkmark" : "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(copiedDirect ? .green : tint)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background((copiedDirect ? Color.green : tint).opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(clipCount == 0)
+
+            Button {
+                viewModel.stitchClipsWithAI(turnID: turnID)
+            } label: {
+                HStack(spacing: 6) {
+                    if isStitching {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "wand.and.stars")
+                            .font(.caption.weight(.bold))
+                    }
+                    Text(isStitching ? "AI 锁定润色中…" : "锁定核心内容 AI 润色终稿")
+                        .font(.caption.weight(.bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(tint, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isStitching || clipCount == 0)
+        }
+    }
+
+    private func stitchedResultCard(_ result: StitchedDraftResult) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("AI 润色拼装终稿 · \(result.clipCount) 条摘录", systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color(red: 0.16, green: 0.62, blue: 0.42))
+                Spacer(minLength: 4)
+                Text(result.providerLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Button {
+                    Platform.copyText(result.text)
+                    withAnimation(.easeInOut(duration: 0.16)) { copiedStitched = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        withAnimation(.easeInOut(duration: 0.16)) { copiedStitched = false }
+                    }
+                } label: {
+                    Label(copiedStitched ? "已复制" : "复制", systemImage: copiedStitched ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copiedStitched ? .green : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background((copiedStitched ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !result.rationale.isEmpty {
+                Text(result.rationale)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            MarkdownText(text: result.text)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.platformTextBackground.opacity(0.50), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(red: 0.16, green: 0.62, blue: 0.42).opacity(0.24), lineWidth: 1)
+        }
+    }
+}
+
+/// Council 模式的「交叉审稿精炼（MoA）」一键触发按钮与结果展示卡。
+struct MoACrossReviewSection: View {
+    @Bindable var viewModel: AppViewModel
+    let turn: Turn
+
+    private var tint: Color { Color(red: 0.34, green: 0.46, blue: 0.90) }
+
+    var body: some View {
+        let isRunning = viewModel.isRunningMoACrossReview(turnID: turn.id)
+        let result = viewModel.moaCrossReviewResult(for: turn.id)
+        let error = viewModel.moaCrossReviewError(for: turn.id)
+
+        VStack(alignment: .leading, spacing: 8) {
+            if let result {
+                MoACrossReviewCard(result: result, tint: tint)
+            }
+            if let error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button {
+                viewModel.runCouncilCrossReviewMoA(turnID: turn.id)
+            } label: {
+                HStack(spacing: 6) {
+                    if isRunning {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    }
+                    Text(isRunning ? "Layer 2 匿名交叉审稿中…" : (result == nil ? "交叉审稿精炼（MoA）" : "重新交叉审稿精炼"))
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(tint.opacity(0.12), in: Capsule())
+                .foregroundStyle(tint)
+            }
+            .buttonStyle(.plain)
+            .disabled(isRunning)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MoACrossReviewCard: View {
+    let result: RelayService.MoACrossReviewResult
+    let tint: Color
+
+    @State private var showPeerReviews = false
+    @State private var revealMapping = false
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                Text("多层 MoA 匿名交叉审稿终稿")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                Spacer(minLength: 4)
+                Text("\(result.drafts.count) 初稿 → \(result.peerReviews.count) 审稿")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(tint.opacity(0.12), in: Capsule())
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { revealMapping.toggle() }
+                } label: {
+                    Label(revealMapping ? "隐藏匿名映射" : "查看 #A/#B/#C 对应模型",
+                          systemImage: revealMapping ? "eye.slash" : "eye")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { showPeerReviews.toggle() }
+                } label: {
+                    Label(showPeerReviews ? "收起 Layer 2 审稿意见" : "展开 Layer 2 审稿意见 (\(result.peerReviews.count))",
+                          systemImage: showPeerReviews ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    Platform.copyText(result.finalAnswer)
+                    withAnimation(.easeInOut(duration: 0.16)) { copied = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        withAnimation(.easeInOut(duration: 0.16)) { copied = false }
+                    }
+                } label: {
+                    Label(copied ? "已复制" : "复制终稿", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copied ? .green : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background((copied ? Color.green : Color.secondary).opacity(0.11), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if revealMapping {
+                WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(result.drafts) { item in
+                        Text("\(item.label) = \(item.displayName)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.secondary.opacity(0.09), in: Capsule())
+                    }
+                }
+            }
+
+            if showPeerReviews {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(result.peerReviews) { review in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("审稿人 \(review.reviewerLabel)")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(tint, in: Capsule())
+                                Text(review.modelLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            if let err = review.error, review.text.isEmpty {
+                                Text("审稿失败: \(err)")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                MarkdownText(text: review.text)
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                }
+            }
+
+            if !result.summaryNote.isEmpty {
+                Text(result.summaryNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            MarkdownText(text: result.finalAnswer)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack {
+                Spacer(minLength: 0)
+                Text("聚合精炼 · \(result.aggregatorLabel)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(LinearGradient(colors: [tint.opacity(0.11), .clear],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(tint.opacity(0.26), lineWidth: 1)
+        }
+    }
+}

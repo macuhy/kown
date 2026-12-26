@@ -1,11 +1,171 @@
 import Foundation
+import Observation
 
-/// Offline-first generator for Meeting Close-loop 2.0.
+/// 会议闭环 2.0 持久化仓库：`syncedDataDir/meeting_workflows.json`。
+@MainActor
+@Observable
+final class MeetingWorkflowStore {
+    static let shared = MeetingWorkflowStore()
+
+    private(set) var workflows: [MeetingWorkflow]
+    private(set) var lastPersistenceError: String?
+
+    @ObservationIgnored private let fileURL: URL?
+    @ObservationIgnored private let fileManager: FileManager
+
+    convenience init() {
+        self.init(fileURL: Self.defaultFileURL())
+    }
+
+    init(fileURL: URL?, initialWorkflows: [MeetingWorkflow]? = nil, fileManager: FileManager = .default) {
+        self.fileURL = fileURL
+        self.fileManager = fileManager
+        if let initialWorkflows {
+            self.workflows = Self.sorted(initialWorkflows)
+        } else if let fileURL {
+            self.workflows = Self.load(from: fileURL)
+        } else {
+            self.workflows = []
+        }
+    }
+
+    static func inMemory(initial: [MeetingWorkflow] = []) -> MeetingWorkflowStore {
+        MeetingWorkflowStore(fileURL: nil, initialWorkflows: initial)
+    }
+
+    static func defaultFileURL() -> URL {
+        Platform.syncedDataDir.appendingPathComponent("meeting_workflows.json")
+    }
+
+    nonisolated static func load(from url: URL) -> [MeetingWorkflow] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let decoded = try? decoder.decode([MeetingWorkflow].self, from: data) else { return [] }
+        return sorted(decoded)
+    }
+
+    func reload() {
+        guard let fileURL else { return }
+        workflows = Self.load(from: fileURL)
+    }
+
+    func workflow(id: UUID) -> MeetingWorkflow? {
+        workflows.first { $0.id == id }
+    }
+
+    func upsert(_ workflow: MeetingWorkflow) {
+        if let index = workflows.firstIndex(where: { $0.id == workflow.id }) {
+            workflows[index] = workflow
+        } else {
+            workflows.insert(workflow, at: 0)
+        }
+        workflows = Self.sorted(workflows)
+        persist()
+    }
+
+    func remove(_ id: UUID) {
+        workflows.removeAll { $0.id == id }
+        persist()
+    }
+
+    private func persist() {
+        guard let fileURL else { return }
+        do {
+            try fileManager.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700 as NSNumber]
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(workflows)
+            try data.write(to: fileURL, options: .atomic)
+            lastPersistenceError = nil
+        } catch {
+            lastPersistenceError = error.localizedDescription
+        }
+    }
+
+    nonisolated private static func sorted(_ items: [MeetingWorkflow]) -> [MeetingWorkflow] {
+        items.sorted { $0.createdAt > $1.createdAt }
+    }
+}
+
+/// Offline-first + LLM-enhanced generator for Meeting Close-loop 2.0.
 ///
-/// The MVP intentionally stays deterministic: it can enrich existing
-/// `MeetingNotes` output, or fall back to lightweight transcript heuristics
-/// when notes have not been generated yet.
+/// Supports both deterministic offline generation (`generate(...)`) and
+/// structured real-LLM close-loop generation (`generateWithLLM(...)`) with
+/// automatic persistence to `meeting_workflows.json` and graceful offline fallback.
 enum MeetingWorkflowService {
+    struct LLMGenerationResult: Sendable, Equatable {
+        let workflow: MeetingWorkflow
+        let usedLLM: Bool
+        let providerName: String?
+        let fallbackReason: String?
+    }
+
+    /// 供真实大模型输出的会议闭环 2.0 结构化 JSON Schema。
+    static let llmSchema = """
+    {
+      "objective": "string — 会议核心目标与复盘结论（1-2句中文）",
+      "summary": "string — 整场会议高质量执行摘要（3-5句中文）",
+      "agenda": [
+        {
+          "title": "string — 议题名称",
+          "detail": "string — 议题讨论复盘与结论",
+          "minutes": 10,
+          "owner": "string — 议题主讲/负责人，无则空字符串"
+        }
+      ],
+      "preparation_items": [
+        {
+          "title": "string — 准备事项或后续需补齐材料",
+          "owner": "string — 负责人，无则空字符串",
+          "is_required": true
+        }
+      ],
+      "questions_to_resolve": ["string — 尚未敲定或需下次确认的开放问题"],
+      "decisions": [
+        {
+          "text": "string — 明确拍板的决策内容",
+          "owner": "string — 拍板人或负责人，无则空字符串",
+          "evidence": "string — 来自转写或纪要的原句证据摘录"
+        }
+      ],
+      "risks": [
+        {
+          "text": "string — 风险、依赖或卡点描述",
+          "level": "low | medium | high",
+          "mitigation": "string — 具体缓解措施",
+          "owner": "string — 跟进人，无则空字符串"
+        }
+      ],
+      "action_items": [
+        {
+          "title": "string — 可执行的具体行动项",
+          "owner": "string — 负责人，无则空字符串",
+          "due_text": "string — 截止时间（尽量 YYYY-MM-DD，或转写原话如「下周五」；无则空字符串）"
+        }
+      ],
+      "follow_up_drafts": [
+        {
+          "channel": "email | message",
+          "audience": "string — 目标受众（如「全体参会人」「管理层/干系人」「研发执行组」）",
+          "subject": "string — 邮件主题或消息标题",
+          "body": "string — 针对该受众定制的完整跟进正文"
+        }
+      ],
+      "reminder_suggestions": [
+        {
+          "title": "string — 建议写入系统提醒/日历的事项标题",
+          "due_text": "string — 建议提醒时间（YYYY-MM-DD HH:mm 或 YYYY-MM-DD，无则空字符串）",
+          "reason": "string — 为什么需要在这个时间点提醒"
+        }
+      ]
+    }
+    """
     struct Request: Sendable, Equatable {
         var title: String
         var attendees: [String]
@@ -84,6 +244,289 @@ enum MeetingWorkflowService {
             attendees: participants,
             createdAt: request.now,
             source: source(hasTranscript: !transcript.isEmpty, notes: notes),
+            preMeeting: preMeeting,
+            inMeeting: inMeeting,
+            postMeeting: postMeeting
+        )
+    }
+
+    /// 接通真实大模型的会议闭环 2.0 生成器：
+    /// 调用已配置云端模型产出议程复盘、带原句证据的决策、分级风险、行动项与分受众跟进邮件；
+    /// 无可用模型、网络异常或解析失败时自动平滑降级到离线启发式，并将最终闭环持久化到 `meeting_workflows.json`。
+    @MainActor
+    static func generateWithLLM(
+        title: String,
+        attendees: [String] = [],
+        transcript: String? = nil,
+        notes: MeetingNotes? = nil,
+        now: Date = Date(),
+        provider: ProviderConfig? = nil,
+        apiKey: String? = nil,
+        persistTo store: MeetingWorkflowStore? = .shared,
+        llmComplete: (@Sendable (String, String?) async throws -> String)? = nil
+    ) async -> LLMGenerationResult {
+        await generateWithLLM(
+            Request(title: title, attendees: attendees, transcript: transcript, notes: notes, now: now),
+            provider: provider,
+            apiKey: apiKey,
+            persistTo: store,
+            llmComplete: llmComplete
+        )
+    }
+
+    @MainActor
+    static func generateWithLLM(
+        _ request: Request,
+        provider: ProviderConfig? = nil,
+        apiKey: String? = nil,
+        persistTo store: MeetingWorkflowStore? = .shared,
+        llmComplete: (@Sendable (String, String?) async throws -> String)? = nil
+    ) async -> LLMGenerationResult {
+        let hasMaterial = !cleaned(request.transcript).isEmpty || !(request.notes?.isEmpty ?? true)
+        guard hasMaterial else {
+            let offline = generate(request)
+            store?.upsert(offline)
+            return LLMGenerationResult(
+                workflow: offline,
+                usedLLM: false,
+                providerName: nil,
+                fallbackReason: "暂无转写或会议纪要素材，已使用离线模板生成"
+            )
+        }
+
+        let prompt = buildLLMPrompt(for: request)
+        let systemPrompt = "你是资深项目经理与会议治理助手。请严格输出一个合法的 JSON 对象（不要 markdown 围栏和多余解释），保留原句证据并按受众输出高质量中文跟进邮件。"
+
+        let resolvedProvider: (config: ProviderConfig, apiKey: String)?
+        if llmComplete != nil {
+            resolvedProvider = nil
+        } else {
+            resolvedProvider = resolveLLMProvider(preferred: provider, explicitAPIKey: apiKey)
+            if resolvedProvider == nil {
+                let offline = generate(request)
+                store?.upsert(offline)
+                return LLMGenerationResult(
+                    workflow: offline,
+                    usedLLM: false,
+                    providerName: nil,
+                    fallbackReason: "未找到已启用且配置好 API Key 的云端模型，已平滑降级为离线启发式"
+                )
+            }
+        }
+
+        do {
+            let rawResponse: String
+            let providerLabel: String
+            if let custom = llmComplete {
+                rawResponse = try await custom(prompt, systemPrompt)
+                providerLabel = provider?.displayName ?? "Custom LLM"
+            } else if let resolved = resolvedProvider {
+                providerLabel = resolved.config.displayName
+                rawResponse = try await completeWithProvider(
+                    prompt: prompt,
+                    system: systemPrompt,
+                    config: resolved.config,
+                    apiKey: resolved.apiKey
+                )
+            } else {
+                let offline = generate(request)
+                store?.upsert(offline)
+                return LLMGenerationResult(workflow: offline, usedLLM: false, providerName: nil, fallbackReason: "无可用模型")
+            }
+
+            if let parsed = parseLLMResponse(rawResponse, request: request) {
+                store?.upsert(parsed)
+                return LLMGenerationResult(
+                    workflow: parsed,
+                    usedLLM: true,
+                    providerName: providerLabel,
+                    fallbackReason: nil
+                )
+            } else {
+                let offline = generate(request)
+                store?.upsert(offline)
+                return LLMGenerationResult(
+                    workflow: offline,
+                    usedLLM: false,
+                    providerName: providerLabel,
+                    fallbackReason: "模型返回未通过结构化 JSON 解析，已平滑降级为离线启发式"
+                )
+            }
+        } catch {
+            let offline = generate(request)
+            store?.upsert(offline)
+            return LLMGenerationResult(
+                workflow: offline,
+                usedLLM: false,
+                providerName: resolvedProvider?.config.displayName ?? provider?.displayName,
+                fallbackReason: "模型调用失败（\(error.localizedDescription)），已平滑降级为离线启发式"
+            )
+        }
+    }
+
+    /// 把大模型输出的结构化 JSON 映射为完整的 `MeetingWorkflow`；缺失段由离线启发式补齐。
+    static func parseLLMResponse(_ raw: String, request: Request) -> MeetingWorkflow? {
+        guard let json = StructuredOutput.extractJSON(from: raw),
+              let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        let fallback = generate(request)
+        let title = normalizedTitle(request.title)
+        let attendees = fallback.attendees
+        let attendeeNames = attendees.map(\.name)
+
+        let objective = nonEmptyString(obj["objective"]) ?? fallback.preMeeting.objective
+        let summary = nonEmptyString(obj["summary"]) ?? fallback.inMeeting.summary
+
+        let parsedAgenda: [MeetingWorkflow.AgendaItem] = (obj["agenda"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let itemTitle = nonEmptyString(dict["title"]) else { return nil }
+            let minutes: Int?
+            if let m = dict["minutes"] as? Int {
+                minutes = m
+            } else if let m = dict["minutes"] as? Double {
+                minutes = Int(m)
+            } else {
+                minutes = nil
+            }
+            return MeetingWorkflow.AgendaItem(
+                title: itemTitle,
+                detail: nonEmptyString(dict["detail"]),
+                minutes: minutes,
+                owner: nonEmptyString(dict["owner"])
+            )
+        }
+
+        let parsedPrep: [MeetingWorkflow.PreparationItem] = (obj["preparation_items"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let itemTitle = nonEmptyString(dict["title"]) else { return nil }
+            let required = dict["is_required"] as? Bool ?? true
+            return MeetingWorkflow.PreparationItem(
+                title: itemTitle,
+                owner: nonEmptyString(dict["owner"]),
+                isRequired: required
+            )
+        }
+
+        let parsedQuestions: [String] = (obj["questions_to_resolve"] as? [Any] ?? [])
+            .compactMap(nonEmptyString)
+
+        let parsedDecisions: [MeetingWorkflow.Decision] = (obj["decisions"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let text = nonEmptyString(dict["text"]) else { return nil }
+            return MeetingWorkflow.Decision(
+                text: text,
+                owner: nonEmptyString(dict["owner"]) ?? inferOwner(in: text, attendees: attendeeNames),
+                evidence: nonEmptyString(dict["evidence"])
+            )
+        }
+
+        let parsedRisks: [MeetingWorkflow.Risk] = (obj["risks"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let text = nonEmptyString(dict["text"]) else { return nil }
+            let levelRaw = (dict["level"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let level: MeetingWorkflow.RiskLevel
+            switch levelRaw {
+            case "high", "高", "高风险": level = .high
+            case "low", "低", "低风险": level = .low
+            case "medium", "中", "中风险": level = .medium
+            default: level = inferRiskLevel(text)
+            }
+            return MeetingWorkflow.Risk(
+                text: text,
+                level: level,
+                mitigation: nonEmptyString(dict["mitigation"]),
+                owner: nonEmptyString(dict["owner"]) ?? inferOwner(in: text, attendees: attendeeNames)
+            )
+        }
+
+        let parsedActions: [MeetingWorkflow.ActionItem] = (obj["action_items"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let itemTitle = nonEmptyString(dict["title"] ?? dict["task"]) else { return nil }
+            let dueText = nonEmptyString(dict["due_text"] ?? dict["due"])
+            return MeetingWorkflow.ActionItem(
+                title: itemTitle,
+                owner: nonEmptyString(dict["owner"]) ?? inferOwner(in: itemTitle, attendees: attendeeNames),
+                dueText: dueText,
+                dueDate: dueText.flatMap(MeetingNotesSummarizer.parseDueDate),
+                status: .open,
+                source: "AI 闭环"
+            )
+        }
+
+        let parsedDrafts: [MeetingWorkflow.FollowUpDraft] = (obj["follow_up_drafts"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let subject = nonEmptyString(dict["subject"]),
+                  let body = nonEmptyString(dict["body"]) else { return nil }
+            let chRaw = (dict["channel"] as? String)?.lowercased() ?? "email"
+            let channel: MeetingWorkflow.FollowUpChannel = chRaw == "message" ? .message : .email
+            let audience = nonEmptyString(dict["audience"]) ?? "参会人"
+            return MeetingWorkflow.FollowUpDraft(
+                channel: channel,
+                audience: audience,
+                subject: subject,
+                body: body
+            )
+        }
+
+        let parsedReminders: [MeetingWorkflow.ReminderSuggestion] = (obj["reminder_suggestions"] as? [[String: Any]] ?? []).compactMap { dict in
+            guard let rTitle = nonEmptyString(dict["title"]) else { return nil }
+            let dueText = nonEmptyString(dict["due_text"] ?? dict["suggested_at"])
+            let suggestedAt = dueText.flatMap(MeetingNotesSummarizer.parseDueDate)
+                ?? Calendar.current.date(byAdding: .hour, value: 2, to: request.now)
+            let reason = nonEmptyString(dict["reason"]) ?? "AI 建议跟进提醒"
+            return MeetingWorkflow.ReminderSuggestion(
+                title: rTitle,
+                suggestedAt: suggestedAt,
+                reason: reason
+            )
+        }
+
+        // 确认至少解析出了核心结构（避免把无关 JSON 当成功）。
+        let hasSubstance = nonEmptyString(obj["summary"]) != nil
+            || !parsedDecisions.isEmpty
+            || !parsedActions.isEmpty
+            || !parsedAgenda.isEmpty
+            || !parsedDrafts.isEmpty
+        guard hasSubstance else { return nil }
+
+        let finalActions = parsedActions.isEmpty ? fallback.inMeeting.actionItems : parsedActions
+        let finalDecisions = parsedDecisions.isEmpty ? fallback.inMeeting.decisions : parsedDecisions
+        let finalRisks = parsedRisks.isEmpty ? fallback.inMeeting.risks : parsedRisks
+        let finalDrafts = parsedDrafts.isEmpty
+            ? buildFollowUpDrafts(
+                title: title,
+                audience: attendeeNames,
+                summary: summary,
+                decisions: finalDecisions,
+                risks: finalRisks,
+                actions: finalActions
+            )
+            : parsedDrafts
+        let finalReminders = parsedReminders.isEmpty
+            ? buildReminderSuggestions(title: title, actions: finalActions, now: request.now)
+            : parsedReminders
+
+        let preMeeting = MeetingWorkflow.PreMeeting(
+            objective: objective,
+            agenda: parsedAgenda.isEmpty ? fallback.preMeeting.agenda : parsedAgenda,
+            preparationItems: parsedPrep.isEmpty ? fallback.preMeeting.preparationItems : parsedPrep,
+            questionsToResolve: parsedQuestions.isEmpty ? fallback.preMeeting.questionsToResolve : parsedQuestions
+        )
+        let inMeeting = MeetingWorkflow.InMeeting(
+            summary: summary,
+            captureHints: fallback.inMeeting.captureHints,
+            decisions: finalDecisions,
+            risks: finalRisks,
+            actionItems: finalActions
+        )
+        let postMeeting = MeetingWorkflow.PostMeeting(
+            followUpDrafts: finalDrafts,
+            reminderSuggestions: finalReminders,
+            trackingSummary: buildTrackingSummary(actions: finalActions)
+        )
+
+        return MeetingWorkflow(
+            title: title,
+            attendees: attendees,
+            createdAt: request.now,
+            source: fallback.source,
             preMeeting: preMeeting,
             inMeeting: inMeeting,
             postMeeting: postMeeting
@@ -591,5 +1034,98 @@ private extension MeetingWorkflowService {
 
     static func snippet(_ text: String, max: Int) -> String {
         text.count <= max ? text : String(text.prefix(max)) + "…"
+    }
+
+    static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let str = raw as? String else { return nil }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func buildLLMPrompt(for request: Request) -> String {
+        let title = normalizedTitle(request.title)
+        let attendees = uniqueNonEmpty(request.attendees)
+        var materialParts: [String] = []
+        materialParts.append("会议标题：\(title)")
+        if !attendees.isEmpty {
+            materialParts.append("参会人：\(attendees.joined(separator: "、"))")
+        }
+        if let notes = request.notes, !notes.isEmpty {
+            var noteLines = ["【已有 AI 纪要】", "摘要：\(notes.summary)"]
+            if !notes.decisions.isEmpty {
+                noteLines.append("决议：\n" + notes.decisions.map { "- \($0)" }.joined(separator: "\n"))
+            }
+            if !notes.actionItems.isEmpty {
+                noteLines.append("行动项：\n" + notes.actionItems.map { item in
+                    var parts = [item.task]
+                    if let o = item.owner { parts.append("负责人:\(o)") }
+                    if let d = item.dueText { parts.append("截止:\(d)") }
+                    return "- " + parts.joined(separator: " | ")
+                }.joined(separator: "\n"))
+            }
+            materialParts.append(noteLines.joined(separator: "\n"))
+        }
+        let transcript = cleaned(request.transcript)
+        if !transcript.isEmpty {
+            materialParts.append("【会议原始转写】\n\(snippet(transcript, max: 14_000))")
+        }
+
+        let userTask = """
+        请基于以下会议资料，生成完整的「会议闭环 2.0」结构化产出：
+        1. 议程复盘（agenda）：还原真实讨论议题及结论，不要写泛泛模板句。
+        2. 决策（decisions）：每条必须附带来自原转写或纪要的「原句证据（evidence）」。
+        3. 分级风险（risks）：按 low / medium / high 分级，并给出可执行的缓解措施（mitigation）。
+        4. 行动项（action_items）：识别真实任务、负责人与截止日期（尽量 YYYY-MM-DD）。
+        5. 分受众跟进草稿（follow_up_drafts）：至少生成 2 份不同受众草稿（例如：一封面向管理层/干系人的邮件 `email`，一条面向项目执行团队的即时跟进消息 `message`）。
+        6. 提醒建议（reminder_suggestions）：给出具体可写入系统提醒事项/日历的建议。
+
+        \(materialParts.joined(separator: "\n\n"))
+        """
+        return StructuredOutput.buildStructuredPrompt(userPrompt: userTask, schema: llmSchema)
+    }
+
+    @MainActor
+    static func resolveLLMProvider(
+        preferred: ProviderConfig?,
+        explicitAPIKey: String?
+    ) -> (config: ProviderConfig, apiKey: String)? {
+        let providers = ProviderConfigStore.load()
+        let chosen: ProviderConfig?
+        if let preferred, !preferred.kind.isCLI {
+            chosen = preferred
+        } else {
+            chosen = providers.first { $0.isChair && $0.enabled && !$0.kind.isCLI }
+                ?? providers.first { $0.enabled && !$0.kind.isCLI }
+        }
+        guard let cfg = chosen else { return nil }
+        let key = explicitAPIKey ?? ((try? KeychainStore.load(id: cfg.id)) ?? "")
+        let isLocal = cfg.vendor == "ollama"
+            || cfg.baseURL.lowercased().contains("localhost")
+            || cfg.baseURL.lowercased().contains("127.0.0.1")
+            || cfg.kind == .appleFM
+        if key.isEmpty && !isLocal { return nil }
+        return (cfg, key)
+    }
+
+    nonisolated static func completeWithProvider(
+        prompt: String,
+        system: String,
+        config: ProviderConfig,
+        apiKey: String
+    ) async throws -> String {
+        let client = ProviderRegistry.client(for: config.kind)
+        let options = ChatOptions(
+            systemPrompt: system,
+            temperature: 0.25,
+            maxTokens: max(config.maxTokens ?? 3072, 2400)
+        )
+        var collected = ""
+        for try await chunk in client.stream(prompt: prompt, options: options, config: config, apiKey: apiKey) {
+            if case .text(let text) = chunk {
+                collected += text
+                if collected.count >= 40_000 { break }
+            }
+        }
+        return collected.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

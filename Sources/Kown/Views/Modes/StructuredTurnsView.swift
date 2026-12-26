@@ -19,6 +19,8 @@ struct StructuredTurnsView: View {
     var availableHeight: CGFloat = 0
 
     @State private var collapsedTurns: Set<UUID> = []
+    /// 每轮是否切换到「字段对照表(Field Matrix)」视图模式。
+    @State private var matrixModeTurns: Set<UUID> = []
     @State private var schemaDraft: String = ""
     @State private var schemaLoadedForConv: UUID?
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -254,23 +256,36 @@ struct StructuredTurnsView: View {
                          onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
                          onExportReport: onExportTurn.map { f in { f(turn.id) } },
                          onShareImage: onShareTurn.map { f in { f(turn.id) } })
-            panelGrid(count: turn.orderedPanelConfigs.count) {
-                ForEach(turn.orderedPanelConfigs) { cfg in
-                    let key = cfg.id.uuidString
-                    StructuredResultCard(
-                        config: cfg,
-                        rawText: turn.responses[key] ?? "",
-                        error: turn.errors[key],
-                        streaming: false,
-                        schema: schema,
-                        tint: accentColor(cfg),
-                        symbol: providerSymbol(cfg),
-                        onRetry: turn.errors[key] != nil ? {
-                            viewModel.retryProvider(turnID: turn.id, configID: cfg.id)
-                        } : nil,
-                        isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id)
-                    )
-                    .frame(maxWidth: .infinity)
+            let showMatrixToggle = turn.orderedPanelConfigs.count >= 2
+            let inMatrixMode = showMatrixToggle && matrixModeTurns.contains(turn.id)
+            if showMatrixToggle {
+                structuredViewModeToggle(turnID: turn.id, inMatrixMode: inMatrixMode)
+            }
+            if inMatrixMode {
+                StructuredFieldMatrixView(
+                    turn: turn,
+                    schema: schema,
+                    tint: structuredTint
+                )
+            } else {
+                panelGrid(count: turn.orderedPanelConfigs.count) {
+                    ForEach(turn.orderedPanelConfigs) { cfg in
+                        let key = cfg.id.uuidString
+                        StructuredResultCard(
+                            config: cfg,
+                            rawText: turn.responses[key] ?? "",
+                            error: turn.errors[key],
+                            streaming: false,
+                            schema: schema,
+                            tint: accentColor(cfg),
+                            symbol: providerSymbol(cfg),
+                            onRetry: turn.errors[key] != nil ? {
+                                viewModel.retryProvider(turnID: turn.id, configID: cfg.id)
+                            } : nil,
+                            isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id)
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
                 }
             }
         }
@@ -303,6 +318,46 @@ struct StructuredTurnsView: View {
                 }
             }
         }
+    }
+
+    private func structuredViewModeToggle(turnID: UUID, inMatrixMode: Bool) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    _ = matrixModeTurns.remove(turnID)
+                }
+            } label: {
+                Label("JSON 卡片", systemImage: "rectangle.grid.2x2")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(!inMatrixMode ? Color.white : .secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background {
+                        if !inMatrixMode { Capsule().fill(structuredTint) }
+                    }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    _ = matrixModeTurns.insert(turnID)
+                }
+            } label: {
+                Label("字段对照表", systemImage: "tablecells")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(inMatrixMode ? Color.white : .secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background {
+                        if inMatrixMode { Capsule().fill(structuredTint) }
+                    }
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(3)
+        .background(Color.secondary.opacity(0.10), in: Capsule())
     }
 
     @ViewBuilder
@@ -610,6 +665,264 @@ private struct StructuredResultCard: View {
                     .fixedSize()
             }
             .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Structured 模式的「字段对照表（Field Matrix）」视图:
+/// 将多模型 JSON 顶层与嵌套键值按行并排对照,自动高亮取值不一致的冲突字段,
+/// 并支持逐字段点击勾选模型取值实时合成共识 JSON。
+private struct StructuredFieldMatrixView: View {
+    let turn: Turn
+    let schema: String
+    let tint: Color
+
+    @State private var onlyConflicts = false
+    /// 用户逐字段选择的取值来源: fieldPath → providerID。
+    @State private var selections: [String: String] = [:]
+    @State private var copiedConsensus = false
+
+    private var conflictColor: Color { Color(red: 0.88, green: 0.45, blue: 0.14) }
+    private var agreeColor: Color { Color(red: 0.16, green: 0.62, blue: 0.40) }
+
+    private var matrix: StructuredFieldMatrix.MatrixResult {
+        let inputs = turn.orderedPanelConfigs.map { cfg in
+            StructuredFieldMatrix.ModelJSONInput(
+                providerID: cfg.id.uuidString,
+                modelName: cfg.displayName,
+                rawText: turn.responses[cfg.id.uuidString] ?? ""
+            )
+        }
+        return StructuredFieldMatrix.build(inputs: inputs, schema: schema)
+    }
+
+    var body: some View {
+        let result = matrix
+        let visibleRows = onlyConflicts ? result.rows.filter(\.hasConflict) : result.rows
+        let consensusJSON = StructuredFieldMatrix.synthesizeConsensusJSON(
+            rows: result.rows,
+            selections: selections
+        )
+
+        VStack(alignment: .leading, spacing: 12) {
+            // 顶部统计与筛选条
+            HStack(spacing: 8) {
+                Label("字段对照表 (\(result.rows.count) 项)", systemImage: "tablecells")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+
+                if result.conflictCount > 0 {
+                    Text("\(result.conflictCount) 冲突")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(conflictColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(conflictColor.opacity(0.14), in: Capsule())
+                }
+                if result.consistentCount > 0 {
+                    Text("\(result.consistentCount) 一致")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(agreeColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(agreeColor.opacity(0.13), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { onlyConflicts.toggle() }
+                } label: {
+                    Label(onlyConflicts ? "显示全部字段" : "仅看冲突字段",
+                          systemImage: onlyConflicts ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(onlyConflicts ? Color.white : conflictColor)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(onlyConflicts ? conflictColor : conflictColor.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if result.rows.isEmpty {
+                Text("当前各模型回答中未能解析出可对照的 JSON 字段。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(10)
+            } else if visibleRows.isEmpty {
+                Label("所有字段在各模型间取值完全一致，没有冲突字段。", systemImage: "checkmark.seal.fill")
+                    .font(.caption)
+                    .foregroundStyle(agreeColor)
+                    .padding(10)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        // 表头
+                        HStack(spacing: 8) {
+                            Text("JSON 字段路径")
+                                .font(.caption2.weight(.heavy))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 150, alignment: .leading)
+                            ForEach(result.columns) { col in
+                                HStack(spacing: 4) {
+                                    Text(col.modelName)
+                                        .font(.caption2.weight(.heavy))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if !col.isValidJSON {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .frame(width: 190, alignment: .leading)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        // 字段行
+                        ForEach(visibleRows) { row in
+                            fieldRowView(row: row, columns: result.columns)
+                        }
+                    }
+                }
+            }
+
+            // 合成共识 JSON 预览与复制
+            if !result.rows.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Label("逐字段合成共识 JSON", systemImage: "wand.and.stars")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(tint)
+                        Spacer(minLength: 4)
+                        if !selections.isEmpty {
+                            Button("重置默认") {
+                                withAnimation(.easeInOut(duration: 0.14)) { selections.removeAll() }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            Platform.copyText(consensusJSON)
+                            withAnimation(.easeInOut(duration: 0.16)) { copiedConsensus = true }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.5))
+                                withAnimation(.easeInOut(duration: 0.16)) { copiedConsensus = false }
+                            }
+                        } label: {
+                            Label(copiedConsensus ? "已复制共识 JSON" : "复制共识 JSON",
+                                  systemImage: copiedConsensus ? "checkmark" : "doc.on.doc")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(copiedConsensus ? .green : tint)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .frame(minHeight: TapTarget.chipHeight)
+                                .background((copiedConsensus ? Color.green : tint).opacity(0.13), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(consensusJSON)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(10)
+                    .background(Color.platformTextBackground.opacity(0.50),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(tint.opacity(0.18), lineWidth: 1)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.platformControlBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+        }
+    }
+
+    private func fieldRowView(
+        row: StructuredFieldMatrix.FieldRow,
+        columns: [StructuredFieldMatrix.ModelColumn]
+    ) -> some View {
+        let activeProviderID = selections[row.path] ?? row.recommendedProviderID
+        let rowTint = row.hasConflict ? conflictColor : agreeColor
+
+        return HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.path)
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(row.hasConflict ? "冲突" : "一致")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(rowTint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(rowTint.opacity(0.13), in: Capsule())
+            }
+            .frame(width: 150, alignment: .leading)
+
+            ForEach(columns) { col in
+                if let cell = row.cells[col.providerID] {
+                    let isSelected = !cell.isMissing && activeProviderID == col.providerID
+                    let iconName = isSelected ? "checkmark.circle.fill" : (cell.isMissing ? "minus.circle" : "circle")
+                    let iconStyle: AnyShapeStyle = isSelected
+                        ? AnyShapeStyle(tint)
+                        : (cell.isMissing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+                    let textStyle: AnyShapeStyle = cell.isMissing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary)
+                    Button {
+                        guard !cell.isMissing else { return }
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selections[row.path] = col.providerID
+                        }
+                    } label: {
+                        HStack(alignment: .top, spacing: 5) {
+                            Image(systemName: iconName)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(iconStyle)
+                                .padding(.top, 2)
+                            Text(cell.displayValue)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(textStyle)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(8)
+                        .frame(width: 190, alignment: .topLeading)
+                        .background(
+                            isSelected ? tint.opacity(0.12) : Color.platformTextBackground.opacity(0.45),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(isSelected ? tint.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.2 : 0.8)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cell.isMissing)
+                }
+            }
+        }
+        .padding(8)
+        .background(row.hasConflict ? conflictColor.opacity(0.07) : Color.secondary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            if row.hasConflict {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(conflictColor.opacity(0.24), lineWidth: 1)
+            }
         }
     }
 }

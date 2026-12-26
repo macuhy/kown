@@ -298,32 +298,190 @@ enum PromptBuilders {
         return lines.joined(separator: "\n")
     }
 
+    // MARK: - 匿名去偏裁判映射
+
+    /// 匿名去偏裁判候选标签映射：将真实厂商/模型名脱敏为 `候选回答 #1 / #2 / ...`（可选洗牌消除位置偏见），
+    /// 裁判完成打分/投票/对决后，支持双向还原回真实 ID 与展示名称，消除裁判对自身品牌模型的偏见。
+    struct AnonymousJudgeMapping: Sendable, Equatable {
+        struct Entry: Sendable, Equatable {
+            /// 展示给裁判的 1-based 匿名序号（1, 2, ...）。
+            let displayIndex: Int
+            /// 展示给裁判的匿名标签，例如 `候选回答 #1`。
+            let anonymousLabel: String
+            /// 真实候选标识（如 `ProviderConfig.id.uuidString`）。
+            let realID: String
+            /// 真实展示名称（仅用于还原给用户，绝不拼入匿名裁判 prompt）。
+            let realDisplayName: String
+            /// 在原始输入列表中的 0-based 下标。
+            let originalIndex: Int
+        }
+
+        let entries: [Entry]
+
+        /// 简单的确定性伪随机数生成器（SplitMix64），供洗牌单测与可复现裁判使用。
+        private struct SeededGenerator: RandomNumberGenerator {
+            private var state: UInt64
+            init(seed: UInt64) { self.state = seed == 0 ? 0x9E3779B97F4A7C15 : seed }
+            mutating func next() -> UInt64 {
+                state &+= 0x9E3779B97F4A7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                return z ^ (z >> 31)
+            }
+        }
+
+        /// 从任意 `(id, displayName)` 列表构建匿名脱敏映射。
+        static func build(
+            items: [(id: String, displayName: String)],
+            shuffled: Bool = false,
+            shuffleSeed: UInt64? = nil
+        ) -> AnonymousJudgeMapping {
+            var indexed = items.enumerated().map { (originalIndex: $0.offset, id: $0.element.id, displayName: $0.element.displayName) }
+            if shuffled, indexed.count > 1 {
+                if let seed = shuffleSeed {
+                    var rng = SeededGenerator(seed: seed)
+                    indexed.shuffle(using: &rng)
+                } else {
+                    indexed.shuffle()
+                }
+            }
+            let entries = indexed.enumerated().map { offset, item in
+                let displayIndex = offset + 1
+                return Entry(
+                    displayIndex: displayIndex,
+                    anonymousLabel: "候选回答 #\(displayIndex)",
+                    realID: item.id,
+                    realDisplayName: item.displayName,
+                    originalIndex: item.originalIndex
+                )
+            }
+            return AnonymousJudgeMapping(entries: entries)
+        }
+
+        /// 从 `ProviderConfig` 列表构建匿名脱敏映射。
+        static func build(
+            panel: [ProviderConfig],
+            shuffled: Bool = false,
+            shuffleSeed: UInt64? = nil
+        ) -> AnonymousJudgeMapping {
+            build(
+                items: panel.map { ($0.id.uuidString, PromptBuilders.providerLabel($0)) },
+                shuffled: shuffled,
+                shuffleSeed: shuffleSeed
+            )
+        }
+
+        /// 1-based 匿名序号 → 映射项。
+        func entry(forDisplayIndex index: Int) -> Entry? {
+            entries.first(where: { $0.displayIndex == index })
+        }
+
+        /// 1-based 匿名序号 → 真实 ID。
+        func realID(forDisplayIndex index: Int) -> String? {
+            entry(forDisplayIndex: index)?.realID
+        }
+
+        /// 匿名标签（容忍 `候选回答 #1` / `#1` / `1` / `A` / `B` 等格式）→ 真实 ID。
+        func realID(forAnonymousLabel rawLabel: String) -> String? {
+            let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if let exact = entries.first(where: { $0.anonymousLabel == trimmed }) {
+                return exact.realID
+            }
+            let upper = trimmed.uppercased()
+            // 兼容二选一的 A / B 槽位
+            if upper == "A" || upper.hasPrefix("回答 A") || upper.hasPrefix("选手 A") {
+                return entry(forDisplayIndex: 1)?.realID
+            }
+            if upper == "B" || upper.hasPrefix("回答 B") || upper.hasPrefix("选手 B") {
+                return entry(forDisplayIndex: 2)?.realID
+            }
+            // 提取首个数字（如 "#2"、"候选回答 #2"、"2"）
+            var digits = ""
+            for ch in trimmed {
+                if ch.isNumber {
+                    digits.append(ch)
+                } else if !digits.isEmpty {
+                    break
+                }
+            }
+            if let idx = Int(digits) {
+                return realID(forDisplayIndex: idx)
+            }
+            return nil
+        }
+
+        /// 真实 ID → 匿名标签（如 `候选回答 #1`）。
+        func anonymousLabel(forRealID id: String) -> String? {
+            entries.first(where: { $0.realID == id })?.anonymousLabel
+        }
+
+        /// 真实 ID → 1-based 匿名序号。
+        func displayIndex(forRealID id: String) -> Int? {
+            entries.first(where: { $0.realID == id })?.displayIndex
+        }
+
+        /// 把裁判评语中的 `候选回答 #1` 等匿名标签还原回真实模型名称，方便向用户展示。
+        func revealLabels(in text: String) -> String {
+            guard !text.isEmpty else { return text }
+            var out = text
+            // 从大序号往小序号替换，避免 `#1` 误伤 `#10`。
+            for entry in entries.sorted(by: { $0.displayIndex > $1.displayIndex }) {
+                out = out.replacingOccurrences(of: entry.anonymousLabel, with: entry.realDisplayName)
+                out = out.replacingOccurrences(of: "候选回答#\(entry.displayIndex)", with: entry.realDisplayName)
+            }
+            return out
+        }
+    }
+
     // MARK: - Council 投票打分
 
     /// Council 投票 prompt — 让 chair 对每家答案按 4 个维度(0-10)打分,输出 JSON。
     /// 用「#序号」标识各家(UUID 当 key 模型容易写错),解析时按序号映射回 providerID。
+    /// `anonymize == true` 时彻底隐藏厂商与模型名，改用 `候选回答 #1 / #2` 消除品牌偏见。
     static func buildCouncilVotingPrompt(
         originalPrompt: String,
         panel: [ProviderConfig],
         responses: [String: String],
-        errors: [String: String]
+        errors: [String: String],
+        anonymize: Bool = false,
+        mapping: AnonymousJudgeMapping? = nil
     ) -> String {
         var lines: [String] = []
-        lines.append("你是评审。下面多个 AI 针对同一问题各给了答案,请逐一打分(不是综合,而是逐份评分)。")
+        if anonymize || mapping != nil {
+            lines.append("你是中立的盲测评审。下面多个匿名候选回答针对同一问题各给了答案,请逐一客观打分(不要猜测模型身份,只看内容质量)。")
+        } else {
+            lines.append("你是评审。下面多个 AI 针对同一问题各给了答案,请逐一打分(不是综合,而是逐份评分)。")
+        }
         lines.append("")
         lines.append("【问题】")
         lines.append(originalPrompt)
         lines.append("")
         lines.append("【各份回答】")
-        for (i, cfg) in panel.enumerated() {
-            let key = cfg.id.uuidString
-            lines.append("=== #\(i + 1) \(providerLabel(cfg)) ===")
-            if let err = errors[key], !err.isEmpty {
-                lines.append("(调用失败:\(err))")
-            } else {
-                lines.append(shorten(responses[key] ?? "(空响应)", max: 1200))
+
+        if let mapping {
+            for entry in mapping.entries {
+                lines.append("=== \(entry.anonymousLabel) ===")
+                if let err = errors[entry.realID], !err.isEmpty {
+                    lines.append("(调用失败:\(err))")
+                } else {
+                    lines.append(shorten(responses[entry.realID] ?? "(空响应)", max: 1200))
+                }
+                lines.append("")
             }
-            lines.append("")
+        } else {
+            for (i, cfg) in panel.enumerated() {
+                let key = cfg.id.uuidString
+                let header = anonymize ? "候选回答 #\(i + 1)" : "#\(i + 1) \(providerLabel(cfg))"
+                lines.append("=== \(header) ===")
+                if let err = errors[key], !err.isEmpty {
+                    lines.append("(调用失败:\(err))")
+                } else {
+                    lines.append(shorten(responses[key] ?? "(空响应)", max: 1200))
+                }
+                lines.append("")
+            }
         }
         lines.append("请对每份回答在以下维度打 0-10 分(整数):")
         lines.append("- accuracy 准确性 / completeness 完整性 / actionability 可执行性 / clarity 清晰度")
@@ -331,12 +489,42 @@ enum PromptBuilders {
         lines.append("**只输出一个 JSON 对象**,不要任何额外文字 / 解释 / Markdown 代码围栏,格式严格如下:")
         lines.append("{\"scores\":{\"1\":{\"accuracy\":8,\"completeness\":7,\"actionability\":6,\"clarity\":9}," +
                      "\"2\":{\"accuracy\":5,\"completeness\":6,\"actionability\":7,\"clarity\":6}},\"rationale\":\"一句话总评\"}")
-        lines.append("键 \"1\" \"2\" … 对应上面的 #1 #2 …。rationale 用中文,不超过 80 字。")
+        if anonymize || mapping != nil {
+            lines.append("键 \"1\" \"2\" … 对应上面的 候选回答 #1 / #2 …。rationale 用中文,不超过 80 字。")
+        } else {
+            lines.append("键 \"1\" \"2\" … 对应上面的 #1 #2 …。rationale 用中文,不超过 80 字。")
+        }
         return lines.joined(separator: "\n")
     }
 
+    /// 构造匿名去偏版 Council 投票 prompt，同时返回双向映射表（支持可选洗牌消除位置偏见）。
+    static func buildAnonymousCouncilVotingPrompt(
+        originalPrompt: String,
+        panel: [ProviderConfig],
+        responses: [String: String],
+        errors: [String: String],
+        shuffled: Bool = true,
+        shuffleSeed: UInt64? = nil
+    ) -> (prompt: String, mapping: AnonymousJudgeMapping) {
+        let mapping = AnonymousJudgeMapping.build(panel: panel, shuffled: shuffled, shuffleSeed: shuffleSeed)
+        let prompt = buildCouncilVotingPrompt(
+            originalPrompt: originalPrompt,
+            panel: panel,
+            responses: responses,
+            errors: errors,
+            anonymize: true,
+            mapping: mapping
+        )
+        return (prompt, mapping)
+    }
+
     /// 从模型返回文本里解析投票 JSON,映射回 providerID。失败返回 nil(UI 降级不展示)。
-    static func parseCouncilVote(from text: String, panel: [ProviderConfig]) -> CouncilVote? {
+    /// 当传入 `mapping` 时，按匿名序号双向还原回真实 providerID，并把评语里的匿名标签替换为真实模型名。
+    static func parseCouncilVote(
+        from text: String,
+        panel: [ProviderConfig],
+        mapping: AnonymousJudgeMapping? = nil
+    ) -> CouncilVote? {
         guard let jsonString = extractJSONObject(from: text),
               let data = jsonString.data(using: .utf8) else { return nil }
 
@@ -350,15 +538,24 @@ enum PromptBuilders {
         func clamp(_ v: Int?) -> Int { max(0, min(10, v ?? 0)) }
         var scores: [String: CouncilVote.Score] = [:]
         for (idxStr, s) in rawScores {
-            guard let idx = Int(idxStr), idx >= 1, idx <= panel.count else { continue }
-            let providerID = panel[idx - 1].id.uuidString
+            let resolvedProviderID: String?
+            if let mapping {
+                resolvedProviderID = mapping.realID(forAnonymousLabel: idxStr)
+            } else if let idx = Int(idxStr), idx >= 1, idx <= panel.count {
+                resolvedProviderID = panel[idx - 1].id.uuidString
+            } else {
+                resolvedProviderID = nil
+            }
+            guard let providerID = resolvedProviderID else { continue }
             scores[providerID] = CouncilVote.Score(
                 accuracy: clamp(s.accuracy), completeness: clamp(s.completeness),
                 actionability: clamp(s.actionability), clarity: clamp(s.clarity)
             )
         }
         guard !scores.isEmpty else { return nil }
-        return CouncilVote(scores: scores, rationale: (dto.rationale ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        let rawRationale = (dto.rationale ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rationale = mapping?.revealLabels(in: rawRationale) ?? rawRationale
+        return CouncilVote(scores: scores, rationale: rationale)
     }
 
     /// 从一段文本里抠出第一个完整的 JSON 对象({ … }),容忍前后多余文字 / 代码围栏。
@@ -389,14 +586,18 @@ enum PromptBuilders {
     }
 
     /// Compare 模式的"裁判" prompt — 让模型挑出胜者并说理由,不要综合两家。
+    /// `anonymize == true` 时脱敏为 `候选回答 #1 / #2`。
     static func buildJudgePrompt(
         originalPrompt: String,
         panel: [ProviderConfig],
         responses: [String: String],
-        errors: [String: String]
+        errors: [String: String],
+        anonymize: Bool = false
     ) -> String {
         var lines: [String] = []
-        lines.append("你是裁判。两个 AI 针对同一问题给了各自答复,请评判哪个更好,而不是综合两家。")
+        lines.append(anonymize
+            ? "你是中立裁判。两份匿名候选回答针对同一问题给了各自答复,请客观评判哪个更好,而不是综合两家。"
+            : "你是裁判。两个 AI 针对同一问题给了各自答复,请评判哪个更好,而不是综合两家。")
         lines.append("")
         lines.append("【问题】")
         lines.append(originalPrompt)
@@ -405,7 +606,7 @@ enum PromptBuilders {
         for (i, cfg) in panel.enumerated() {
             let key = cfg.id.uuidString
             let mark = i == 0 ? "A" : "B"
-            let label = "\(mark) — \(cfg.displayName) · \(cfg.model)"
+            let label = anonymize ? "候选回答 #\(i + 1) (\(mark))" : "\(mark) — \(cfg.displayName) · \(cfg.model)"
             if let err = errors[key], !err.isEmpty {
                 lines.append("=== \(label) (调用失败:\(err)) ===")
                 lines.append("")
@@ -439,6 +640,7 @@ enum PromptBuilders {
 
     /// Tournament 模式的"对决裁判" prompt — 让裁判在 A、B 两份回答里挑出**胜者**(必须二选一,不能平局)。
     /// 用 `parseTournamentVerdict` 解析返回的 JSON,映射回 winner 是 A 还是 B。
+    /// `anonymize == true` 时使用匿名标签 `候选回答 #1 / 候选回答 #2`，隐藏模型品牌名称。
     static func buildTournamentMatchPrompt(
         originalPrompt: String,
         aLabel: String,
@@ -446,22 +648,25 @@ enum PromptBuilders {
         aError: String?,
         bLabel: String,
         bResponse: String,
-        bError: String?
+        bError: String?,
+        anonymize: Bool = false
     ) -> String {
         var lines: [String] = []
-        lines.append("你是淘汰赛裁判。同一个问题下,两位选手各给了答案,你必须判定哪一方胜出晋级——**必须二选一,不允许平局**。")
+        lines.append(anonymize
+            ? "你是中立的盲测淘汰赛裁判。同一个问题下,两份匿名候选回答展开对决,你必须仅依据回答质量判定哪一方胜出晋级——**必须二选一,不允许平局**。"
+            : "你是淘汰赛裁判。同一个问题下,两位选手各给了答案,你必须判定哪一方胜出晋级——**必须二选一,不允许平局**。")
         lines.append("")
         lines.append("【问题】")
         lines.append(originalPrompt)
         lines.append("")
-        lines.append("【选手 A — \(aLabel)】")
+        lines.append(anonymize ? "【候选回答 #1（槽位 A）】" : "【选手 A — \(aLabel)】")
         if let aError, !aError.isEmpty {
             lines.append("(调用失败:\(aError))")
         } else {
             lines.append(shorten(aResponse.isEmpty ? "(空响应)" : aResponse, max: 1600))
         }
         lines.append("")
-        lines.append("【选手 B — \(bLabel)】")
+        lines.append(anonymize ? "【候选回答 #2（槽位 B）】" : "【选手 B — \(bLabel)】")
         if let bError, !bError.isEmpty {
             lines.append("(调用失败:\(bError))")
         } else {
@@ -476,6 +681,42 @@ enum PromptBuilders {
         return lines.joined(separator: "\n")
     }
 
+    /// 构造匿名去偏版 Tournament 对决 prompt（含可选洗牌），返回 `(prompt, mapping)`。
+    static func buildAnonymousTournamentMatchPrompt(
+        originalPrompt: String,
+        aID: String,
+        aLabel: String,
+        aResponse: String,
+        aError: String?,
+        bID: String,
+        bLabel: String,
+        bResponse: String,
+        bError: String?,
+        shuffled: Bool = true,
+        shuffleSeed: UInt64? = nil
+    ) -> (prompt: String, mapping: AnonymousJudgeMapping) {
+        let mapping = AnonymousJudgeMapping.build(
+            items: [(aID, aLabel), (bID, bLabel)],
+            shuffled: shuffled,
+            shuffleSeed: shuffleSeed
+        )
+        let responseMap = [aID: aResponse, bID: bResponse]
+        let errorMap = [aID: aError, bID: bError]
+        let firstID = mapping.entries[0].realID
+        let secondID = mapping.entries[1].realID
+        let prompt = buildTournamentMatchPrompt(
+            originalPrompt: originalPrompt,
+            aLabel: mapping.entries[0].anonymousLabel,
+            aResponse: responseMap[firstID] ?? "",
+            aError: errorMap[firstID] ?? nil,
+            bLabel: mapping.entries[1].anonymousLabel,
+            bResponse: responseMap[secondID] ?? "",
+            bError: errorMap[secondID] ?? nil,
+            anonymize: true
+        )
+        return (prompt, mapping)
+    }
+
     /// 解析裁判对决返回:返回 (winnerIsA, rationale)。解析失败返回 nil(调用方据此降级)。
     static func parseTournamentVerdict(from text: String) -> (winnerIsA: Bool, rationale: String)? {
         guard let jsonString = extractJSONObject(from: text),
@@ -484,32 +725,48 @@ enum PromptBuilders {
         guard let dto = try? JSONDecoder().decode(DTO.self, from: data) else { return nil }
         let w = (dto.winner ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let rationale = (dto.rationale ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if w.hasPrefix("A") { return (true, rationale) }
-        if w.hasPrefix("B") { return (false, rationale) }
+        if w.hasPrefix("A") || w == "1" || w.contains("#1") { return (true, rationale) }
+        if w.hasPrefix("B") || w == "2" || w.contains("#2") { return (false, rationale) }
         return nil
+    }
+
+    /// 解析匿名对决裁判输出，并通过 `mapping` 双向还原回真实的 `(winnerID, loserID, rationale)`。
+    static func parseTournamentVerdict(
+        from text: String,
+        mapping: AnonymousJudgeMapping
+    ) -> (winnerID: String, loserID: String, rationale: String)? {
+        guard mapping.entries.count >= 2,
+              let parsed = parseTournamentVerdict(from: text) else { return nil }
+        let winnerEntry = parsed.winnerIsA ? mapping.entries[0] : mapping.entries[1]
+        let loserEntry = parsed.winnerIsA ? mapping.entries[1] : mapping.entries[0]
+        return (winnerEntry.realID, loserEntry.realID, mapping.revealLabels(in: parsed.rationale))
     }
 
     // MARK: - Compare 维度打分裁判
 
     /// Compare 模式裁判 prompt(带维度打分版)— 让裁判对 A / B 两份回答按 4 维度(0-10)打分,
     /// 并给出胜者 + 一句理由,输出严格 JSON。比只给「胜者」更可视化(对齐 Council 投票)。
+    /// `anonymize == true` 时脱敏为 `候选回答 #1 / 候选回答 #2`，避免裁判偏袒自身品牌。
     static func buildCompareScoringPrompt(
         question: String,
         aName: String,
         aResponse: String,
         bName: String,
-        bResponse: String
+        bResponse: String,
+        anonymize: Bool = false
     ) -> String {
         var lines: [String] = []
-        lines.append("你是严谨中立的评审。下面是同一个问题的两份回答(A / B),请逐份按维度打分,再判出整体胜者。")
+        lines.append(anonymize
+            ? "你是严谨中立的盲测评审。下面是同一个问题的两份匿名候选回答(候选回答 #1 对应 A / 候选回答 #2 对应 B),请仅按内容质量逐份打分,再判出整体胜者。"
+            : "你是严谨中立的评审。下面是同一个问题的两份回答(A / B),请逐份按维度打分,再判出整体胜者。")
         lines.append("")
         lines.append("【问题】")
         lines.append(shorten(question, max: 1200))
         lines.append("")
-        lines.append("【回答 A · \(aName)】")
+        lines.append(anonymize ? "【候选回答 #1（槽位 A）】" : "【回答 A · \(aName)】")
         lines.append(shorten(aResponse.isEmpty ? "(空响应)" : aResponse, max: 2400))
         lines.append("")
-        lines.append("【回答 B · \(bName)】")
+        lines.append(anonymize ? "【候选回答 #2（槽位 B）】" : "【回答 B · \(bName)】")
         lines.append(shorten(bResponse.isEmpty ? "(空响应)" : bResponse, max: 2400))
         lines.append("")
         lines.append("维度(各 0-10 整数):accuracy 准确性 / completeness 完整性 / actionability 可执行性 / clarity 清晰度。")
@@ -519,6 +776,37 @@ enum PromptBuilders {
                      "\"winner\":\"A\",\"rationale\":\"一句话理由\"}")
         lines.append("winner 只能是 \"A\" 或 \"B\";rationale 用中文,不超过 80 字。")
         return lines.joined(separator: "\n")
+    }
+
+    /// 构造匿名去偏版 Compare 维度打分 prompt（支持可选洗牌消除位置偏见），返回 `(prompt, mapping)`。
+    static func buildAnonymousCompareScoringPrompt(
+        question: String,
+        aID: String,
+        aName: String,
+        aResponse: String,
+        bID: String,
+        bName: String,
+        bResponse: String,
+        shuffled: Bool = true,
+        shuffleSeed: UInt64? = nil
+    ) -> (prompt: String, mapping: AnonymousJudgeMapping) {
+        let mapping = AnonymousJudgeMapping.build(
+            items: [(aID, aName), (bID, bName)],
+            shuffled: shuffled,
+            shuffleSeed: shuffleSeed
+        )
+        let responseMap = [aID: aResponse, bID: bResponse]
+        let firstID = mapping.entries[0].realID
+        let secondID = mapping.entries[1].realID
+        let prompt = buildCompareScoringPrompt(
+            question: question,
+            aName: mapping.entries[0].anonymousLabel,
+            aResponse: responseMap[firstID] ?? "",
+            bName: mapping.entries[1].anonymousLabel,
+            bResponse: responseMap[secondID] ?? "",
+            anonymize: true
+        )
+        return (prompt, mapping)
     }
 
     /// 解析带维度打分的 Compare 裁判返回。失败返回 nil(调用方降级到纯文本解析)。
@@ -540,9 +828,27 @@ enum PromptBuilders {
         let w = (dto.winner ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let rationale = (dto.rationale ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let winnerIsA: Bool
-        if w.hasPrefix("A") { winnerIsA = true }
-        else if w.hasPrefix("B") { winnerIsA = false }
+        if w.hasPrefix("A") || w == "1" || w.contains("#1") { winnerIsA = true }
+        else if w.hasPrefix("B") || w == "2" || w.contains("#2") { winnerIsA = false }
         else { winnerIsA = scoreA.total >= scoreB.total }   // winner 缺失/异常时按总分裁定
         return (winnerIsA, rationale, scoreA, scoreB)
+    }
+
+    /// 解析匿名 Compare 维度打分结果，并通过 `mapping` 还原回真实的 `winnerID` / `loserID` 与 `scoresByRealID`。
+    static func parseCompareVerdict(
+        from text: String,
+        mapping: AnonymousJudgeMapping
+    ) -> (winnerID: String, loserID: String, rationale: String, scoresByRealID: [String: CouncilVote.Score])? {
+        guard mapping.entries.count >= 2,
+              let parsed = parseCompareVerdict(from: text) else { return nil }
+        let first = mapping.entries[0]
+        let second = mapping.entries[1]
+        let winner = parsed.winnerIsA ? first : second
+        let loser = parsed.winnerIsA ? second : first
+        let scores: [String: CouncilVote.Score] = [
+            first.realID: parsed.scoreA,
+            second.realID: parsed.scoreB
+        ]
+        return (winner.realID, loser.realID, mapping.revealLabels(in: parsed.rationale), scores)
     }
 }

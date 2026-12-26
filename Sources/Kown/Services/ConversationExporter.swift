@@ -18,44 +18,101 @@ enum ConversationExporter {
     enum Format: String, CaseIterable, Sendable {
         case markdown
         case html
+        case interactiveBattleHTML
+        case csv
+        case tsv
         case json
 
         /// 文件扩展名(不含点)
         var fileExtension: String {
             switch self {
-            case .markdown: return "md"
-            case .html:     return "html"
-            case .json:     return "json"
+            case .markdown:              return "md"
+            case .html:                  return "html"
+            case .interactiveBattleHTML: return "html"
+            case .csv:                   return "csv"
+            case .tsv:                   return "tsv"
+            case .json:                  return "json"
             }
         }
 
         /// 菜单/按钮上的标题
         var menuTitle: String {
             switch self {
-            case .markdown: return "导出为 Markdown"
-            case .html:     return "导出为网页(HTML)"
-            case .json:     return "导出为 JSON"
+            case .markdown:              return "导出为 Markdown"
+            case .html:                  return "导出为网页(HTML)"
+            case .interactiveBattleHTML: return "导出为互动对战页(HTML)"
+            case .csv:                   return "导出表格为 CSV (Excel)"
+            case .tsv:                   return "导出表格为 TSV (表格直贴)"
+            case .json:                  return "导出为 JSON"
             }
         }
 
         var symbol: String {
             switch self {
-            case .markdown: return "doc.richtext"
-            case .html:     return "safari"
-            case .json:     return "curlybraces"
+            case .markdown:              return "doc.richtext"
+            case .html:                  return "safari"
+            case .interactiveBattleHTML: return "trophy.fill"
+            case .csv:                   return "tablecells"
+            case .tsv:                   return "list.bullet.rectangle"
+            case .json:                  return "curlybraces"
             }
         }
     }
 
     // MARK: - 入口
 
-    /// 按格式生成导出内容(UTF-8 文本)。JSON 编码失败时回退到空串。
-    static func text(for conversation: Conversation, format: Format) -> String {
+    /// 按格式生成导出内容(UTF-8 文本，默认经 SafeShare 脱敏保护)。JSON 编码失败时回退到空串。
+    static func text(
+        for conversation: Conversation,
+        format: Format,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
+        exportWithReport(for: conversation, format: format, sanitization: sanitization).text
+    }
+
+    /// 按格式生成导出内容并返回 SafeShare 敏感项统计报告。
+    static func exportWithReport(
+        for conversation: Conversation,
+        format: Format,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> ExportSanitizationResult {
         switch format {
-        case .markdown: return markdown(for: conversation)
-        case .html:     return HTMLExporter.html(for: conversation)
-        case .json:     return jsonString(for: conversation)
+        case .markdown:
+            let (safeConv, report) = ExportSanitizer.sanitizeConversation(conversation, options: sanitization)
+            return ExportSanitizationResult(text: rawMarkdown(for: safeConv), report: report)
+        case .html:
+            return HTMLExporter.htmlWithReport(for: conversation, sanitization: sanitization)
+        case .interactiveBattleHTML:
+            let opts = InteractiveBattleExportOptions(sanitization: sanitization)
+            let result = InteractiveBattleHTMLExporter.export(conversation: conversation, options: opts)
+            return ExportSanitizationResult(text: result.html, report: result.sanitizationReport)
+        case .csv:
+            let (tables, report) = TableDataExporter.extractTables(from: conversation, sanitization: sanitization)
+            return ExportSanitizationResult(text: TableDataExporter.csv(from: tables, includeUTF8BOM: true), report: report)
+        case .tsv:
+            let (tables, report) = TableDataExporter.extractTables(from: conversation, sanitization: sanitization)
+            return ExportSanitizationResult(text: TableDataExporter.tsv(from: tables), report: report)
+        case .json:
+            let (safeConv, report) = ExportSanitizer.sanitizeConversation(conversation, options: sanitization)
+            return ExportSanitizationResult(text: rawJSONString(for: safeConv), report: report)
         }
+    }
+
+    /// 导出会话内提取到的表格为 UTF-8 BOM CSV Data（Excel 直开零乱码）。
+    static func csvData(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> (data: Data, report: ExportSanitizationReport) {
+        let result = exportWithReport(for: conversation, format: .csv, sanitization: sanitization)
+        return (Data(result.text.utf8), result.report)
+    }
+
+    /// 导出会话内提取到的表格为 TSV 文本（直贴 Excel / Numbers / 飞书表格）。
+    static func tsv(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
+        exportWithReport(for: conversation, format: .tsv, sanitization: sanitization).text
     }
 
     /// 由会话标题派生一个安全的文件名(含扩展名)。
@@ -66,13 +123,24 @@ enum ConversationExporter {
         let illegal = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let safe = cleaned.components(separatedBy: illegal).joined(separator: "-")
         let trimmed = safe.count > 80 ? String(safe.prefix(80)) : safe
+        if format == .interactiveBattleHTML {
+            return "\(trimmed)-battle.html"
+        }
         return "\(trimmed).\(format.fileExtension)"
     }
 
     // MARK: - JSON 导出
 
-    /// 直接复用 `Conversation` 的 `Codable`,人类可读输出。
-    static func json(for conversation: Conversation) throws -> Data {
+    /// 直接复用 `Conversation` 的 `Codable`,人类可读输出（默认经 SafeShare 脱敏）。
+    static func json(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) throws -> Data {
+        let (safeConv, _) = ExportSanitizer.sanitizeConversation(conversation, options: sanitization)
+        return try rawJSON(for: safeConv)
+    }
+
+    private static func rawJSON(for conversation: Conversation) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
@@ -80,8 +148,19 @@ enum ConversationExporter {
     }
 
     /// JSON 字符串(编码或 UTF-8 解码失败时回退到空串)。
-    static func jsonString(for conversation: Conversation) -> String {
-        guard let data = try? json(for: conversation),
+    static func jsonString(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
+        guard let data = try? json(for: conversation, sanitization: sanitization),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text
+    }
+
+    private static func rawJSONString(for conversation: Conversation) -> String {
+        guard let data = try? rawJSON(for: conversation),
               let text = String(data: data, encoding: .utf8) else {
             return ""
         }
@@ -90,16 +169,27 @@ enum ConversationExporter {
 
     // MARK: - Markdown 导出
 
-    /// 把全部会话拼成一份 Markdown(各会话之间用分隔线),用于「导出全部会话」。
-    static func markdownForAll(_ conversations: [Conversation]) -> String {
+    /// 把全部会话拼成一份 Markdown(各会话之间用分隔线),用于「导出全部会话」（默认经 SafeShare 脱敏）。
+    static func markdownForAll(
+        _ conversations: [Conversation],
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
         guard !conversations.isEmpty else { return "# Kown 全部会话\n\n_(暂无会话)_\n" }
         var out = "# Kown 全部会话(\(conversations.count))\n\n"
-        out += conversations.map { markdown(for: $0) }.joined(separator: "\n\n---\n\n")
+        out += conversations.map { markdown(for: $0, sanitization: sanitization) }.joined(separator: "\n\n---\n\n")
         return out
     }
 
-    /// 把整会话渲染成 Markdown。
-    static func markdown(for conversation: Conversation) -> String {
+    /// 把整会话渲染成 Markdown（默认经 SafeShare 脱敏）。
+    static func markdown(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
+        let (safeConv, _) = ExportSanitizer.sanitizeConversation(conversation, options: sanitization)
+        return rawMarkdown(for: safeConv)
+    }
+
+    private static func rawMarkdown(for conversation: Conversation) -> String {
         var out = ""
 
         // ── 头部元信息 ──
@@ -145,22 +235,30 @@ enum ConversationExporter {
 
     // MARK: - 单轮报告
 
-    /// 单轮报告:渲染一个 Turn(用户问题 + 该模式的回答/结论)为 Markdown。
+    /// 单轮报告:渲染一个 Turn(用户问题 + 该模式的回答/结论)为 Markdown（默认经 SafeShare 脱敏）。
     /// 用于 Council / Debate 的「导出报告」,复用整会话的逐轮渲染逻辑。
-    static func turnReportMarkdown(_ turn: Turn, mode: ConversationMode, index: Int? = nil) -> String {
+    static func turnReportMarkdown(
+        _ turn: Turn,
+        mode: ConversationMode,
+        index: Int? = nil,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
+        let wrapped = Conversation(title: "", mode: mode, turns: [turn])
+        let (safeConv, _) = ExportSanitizer.sanitizeConversation(wrapped, options: sanitization)
+        let safeTurn = safeConv.turns.first ?? turn
         var out = ""
         let header = index.map { "第 \($0 + 1) 轮" } ?? "单轮报告"
-        out += "# \(header) · \(format(turn.timestamp))\n\n"
+        out += "# \(header) · \(format(safeTurn.timestamp))\n\n"
         out += "- 模式: \(mode.displayName)\n\n---\n\n"
-        out += renderPrompt(turn)
+        out += renderPrompt(safeTurn)
         switch mode {
-        case .direct:  out += renderDirect(turn)
-        case .compare: out += renderCompare(turn)
-        case .council: out += renderCouncil(turn)
-        case .debate:  out += renderDebate(turn)
-        case .structured: out += renderCompare(turn)
-        case .tournament: out += renderTournament(turn)
-        case .translate: out += renderDirect(turn)
+        case .direct:  out += renderDirect(safeTurn)
+        case .compare: out += renderCompare(safeTurn)
+        case .council: out += renderCouncil(safeTurn)
+        case .debate:  out += renderDebate(safeTurn)
+        case .structured: out += renderCompare(safeTurn)
+        case .tournament: out += renderTournament(safeTurn)
+        case .translate: out += renderDirect(safeTurn)
         }
         out += "\n"
         return out

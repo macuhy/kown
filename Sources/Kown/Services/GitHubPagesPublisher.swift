@@ -29,13 +29,45 @@ struct GitHubPagesPublisher: Sendable {
         let pagesJustEnabled: Bool
         /// Pages 开启失败(API 不允许等),需要用户去仓库设置手动开一次。
         let needsManualPagesSetup: Bool
+        /// 发布前 SafeShare PII 脱敏安检统计报告。
+        let sanitizationReport: ExportSanitizationReport
+
+        init(
+            pageURL: String,
+            isUpdate: Bool,
+            pagesJustEnabled: Bool,
+            needsManualPagesSetup: Bool,
+            sanitizationReport: ExportSanitizationReport = .clean
+        ) {
+            self.pageURL = pageURL
+            self.isUpdate = isUpdate
+            self.pagesJustEnabled = pagesJustEnabled
+            self.needsManualPagesSetup = needsManualPagesSetup
+            self.sanitizationReport = sanitizationReport
+        }
+    }
+
+    // MARK: - 发布前 SafeShare 安检阀
+
+    /// 在推送到公开 GitHub Pages 仓库前，对 HTML 执行 SafeShare 脱敏保护（默认启用），
+    /// 堵住手机号 / 邮箱 / 身份证 / 银行卡 / 人名 / 密钥被公网泄露的风险。
+    static func prepareHTMLForPublish(
+        _ html: String,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> ExportSanitizationResult {
+        ExportSanitizer.sanitize(html, options: sanitization)
     }
 
     // MARK: - 发布主流程
 
     /// 把自包含 HTML 发布到 `kown-pages` 仓库的 `pages/<slug>.html`。
-    /// 步骤:取用户名 → 确保仓库存在(必要时创建) → 写文件 → 尽力开启 Pages。
-    func publish(slug: String, html: String) async throws -> Result {
+    /// 步骤:SafeShare 脱敏安检 → 取用户名 → 确保仓库存在(必要时创建) → 写文件 → 尽力开启 Pages。
+    func publish(
+        slug: String,
+        html: String,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) async throws -> Result {
+        let prepared = Self.prepareHTMLForPublish(html, sanitization: sanitization)
         let login = try await currentUserLogin()
         let (created, branch) = try await ensureRepo(owner: login)
 
@@ -46,7 +78,7 @@ struct GitHubPagesPublisher: Sendable {
         let isUpdate = existing.sha != nil
         let message = isUpdate ? "更新页面 \(slug)(via Kown)" : "发布页面 \(slug)(via Kown)"
         _ = try await client.putFile(owner: login, repo: Self.repoName, path: path,
-                                     content: html, message: message, branch: branch, sha: existing.sha)
+                                     content: prepared.text, message: message, branch: branch, sha: existing.sha)
 
         // 尽力开启 Pages:已开启 → 什么都不做;开不了 → 不阻塞发布,提示手动设置。
         var justEnabled = false
@@ -67,7 +99,8 @@ struct GitHubPagesPublisher: Sendable {
             pageURL: "https://\(login).github.io/\(Self.repoName)/pages/\(slug).html",
             isUpdate: isUpdate,
             pagesJustEnabled: justEnabled,
-            needsManualPagesSetup: needsManual
+            needsManualPagesSetup: needsManual,
+            sanitizationReport: prepared.report
         )
     }
 

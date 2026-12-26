@@ -168,37 +168,69 @@ struct CommandPaletteView: View {
 
     private var conversationActions: [Action] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let convs: [Conversation]
         let active = viewModel.activeConversations
         if q.isEmpty {
-            convs = Array(active.prefix(8))
-        } else {
-            // 全文命中(标题 + 正文)优先;再并上标题直接命中,去重保持顺序。
-            // 封顶 8 条:下面对每条 conv 都要 matchingTurn 扫全部轮(无索引子串搜索),
-            // 不封顶时大量会话 × 每条全文扫 → 按键卡顿。8 与空 query 的 prefix(8) 对齐。
-            let hitIDs = searchIndex.search(q).prefix(8).map(\.id)
-            var ordered: [UUID] = Array(hitIDs)
-            for c in active where ordered.count < 8
-                && c.title.localizedCaseInsensitiveContains(q) && !ordered.contains(c.id) {
-                ordered.append(c.id)
-            }
-            let byID = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0) })
-            convs = ordered.compactMap { byID[$0] }
-        }
-        return convs.map { conv in
-            // 搜索态:定位首条命中的轮,subtitle 显示命中片段,点选跳到该轮;否则跳会话。
-            let hit = q.isEmpty ? nil : matchingTurn(in: conv, query: q)
-            let subtitle = hit?.snippet ?? "\(modeLabel(conv.mode)) · \(conv.turns.count) 轮"
-            return Action(icon: conv.mode.symbol, tint: .orange,
-                          title: conv.title.isEmpty ? "未命名会话" : conv.title,
-                          subtitle: subtitle) {
-                if let turnID = hit?.turnID {
-                    viewModel.selectConversationAndTurn(conv.id, turnID)
-                } else {
+            return Array(active.prefix(8)).map { conv in
+                Action(icon: conv.mode.symbol, tint: .orange,
+                       title: conv.title.isEmpty ? "未命名会话" : conv.title,
+                       subtitle: "\(modeLabel(conv.mode)) · \(conv.turns.count) 轮") {
                     viewModel.selectConversation(conv.id)
                 }
             }
         }
+
+        // 全文命中(内存倒排 + SQLite FTS5 万级历史)优先;再并上标题直接命中,去重保持顺序,封顶 8 条。
+        let byID = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0) })
+        let hits = Array(searchIndex.search(q).prefix(8))
+        var seen = Set<UUID>()
+        var actions: [Action] = []
+
+        for hit in hits {
+            seen.insert(hit.id)
+            if let conv = byID[hit.id] {
+                let matched = matchingTurn(in: conv, query: q)
+                let turnID = hit.turnID ?? matched?.turnID
+                let subtitle = matched?.snippet ?? (hit.snippet.isEmpty ? "\(modeLabel(conv.mode)) · \(conv.turns.count) 轮" : hit.snippet)
+                actions.append(Action(
+                    icon: conv.mode.symbol,
+                    tint: .orange,
+                    title: conv.title.isEmpty ? "未命名会话" : conv.title,
+                    subtitle: subtitle
+                ) {
+                    if let turnID {
+                        viewModel.selectConversationAndTurn(conv.id, turnID)
+                    } else {
+                        viewModel.selectConversation(conv.id)
+                    }
+                })
+            } else {
+                // 尚未加载进内存的磁盘历史命中：点击时经 ConversationStore.loadOne 按需拉回并定位。
+                let title = (hit.conversationTitle?.isEmpty == false) ? hit.conversationTitle! : "历史会话"
+                actions.append(Action(
+                    icon: "clock.arrow.circlepath",
+                    tint: .orange,
+                    title: title,
+                    subtitle: hit.snippet.isEmpty ? "磁盘历史会话" : hit.snippet
+                ) {
+                    _ = viewModel.openConversationByID(hit.id, scrollToTurnID: hit.turnID)
+                })
+            }
+        }
+
+        for conv in active where actions.count < 8
+            && conv.title.localizedCaseInsensitiveContains(q) && !seen.contains(conv.id) {
+            seen.insert(conv.id)
+            actions.append(Action(
+                icon: conv.mode.symbol,
+                tint: .orange,
+                title: conv.title.isEmpty ? "未命名会话" : conv.title,
+                subtitle: "\(modeLabel(conv.mode)) · \(conv.turns.count) 轮"
+            ) {
+                viewModel.selectConversation(conv.id)
+            })
+        }
+
+        return actions
     }
 
     /// 在会话里找首条包含 query 的轮,返回 (turnID, 命中片段)。扫 prompt / 各回答 / chair / summary / 辩论各轮。

@@ -57,22 +57,70 @@ enum KownIntentError: Error, LocalizedError {
 /// 选模型策略与菜单栏剪贴板动作一致:优先 chair,其次第一个 enabled 的非 CLI provider。
 enum IntentLLMRunner {
 
-    /// 解析可用的 (provider, apiKey)。本地端点(Ollama / localhost)允许无 Key。
+    /// 解析可用的 (provider, apiKey)。
+    /// 优先级:已配 Key 的主席 → 已配 Key / 免 Key 的已启用非 CLI 模型 → 若本机 Apple 本地模型可用则自动零配置兜底。
     @MainActor
     static func resolveProvider() throws -> (config: ProviderConfig, apiKey: String) {
-        let providers = ProviderConfigStore.load()
-        let pick = providers.first { $0.isChair && $0.enabled && !$0.kind.isCLI }
-            ?? providers.first { $0.enabled && !$0.kind.isCLI }
-        guard let cfg = pick else { throw KownIntentError.noProvider }
-        let key = (try? KeychainStore.load(id: cfg.id)) ?? ""
-        if key.isEmpty && !isKeyOptional(cfg) {
-            throw KownIntentError.missingAPIKey(providerName: cfg.displayName)
-        }
-        return (cfg, key)
+        try resolveProvider(
+            from: ProviderConfigStore.load(),
+            apiKeyLoader: { id in try? KeychainStore.load(id: id) },
+            appleFMAvailable: AppleFMClient.availabilityNotice == nil
+        )
     }
 
-    /// 本地端点(Ollama / localhost 自建)不强制要求 Key。
+    /// 可单测的纯策略实现:方便覆盖云端 Key 缺失时自动无感降级到端侧 `AppleFMClient`。
+    static func resolveProvider(
+        from providers: [ProviderConfig],
+        apiKeyLoader: (UUID) -> String?,
+        appleFMAvailable: Bool
+    ) throws -> (config: ProviderConfig, apiKey: String) {
+        let enabledNonCLI = providers.filter { $0.enabled && !$0.kind.isCLI }
+        let ordered = enabledNonCLI.sorted { lhs, rhs in
+            if lhs.isChair != rhs.isChair { return lhs.isChair }
+            return false
+        }
+
+        var firstMissingKeyName: String?
+        for cfg in ordered {
+            if cfg.kind.isAppleFM {
+                if appleFMAvailable {
+                    return (cfg, "")
+                }
+                continue
+            }
+            let key = (apiKeyLoader(cfg.id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty || isKeyOptional(cfg) {
+                return (cfg, key)
+            }
+            if firstMissingKeyName == nil {
+                firstMissingKeyName = cfg.displayName
+            }
+        }
+
+        // 零配置兜底:用户尚未填写外部云端 API Key（或未启用任何云端模型）时，
+        // 只要本机支持 Apple Intelligence，自动无感降级使用端侧 AppleFMClient。
+        if appleFMAvailable {
+            if var existingFM = providers.first(where: { $0.kind.isAppleFM }) {
+                existingFM.enabled = true
+                return (existingFM, "")
+            }
+            let fallback = ProviderConfig(
+                displayName: "Apple 本地模型",
+                kind: .appleFM,
+                enabled: true
+            )
+            return (fallback, "")
+        }
+
+        if let name = firstMissingKeyName {
+            throw KownIntentError.missingAPIKey(providerName: name)
+        }
+        throw KownIntentError.noProvider
+    }
+
+    /// 本地端点(Apple 本地模型 / Ollama / localhost 自建)不强制要求 Key。
     private static func isKeyOptional(_ cfg: ProviderConfig) -> Bool {
+        if !cfg.kind.needsAPIKey { return true }
         if cfg.vendor == "ollama" { return true }
         let url = cfg.baseURL.lowercased()
         return url.contains("localhost") || url.contains("127.0.0.1")

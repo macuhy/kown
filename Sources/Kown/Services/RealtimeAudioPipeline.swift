@@ -6,31 +6,33 @@ import AVFoundation
 /// 模型语音走同一个 engine 的 outputNode,扬声器外放时麦克风才不会把模型自己的话录回去
 /// (否则服务端 VAD 会把回放当用户插话,无限自我打断)。
 ///
-/// - 上行:inputNode tap → AVAudioConverter 重采样 16kHz PCM16 mono → ~150ms 分片回调。
+/// - 上行:inputNode tap → AVAudioConverter 自适应重采样（Gemini 16kHz / OpenAI 24kHz PCM16 mono）→ ~150ms 分片回调。
 /// - 下行:24kHz PCM16 → Float32 → AVAudioPlayerNode 队列流式播放;`stopPlayback()` 立即清队列(barge-in)。
 ///
 /// 线程模型(同 SpeechRecognizer / VoiceActivityDetector 前例):**不标 `@MainActor`** ——
 /// tap / 播放完成回调都在音频线程,标 MainActor 会让 Swift 6 在后台线程做执行器断言而崩溃。
 /// 共享状态用 NSLock 保护;对外回调统一派发回主线程。
 final class RealtimeAudioPipeline: NSObject, @unchecked Sendable {
-    /// Live API 上行要求:16kHz PCM16 mono LE(`audio/pcm;rate=16000`)。
+    /// Gemini Live 默认上行采样率:16kHz PCM16 mono LE(`audio/pcm;rate=16000`)。
     static let inputSampleRate: Double = 16_000
-    /// Live API 下行固定:24kHz PCM16 mono LE。
+    /// OpenAI Realtime / 下行默认采样率:24kHz PCM16 mono LE。
     static let outputSampleRate: Double = 24_000
-    /// 上行分片目标:~150ms @ 16kHz×2B = 4800B(官方建议 100–200ms 一片)。
-    private let chunkBytes = 4800
+
+    /// 实例级自适应采样率（Gemini: 16kHz in / 24kHz out; OpenAI: 24kHz in / 24kHz out）。
+    let targetInputSampleRate: Double
+    let targetOutputSampleRate: Double
+
+    /// 上行分片目标:~150ms（16kHz = 4800B, 24kHz = 7200B）。
+    let chunkBytes: Int
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var playerAttached = false
     private var converter: AVAudioConverter?
     /// 上行目标格式(interleaved Int16,直接 memcpy 成字节流)。
-    private let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
-                                           sampleRate: RealtimeAudioPipeline.inputSampleRate,
-                                           channels: 1, interleaved: true)!
+    private let sendFormat: AVAudioFormat
     /// 下行播放格式(Float32 标准格式,mainMixer 自动转硬件采样率)。
-    private let playFormat = AVAudioFormat(standardFormatWithSampleRate: RealtimeAudioPipeline.outputSampleRate,
-                                           channels: 1)!
+    private let playFormat: AVAudioFormat
 
     private let lock = NSLock()
     private var pendingUpstream = Data()
@@ -40,7 +42,7 @@ final class RealtimeAudioPipeline: NSObject, @unchecked Sendable {
     private var scheduledBuffers = 0
     private var configChangeObserver: NSObjectProtocol?
 
-    /// 一片 16kHz PCM16 mono 上行数据就绪(主线程)。
+    /// 一片目标采样率 PCM16 mono 上行数据就绪(主线程)。
     var onChunk: ((Data) -> Void)?
     /// 播放队列清空 = 模型说完 / 被打断后清完(主线程)。
     var onPlaybackDrained: (() -> Void)?
@@ -49,6 +51,32 @@ final class RealtimeAudioPipeline: NSObject, @unchecked Sendable {
 
     /// 回声消除是否真的启用了。失败时降级继续跑,UI 据此提示「建议戴耳机」。
     private(set) var echoCancellationActive = false
+
+    init(inputSampleRate: Double = RealtimeAudioPipeline.inputSampleRate,
+         outputSampleRate: Double = RealtimeAudioPipeline.outputSampleRate) {
+        let safeIn = inputSampleRate > 0 ? inputSampleRate : Self.inputSampleRate
+        let safeOut = outputSampleRate > 0 ? outputSampleRate : Self.outputSampleRate
+        self.targetInputSampleRate = safeIn
+        self.targetOutputSampleRate = safeOut
+        self.chunkBytes = Self.chunkByteCount(forSampleRate: safeIn)
+        self.sendFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: safeIn,
+            channels: 1,
+            interleaved: true
+        )!
+        self.playFormat = AVAudioFormat(
+            standardFormatWithSampleRate: safeOut,
+            channels: 1
+        )!
+        super.init()
+    }
+
+    /// 计算 ~150ms 分片的字节数（PCM16 mono = 2 bytes/sample）。
+    static func chunkByteCount(forSampleRate rate: Double, durationSeconds: Double = 0.15) -> Int {
+        let frames = max(160, Int((rate * durationSeconds).rounded()))
+        return frames * 2
+    }
 
     // MARK: - 生命周期
 
@@ -87,8 +115,11 @@ final class RealtimeAudioPipeline: NSObject, @unchecked Sendable {
                           userInfo: [NSLocalizedDescriptionKey: "音频输入设备不可用,请检查麦克风"])
         }
         guard let conv = AVAudioConverter(from: tapFormat, to: sendFormat) else {
-            throw NSError(domain: "Kown.RealtimeAudioPipeline", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "无法创建 16kHz 重采样器(输入格式 \(Int(tapFormat.sampleRate))Hz)"])
+            throw NSError(
+                domain: "Kown.RealtimeAudioPipeline",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "无法创建 \(Int(targetInputSampleRate))Hz 重采样器(输入格式 \(Int(tapFormat.sampleRate))Hz)"]
+            )
         }
         converter = conv
 
@@ -160,7 +191,7 @@ final class RealtimeAudioPipeline: NSObject, @unchecked Sendable {
         lock.unlock()
         guard active, let converter else { return }
 
-        let ratio = Self.inputSampleRate / buffer.format.sampleRate
+        let ratio = targetInputSampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard capacity > 0,
               let out = AVAudioPCMBuffer(pcmFormat: sendFormat, frameCapacity: capacity) else { return }

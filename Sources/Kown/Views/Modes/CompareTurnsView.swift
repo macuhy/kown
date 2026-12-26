@@ -19,6 +19,8 @@ struct CompareTurnsView: View {
     var onShareTurn: ((UUID) -> Void)? = nil
 
     @State private var collapsedTurns: Set<UUID> = []
+    /// 每轮的「标准卡片 / 差异洞察 / 摘录拼装」视图切换态。
+    @State private var turnViewModes: [UUID: TurnComparisonViewMode] = [:]
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
@@ -80,26 +82,51 @@ struct CompareTurnsView: View {
                          onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
                          onExportReport: onExportTurn.map { f in { f(turn.id) } },
                          onShareImage: onShareTurn.map { f in { f(turn.id) } })
-            comparePanels(count: panelCount) {
-                ForEach(Array(turn.orderedPanelConfigs.prefix(2))) { cfg in
-                    let key = cfg.id.uuidString
-                    HistoricalResponseCard(
-                        config: cfg,
-                        text: turn.responses[key] ?? "",
-                        error: turn.errors[key],
-                        onRetry: turn.errors[key] != nil ? {
-                            viewModel.retryProvider(turnID: turn.id, configID: cfg.id)
-                        } : nil,
-                        isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id),
-                        regenerateProviders: viewModel.regenerateCandidates,
-                        onRegenerate: { viewModel.regenerateWithModel(turnID: turn.id, newProviderID: $0) },
-                        reasoning: turn.reasoningByProvider?[key],
-                        tokenUsage: turn.tokenUsage?[key],
-                        sources: turn.sourcesByProvider?[key] ?? [],
-                        knowledgeSources: turn.knowledgeSources ?? []
-                    )
-                    .frame(maxWidth: .infinity)
+            let nonEmptyCount = turn.orderedPanelConfigs.prefix(2).filter { cfg in
+                !(turn.responses[cfg.id.uuidString] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.count
+            let activeViewMode = turnViewModes[turn.id] ?? .standard
+            if nonEmptyCount >= 2 {
+                TurnDiffModePicker(
+                    mode: Binding(
+                        get: { turnViewModes[turn.id] ?? .standard },
+                        set: { turnViewModes[turn.id] = $0 }
+                    ),
+                    clipCount: viewModel.clips(for: turn.id).count,
+                    tint: compareTint
+                )
+            }
+            if nonEmptyCount >= 2, activeViewMode != .standard {
+                TurnDiffAndClipWorkspace(
+                    viewModel: viewModel,
+                    turn: turn,
+                    mode: activeViewMode,
+                    maxModels: 2,
+                    tint: compareTint
+                )
+            } else {
+                comparePanels(count: panelCount) {
+                    ForEach(Array(turn.orderedPanelConfigs.prefix(2))) { cfg in
+                        let key = cfg.id.uuidString
+                        HistoricalResponseCard(
+                            config: cfg,
+                            text: turn.responses[key] ?? "",
+                            error: turn.errors[key],
+                            onRetry: turn.errors[key] != nil ? {
+                                viewModel.retryProvider(turnID: turn.id, configID: cfg.id)
+                            } : nil,
+                            isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id),
+                            regenerateProviders: viewModel.regenerateCandidates,
+                            onRegenerate: { viewModel.regenerateWithModel(turnID: turn.id, newProviderID: $0) },
+                            reasoning: turn.reasoningByProvider?[key],
+                            tokenUsage: turn.tokenUsage?[key],
+                            sources: turn.sourcesByProvider?[key] ?? [],
+                            knowledgeSources: turn.knowledgeSources ?? []
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
                 }
+                ClipAndStitchBarView(viewModel: viewModel, turnID: turn.id, tint: compareTint)
             }
             if turn.compareVerdict != nil || turn.chairConfig != nil {
                 FullWidthConvergenceDivider(
@@ -139,13 +166,16 @@ struct CompareTurnsView: View {
                     onSynthesize: { viewModel.synthesizeTurn(turnID: turn.id) }
                 )
             }
-            // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板。
+            // 答案差异分析(共識/分歧)—— opt-in「分析分歧」按钮 + 结果面板(注入定向追问回调到分歧雷达)。
             ConsensusSection(
                 analysis: turn.consensusAnalysis,
                 isAnalyzing: viewModel.isAnalyzingConsensus(turnID: turn.id),
                 error: viewModel.consensusErrors[turn.id],
                 onAnalyze: { viewModel.analyzeConsensus(turnID: turn.id) }
             )
+            .environment(\.disagreementFollowUpHandler) { followUpPrompt in
+                viewModel.prefillFollowUpPrompt(followUpPrompt)
+            }
             if let writes = turn.appliedWrites, !writes.isEmpty {
                 AppliedWritesStrip(
                     writes: writes,

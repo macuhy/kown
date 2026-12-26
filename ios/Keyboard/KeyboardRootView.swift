@@ -7,22 +7,28 @@ struct KeyboardRootView: View {
     /// 地球键需要直接给 UIInputViewController 发 handleInputModeList(必须由按钮事件触发)。
     weak var controller: UIInputViewController?
 
+    /// 宽屏阈值（覆盖 iPhone Duo 展开内屏 / 横屏 / iPad），启用更舒展的双层/宽距排版。
+    private static let wideScreenWidthThreshold: CGFloat = 500
+
     var body: some View {
-        VStack(spacing: 8) {
-            if !model.hasFullAccess {
-                fullAccessGuide
-            } else if model.config == nil {
-                configGuide
-            } else {
-                actionsRow
-                resultArea
+        GeometryReader { geo in
+            let isWide = geo.size.width >= Self.wideScreenWidthThreshold
+            VStack(spacing: isWide ? 10 : 8) {
+                if !model.hasFullAccess {
+                    fullAccessGuide
+                } else if model.config == nil {
+                    configGuide
+                } else {
+                    actionsArea(isWide: isWide)
+                    resultArea
+                }
+                bottomBar(isWide: isWide)
             }
-            bottomBar
+            .padding(.horizontal, isWide ? 16 : 10)
+            .padding(.top, isWide ? 10 : 8)
+            .padding(.bottom, isWide ? 8 : 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: 引导态
@@ -63,24 +69,65 @@ struct KeyboardRootView: View {
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    // MARK: 操作按钮排
+    // MARK: 操作按钮排（紧凑单行 / 宽屏如 Duo 内屏舒展双层排版）
 
-    private var actionsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                screenshotReplyChip
-                ForEach(KeyboardAction.allCases) { action in
-                    actionChip(action)
+    @ViewBuilder
+    private func actionsArea(isWide: Bool) -> some View {
+        if isWide {
+            VStack(alignment: .leading, spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        screenshotReplyChip(isWide: true)
+                        ForEach(KeyboardAction.allCases) { action in
+                            actionChip(action, isWide: true)
+                        }
+                        if model.customSkills.isEmpty {
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                if !model.customSkills.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            Label("自定义技能", systemImage: "sparkles")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.teal)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.teal.opacity(0.12), in: Capsule(style: .continuous))
+                            ForEach(model.customSkills) { skill in
+                                customSkillChip(skill, isWide: true)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    screenshotReplyChip(isWide: false)
+                    ForEach(KeyboardAction.allCases) { action in
+                        actionChip(action, isWide: false)
+                    }
+                    if !model.customSkills.isEmpty {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.28))
+                            .frame(width: 1, height: 18)
+                            .padding(.horizontal, 2)
+                        ForEach(model.customSkills) { skill in
+                            customSkillChip(skill, isWide: false)
+                        }
+                    }
                 }
             }
         }
     }
 
-    private var screenshotReplyChip: some View {
+    private func screenshotReplyChip(isWide: Bool) -> some View {
         Button {
             model.replyFromLatestScreenshot()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: isWide ? 5 : 4) {
                 if model.isPreparingShot {
                     ProgressView()
                         .controlSize(.mini)
@@ -91,8 +138,8 @@ struct KeyboardRootView: View {
                 Text(model.isPreparingShot ? "读取截图" : "截屏回复")
                     .font(.footnote.weight(.medium))
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
+            .padding(.horizontal, isWide ? 14 : 11)
+            .padding(.vertical, isWide ? 8 : 7)
             .background(model.isPreparingShot ? Color.accentColor.opacity(0.18)
                                               : Color(uiColor: .secondarySystemBackground),
                         in: Capsule(style: .continuous))
@@ -101,12 +148,12 @@ struct KeyboardRootView: View {
         .disabled(model.isStreaming || model.isPreparingShot)
     }
 
-    private func actionChip(_ action: KeyboardAction) -> some View {
+    private func actionChip(_ action: KeyboardAction, isWide: Bool) -> some View {
         let isRunning = model.runningAction == action
         return Button {
             model.run(action)
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: isWide ? 5 : 4) {
                 if isRunning {
                     ProgressView()
                         .controlSize(.mini)
@@ -117,11 +164,44 @@ struct KeyboardRootView: View {
                 Text(isRunning ? "停止" : action.label)
                     .font(.footnote.weight(.medium))
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
+            .padding(.horizontal, isWide ? 14 : 11)
+            .padding(.vertical, isWide ? 8 : 7)
             .background(isRunning ? Color.accentColor.opacity(0.18)
                                   : Color(uiColor: .secondarySystemBackground),
                         in: Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isStreaming && !isRunning)
+    }
+
+    private func customSkillChip(_ skill: KeyboardSkillItem, isWide: Bool) -> some View {
+        let isRunning = model.runningSkillID == skill.id
+        return Button {
+            model.run(skill: skill)
+        } label: {
+            HStack(spacing: isWide ? 5 : 4) {
+                if isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: skill.icon)
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                }
+                Text(isRunning ? "停止" : skill.name)
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, isWide ? 14 : 11)
+            .padding(.vertical, isWide ? 8 : 7)
+            .background(
+                isRunning ? Color.teal.opacity(0.24) : Color.teal.opacity(0.11),
+                in: Capsule(style: .continuous)
+            )
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.teal.opacity(isRunning ? 0.55 : 0.25), lineWidth: 1)
+            }
         }
         .buttonStyle(.plain)
         .disabled(model.isStreaming && !isRunning)
@@ -176,12 +256,12 @@ struct KeyboardRootView: View {
 
     // MARK: 底部栏
 
-    private var bottomBar: some View {
-        HStack(spacing: 8) {
+    private func bottomBar(isWide: Bool) -> some View {
+        HStack(spacing: isWide ? 10 : 8) {
             // 地球键:切换输入法 —— Apple 审核硬性要求(needsInputModeSwitchKey 时必须提供)。
             if model.needsGlobe {
                 GlobeKey(controller: controller)
-                    .frame(width: 40, height: 32)
+                    .frame(width: isWide ? 44 : 40, height: isWide ? 34 : 32)
                     .background(Color(uiColor: .secondarySystemBackground),
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
@@ -194,7 +274,7 @@ struct KeyboardRootView: View {
                     Image(systemName: "delete.left")
                         .font(.body)
                         .foregroundStyle(.primary)
-                        .frame(width: 40, height: 32)
+                        .frame(width: isWide ? 44 : 40, height: isWide ? 34 : 32)
                         .background(Color(uiColor: .secondarySystemBackground),
                                     in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }

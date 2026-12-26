@@ -2,7 +2,7 @@ import Foundation
 import Speech
 import AVFoundation
 
-/// 语音听写(STT)。麦克风 + SFSpeechRecognizer(中文),边说边出文字。
+/// 语音听写(STT)。麦克风 + `SFSpeechRecognizer`，支持动态多语种 `Locale` 切换，边说边出文字。
 ///
 /// **不能标 `@MainActor`**:Speech / TCC 权限 / 音频 tap 的回调都在后台线程触发,
 /// 若闭包被推断成 MainActor 隔离,Swift 6 运行时会在后台线程做执行器断言 → SIGTRAP 崩溃。
@@ -10,33 +10,84 @@ import AVFoundation
 final class SpeechRecognizer: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor static let shared = SpeechRecognizer()
 
+    /// 同传与多语种听写常用语种清单。
+    static let defaultLocaleIdentifier = "zh-CN"
+
     @Published private(set) var isRecording = false
+    @Published private(set) var currentLocale: Locale = Locale(identifier: SpeechRecognizer.defaultLocaleIdentifier)
     @Published var lastError: String?
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
-        ?? SFSpeechRecognizer()
+    private let lock = NSLock()
+    private var recognizer: SFSpeechRecognizer? = SFSpeechRecognizer(
+        locale: Locale(identifier: SpeechRecognizer.defaultLocaleIdentifier)
+    ) ?? SFSpeechRecognizer()
     private let audioEngine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var onPartial: ((String) -> Void)?
 
-    var isAvailable: Bool { recognizer?.isAvailable ?? false }
+    var isAvailable: Bool {
+        lock.lock()
+        let ok = recognizer?.isAvailable ?? false
+        lock.unlock()
+        return ok
+    }
 
-    private func onMain(_ block: @escaping () -> Void) {
+    /// 归一化 BCP-47 Locale 标识符（如 `zh_cn` → `zh-CN`）。
+    static func normalizedLocaleIdentifier(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+        guard !trimmed.isEmpty else { return defaultLocaleIdentifier }
+        let parts = trimmed.split(separator: "-")
+        if parts.count == 2 {
+            return "\(parts[0].lowercased())-\(parts[1].uppercased())"
+        }
+        return trimmed
+    }
+
+    /// 为指定 Locale 创建对应的 `SFSpeechRecognizer`（若系统不支持则安全回退默认识别器）。
+    static func makeRecognizer(for locale: Locale) -> SFSpeechRecognizer? {
+        SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
+    }
+
+    /// 动态切换识别语种 `Locale`。若正在录音则先平稳停录再重建识别器。
+    func setLocale(_ locale: Locale) {
+        let normalized = Locale(identifier: Self.normalizedLocaleIdentifier(locale.identifier))
+        let nextRecognizer = Self.makeRecognizer(for: normalized)
+        lock.lock()
+        let wasRecording = isRecording
+        recognizer = nextRecognizer
+        lock.unlock()
+        if wasRecording {
+            stop()
+        }
+        onMain { [weak self] in
+            self?.currentLocale = normalized
+        }
+    }
+
+    private func onMain(_ block: @escaping @Sendable () -> Void) {
         if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }
     }
 
-    /// 切换:正在录就停,否则申请权限后开始。
+    /// 切换:正在录就停,否则申请权限后开始(保持既有接口 100% 兼容)。
     func toggle(onPartial: @escaping (String) -> Void) {
         if isRecording { stop() } else { start(onPartial: onPartial) }
     }
 
+    /// 指定语种开始听写（用于双屏面对面实时同传按说话方瞬切 Locale）。
+    func start(locale: Locale, onPartial: @escaping (String) -> Void) {
+        setLocale(locale)
+        start(onPartial: onPartial)
+    }
+
     func start(onPartial: @escaping (String) -> Void) {
         self.onPartial = onPartial
-        onMain { self.lastError = nil }
+        onMain { [weak self] in self?.lastError = nil }
         // 权限回调在后台线程 → 全部切回主线程再动引擎 / 状态
-        requestAuthorization { granted, message in
+        requestAuthorization { [weak self] granted, message in
             DispatchQueue.main.async {
+                guard let self else { return }
                 guard granted else {
                     self.lastError = message ?? "麦克风 / 语音识别权限被拒绝"
                     return
@@ -53,7 +104,8 @@ final class SpeechRecognizer: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func stop() {
-        onMain {
+        onMain { [weak self] in
+            guard let self else { return }
             if self.audioEngine.isRunning { self.audioEngine.stop() }
             // 无条件摘 tap:即使引擎没在跑(上次 start 抛错),tap 也可能还挂着。
             self.audioEngine.inputNode.removeTap(onBus: 0)
@@ -102,11 +154,15 @@ final class SpeechRecognizer: NSObject, ObservableObject, @unchecked Sendable {
         audioEngine.prepare()
         try audioEngine.start()
 
-        task = recognizer?.recognitionTask(with: req) { [weak self] result, error in
+        lock.lock()
+        let activeRecognizer = recognizer
+        lock.unlock()
+
+        task = activeRecognizer?.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
             if let result {
                 let text = result.bestTranscription.formattedString
-                self.onMain { self.onPartial?(text) }
+                self.onMain { [weak self] in self?.onPartial?(text) }
             }
             if error != nil || (result?.isFinal ?? false) {
                 self.stop()
@@ -124,7 +180,7 @@ final class SpeechRecognizer: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: - 权限(回调在后台线程,闭包非隔离)
 
-    private func requestAuthorization(_ completion: @escaping (Bool, String?) -> Void) {
+    private func requestAuthorization(_ completion: @escaping @Sendable (Bool, String?) -> Void) {
         SFSpeechRecognizer.requestAuthorization { status in
             guard status == .authorized else {
                 completion(false, "请在系统设置里允许 Kown 使用语音识别")
@@ -136,7 +192,7 @@ final class SpeechRecognizer: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private static func requestMic(_ completion: @escaping (Bool) -> Void) {
+    private static func requestMic(_ completion: @escaping @Sendable (Bool) -> Void) {
         #if os(iOS)
         if #available(iOS 17.0, *) {
             AVAudioApplication.requestRecordPermission { completion($0) }

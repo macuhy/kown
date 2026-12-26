@@ -144,6 +144,10 @@ enum ArtifactHTMLBuilder {
 /// 节流(0.30s)重抽,避免在每次流式 flush(~20Hz)上重 parse + 重建 HTML。
 struct ArtifactPreviewPanel: View {
     @Bindable var viewModel: AppViewModel
+    /// 嵌入 `DuoWorkbenchHostView` 时隐藏重复外层标题与关闭按钮，并放宽最小列宽适配 Duo 内屏半屏。
+    var embeddedInWorkbench: Bool = false
+    /// 可选自定义关闭回调（默认关闭 `viewModel.showArtifactPanel`）。
+    var onClose: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     private enum ViewMode: String, CaseIterable {
@@ -185,7 +189,11 @@ struct ArtifactPreviewPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            if !embeddedInWorkbench {
+                header
+            } else if !blocks.isEmpty {
+                embeddedBlockHeader
+            }
             if !blocks.isEmpty {
                 canvasToolbar
             }
@@ -204,7 +212,7 @@ struct ArtifactPreviewPanel: View {
                 aiReviseBar
             }
         }
-        .frame(minWidth: 280)
+        .frame(minWidth: embeddedInWorkbench ? 220 : 280)
         .onAppear { refresh(force: true) }
         .onChange(of: sourceToken) { _, _ in scheduleRefresh(force: false) }
         .onChange(of: viewModel.isRunning) { _, _ in scheduleRefresh(force: true) }
@@ -242,7 +250,11 @@ struct ArtifactPreviewPanel: View {
                     .foregroundStyle(.secondary)
             }
             Button {
-                viewModel.showArtifactPanel = false
+                if let onClose {
+                    onClose()
+                } else {
+                    viewModel.showArtifactPanel = false
+                }
             } label: {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
             }
@@ -251,6 +263,32 @@ struct ArtifactPreviewPanel: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+
+    /// 嵌入 `DuoWorkbenchHostView` 时只保留紧凑的 artifact 切换条，避免与工作台顶栏重复。
+    private var embeddedBlockHeader: some View {
+        HStack(spacing: 8) {
+            if blocks.count > 1 {
+                Picker("", selection: Binding(
+                    get: { selectedID ?? blocks.last?.id ?? 0 },
+                    set: { selectedID = $0; syncArtifactState(); rebuildHTML() }
+                )) {
+                    ForEach(blocks) { b in
+                        Text("\(b.kind.displayName) #\(b.id + 1)").tag(b.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+            } else if let only = blocks.first {
+                Label(only.kind.displayName, systemImage: "sparkles.rectangle.stack")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 
     /// 第二行工具栏:预览/源码切换 + 版本历史 + 手动保存。

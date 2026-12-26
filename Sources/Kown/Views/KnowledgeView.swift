@@ -508,10 +508,21 @@ private struct KnowledgeFolderCard: View {
                 .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(folder.name)
-                    .font(.callout.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(folder.name)
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if folder.isLiveBound {
+                        Label(folder.isObsidianVault ? "Obsidian 活目录" : "活目录",
+                              systemImage: folder.autoWatchEnabled ? "bolt.horizontal.circle.fill" : "folder.badge.gearshape")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(folder.isObsidianVault ? .purple : tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((folder.isObsidianVault ? Color.purple : tint).opacity(0.12), in: Capsule())
+                    }
+                }
                 Text("\(folder.docs.count) 份文档 · \(folder.totalChars.formatted()) 字")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -544,11 +555,15 @@ private struct KnowledgeFolderDetail: View {
     @State private var showAddDoc = false
     @State private var showImporter = false
     @State private var showPDFImporter = false
+    @State private var showOfficeImporter = false
     @State private var showFolderImporter = false
+    @State private var showLiveFolderPicker = false
     @State private var showAddURL = false
     @State private var urlDraft = ""
     @State private var scrapingURL = false
     @State private var urlError: String?
+    @State private var syncingLiveFolder = false
+    @State private var liveSyncSummary: String?
 
     // 大文档 / 文件夹分块入库进度。
     @State private var ingesting = false
@@ -571,6 +586,62 @@ private struct KnowledgeFolderDetail: View {
                 Button("保存名称") { viewModel.renameKnowledgeFolder(folderID, name: name) }
                 #endif
             }
+            Section("本地活目录 / Obsidian Vault") {
+                if let current = folder, current.isLiveBound, let boundPath = current.boundFolderPath {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: current.isObsidianVault ? "link.circle.fill" : "folder.fill.badge.gearshape")
+                                .foregroundStyle(current.isObsidianVault ? .purple : .teal)
+                            Text(current.isObsidianVault ? "已绑定 Obsidian Vault" : "已绑定本地活目录")
+                                .font(.callout.weight(.semibold))
+                        }
+                        Text(boundPath)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        if let synced = current.lastSyncedAt {
+                            Text("上次增量同步:\(synced.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Toggle("自动监听变更并增量同步", isOn: Binding(
+                        get: { folder?.autoWatchEnabled ?? false },
+                        set: { enabled in setAutoWatch(enabled) }
+                    ))
+
+                    Button {
+                        syncBoundFolderNow()
+                    } label: {
+                        Label(syncingLiveFolder ? "增量同步中…" : "立即增量同步",
+                              systemImage: syncingLiveFolder ? "hourglass" : "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(syncingLiveFolder || ingesting)
+
+                    Button(role: .destructive) {
+                        unbindLiveFolder()
+                    } label: {
+                        Label("解绑活目录(保留已入库文档)", systemImage: "link.badge.minus")
+                    }
+                    .disabled(syncingLiveFolder)
+                } else {
+                    Button {
+                        showLiveFolderPicker = true
+                    } label: {
+                        Label("绑定本地活目录 / Obsidian Vault", systemImage: "folder.badge.gearshape")
+                    }
+                    .disabled(syncingLiveFolder || ingesting)
+                    Text("绑定后按文件 mtime 与内容哈希增量同步变更文档,自动提取 [[双链]] 与 YAML frontmatter 标签融入知识图谱。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                if let liveSyncSummary {
+                    Text(liveSyncSummary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Section("文档(\(folder?.docs.count ?? 0))") {
                 ForEach(folder?.docs ?? []) { doc in
                     VStack(alignment: .leading, spacing: 2) {
@@ -590,13 +661,19 @@ private struct KnowledgeFolderDetail: View {
                 Button {
                     showImporter = true
                 } label: {
-                    Label("从文件导入", systemImage: "doc")
+                    Label("从文本文件导入", systemImage: "doc")
                 }
                 .disabled(ingesting)
                 Button {
                     showPDFImporter = true
                 } label: {
-                    Label("导入 PDF(按页分块)", systemImage: "doc.richtext")
+                    Label("导入 PDF(扫描件自动 OCR)", systemImage: "doc.richtext")
+                }
+                .disabled(ingesting)
+                Button {
+                    showOfficeImporter = true
+                } label: {
+                    Label("导入 Office / EPUB(.docx/.pptx/.xlsx/.epub)", systemImage: "doc.zipper")
                 }
                 .disabled(ingesting)
                 Button {
@@ -658,11 +735,25 @@ private struct KnowledgeFolderDetail: View {
                 ingestURLs(urls, kind: .files)
             }
         }
+        .fileImporter(isPresented: $showOfficeImporter,
+                      allowedContentTypes: Self.officeAndEPUBTypes,
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                ingestURLs(urls, kind: .files)
+            }
+        }
         .fileImporter(isPresented: $showFolderImporter,
                       allowedContentTypes: [.folder],
                       allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let folder = urls.first {
                 ingestURLs([folder], kind: .folder)
+            }
+        }
+        .fileImporter(isPresented: $showLiveFolderPicker,
+                      allowedContentTypes: [.folder],
+                      allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let folderURL = urls.first {
+                bindLiveFolder(at: folderURL)
             }
         }
         .alert("从网页链接导入", isPresented: $showAddURL) {
@@ -702,11 +793,95 @@ private struct KnowledgeFolderDetail: View {
         viewModel.addKnowledgeDoc(folderID: folderID, name: url.lastPathComponent, text: text)
     }
 
+    private static var officeAndEPUBTypes: [UTType] {
+        ["docx", "pptx", "xlsx", "epub"].compactMap { UTType(filenameExtension: $0) } + [.data]
+    }
+
     private func docSubtitle(_ doc: KnowledgeDoc) -> String {
         var parts = ["\(doc.charCount) 字"]
         if let p = doc.pageCount { parts.append("\(p) 页") }
         if let c = doc.chunks, !c.isEmpty { parts.append("\(c.count) 块") }
+        if let tags = doc.frontmatterTags, !tags.isEmpty { parts.append("\(tags.count) 标签") }
+        if let links = doc.wikiLinks, !links.isEmpty { parts.append("\(links.count) 双链") }
         return parts.joined(separator: " · ")
+    }
+
+    private func bindLiveFolder(at folderURL: URL) {
+        guard let idx = viewModel.knowledgeFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        let scoped = folderURL.startAccessingSecurityScopedResource()
+        let bookmark = KnowledgeFolderWatcher.makeBookmark(for: folderURL)
+        if scoped { folderURL.stopAccessingSecurityScopedResource() }
+
+        viewModel.knowledgeFolders[idx].boundFolderPath = folderURL.path
+        viewModel.knowledgeFolders[idx].boundFolderBookmark = bookmark
+        viewModel.knowledgeFolders[idx].autoWatchEnabled = true
+        viewModel.saveKnowledge()
+
+        syncBoundFolderNow()
+        startWatcherIfEnabled()
+    }
+
+    private func setAutoWatch(_ enabled: Bool) {
+        guard let idx = viewModel.knowledgeFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        viewModel.knowledgeFolders[idx].autoWatchEnabled = enabled
+        viewModel.saveKnowledge()
+        if enabled {
+            startWatcherIfEnabled()
+        } else {
+            KnowledgeFolderWatcher.shared.stopWatching(folderID: folderID)
+        }
+    }
+
+    private func unbindLiveFolder() {
+        KnowledgeFolderWatcher.shared.stopWatching(folderID: folderID)
+        guard let idx = viewModel.knowledgeFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        viewModel.knowledgeFolders[idx].boundFolderPath = nil
+        viewModel.knowledgeFolders[idx].boundFolderBookmark = nil
+        viewModel.knowledgeFolders[idx].autoWatchEnabled = false
+        viewModel.saveKnowledge()
+        liveSyncSummary = "已解绑活目录"
+    }
+
+    private func startWatcherIfEnabled() {
+        guard let current = folder, current.autoWatchEnabled, current.isLiveBound else { return }
+        let targetID = folderID
+        KnowledgeFolderWatcher.shared.startWatching(
+            folder: current,
+            folderProvider: { [viewModel] in
+                viewModel.knowledgeFolders.first(where: { $0.id == targetID })
+            },
+            onSync: { [viewModel] updatedFolder, report in
+                if let idx = viewModel.knowledgeFolders.firstIndex(where: { $0.id == targetID }) {
+                    viewModel.knowledgeFolders[idx] = updatedFolder
+                    viewModel.saveKnowledge()
+                    viewModel.schedulePreindex(folderID: targetID)
+                    viewModel.invalidateKnowledgeGraph()
+                }
+                liveSyncSummary = "自动同步:\(report.summaryText)"
+            }
+        )
+    }
+
+    private func syncBoundFolderNow() {
+        guard let current = folder, current.isLiveBound, !syncingLiveFolder else { return }
+        syncingLiveFolder = true
+        liveSyncSummary = nil
+        Task { @MainActor in
+            defer { syncingLiveFolder = false }
+            guard let (updated, report) = await KnowledgeFolderWatcher.shared.syncNow(folder: current) else {
+                liveSyncSummary = "无法访问绑定的本地目录"
+                return
+            }
+            if let idx = viewModel.knowledgeFolders.firstIndex(where: { $0.id == folderID }) {
+                viewModel.knowledgeFolders[idx] = updated
+                viewModel.saveKnowledge()
+                if report.hasChanges {
+                    viewModel.schedulePreindex(folderID: folderID)
+                    viewModel.invalidateKnowledgeGraph()
+                }
+            }
+            liveSyncSummary = "同步完成:\(report.summaryText)"
+        }
     }
 
     private enum IngestKind { case files, folder }

@@ -1,9 +1,32 @@
 import Foundation
 
-struct GeminiClient: LLMClient {
-    /// 构造当前轮 user content。带图片时 parts 里加 `inline_data`(base64),文本 part 在后。
-    private static func makeUserContent(prompt: String, images: [Attachment.ImagePayload]) -> [String: Any] {
+struct GeminiClient: ResilientGatewayUnwrappable {
+    /// 是否默认经由 `ResilientLLMGateway` 执行首包前退避重试、熔断故障转移与遥测记录。
+    let usesResilientGateway: Bool
+
+    init(usesResilientGateway: Bool = true) {
+        self.usesResilientGateway = usesResilientGateway
+    }
+
+    func unwrappedDirectClient() -> LLMClient {
+        GeminiClient(usesResilientGateway: false)
+    }
+
+    /// 构造当前轮 user content。带原生文档（如 PDF）或图片时 parts 里加 `inline_data`(base64)，文本 part 在后。
+    static func makeUserContent(
+        prompt: String,
+        images: [Attachment.ImagePayload],
+        nativeDocuments: [NativeDocumentPayload] = []
+    ) -> [String: Any] {
         var parts: [[String: Any]] = []
+        for doc in nativeDocuments {
+            parts.append([
+                "inline_data": [
+                    "mime_type": doc.mimeType,
+                    "data": doc.base64
+                ]
+            ])
+        }
         for img in images {
             parts.append([
                 "inline_data": [
@@ -16,10 +39,94 @@ struct GeminiClient: LLMClient {
         return ["role": "user", "parts": parts]
     }
 
+    /// 构造 `generationConfig.thinkingConfig`（补齐 `includeThoughts` 与 `thinkingBudget`）。
+    static func thinkingConfig(for level: ThinkingLevel, model: String) -> [String: Any]? {
+        switch level {
+        case .off:
+            return ["includeThoughts": false, "thinkingBudget": 0]
+        case .low, .medium, .high:
+            var cfg: [String: Any] = ["includeThoughts": true]
+            if let budget = level.geminiThinkingBudget {
+                cfg["thinkingBudget"] = budget
+            }
+            return cfg
+        case .auto:
+            let lower = model.lowercased()
+            let supportsThinking = lower.contains("gemini-2.5")
+                || lower.contains("gemini-3")
+                || lower.contains("thinking")
+            return supportsThinking ? ["includeThoughts": true] : nil
+        }
+    }
+
+    static func buildRequestBody(
+        model: String,
+        contents: [[String: Any]],
+        systemPrompt: String?,
+        tools: [LLMTool] = [],
+        temperature: Double? = nil,
+        topP: Double? = nil,
+        maxTokens: Int? = nil,
+        thinkingLevel: ThinkingLevel = .auto
+    ) -> [String: Any] {
+        var body: [String: Any] = ["contents": contents]
+        if let sys = systemPrompt, !sys.isEmpty {
+            body["systemInstruction"] = ["parts": [["text": sys]]]
+        }
+        var gen: [String: Any] = [:]
+        if let temperature { gen["temperature"] = temperature }
+        if let topP { gen["topP"] = topP }
+        if let maxTokens { gen["maxOutputTokens"] = maxTokens }
+        if let tc = thinkingConfig(for: thinkingLevel, model: model) {
+            gen["thinkingConfig"] = tc
+        }
+        if !gen.isEmpty { body["generationConfig"] = gen }
+        if !tools.isEmpty {
+            body["tools"] = [["functionDeclarations": tools.map(serializeTool)]]
+        }
+        return body
+    }
+
+    /// 构造 Gemini SSE 请求：通过 `x-goog-api-key` 请求头安全传递 API Key，避免 Key 暴露在 URL query 与代理日志中。
+    static func buildURLRequest(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        body: [String: Any]
+    ) throws -> URLRequest {
+        let path = "/models/\(model):streamGenerateContent"
+        var components = URLComponents(string: joinURL(baseURL, path))
+        components?.queryItems = [
+            URLQueryItem(name: "alt", value: "sse")
+        ]
+        guard let url = components?.url else {
+            throw LLMError.badURL(joinURL(baseURL, path))
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return req
+    }
+
     func stream(prompt: String,
                 options: ChatOptions,
                 config: ProviderConfig,
                 apiKey: String) -> AsyncThrowingStream<LLMStreamChunk, Error> {
+        if usesResilientGateway {
+            return ResilientLLMGateway(base: unwrappedDirectClient())
+                .stream(prompt: prompt, options: options, config: config, apiKey: apiKey)
+        }
+        return directStream(prompt: prompt, options: options, config: config, apiKey: apiKey)
+    }
+
+    private func directStream(prompt: String,
+                              options: ChatOptions,
+                              config: ProviderConfig,
+                              apiKey: String) -> AsyncThrowingStream<LLMStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -36,11 +143,16 @@ struct GeminiClient: LLMClient {
                             ])
                         }
                     }
-                    contents.append(Self.makeUserContent(prompt: prompt, images: options.images))
+                    contents.append(Self.makeUserContent(
+                        prompt: prompt,
+                        images: options.images,
+                        nativeDocuments: options.nativeDocuments
+                    ))
 
                     var cumulativeInput = 0
                     var cumulativeOutput = 0
                     var cumulativeCached = 0
+                    let effectiveThinking = options.thinkingLevel ?? config.thinkingLevel
 
                     let maxRounds = max(1, options.maxToolRounds)
                     for round in 0..<maxRounds {
@@ -68,6 +180,7 @@ struct GeminiClient: LLMClient {
                             temperature: options.temperature,
                             topP: options.topP,
                             maxTokens: options.maxTokens,
+                            thinkingLevel: effectiveThinking,
                             yieldText: { continuation.yield(.text($0)) },
                             yieldReasoning: { continuation.yield(.reasoning($0)) }
                         )
@@ -184,47 +297,32 @@ struct GeminiClient: LLMClient {
         temperature: Double?,
         topP: Double?,
         maxTokens: Int?,
+        thinkingLevel: ThinkingLevel = .auto,
         yieldText: (String) -> Void,
         yieldReasoning: (String) -> Void = { _ in }
     ) async throws -> RoundResult {
         // 走 SSE 流式 `streamGenerateContent?alt=sse`,字一段段实时显。
         // CRLF 解析问题已经在 SSELineStream 修了(0.6.6),thoughtSignature 也带回去了(0.6.7)。
-        let path = "/models/\(model):streamGenerateContent"
-        var components = URLComponents(string: joinURL(baseURL, path))
-        components?.queryItems = [
-            URLQueryItem(name: "alt", value: "sse"),
-            URLQueryItem(name: "key", value: apiKey)
-        ]
-        guard let url = components?.url else {
-            throw LLMError.badURL(joinURL(baseURL, path))
-        }
+        let body = buildRequestBody(
+            model: model,
+            contents: contents,
+            systemPrompt: systemPrompt,
+            tools: tools,
+            temperature: temperature,
+            topP: topP,
+            maxTokens: maxTokens,
+            thinkingLevel: thinkingLevel
+        )
+        let req = try buildURLRequest(baseURL: baseURL, model: model, apiKey: apiKey, body: body)
+        let urlString = req.url?.absoluteString ?? joinURL(baseURL, "/models/\(model):streamGenerateContent")
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-
-        var body: [String: Any] = ["contents": contents]
-        if let sys = systemPrompt, !sys.isEmpty {
-            body["systemInstruction"] = ["parts": [["text": sys]]]
-        }
-        var gen: [String: Any] = [:]
-        if let temperature { gen["temperature"] = temperature }
-        if let topP { gen["topP"] = topP }
-        if let maxTokens { gen["maxOutputTokens"] = maxTokens }
-        if !gen.isEmpty { body["generationConfig"] = gen }
-        if !tools.isEmpty {
-            body["tools"] = [["functionDeclarations": tools.map(serializeTool)]]
-        }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        // 调试日志(默认关):一个 HTTP 请求一条,含完整请求体 + 原始 SSE 返回。URL 里的 key 会脱敏。
+        // 调试日志(默认关):一个 HTTP 请求一条,含完整请求体 + 原始 SSE 返回。API Key 仅走 x-goog-api-key 头。
         let dbg = DebugLogStore.isEnabled
         let dbgStart = Date()
         var dbgRaw = ""
         func dbgRecord(status: Int?, raw: String, error: String?) {
             guard dbg else { return }
-            DebugLogStore.record(model: model, method: "POST", url: url.absoluteString,
+            DebugLogStore.record(model: model, method: "POST", url: urlString,
                                  body: body, status: status, responseRaw: raw,
                                  error: error, startedAt: dbgStart)
         }
@@ -241,7 +339,7 @@ struct GeminiClient: LLMClient {
             var errBody = ""
             for try await line in bytes.lines { errBody += line + "\n" }
             dbgRecord(status: http.statusCode, raw: errBody, error: nil)
-            throw LLMError.httpError(status: http.statusCode, body: errBody)
+            throw LLMError.fromHTTPResponse(http, body: errBody)
         }
 
         var result = RoundResult()
@@ -296,22 +394,50 @@ struct GeminiClient: LLMClient {
         return result
     }
 
-    private static func serializeTool(_ tool: LLMTool) -> [String: Any] {
-        var properties: [String: Any] = [:]
-        for (name, schema) in tool.parameters.properties {
-            properties[name] = [
-                "type": schema.type,
-                "description": schema.description
-            ]
+    private static let unsupportedSchemaKeys: Set<String> = [
+        "$schema", "additionalProperties", "$id"
+    ]
+
+    /// 递归清理 Gemini FunctionDeclaration 不支持的 JSON Schema 元字段（如 `$schema` / `additionalProperties`），
+    /// 同时保留 `properties` 中真实属性名以及完整嵌套对象/数组/枚举定义。
+    static func sanitizeSchemaForGemini(_ schema: [String: Any], isRoot: Bool = false) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (key, value) in schema {
+            if unsupportedSchemaKeys.contains(key) {
+                continue
+            }
+            if key == "properties", let props = value as? [String: Any] {
+                var cleanProps: [String: Any] = [:]
+                for (propName, propVal) in props {
+                    if let propDict = propVal as? [String: Any] {
+                        cleanProps[propName] = sanitizeSchemaForGemini(propDict, isRoot: false)
+                    } else {
+                        cleanProps[propName] = propVal
+                    }
+                }
+                out[key] = cleanProps
+            } else if key == "items", let itemDict = value as? [String: Any] {
+                out[key] = sanitizeSchemaForGemini(itemDict, isRoot: false)
+            } else if (key == "anyOf" || key == "oneOf" || key == "allOf"),
+                      let list = value as? [[String: Any]] {
+                out[key] = list.map { sanitizeSchemaForGemini($0, isRoot: false) }
+            } else {
+                out[key] = value
+            }
         }
+        if isRoot && out["type"] == nil {
+            out["type"] = "object"
+        }
+        return out
+    }
+
+    static func serializeTool(_ tool: LLMTool) -> [String: Any] {
+        let rawSchema = tool.parameters.effectiveJSONSchemaObject()
+        let sanitized = sanitizeSchemaForGemini(rawSchema, isRoot: true)
         return [
             "name": tool.name,
             "description": tool.description,
-            "parameters": [
-                "type": "object",
-                "properties": properties,
-                "required": tool.parameters.required
-            ]
+            "parameters": sanitized
         ]
     }
 

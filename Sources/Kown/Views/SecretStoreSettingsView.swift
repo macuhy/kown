@@ -4,6 +4,7 @@ struct SecretStoreSettingsView: View {
     @Bindable var viewModel: AppViewModel
     @State private var isWorking = false
     @State private var pendingTarget: SecretStoreBackendKind?
+    @State private var showDevicePairingSheet = false
 
     var body: some View {
         ScrollView {
@@ -11,6 +12,7 @@ struct SecretStoreSettingsView: View {
                 heroCard
                 backendCards
                 migrationActions
+                crossDevicePairingCard
                 bridgeNotes
             }
             .padding(20)
@@ -18,6 +20,9 @@ struct SecretStoreSettingsView: View {
         }
         .scrollIndicators(.automatic)
         .onAppear { viewModel.refreshSecretStoreStatus() }
+        .sheet(isPresented: $showDevicePairingSheet) {
+            DevicePairingSheetView(viewModel: viewModel)
+        }
         .confirmationDialog(
             "迁移 API Key 存储?",
             isPresented: Binding(
@@ -162,6 +167,43 @@ struct SecretStoreSettingsView: View {
         }
         .padding(16)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var crossDevicePairingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "qrcode.viewfinder")
+                    .foregroundStyle(.teal)
+                Text("跨设备加密同步密钥")
+                    .font(.headline)
+                Spacer()
+                Text("60 秒有效 · 零明文上云")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.teal)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.teal.opacity(0.12), in: Capsule())
+            }
+            Text("iCloud 同步不会上传本机 API Key。需要在 Mac 与 iPhone 间快速同步全部模型密钥时，可生成基于 AES-GCM 一次性密钥加密的离线二维码或配对串，在另一台设备扫码/粘贴一键导入。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                showDevicePairingSheet = true
+            } label: {
+                Label("打开跨设备加密同步密钥", systemImage: "iphone.and.arrow.right.inward")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.teal.opacity(0.20), lineWidth: 1)
+        }
     }
 
     private var bridgeNotes: some View {

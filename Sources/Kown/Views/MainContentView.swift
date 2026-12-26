@@ -33,6 +33,8 @@ struct MainContentView: View {
     @AppStorage(DuoPreviewMode.storageKey) private var duoPreviewModeRaw: String = DuoPreviewMode.auto.rawValue
     /// 当前 iPhone Duo 形态上下文。
     @Environment(\.duoLayoutContext) private var duoContext
+    /// iPhone Duo 折痕双栏 Studio 工作台与外屏展开一键升舱协调器。
+    @State private var duoWorkbench = DuoWorkbenchCoordinator.shared
     /// 批量执行 / 提示词队列 sheet 开关。
     @State private var showBatch = false
     #if os(iOS)
@@ -136,6 +138,7 @@ struct MainContentView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .zIndex(2)
                 }
+                foldEscalationBanner
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
@@ -223,6 +226,7 @@ struct MainContentView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .zIndex(2)
                 }
+                foldEscalationBanner
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     // 用对话列实际宽度决定回答是否堆叠；背景 GeometryReader 在 Duo 上会一直报 0。
@@ -326,7 +330,58 @@ struct MainContentView: View {
                 findFocused = false
             }
         }
+        .onChange(of: viewModel.isRunning) { _, running in
+            if !running,
+               duoWorkbench.pendingEscalationConversationID == viewModel.selectedConversationID,
+               duoContext.isInnerUnfolded {
+                viewModel.evaluateFoldEscalationOnUnfold(coordinator: duoWorkbench)
+            }
+        }
+        .onChange(of: viewModel.selectedConversationID) { _, nextID in
+            if duoWorkbench.escalationCandidate?.conversationID != nextID {
+                duoWorkbench.clearEscalationBanner()
+            }
+        }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: viewModel.showFind)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: duoWorkbench.escalationCandidate?.id)
+        .kownConversationHandoff(
+            conversation: viewModel.selectedConversation,
+            draftPrompt: viewModel.prompt
+        )
+    }
+
+    /// 外屏速查展开到 7.6" 内屏时的非侵入式「一键升舱」顶部胶囊横幅。
+    @ViewBuilder
+    private var foldEscalationBanner: some View {
+        if let candidate = duoWorkbench.escalationCandidate,
+           candidate.conversationID == viewModel.selectedConversationID {
+            FoldEscalationBannerView(
+                candidate: candidate,
+                isEscalatingCompare: duoWorkbench.isEscalatingCompare,
+                errorMessage: duoWorkbench.escalationError,
+                onEscalateCompare: {
+                    viewModel.escalateDirectTurnToCompare(
+                        turnID: candidate.turnID,
+                        secondaryProviderID: candidate.secondaryProvider?.id,
+                        coordinator: duoWorkbench
+                    )
+                },
+                onEscalateCouncil: {
+                    viewModel.escalateDirectTurnToCouncil(
+                        turnID: candidate.turnID,
+                        coordinator: duoWorkbench
+                    )
+                },
+                onDismiss: {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        duoWorkbench.dismissEscalation(turnID: candidate.turnID)
+                    }
+                }
+            )
+            .padding(.horizontal, duoContext.contentHorizontalInset)
+            .padding(.top, 6)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
     }
 
     /// 传给空会话页的可用高度。优先用滚动区实测高度；还没测到时退回整页高度。
@@ -371,7 +426,23 @@ struct MainContentView: View {
                 headerMetric("进行中", label: "状态", tint: .green)
             }
             HStack(spacing: 8) {
+                if duoWorkbench.isCollapsedToPill {
+                    DuoWorkbenchRestorePill(
+                        label: duoWorkbench.collapsedPillLabel,
+                        symbol: duoWorkbench.collapsedPillSymbol,
+                        tint: tint
+                    ) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            duoWorkbench.restoreFromOuterPill(on: viewModel)
+                        }
+                    }
+                }
                 DuoPreviewSwitcherMenu(tint: tint, compactIconOnly: false)
+                desktopHeaderButton("doc.richtext", tint: tint, help: "PDF 对照工作台") {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        duoWorkbench.openPDFWorkbench(on: viewModel)
+                    }
+                }
                 desktopHeaderButton(viewModel.showFind ? "xmark" : "magnifyingglass", tint: tint, help: "会话内查找") {
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { viewModel.showFind.toggle() }
                 }
@@ -742,9 +813,14 @@ struct MainContentView: View {
                 Label("命令面板", systemImage: "command")
             }
             Button {
-                runSessionAction { viewModel.showArtifactPanel = true } // pragma: allowlist secret
+                runSessionAction { duoWorkbench.openCanvas(on: viewModel) }
             } label: {
-                Label("Artifacts 预览", systemImage: "rectangle.righthalf.inset.filled")
+                Label("Artifacts 画布", systemImage: "rectangle.righthalf.inset.filled")
+            }
+            Button {
+                runSessionAction { duoWorkbench.openPDFWorkbench(on: viewModel) }
+            } label: {
+                Label("PDF 对照工作台", systemImage: "doc.richtext")
             }
             Button {
                 runSessionAction { onOpenMeetingNotes() }
@@ -1536,6 +1612,17 @@ struct MainContentView: View {
                 .accessibilityLabel("会话列表")
                 .help("会话列表")
                 Spacer(minLength: 8)
+                if duoWorkbench.isCollapsedToPill {
+                    DuoWorkbenchRestorePill(
+                        label: duoWorkbench.collapsedPillLabel,
+                        symbol: duoWorkbench.collapsedPillSymbol,
+                        tint: modeTint
+                    ) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            duoWorkbench.restoreFromOuterPill(on: viewModel)
+                        }
+                    }
+                }
             }
             // 标题对齐内容列中线。左右按钮宽度不同时，标题仍停在下面卡片的正中，不跟着会话列表按钮偏到一侧。
             VStack(spacing: 1) {
@@ -1658,6 +1745,38 @@ struct MainContentView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(viewModel.showFind ? "关闭会话内查找" : "会话内查找")
                 .accessibilityIdentifier("kown.splitFindToggle")
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        if viewModel.showArtifactPanel {
+                            duoWorkbench.closeWorkbench(on: viewModel)
+                        } else if duoWorkbench.isCollapsedToPill {
+                            duoWorkbench.restoreFromOuterPill(on: viewModel)
+                        } else {
+                            duoWorkbench.openCanvas(on: viewModel)
+                        }
+                    }
+                } label: {
+                    Image(systemName: viewModel.showArtifactPanel ? "rectangle.righthalf.inset.filled" : "rectangle.split.2x1")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(viewModel.showArtifactPanel ? modeTint : .primary)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.minimumTouchTarget,
+                            height: iPhoneDuoChromeMetrics.minimumTouchTarget
+                        )
+                        .background(
+                            viewModel.showArtifactPanel ? modeTint.opacity(0.14) : Color.platformControlBackground.opacity(0.62),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(viewModel.showArtifactPanel ? modeTint.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(viewModel.showArtifactPanel ? "关闭双栏工作台" : "打开双栏工作台")
+                .accessibilityIdentifier("kown.splitWorkbenchToggle")
 
                 DuoPreviewSwitcherMenu(tint: modeTint, compactIconOnly: true)
             }

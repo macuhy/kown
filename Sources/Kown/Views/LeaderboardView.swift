@@ -1,34 +1,53 @@
 import SwiftUI
+import Charts
 
 /// 设置 ▸ 排行榜:Compare 模式裁判判定累计出的「模型胜率榜」。
-/// 按胜率降序排名,展示胜/负/平、对战数与胜率。可清空。
+/// 按胜率降序排名,展示胜/负/平、对战数、胜率，并融合成本与 TTFT/TPS 遥测绘制四维帕累托效率象限图。
 struct LeaderboardView: View {
     /// 推荐阵容需要读 / 写 provider 配置;由设置页注入。
     var viewModel: AppViewModel?
 
     private var store = ModelLeaderboardStore.shared
+    @Bindable private var usageStore = UsageStore.shared
+    @Bindable private var telemetryStore = TelemetryStore.shared
     @State private var confirmClear = false
     @State private var appliedRecommendation = false
 
     private var recommendTint: Color { Color(red: 0.45, green: 0.4, blue: 0.85) }
+    private var paretoGold: Color { Color(red: 0.90, green: 0.65, blue: 0.12) }
 
     init(viewModel: AppViewModel? = nil) {
         self.viewModel = viewModel
+    }
+
+    private var paretoPoints: [ParetoModelPoint] {
+        ParetoFrontierAnalyzer.buildPoints(
+            usageStore: usageStore,
+            telemetryStore: telemetryStore,
+            leaderboardStore: store,
+            scope: .all
+        )
     }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 let standings = store.standings
+                let pareto = paretoPoints
+                let paretoByKey = Dictionary(uniqueKeysWithValues: pareto.map { ($0.id, $0) })
+
                 if viewModel != nil {
                     recommendationCard
+                }
+                if #available(macOS 13, iOS 16, *), !pareto.isEmpty {
+                    paretoFrontierCard(points: pareto)
                 }
                 if standings.isEmpty {
                     emptyState
                 } else {
                     header(count: standings.count)
                     ForEach(Array(standings.enumerated()), id: \.element.id) { idx, standing in
-                        row(rank: idx + 1, standing: standing)
+                        row(rank: idx + 1, standing: standing, paretoPoint: paretoByKey[standing.key])
                     }
                 }
             }
@@ -38,6 +57,86 @@ struct LeaderboardView: View {
         .confirmationDialog("清空全部战绩?不可恢复。", isPresented: $confirmClear) {
             Button("清空", role: .destructive) { store.reset() }
             Button("取消", role: .cancel) { }
+        }
+    }
+
+    // MARK: - 四维帕累托效率象限（成本 × 胜率 × 速度 × 可用率）
+
+    @available(macOS 13, iOS 16, *)
+    private func paretoFrontierCard(points: [ParetoModelPoint]) -> some View {
+        let withWinRate = points.filter { $0.winRate != nil }
+        let chartPoints = withWinRate.isEmpty ? points : withWinRate
+        let useWinRate = !withWinRate.isEmpty
+        let frontier = ParetoFrontierAnalyzer.frontierCurve(from: chartPoints)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(paretoGold)
+                Text("成本 × 胜率 × 速度 · 帕累托效率象限")
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                Spacer()
+                Text("\(frontier.count) 项前沿最优")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(paretoGold)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(paretoGold.opacity(0.14), in: Capsule())
+            }
+
+            Text("点面积代表吐字速度（TPS），金色菱形为不被任何模型支配的帕累托最优高性价比模型。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Chart {
+                if frontier.count >= 2 {
+                    ForEach(frontier) { p in
+                        LineMark(
+                            x: .value("单价 ($/1M)", p.costPerMTokUSD),
+                            y: .value(useWinRate ? "胜率 (%)" : "速度 (tok/s)", useWinRate ? (p.winRate ?? 0) * 100 : p.averageTPS)
+                        )
+                        .foregroundStyle(paretoGold.opacity(0.85))
+                        .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                    }
+                }
+                ForEach(chartPoints) { p in
+                    let size = max(36.0, min(160.0, p.averageTPS * 1.5 + 32.0))
+                    PointMark(
+                        x: .value("单价 ($/1M)", p.costPerMTokUSD),
+                        y: .value(useWinRate ? "胜率 (%)" : "速度 (tok/s)", useWinRate ? (p.winRate ?? 0) * 100 : p.averageTPS)
+                    )
+                    .symbol(p.isParetoOptimal ? .diamond : .circle)
+                    .symbolSize(size)
+                    .foregroundStyle(p.isParetoOptimal ? paretoGold : recommendTint.opacity(0.55))
+                    .annotation(position: .top, spacing: 3) {
+                        if p.isParetoOptimal || chartPoints.count <= 5 {
+                            Text(p.model)
+                                .font(.system(size: 10, weight: p.isParetoOptimal ? .bold : .medium, design: .rounded))
+                                .foregroundStyle(p.isParetoOptimal ? paretoGold : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .chartXAxisLabel("综合单价 ($ / 1M tok)")
+            .chartYAxisLabel(useWinRate ? "胜率 (%)" : "速度 (tok/s)")
+            .frame(height: 190)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(LinearGradient(colors: [paretoGold.opacity(0.10), .clear],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(paretoGold.opacity(0.24), lineWidth: 1)
         }
     }
 
@@ -173,17 +272,44 @@ struct LeaderboardView: View {
         .padding(.vertical, 40)
     }
 
-    private func row(rank: Int, standing: ModelLeaderboardStore.Standing) -> some View {
+    private func row(
+        rank: Int,
+        standing: ModelLeaderboardStore.Standing,
+        paretoPoint: ParetoModelPoint? = nil
+    ) -> some View {
         let rec = standing.record
+        let stats = telemetryStore.stats(forKey: standing.key, scope: .all)
         return HStack(spacing: 12) {
             rankBadge(rank)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(standing.model)
-                    .font(.system(.subheadline, design: .rounded).weight(.bold))
-                    .lineLimit(1).truncationMode(.middle)
-                Text(standing.providerKind?.displayName ?? "未知厂商")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(standing.model)
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        .lineLimit(1).truncationMode(.middle)
+                    if paretoPoint?.isParetoOptimal == true {
+                        chip("帕累托最优", color: paretoGold)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(standing.providerKind?.displayName ?? "未知厂商")
+                    if let p = paretoPoint {
+                        Text(String(format: "· $%.2f/1M", p.costPerMTokUSD))
+                    }
+                    if let ttft = stats?.p50TTFTMs {
+                        Text("· 首字 \(ResponseCardMetrics.formattedTTFT(ttft))")
+                    }
+                    if let tps = stats?.averageTPS {
+                        Text("· \(ResponseCardMetrics.formattedTPS(tps))")
+                    }
+                    if let stats {
+                        Text(String(format: "· 可用 %.0f%%", stats.availabilityRate * 100))
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -198,7 +324,11 @@ struct LeaderboardView: View {
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    paretoPoint?.isParetoOptimal == true ? paretoGold.opacity(0.32) : Color.primary.opacity(0.07),
+                    lineWidth: 1
+                )
         }
     }
 

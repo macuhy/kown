@@ -7,6 +7,23 @@ struct PriorTurn: Sendable, Hashable {
     let assistantText: String
 }
 
+/// 原生文档块（如 PDF）直传载荷，供 Anthropic (`type: "document"`) 与 Gemini (`inline_data`) 原生视觉解析。
+struct NativeDocumentPayload: Sendable, Hashable, Codable {
+    let fileName: String
+    let mimeType: String
+    let data: Data
+
+    var base64: String {
+        data.base64EncodedString()
+    }
+
+    init(fileName: String, mimeType: String = "application/pdf", data: Data) {
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.data = data
+    }
+}
+
 struct ChatOptions: Sendable {
     var systemPrompt: String?
     var temperature: Double?
@@ -26,6 +43,10 @@ struct ChatOptions: Sendable {
     var maxToolRounds: Int = 6
     /// Agent 指令:非空时拼到 system prompt 最前面(规划→执行→自检→交付)。仅深入模式注入。
     var agentInstruction: String? = nil
+    /// 统一思考深度档位（nil 表示继承 `ProviderConfig.thinkingLevel`）。
+    var thinkingLevel: ThinkingLevel? = nil
+    /// 原生文档块直传（如 PDF），供 Anthropic / Gemini / OpenAI 原生解析。
+    var nativeDocuments: [NativeDocumentPayload] = []
 
     static let `default` = ChatOptions()
 }
@@ -41,12 +62,70 @@ protocol LLMClient: Sendable {
 enum LLMError: Error, LocalizedError {
     case badURL(String)
     case httpError(status: Int, body: String)
+    case httpErrorWithRetryAfter(status: Int, body: String, retryAfter: TimeInterval?)
     case decoding(String)
+
+    var httpStatusCode: Int? {
+        switch self {
+        case .httpError(let status, _): return status
+        case .httpErrorWithRetryAfter(let status, _, _): return status
+        case .badURL, .decoding: return nil
+        }
+    }
+
+    var httpBody: String? {
+        switch self {
+        case .httpError(_, let body): return body
+        case .httpErrorWithRetryAfter(_, let body, _): return body
+        case .badURL, .decoding: return nil
+        }
+    }
+
+    var retryAfterSeconds: TimeInterval? {
+        switch self {
+        case .httpErrorWithRetryAfter(_, _, let retryAfter): return retryAfter
+        default: return nil
+        }
+    }
+
+    /// 根据 HTTPURLResponse 构造错误，自动解析 `Retry-After` 响应头（支持秒数或 HTTP-Date）。
+    static func fromHTTPResponse(_ response: HTTPURLResponse, body: String, now: Date = Date()) -> LLMError {
+        let headerValue = response.value(forHTTPHeaderField: "Retry-After")
+        if let retryAfter = parseRetryAfter(headerValue, now: now) {
+            return .httpErrorWithRetryAfter(status: response.statusCode, body: body, retryAfter: retryAfter)
+        }
+        return .httpError(status: response.statusCode, body: body)
+    }
+
+    /// 解析 HTTP `Retry-After` 头（支持纯秒数如 `"2"` / `"1.5"`，或 RFC 1123 HTTP-Date）。
+    static func parseRetryAfter(_ rawValue: String?, now: Date = Date()) -> TimeInterval? {
+        guard let rawValue else { return nil }
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let seconds = Double(trimmed), seconds.isFinite {
+            return max(0, seconds)
+        }
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                return max(0, date.timeIntervalSince(now))
+            }
+        }
+        return nil
+    }
 
     var errorDescription: String? {
         switch self {
         case .badURL(let u): return "URL 无效: \(u)"
-        case .httpError(let s, let b):
+        case .httpError(let s, let b), .httpErrorWithRetryAfter(let s, let b, _):
             // 4000 字符 — Google 完整 error.details 数组 + Anthropic safety reasons 都能装下。
             // UI 端有复制按钮,长一点没关系,保留完整 debug 信息。
             let preview = b.count > 4000 ? String(b.prefix(4000)) + "…" : b

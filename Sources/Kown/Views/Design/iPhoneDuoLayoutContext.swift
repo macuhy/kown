@@ -19,6 +19,8 @@ enum iPhoneDuoSpec {
     static let innerHingeSafeGutter: CGFloat = 24
     /// 展开态允许双栏（2-up）并排对比的最小聊天列宽度。
     static let innerDualPaneMinimumWidth: CGFloat = 460
+    /// 展开态允许「折痕双栏 Studio」（左对话 + 右实时画布/PDF）的最小窗口宽度。
+    static let innerWorkbenchMinimumWidth: CGFloat = AdaptiveLayoutPolicy.duoSplitWorkbenchMinimumWidth
     /// 桌面宽屏态阈值（与 `AdaptiveLayoutPolicy.artifactInspectorMinimumWidth` 对齐）。
     static let desktopWideMinimumWidth: CGFloat = 1100
 }
@@ -64,6 +66,11 @@ enum DuoDisplayPosture: String, CaseIterable, Identifiable, Sendable {
         case .innerUnfolded: return "7.6\" · 1878×2670 · 430ppi"
         case .desktopWide: return "Desktop Wide"
         }
+    }
+
+    /// 是否发生了「5.4" 外屏 → 7.6" 内屏展开」跃迁（用于触发外屏速查一键升舱横幅）。
+    static func isFoldEscalationTransition(from previous: DuoDisplayPosture, to next: DuoDisplayPosture) -> Bool {
+        previous == .outerCompact && next == .innerUnfolded
     }
 }
 
@@ -182,6 +189,27 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
     /// 当前上下文对应的推荐侧栏宽度。
     var preferredSidebarWidth: CGFloat {
         Self.innerSplitSidebarWidth(availableWidth: containerSize.width)
+    }
+
+    /// 当前形态与容器宽度是否支持 iPhone Duo 内屏「折痕双栏 Studio」。
+    var supportsDuoSplitWorkbench: Bool {
+        AdaptiveLayoutPolicy.usesDuoSplitWorkbench(
+            posture: posture,
+            availableWidth: containerSize.width
+        )
+    }
+
+    /// 折痕双栏 Studio 下左对话列与右工作台列的推荐宽度（对称 50/50 分布，中央留出 `hingeGutter` 安全槽）。
+    static func duoWorkbenchPaneWidths(
+        totalWidth: CGFloat,
+        hingeGutter: CGFloat
+    ) -> (chatWidth: CGFloat, workbenchWidth: CGFloat) {
+        guard totalWidth.isFinite, totalWidth > 0 else { return (0, 0) }
+        let safeGutter = hingeGutter.isFinite ? max(0, hingeGutter) : 0
+        let usable = max(0, totalWidth - safeGutter)
+        let chatWidth = (usable / 2).rounded(.down)
+        let workbenchWidth = max(0, usable - chatWidth)
+        return (chatWidth, workbenchWidth)
     }
 
     /// 根据当前形态与实测聊天列宽度，计算并发模型卡片的推荐列数。
@@ -434,36 +462,80 @@ struct DuoPreviewSwitcherMenu: View {
     }
 }
 
-/// 折展切换（外屏单栏 ↔ 内屏分栏）时的侧栏与抽屉连续性纯状态机。
+/// 折展切换（外屏单栏 ↔ 内屏分栏）时的侧栏、抽屉、工作台与升舱连续性纯状态机。
 /// 保证：
 /// 1. 在内屏手动收起侧栏后，折叠到外屏再展开，仍恢复用户收起偏好；
 /// 2. 若在外屏正打开「会话列表」抽屉时展开到内屏，自动无缝承接为内嵌侧栏并收起抽屉；
-/// 3. 工具弹窗（会议纪要 / 语音随手记 / 设置 / 命令面板）由最外层持有，折展全程不中断。
+/// 3. 内屏工作台（Canvas / PDF Studio）在折叠回 5.4" 外屏时自动收纳为顶栏可恢复胶囊，再次展开即恢复工作台并自动收起侧栏；
+/// 4. 工具弹窗（会议纪要 / 语音随手记 / 设置 / 命令面板）由最外层持有，折展全程不中断。
 struct DuoFoldContinuityTransition: Equatable, Sendable {
     let showConversationsSheet: Bool
     let showInlineSidebar: Bool
     let rememberedInnerSidebarVisible: Bool
+    /// 折展后工作台（Canvas / PDF Studio）是否处于可见状态。
+    let showWorkbench: Bool
+    /// 折叠回外屏时工作台是否自动收纳为顶栏可恢复胶囊。
+    let collapsedWorkbenchToPill: Bool
+    /// 是否发生了 `.outerCompact -> .innerUnfolded` 展开跃迁（用于触发一键升舱检查）。
+    let didUnfoldFromOuterCompact: Bool
+
+    init(
+        showConversationsSheet: Bool,
+        showInlineSidebar: Bool,
+        rememberedInnerSidebarVisible: Bool,
+        showWorkbench: Bool = false,
+        collapsedWorkbenchToPill: Bool = false,
+        didUnfoldFromOuterCompact: Bool = false
+    ) {
+        self.showConversationsSheet = showConversationsSheet
+        self.showInlineSidebar = showInlineSidebar
+        self.rememberedInnerSidebarVisible = rememberedInnerSidebarVisible
+        self.showWorkbench = showWorkbench
+        self.collapsedWorkbenchToPill = collapsedWorkbenchToPill
+        self.didUnfoldFromOuterCompact = didUnfoldFromOuterCompact
+    }
 
     static func resolve(
         movingToSplit: Bool,
         wasShowingConversationsSheet: Bool,
         wasShowingInlineSidebar: Bool,
-        rememberedInnerSidebarVisible: Bool
+        rememberedInnerSidebarVisible: Bool,
+        wasWorkbenchActive: Bool = false,
+        wasWorkbenchCollapsedToPill: Bool = false,
+        previousPosture: DuoDisplayPosture? = nil,
+        nextPosture: DuoDisplayPosture? = nil
     ) -> DuoFoldContinuityTransition {
+        let didUnfold: Bool
+        if let prev = previousPosture, let next = nextPosture {
+            didUnfold = DuoDisplayPosture.isFoldEscalationTransition(from: prev, to: next)
+        } else {
+            didUnfold = movingToSplit
+        }
+
         if movingToSplit {
-            // 外屏正在看会话列表抽屉 → 展开后直接承接为可见侧栏；否则尊重上次内屏偏好。
-            let nextSidebarVisible = wasShowingConversationsSheet ? true : rememberedInnerSidebarVisible
+            let nextWorkbenchVisible = wasWorkbenchActive || wasWorkbenchCollapsedToPill
+            let rememberedSidebar = wasShowingConversationsSheet ? true : rememberedInnerSidebarVisible
+            // 内屏工作台处于激活/待恢复状态时自动收起左侧会话侧栏，把左右两半留给对话与画布/PDF。
+            let nextSidebarVisible = nextWorkbenchVisible ? false : rememberedSidebar
             return DuoFoldContinuityTransition(
                 showConversationsSheet: false,
                 showInlineSidebar: nextSidebarVisible,
-                rememberedInnerSidebarVisible: nextSidebarVisible
+                rememberedInnerSidebarVisible: rememberedSidebar,
+                showWorkbench: nextWorkbenchVisible,
+                collapsedWorkbenchToPill: false,
+                didUnfoldFromOuterCompact: didUnfold
             )
         } else {
-            // 折叠回外屏单栏：记住当前内屏侧栏开关状态，不强行弹出会话抽屉，保留当前对话聚焦。
+            // 折叠回外屏单栏：记住当前内屏侧栏开关状态，不强行弹出会话抽屉，保留当前对话聚焦；
+            // 若内屏正开着工作台，自动收纳为顶栏可恢复胶囊，避免全屏 Sheet 盖死外屏。
+            let shouldCollapseToPill = wasWorkbenchActive || wasWorkbenchCollapsedToPill
             return DuoFoldContinuityTransition(
                 showConversationsSheet: false,
                 showInlineSidebar: false,
-                rememberedInnerSidebarVisible: wasShowingInlineSidebar
+                rememberedInnerSidebarVisible: wasShowingInlineSidebar,
+                showWorkbench: false,
+                collapsedWorkbenchToPill: shouldCollapseToPill,
+                didUnfoldFromOuterCompact: false
             )
         }
     }

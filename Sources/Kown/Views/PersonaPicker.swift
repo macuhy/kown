@@ -3,10 +3,16 @@ import SwiftUI
 /// 输入栏的 Persona 选择入口(chip / 菜单)。
 /// 未选时是普通圆形图标按钮;选中后变成「图标 + 名称」高亮 chip(对齐技能 / GitHub chip 风格)。
 /// 选择按会话记忆(写 `Conversation.personaID`),与技能绑定互不影响。
+/// 支持一键置顶到侧栏、渲染 `{{变量}}` 小程序填空表单、以及脱敏 `.kownbot` JSON 包导入/导出。
 struct PersonaPickerControl: View {
     @Bindable var viewModel: AppViewModel
     /// 与 InputBarView 的工具按钮同尺寸(macOS 30 / iOS 34)。
     var buttonSize: CGFloat = 30
+
+    @State private var formLaunchTarget: Persona? = nil
+    @State private var showImportSheet = false
+    @State private var importJSONText = ""
+    @State private var importError: String? = nil
 
     private static let tint = PersonaSettingsView.tint
 
@@ -22,14 +28,58 @@ struct PersonaPickerControl: View {
         #if os(macOS)
         .menuStyle(.borderlessButton)
         .help(active == nil
-              ? "Persona:选一个 Agent 档案(系统提示 + 模型 + 工具打包,按会话记忆)"
-              : "本会话 Persona:\(active!.name)(再点可切换或取消)")
+              ? "Persona:选一个 Agent 档案或小程序助手(支持表单填空与侧栏置顶)"
+              : "本会话 Persona:\(active!.name)(再点可切换、填表单或置顶)")
         #endif
         .accessibilityLabel(active == nil ? "选择 Persona" : "当前 Persona:\(active!.name)")
+        .sheet(item: $formLaunchTarget) { bot in
+            MiniAppFormLauncherView(
+                persona: bot,
+                onLaunchPrompt: { assembled in
+                    applyPersonaSelection(bot)
+                    viewModel.prompt = assembled
+                },
+                onSendDirectly: { assembled in
+                    applyPersonaSelection(bot)
+                    viewModel.prompt = assembled
+                    viewModel.send()
+                }
+            )
+        }
+        .sheet(isPresented: $showImportSheet) {
+            importKownBotSheet
+        }
     }
 
     @ViewBuilder
     private func menuContent(active: Persona?) -> some View {
+        if let active {
+            if active.hasMiniAppForm {
+                Button {
+                    formLaunchTarget = active
+                } label: {
+                    Label("填写「\(active.name)」小程序表单…", systemImage: "list.bullet.rectangle.portrait")
+                }
+            }
+            Button {
+                var updated = active
+                updated.pinnedToSidebar.toggle()
+                viewModel.personaStore.update(updated)
+            } label: {
+                Label(active.pinnedToSidebar ? "取消侧栏置顶" : "置顶到侧栏助手区",
+                      systemImage: active.pinnedToSidebar ? "pin.slash" : "pin.fill")
+            }
+            Button {
+                if let data = try? active.exportKownBotJSON(),
+                   let json = String(data: data, encoding: .utf8) {
+                    Platform.copyText(json)
+                }
+            } label: {
+                Label("复制脱敏 .kownbot 分享包", systemImage: "square.and.arrow.up")
+            }
+            Divider()
+        }
+
         Button {
             viewModel.setSelectedPersona(nil)
         } label: {
@@ -42,7 +92,7 @@ struct PersonaPickerControl: View {
             Divider()
             ForEach(viewModel.personaStore.personas) { persona in
                 Button {
-                    viewModel.setSelectedPersona(persona.id)
+                    applyPersonaSelection(persona)
                 } label: {
                     if active?.id == persona.id {
                         Label(personaMenuTitle(persona), systemImage: "checkmark")
@@ -52,12 +102,88 @@ struct PersonaPickerControl: View {
                 }
             }
         }
+
+        Divider()
+        Button {
+            importJSONText = ""
+            importError = nil
+            showImportSheet = true
+        } label: {
+            Label("导入 .kownbot 助手包…", systemImage: "square.and.arrow.down")
+        }
+    }
+
+    private func applyPersonaSelection(_ persona: Persona) {
+        viewModel.setSelectedPersona(persona.id)
+        if let preferredMode = persona.preferredMode,
+           let convID = viewModel.selectedConversationID,
+           let idx = viewModel.conversations.firstIndex(where: { $0.id == convID }),
+           viewModel.conversations[idx].turns.isEmpty {
+            viewModel.conversations[idx].mode = preferredMode
+            viewModel.activeMode = preferredMode
+            ConversationStore.save(viewModel.conversations[idx])
+        }
     }
 
     private func personaMenuTitle(_ persona: Persona) -> String {
-        persona.iconIsSystemSymbol || persona.icon.isEmpty
+        let base = persona.iconIsSystemSymbol || persona.icon.isEmpty
             ? persona.name
             : "\(persona.icon) \(persona.name)"
+        var badges: [String] = []
+        if persona.pinnedToSidebar { badges.append("置顶") }
+        if persona.hasMiniAppForm { badges.append("表单") }
+        return badges.isEmpty ? base : "\(base) · \(badges.joined(separator: "/"))"
+    }
+
+    private var importKownBotSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("粘贴脱敏 .kownbot JSON 内容，一键导入为本地小程序助手：")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $importJSONText)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(minHeight: 200)
+                    .padding(8)
+                    .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    }
+                if let importError {
+                    Label(importError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(18)
+            .navigationTitle("导入 .kownbot 助手包")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showImportSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入") {
+                        do {
+                            let imported = try Persona.importKownBotJSON(Data(importJSONText.utf8))
+                            viewModel.personaStore.add(imported)
+                            applyPersonaSelection(imported)
+                            showImportSheet = false
+                        } catch {
+                            importError = error.localizedDescription
+                        }
+                    }
+                    .disabled(importJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            #if os(macOS)
+            .frame(minWidth: 460, minHeight: 340)
+            #endif
+        }
     }
 
     @ViewBuilder
@@ -102,10 +228,29 @@ struct PersonaPickerControl: View {
 /// iOS「更多」菜单里的 Persona 选择分节(与技能绑定菜单同级)。
 struct PersonaMenuSection: View {
     @Bindable var viewModel: AppViewModel
+    @State private var formLaunchTarget: Persona? = nil
 
     var body: some View {
         let active = viewModel.currentPersona
         Menu {
+            if let active {
+                if active.hasMiniAppForm {
+                    Button {
+                        formLaunchTarget = active
+                    } label: {
+                        Label("填写「\(active.name)」小程序表单…", systemImage: "list.bullet.rectangle.portrait")
+                    }
+                }
+                Button {
+                    var updated = active
+                    updated.pinnedToSidebar.toggle()
+                    viewModel.personaStore.update(updated)
+                } label: {
+                    Label(active.pinnedToSidebar ? "取消侧栏置顶" : "置顶到侧栏",
+                          systemImage: active.pinnedToSidebar ? "pin.slash" : "pin.fill")
+                }
+                Divider()
+            }
             Button {
                 viewModel.setSelectedPersona(nil)
             } label: {
@@ -131,6 +276,20 @@ struct PersonaMenuSection: View {
         } label: {
             Label(active == nil ? "Persona：未启用" : "Persona：\(active?.name ?? "")",
                   systemImage: "theatermasks")
+        }
+        .sheet(item: $formLaunchTarget) { bot in
+            MiniAppFormLauncherView(
+                persona: bot,
+                onLaunchPrompt: { assembled in
+                    viewModel.setSelectedPersona(bot.id)
+                    viewModel.prompt = assembled
+                },
+                onSendDirectly: { assembled in
+                    viewModel.setSelectedPersona(bot.id)
+                    viewModel.prompt = assembled
+                    viewModel.send()
+                }
+            )
         }
     }
 }

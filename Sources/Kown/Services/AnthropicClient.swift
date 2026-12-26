@@ -1,22 +1,67 @@
 import Foundation
 
-struct AnthropicClient: LLMClient {
+struct AnthropicClient: ResilientGatewayUnwrappable {
+    /// 是否默认经由 `ResilientLLMGateway` 执行首包前退避重试、熔断故障转移与遥测记录。
+    let usesResilientGateway: Bool
+
+    init(usesResilientGateway: Bool = true) {
+        self.usesResilientGateway = usesResilientGateway
+    }
+
+    func unwrappedDirectClient() -> LLMClient {
+        AnthropicClient(usesResilientGateway: false)
+    }
+
     /// 默认 output token 预算 — 32k 在多轮工具循环里太奢侈。
     private static let defaultMaxTokens = 8192
-    /// 扩展思考的 token 预算。
-    private static let thinkingBudget = 2048
+    /// 自动档下扩展思考的默认 token 预算。
+    private static let defaultThinkingBudget = 2048
     /// 「Claude 扩展思考」开关(设置 ▸ 性能)。与 PerformanceSettingsView 的 @AppStorage 同 key。
     static var claudeThinkingEnabled: Bool {
         UserDefaults.standard.bool(forKey: "kown.claudeThinking.v1")
     }
 
-    /// 构造当前轮 user 消息。带图片时用 content blocks(图片在前、文本在后,Anthropic 推荐顺序)。
-    /// `media_type` 需为 image/jpeg|png|gif|webp(HEIC 在附件加载时已转 JPEG)。
-    private static func makeUserMessage(prompt: String, images: [Attachment.ImagePayload]) -> [String: Any] {
-        guard !images.isEmpty else {
+    /// 按统一思考深度档位解析 Anthropic `thinking.budget_tokens`（带工具轮暂不开 thinking 以避免跨轮 echo 复杂度）。
+    static func resolvedThinkingBudget(
+        level: ThinkingLevel,
+        toolsEmpty: Bool,
+        globalDefaultEnabled: Bool = claudeThinkingEnabled
+    ) -> Int? {
+        guard toolsEmpty else { return nil }
+        switch level {
+        case .off:    return nil
+        case .auto:   return globalDefaultEnabled ? defaultThinkingBudget : nil
+        case .low:    return ThinkingLevel.low.anthropicBudgetTokens
+        case .medium: return ThinkingLevel.medium.anthropicBudgetTokens
+        case .high:   return ThinkingLevel.high.anthropicBudgetTokens
+        }
+    }
+
+    /// 构造当前轮 user 消息。带原生文档（如 PDF）或图片时使用 content blocks（文档/图片在前、文本在后，Anthropic 推荐顺序）。
+    /// `media_type` 需为 image/jpeg|png|gif|webp 或 application/pdf。
+    static func makeUserMessage(
+        prompt: String,
+        images: [Attachment.ImagePayload],
+        nativeDocuments: [NativeDocumentPayload] = []
+    ) -> [String: Any] {
+        guard !images.isEmpty || !nativeDocuments.isEmpty else {
             return ["role": "user", "content": prompt]
         }
         var content: [[String: Any]] = []
+        for doc in nativeDocuments {
+            var docBlock: [String: Any] = [
+                "type": "document",
+                "source": [
+                    "type": "base64",
+                    "media_type": doc.mimeType,
+                    "data": doc.base64
+                ]
+            ]
+            if !doc.fileName.isEmpty {
+                docBlock["title"] = doc.fileName
+            }
+            content.append(docBlock)
+        }
         for img in images {
             content.append([
                 "type": "image",
@@ -31,10 +76,53 @@ struct AnthropicClient: LLMClient {
         return ["role": "user", "content": content]
     }
 
+    static func buildRequestBody(
+        model: String,
+        messages: [[String: Any]],
+        systemPrompt: String?,
+        tools: [LLMTool] = [],
+        maxTokens: Int = defaultMaxTokens,
+        thinkingBudgetTokens: Int? = nil
+    ) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": model,
+            "max_tokens": maxTokens,
+            "stream": true,
+            "messages": messages
+        ]
+        if let sys = systemPrompt, !sys.isEmpty {
+            // system 作为 block 数组并打缓存断点 → 命中提示缓存(否则 Anthropic 不缓存)。
+            body["system"] = [["type": "text", "text": sys, "cache_control": ["type": "ephemeral"]]]
+        }
+        if let budget = thinkingBudgetTokens, budget > 0 {
+            // 扩展思考:max_tokens 必须 > budget。
+            body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+            body["max_tokens"] = max(maxTokens, budget + 1024)
+        }
+        // 不发送 temperature / top_p:新版 Claude(opus 4.6/4.7/4.8 等)已弃用采样参数,带上会被
+        // 模型/中转以「`temperature` is deprecated」400 掉(有的中转还把真错误包进 details 里)。
+        // Claude 用提示词控制风格即可,不依赖 temperature。
+        if !tools.isEmpty {
+            body["tools"] = tools.map(serializeTool)
+        }
+        return body
+    }
+
     func stream(prompt: String,
                 options: ChatOptions,
                 config: ProviderConfig,
                 apiKey: String) -> AsyncThrowingStream<LLMStreamChunk, Error> {
+        if usesResilientGateway {
+            return ResilientLLMGateway(base: unwrappedDirectClient())
+                .stream(prompt: prompt, options: options, config: config, apiKey: apiKey)
+        }
+        return directStream(prompt: prompt, options: options, config: config, apiKey: apiKey)
+    }
+
+    private func directStream(prompt: String,
+                              options: ChatOptions,
+                              config: ProviderConfig,
+                              apiKey: String) -> AsyncThrowingStream<LLMStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -51,13 +139,20 @@ struct AnthropicClient: LLMClient {
                                             "cache_control": ["type": "ephemeral"]]]
                         messages[messages.count - 1] = last
                     }
-                    messages.append(Self.makeUserMessage(prompt: prompt, images: options.images))
+                    messages.append(Self.makeUserMessage(
+                        prompt: prompt,
+                        images: options.images,
+                        nativeDocuments: options.nativeDocuments
+                    ))
 
                     var cumulativeInput = 0
                     var cumulativeOutput = 0
                     var cumulativeCached = 0
-                    // 扩展思考:仅在本轮不带工具时开(避免 thinking 块跨工具轮 echo 的复杂度)。
-                    let thinkingOn = Self.claudeThinkingEnabled && options.tools.isEmpty
+                    let effectiveThinking = options.thinkingLevel ?? config.thinkingLevel
+                    let thinkingBudgetTokens = Self.resolvedThinkingBudget(
+                        level: effectiveThinking,
+                        toolsEmpty: options.tools.isEmpty
+                    )
 
                     // 新版 Claude 模型已弃用 temperature / top_p,带上会报 invalid_request。
                     // 这两个值用 var 持有:一旦某轮因此报错,去掉后重试,并对后续轮次同样省略。
@@ -80,7 +175,7 @@ struct AnthropicClient: LLMClient {
                             temperature: temperature,
                             topP: topP,
                             maxTokens: options.maxTokens ?? Self.defaultMaxTokens,
-                            thinkingEnabled: thinkingOn,
+                            thinkingBudgetTokens: thinkingBudgetTokens,
                             yieldText: { continuation.yield(.text($0)) },
                             yieldReasoning: { continuation.yield(.reasoning($0)) }
                         )
@@ -186,7 +281,7 @@ struct AnthropicClient: LLMClient {
     /// 命中「该模型已弃用 / 不支持 temperature 或 top_p」类报错 → 调用方去掉采样参数重试。
     /// 兼容直连 Anthropic 与中转代理(代理常把 400 包成 HTTP 200 + JSON 信封,文案里仍含原始 message)。
     private static func isDeprecatedSamplingParam(_ error: LLMError) -> Bool {
-        guard case .httpError(_, let body) = error else { return false }
+        guard let body = error.httpBody else { return false }
         let b = body.lowercased()
         let mentionsParam = b.contains("temperature") || b.contains("top_p") || b.contains("top-p")
         let mentionsReject = b.contains("deprecated") || b.contains("not supported")
@@ -244,7 +339,7 @@ struct AnthropicClient: LLMClient {
         temperature: Double?,
         topP: Double?,
         maxTokens: Int,
-        thinkingEnabled: Bool = false,
+        thinkingBudgetTokens: Int? = nil,
         yieldText: (String) -> Void,
         yieldReasoning: (String) -> Void = { _ in }
     ) async throws -> RoundResult {
@@ -255,27 +350,14 @@ struct AnthropicClient: LLMClient {
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
-        var body: [String: Any] = [
-            "model": model,
-            "max_tokens": maxTokens,
-            "stream": true,
-            "messages": messages
-        ]
-        if let sys = systemPrompt, !sys.isEmpty {
-            // system 作为 block 数组并打缓存断点 → 命中提示缓存(否则 Anthropic 不缓存)。
-            body["system"] = [["type": "text", "text": sys, "cache_control": ["type": "ephemeral"]]]
-        }
-        if thinkingEnabled {
-            // 扩展思考:max_tokens 必须 > budget。
-            body["thinking"] = ["type": "enabled", "budget_tokens": thinkingBudget]
-            body["max_tokens"] = max(maxTokens, thinkingBudget + 1024)
-        }
-        // 不发送 temperature / top_p:新版 Claude(opus 4.6/4.7/4.8 等)已弃用采样参数,带上会被
-        // 模型/中转以「`temperature` is deprecated」400 掉(有的中转还把真错误包进 details 里)。
-        // Claude 用提示词控制风格即可,不依赖 temperature。
-        if !tools.isEmpty {
-            body["tools"] = tools.map(serializeTool)
-        }
+        let body = buildRequestBody(
+            model: model,
+            messages: messages,
+            systemPrompt: systemPrompt,
+            tools: tools,
+            maxTokens: maxTokens,
+            thinkingBudgetTokens: thinkingBudgetTokens
+        )
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         // 调试日志(默认关):一个 HTTP 请求一条,含完整请求体 + 原始 SSE 返回。
@@ -301,7 +383,7 @@ struct AnthropicClient: LLMClient {
             var errBody = ""
             for try await line in bytes.lines { errBody += line + "\n" }
             dbgRecord(status: http.statusCode, raw: errBody, error: nil)
-            throw LLMError.httpError(status: http.statusCode, body: errBody)
+            throw LLMError.fromHTTPResponse(http, body: errBody)
         }
 
         var result = RoundResult()
@@ -392,22 +474,15 @@ struct AnthropicClient: LLMClient {
         return result
     }
 
-    private static func serializeTool(_ tool: LLMTool) -> [String: Any] {
-        var properties: [String: Any] = [:]
-        for (name, schema) in tool.parameters.properties {
-            properties[name] = [
-                "type": schema.type,
-                "description": schema.description
-            ]
+    static func serializeTool(_ tool: LLMTool) -> [String: Any] {
+        var schema = tool.parameters.effectiveJSONSchemaObject()
+        if schema["type"] == nil {
+            schema["type"] = "object"
         }
         return [
             "name": tool.name,
             "description": tool.description,
-            "input_schema": [
-                "type": "object",
-                "properties": properties,
-                "required": tool.parameters.required
-            ]
+            "input_schema": schema
         ]
     }
 

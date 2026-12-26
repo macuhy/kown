@@ -11,13 +11,31 @@ import Charts
 /// `UsageStore` 为只读数据源,本视图不写入任何状态(读侧派生)。
 struct UsageDashboardView: View {
     @Bindable private var store = UsageStore.shared
+    @Bindable private var telemetryStore = TelemetryStore.shared
+    private var leaderboardStore = ModelLeaderboardStore.shared
 
     /// 当前显示的统计范围:全部设备汇总 / 仅本机。与 UsageSettingsView 一致。
     @State private var scope: UsageStore.Scope = .all
+    /// 帕累托效率象限图纵轴维度：胜率 vs 吐字速度。
+    @State private var paretoYAxis: ParetoYAxisMode = .winRate
+
+    private enum ParetoYAxisMode: String, CaseIterable, Identifiable {
+        case winRate
+        case speed
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .winRate: return "胜率 (%)"
+            case .speed:   return "速度 (tok/s)"
+            }
+        }
+    }
 
     // 与 UsageSettingsView 同款配色,保持视觉一致。
     private let tint = Color(red: 0.18, green: 0.52, blue: 0.92)
     private let secondaryTint = Color(red: 0.56, green: 0.40, blue: 0.86)
+    private let paretoGold = Color(red: 0.90, green: 0.65, blue: 0.12)
 
     // MARK: - 派生数据
 
@@ -89,6 +107,19 @@ struct UsageDashboardView: View {
         ]
     }
 
+    private var paretoPoints: [ParetoModelPoint] {
+        ParetoFrontierAnalyzer.buildPoints(
+            usageStore: store,
+            telemetryStore: telemetryStore,
+            leaderboardStore: leaderboardStore,
+            scope: scope
+        )
+    }
+
+    private var telemetryStats: [TelemetryModelStats] {
+        telemetryStore.allModelStats(scope: scope)
+    }
+
     // MARK: - body
 
     var body: some View {
@@ -120,6 +151,8 @@ struct UsageDashboardView: View {
         scopePickerCard
         if #available(macOS 13, iOS 16, *) {
             if hasAnyData {
+                paretoEfficiencyCard
+                telemetryPerformanceCard
                 costByModelCard
                 dailyTrendCard
                 breakdownCard
@@ -134,6 +167,8 @@ struct UsageDashboardView: View {
 
     private var hasAnyData: Bool {
         store.grandTotal(scope: scope).total > 0
+            || !telemetryStats.isEmpty
+            || !leaderboardStore.standings.isEmpty
     }
 
     // MARK: - 汇总卡
@@ -182,6 +217,225 @@ struct UsageDashboardView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+            }
+        }
+    }
+
+    // MARK: - 图表:四维帕累托效率象限（成本 × 胜率 × 速度 × 可用率）
+
+    @available(macOS 13, iOS 16, *)
+    private var paretoEfficiencyCard: some View {
+        let points = paretoPoints
+        let hasWinRate = points.contains { $0.winRate != nil }
+        let activeMode: ParetoYAxisMode = hasWinRate ? paretoYAxis : .speed
+        let frontier = ParetoFrontierAnalyzer.frontierCurve(from: points)
+        let recommended = points.filter(\.isParetoOptimal).prefix(3)
+
+        return cardShell(tint: paretoGold) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    sectionHeader(
+                        "帕累托效率象限",
+                        subtitle: "融合成本、胜率、吐字速度与可用率的四维帕累托最优前沿（左上角成本更低、表现更强）。",
+                        icon: "sparkles.rectangle.stack.fill",
+                        color: paretoGold
+                    )
+                    if hasWinRate {
+                        Picker("纵轴", selection: $paretoYAxis) {
+                            ForEach(ParetoYAxisMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 190)
+                    }
+                }
+
+                if points.isEmpty {
+                    placeholderRow("完成对话与 Compare 评判后，将自动绘制成本 × 胜率 × 速度帕累托前沿。")
+                } else {
+                    Chart {
+                        if frontier.count >= 2 {
+                            ForEach(frontier) { p in
+                                LineMark(
+                                    x: .value("单价 ($/1M)", p.costPerMTokUSD),
+                                    y: .value(activeMode.label, paretoYValue(p, mode: activeMode))
+                                )
+                                .foregroundStyle(paretoGold.opacity(0.85))
+                                .lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                                .interpolationMethod(.linear)
+                            }
+                        }
+                        ForEach(points) { p in
+                            let bubbleSize = max(36.0, min(180.0, p.averageTPS * 1.6 + 32.0))
+                            PointMark(
+                                x: .value("单价 ($/1M)", p.costPerMTokUSD),
+                                y: .value(activeMode.label, paretoYValue(p, mode: activeMode))
+                            )
+                            .symbol(p.isParetoOptimal ? .diamond : .circle)
+                            .symbolSize(bubbleSize)
+                            .foregroundStyle(p.isParetoOptimal ? paretoGold : tint.opacity(0.55))
+                            .annotation(position: .top, spacing: 4) {
+                                if p.isParetoOptimal || points.count <= 6 {
+                                    Text(p.model)
+                                        .font(.system(size: 10, weight: p.isParetoOptimal ? .bold : .medium, design: .rounded))
+                                        .foregroundStyle(p.isParetoOptimal ? paretoGold : .secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .chartXAxisLabel("综合成本 ($ / 1M tok · 越左越省)")
+                    .chartYAxisLabel(activeMode == .winRate ? "裁判胜率 (% · 越高越强)" : "吐字速度 (tok/s · 越高越快)")
+                    .frame(height: 230)
+
+                    if !recommended.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "crown.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(paretoGold)
+                                Text("帕累托最优 · 高性价比推荐")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(paretoGold)
+                            }
+                            ForEach(Array(recommended)) { p in
+                                paretoRecommendationRow(p)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func paretoYValue(_ point: ParetoModelPoint, mode: ParetoYAxisMode) -> Double {
+        switch mode {
+        case .winRate: return (point.winRate ?? 0) * 100.0
+        case .speed:   return point.averageTPS
+        }
+    }
+
+    private func paretoRecommendationRow(_ p: ParetoModelPoint) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "star.fill")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(paretoGold)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(p.model)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(String(format: "$%.2f/1M", p.costPerMTokUSD))
+                    if let wr = p.winRate {
+                        Text(String(format: "胜率 %.0f%%", wr * 100))
+                    }
+                    if p.averageTPS > 0 {
+                        Text(ResponseCardMetrics.formattedTPS(p.averageTPS))
+                    }
+                    if let ttft = p.p50TTFTMs {
+                        Text("P50 \(ResponseCardMetrics.formattedTTFT(ttft))")
+                    }
+                    Text(String(format: "可用 %.0f%%", p.availabilityRate * 100))
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            }
+            Spacer(minLength: 4)
+            Text(String(format: "%.0f 分", p.valueScore))
+                .font(.caption2.weight(.bold))
+                .monospacedDigit()
+                .foregroundStyle(paretoGold)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(paretoGold.opacity(0.14), in: Capsule())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(paretoGold.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(paretoGold.opacity(0.22), lineWidth: 1)
+        }
+    }
+
+    // MARK: - 卡片:全链路 TTFT / TPS 遥测与稳定性
+
+    private var telemetryPerformanceCard: some View {
+        let overall = telemetryStore.overallSummary(scope: scope)
+        let rows = telemetryStats
+        let columns = [GridItem(.adaptive(minimum: gridMinTile), spacing: 12)]
+
+        return cardShell(tint: .teal) {
+            VStack(alignment: .leading, spacing: 12) {
+                sectionHeader(
+                    "性能遥测与稳定性",
+                    subtitle: "全链路首字延迟（P50 / P95 TTFT）、平均吐字速度（TPS）、429 限流率与可用率。",
+                    icon: "waveform.path.ecg",
+                    color: .teal
+                )
+                if let overall {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        metricTile(
+                            title: "P50 / P95 首字",
+                            value: overall.p50TTFTMs.map(ResponseCardMetrics.formattedTTFT) ?? "-",
+                            detail: "P95 \(overall.p95TTFTMs.map(ResponseCardMetrics.formattedTTFT) ?? "-")",
+                            icon: "bolt.fill",
+                            color: .teal
+                        )
+                        metricTile(
+                            title: "平均吐字速度",
+                            value: overall.averageTPS.map(ResponseCardMetrics.formattedTPS) ?? "-",
+                            detail: "基于 \(overall.requestCount) 次请求实测",
+                            icon: "speedometer",
+                            color: tint
+                        )
+                        metricTile(
+                            title: "请求可用率",
+                            value: String(format: "%.1f%%", overall.availabilityRate * 100),
+                            detail: "成功 \(overall.successCount) · 失败 \(overall.failureCount)",
+                            icon: "checkmark.shield.fill",
+                            color: overall.availabilityRate >= 0.95 ? .green : .orange
+                        )
+                        metricTile(
+                            title: "429 限流率",
+                            value: String(format: "%.1f%%", overall.rateLimit429Rate * 100),
+                            detail: "命中限流 \(overall.rateLimit429Count) 次（自动退避）",
+                            icon: "gauge.with.dots.needle.100percent",
+                            color: overall.rateLimit429Rate > 0.1 ? .orange : .secondary
+                        )
+                    }
+
+                    if !rows.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(rows.prefix(8)) { stat in
+                                HStack(spacing: 8) {
+                                    Text(stat.model)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Text("P50 \(stat.p50TTFTMs.map(ResponseCardMetrics.formattedTTFT) ?? "-")")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Text(stat.averageTPS.map(ResponseCardMetrics.formattedTPS) ?? "-")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.teal)
+                                    Text(String(format: "%.0f%%", stat.availabilityRate * 100))
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(stat.availabilityRate >= 0.95 ? .green : .orange)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        }
+                    }
+                } else {
+                    placeholderRow("发送消息后，将自动记录各模型的 TTFT、TPS、429 限流率与可用率。")
+                }
             }
         }
     }

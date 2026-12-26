@@ -5,11 +5,12 @@ enum ToolCatalog {
     static let webSearch = LLMTool(
         name: "web_search",
         description: """
-        Search the public web with Firecrawl and return up-to-date results \
-        (title, URL, snippet). Use this whenever the user asks about recent events, \
-        current data, prices, news, or anything that may have changed since your \
-        training cutoff. Prefer English queries for global topics, Chinese for \
-        中文-specific topics.
+        Search the public web using the user's configured search engine (Firecrawl, Tavily, \
+        Exa, Brave Search, or self-hosted SearXNG, with automatic failover) and return up-to-date \
+        results (title, URL, snippet). Use this whenever the user asks about recent events, \
+        current data, prices, news, or anything that may have changed since your training cutoff. \
+        Prefer English queries for global topics, Chinese for 中文-specific topics. Follow up with \
+        `fetch_url` when you need to read the full content of a promising link.
         """,
         parameters: ToolParameters(
             properties: [
@@ -19,10 +20,34 @@ enum ToolCatalog {
                 ),
                 "limit": ToolParameterSchema(
                     type: "integer",
-                    description: "Max results to return (1-100, but 5-15 usually suffices). Omit to use the user's configured default."
+                    description: "Max results to return (1-50, but 5-15 usually suffices). Omit to use the user's configured default."
                 )
             ],
             required: ["query"]
+        )
+    )
+
+    static let fetchURL = LLMTool(
+        name: "fetch_url",
+        description: """
+        Fetch and read the full main content of a public webpage (http/https) as clean Markdown. \
+        Use this after `web_search` or whenever the user shares a URL and you need detailed facts, \
+        documentation, or full article text instead of a short snippet. Prefers the configured \
+        scraper if available and automatically falls back to direct local fetch + HTML-to-Markdown \
+        extraction with private-network SSRF protection.
+        """,
+        parameters: ToolParameters(
+            properties: [
+                "url": ToolParameterSchema(
+                    type: "string",
+                    description: "The full public http:// or https:// URL to fetch and read."
+                ),
+                "max_chars": ToolParameterSchema(
+                    type: "integer",
+                    description: "Optional maximum characters of Markdown to return (default 24000, max 120000)."
+                )
+            ],
+            required: ["url"]
         )
     )
 
@@ -275,7 +300,12 @@ enum ToolCatalog {
                              codeExec: Bool = false,
                              mcpTools: [LLMTool] = []) -> [LLMTool] {
         var tools: [LLMTool] = []
-        if webSearch != nil { tools.append(ToolCatalog.webSearch) }
+        if webSearch != nil {
+            tools.append(ToolCatalog.webSearch)
+            tools.append(ToolCatalog.fetchURL)
+        } else if extraToolNames.contains(ToolCatalog.fetchURL.name) {
+            tools.append(ToolCatalog.fetchURL)
+        }
         if deviceTools || extraToolNames.contains(ToolCatalog.createReminder.name) { tools.append(ToolCatalog.createReminder) }
         if deviceTools || extraToolNames.contains(ToolCatalog.listReminders.name) { tools.append(ToolCatalog.listReminders) }
         if deviceTools || extraToolNames.contains(ToolCatalog.createEvent.name) { tools.append(ToolCatalog.createEvent) }
@@ -297,19 +327,39 @@ enum ToolCatalog {
     }
 }
 
-/// 一次用户发送中,Firecrawl 的配置快照(避免每次工具调用重复读 secret store)。
+/// 一次用户发送中,联网搜索引擎的配置快照(避免每次工具调用重复读 secret store)。
 struct WebSearchSession: Sendable {
     let config: WebSearchConfig
+    /// 主引擎（或 Firecrawl）API Key；向后兼容既有直接读取 `session.apiKey` 的调用方（如 DeepResearchEngine）。
     let apiKey: String
+    /// 全引擎 API Key 映射（用于多引擎切换与主备故障回退）。
+    let apiKeys: [WebSearchEngine: String]
 
-    /// 工厂方法 — 返回 nil 表示当前没法搜索(用户没开关,或没填 key)。
+    init(config: WebSearchConfig, apiKey: String, apiKeys: [WebSearchEngine: String] = [:]) {
+        self.config = config
+        self.apiKey = apiKey
+        self.apiKeys = apiKeys
+    }
+
+    /// 合并后的全引擎 Key 映射（兼容仅传 `apiKey` 的旧构造方式）。
+    var effectiveAPIKeys: [WebSearchEngine: String] {
+        var map = apiKeys
+        if !apiKey.isEmpty && (map[config.engine]?.isEmpty ?? true) {
+            map[config.engine] = apiKey
+        }
+        return map
+    }
+
+    /// 工厂方法 — 返回 nil 表示当前没法搜索(用户没开关,或主/备引擎均未就绪)。
     @MainActor
     static func makeIfReady(userToggle: Bool) -> WebSearchSession? {
         guard userToggle else { return nil }
         let cfg = WebSearchConfigStore.load()
         guard cfg.enabled else { return nil }
-        guard let key = try? WebSearchKey.load(), !key.isEmpty else { return nil }
-        return WebSearchSession(config: cfg, apiKey: key)
+        guard WebSearchKey.isReady(config: cfg) else { return nil }
+        let keys = WebSearchKey.loadAllKeys()
+        let primaryKey = keys[cfg.engine] ?? keys[.firecrawl] ?? ""
+        return WebSearchSession(config: cfg, apiKey: primaryKey, apiKeys: keys)
     }
 }
 
@@ -332,12 +382,21 @@ struct ToolContext: Sendable {
 struct ToolRouter: Sendable {
     let context: ToolContext
 
-    /// 从一次 web_search 的 `ToolResult` 里把命中来源解析成 `[SourceRef]`,用于结构化留痕。
-    /// 失败 / 非 web_search / 错误结果一律返回空数组,绝不抛错。
+    /// 从一次 web_search / fetch_url 的 `ToolResult` 里把命中来源解析成 `[SourceRef]`,用于结构化留痕。
+    /// 失败 / 其它工具 / 错误结果一律返回空数组,绝不抛错。
     static func sources(from result: ToolResult) -> [SourceRef] {
-        guard result.name == ToolCatalog.webSearch.name, !result.isError else { return [] }
+        guard !result.isError else { return [] }
         guard let data = result.content.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+
+        if result.name == ToolCatalog.fetchURL.name {
+            guard let url = json["url"] as? String, !url.isEmpty else { return [] }
+            let title = (json["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? url
+            let snippet = String(((json["markdown"] as? String) ?? "").prefix(180))
+            return [SourceRef(title: title, url: url, snippet: snippet)]
+        }
+
+        guard result.name == ToolCatalog.webSearch.name,
               let results = json["results"] as? [[String: Any]] else { return [] }
         var seen = Set<String>()
         var refs: [SourceRef] = []
@@ -362,6 +421,8 @@ struct ToolRouter: Sendable {
         switch call.name {
         case ToolCatalog.webSearch.name:
             return await runWebSearch(call)
+        case ToolCatalog.fetchURL.name:
+            return await runFetchURL(call)
         case ToolCatalog.createReminder.name:
             return await runCreateReminder(call)
         case ToolCatalog.listReminders.name:
@@ -407,31 +468,74 @@ struct ToolRouter: Sendable {
             return Self.errorResult(call, summary: "⚠ 搜索参数为空", message: "empty query")
         }
 
-        let client = FirecrawlClient(baseURL: session.config.baseURL, apiKey: session.apiKey)
+        let client = MultiSearchClient(config: session.config, apiKeys: session.effectiveAPIKeys)
         do {
-            let hits = try await client.search(query: trimmed, limit: limit)
+            let response = try await client.search(query: trimmed, limit: limit)
             let payload: [String: Any] = [
                 "query": trimmed,
-                "results": hits.map { hit in
+                "engine": response.usedEngine.rawValue,
+                "fallback": response.didFallback,
+                "results": response.hits.map { hit in
                     [
                         "title": hit.title,
                         "url": hit.url,
-                        "snippet": hit.description
+                        "snippet": hit.snippet
                     ] as [String: Any]
                 }
             ]
             let data = try JSONSerialization.data(withJSONObject: payload)
             let json = String(data: data, encoding: .utf8) ?? "{}"
+            let engineTag = response.didFallback
+                ? " · \(response.usedEngine.shortName)（故障回退）"
+                : " · \(response.usedEngine.shortName)"
             return ToolResult(
                 callID: call.id,
                 name: call.name,
                 content: json,
-                summary: "✓ 找到 \(hits.count) 条结果",
+                summary: "✓ 找到 \(response.hits.count) 条结果\(engineTag)",
                 isError: false
             )
         } catch {
             let msg = error.localizedDescription
             return Self.errorResult(call, summary: "⚠ 搜索失败: \(msg)", message: msg)
+        }
+    }
+
+    // MARK: - fetch_url
+
+    private func runFetchURL(_ call: ToolCall) async -> ToolResult {
+        let args = (try? JSONSerialization.jsonObject(with: Data(call.argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+        let rawURL = ((args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawURL.isEmpty else {
+            return Self.errorResult(call, summary: "⚠ 缺少网页链接", message: "missing url")
+        }
+        let maxChars = (args["max_chars"] as? Int) ?? LocalWebFetcher.defaultMaxChars
+
+        do {
+            let page = try await LocalWebFetcher.fetch(
+                url: rawURL,
+                webSearchSession: context.webSearch,
+                maxChars: maxChars
+            )
+            let payload: [String: Any] = [
+                "url": page.url,
+                "title": page.title,
+                "source": page.source,
+                "truncated": page.truncated,
+                "markdown": page.markdown
+            ]
+            let shortTitle = page.title.count > 28 ? String(page.title.prefix(28)) + "…" : page.title
+            let sourceTag = page.source == "firecrawl" ? "Firecrawl" : "本机精读"
+            return ToolResult(
+                callID: call.id,
+                name: call.name,
+                content: Self.jsonString(payload),
+                summary: "✓ 已精读 \(shortTitle)（\(page.markdown.count) 字 · \(sourceTag)）",
+                isError: false
+            )
+        } catch {
+            let msg = error.localizedDescription
+            return Self.errorResult(call, summary: "⚠ 抓取网页失败: \(msg)", message: msg)
         }
     }
 
@@ -710,13 +814,27 @@ struct ToolRouter: Sendable {
         if let failure = r.failureReason {
             return Self.errorResult(call, summary: "⚠ 代码未执行: \(failure)", message: failure)
         }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "exit_code": Int(r.exitCode),
             "stdout": r.stdout,
             "stderr": r.stderr,
             "duration_ms": r.durationMS,
             "timed_out": r.timedOut
         ]
+        if !r.artifacts.isEmpty {
+            payload["artifacts"] = r.artifacts.map { artifact -> [String: Any] in
+                var item: [String: Any] = [
+                    "filename": artifact.filename,
+                    "kind": artifact.kind.rawValue,
+                    "bytes": artifact.byteCount,
+                    "summary": artifact.summaryLine
+                ]
+                if let preview = artifact.previewText {
+                    item["preview"] = String(preview.prefix(2000))
+                }
+                return item
+            }
+        }
         let seconds = String(format: "%.1f", Double(r.durationMS) / 1000)
         let summary: String
         if r.timedOut {

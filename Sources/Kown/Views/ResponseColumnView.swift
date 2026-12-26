@@ -117,6 +117,43 @@ enum ResponseCardMetrics {
         return String(format: "%.1fs", seconds)
     }
 
+    static func formattedTTFT(_ ms: Double) -> String {
+        guard ms.isFinite, ms >= 0 else { return "0ms" }
+        if ms >= 1_000 {
+            return String(format: "%.2fs", ms / 1_000.0)
+        }
+        return "\(Int(ms.rounded()))ms"
+    }
+
+    static func formattedTPS(_ tps: Double) -> String {
+        guard tps.isFinite, tps > 0 else { return "0 tok/s" }
+        if tps >= 100 {
+            return String(format: "%.0f tok/s", tps)
+        }
+        return String(format: "%.1f tok/s", tps)
+    }
+
+    /// 窄列合并展示首字延迟与吐字速度，宽列拆开展示，严守 Duo 双屏防挤压排版。
+    static func compactTelemetrySummary(
+        ttftMs: Double?,
+        tokensPerSecond: Double?,
+        isNarrow: Bool
+    ) -> String? {
+        var parts: [String] = []
+        if let ttftMs, ttftMs.isFinite, ttftMs >= 0 {
+            parts.append(isNarrow ? formattedTTFT(ttftMs) : "首字 \(formattedTTFT(ttftMs))")
+        }
+        if let tps = tokensPerSecond, tps.isFinite, tps > 0 {
+            if isNarrow {
+                let speed = tps >= 100 ? String(format: "%.0ft/s", tps) : String(format: "%.1ft/s", tps)
+                parts.append(speed)
+            } else {
+                parts.append(formattedTPS(tps))
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     static func extractHTTPStatus(_ msg: String) -> Int? {
         let pattern = #"HTTP (\d{3})"#
         guard let range = msg.range(of: pattern, options: .regularExpression) else { return nil }
@@ -1113,6 +1150,26 @@ struct ResponseColumnView: View {
     private var footerMetrics: some View {
         if let s = state.elapsedSeconds {
             footerPill(ResponseCardMetrics.formattedElapsed(s), icon: "clock")
+        }
+        if isNarrow {
+            if let summary = ResponseCardMetrics.compactTelemetrySummary(
+                ttftMs: state.ttftMs,
+                tokensPerSecond: state.tokensPerSecond,
+                isNarrow: true
+            ) {
+                footerPill(summary, icon: "bolt.fill", highlighted: isStreamingPhase)
+            }
+        } else {
+            if let ttft = state.ttftMs {
+                footerPill("首字 \(ResponseCardMetrics.formattedTTFT(ttft))", icon: "bolt.fill")
+            }
+            if let tps = state.tokensPerSecond {
+                footerPill(
+                    ResponseCardMetrics.formattedTPS(tps),
+                    icon: "speedometer",
+                    highlighted: isStreamingPhase
+                )
+            }
         }
         if !state.text.isEmpty {
             footerPill(

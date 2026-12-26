@@ -1,7 +1,7 @@
 import Foundation
 
 /// 一个 MCP server 的单条连接。JSON-RPC 2.0:`initialize` → `notifications/initialized`
-/// → `tools/list` → `tools/call`。两种传输各自实现 `rpc` / `notify`,上层逻辑共用。
+/// → `tools/list` → `tools/call` / `resources/list` / `resources/read`。两种传输各自实现 `rpc` / `notify`,上层逻辑共用。
 ///
 /// actor 隔离:HTTP 的 sessionID / stdio 的子进程 + 读缓冲都是可变状态;一条连接同一时刻
 /// 只处理一个 RPC(MCP 工具循环本就是串行调用),actor 天然满足。
@@ -10,6 +10,8 @@ actor MCPConnection {
     let slug: String
     private let transport: MCPTransport
 
+    // 握手状态
+    private var isInitialized = false
     // HTTP 状态
     private var sessionID: String?
     // stdio 状态(仅 macOS)
@@ -17,6 +19,7 @@ actor MCPConnection {
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
+    private var stderrHandle: FileHandle?
     private var stdoutBuffer: [UInt8] = []
     private static let readQueue = DispatchQueue(label: "kown.mcp.stdio.read", attributes: .concurrent)
     #endif
@@ -29,19 +32,42 @@ actor MCPConnection {
         self.transport = config.transport
     }
 
+    /// 当前连接是否仍存活并完成握手（供连接池决定是否直接复用）。
+    var isAlive: Bool {
+        guard isInitialized else { return false }
+        switch transport {
+        case .http:
+            return true
+        case .stdio:
+            #if os(macOS)
+            return process?.isRunning == true && stdinHandle != nil && stdoutHandle != nil
+            #else
+            return false
+            #endif
+        }
+    }
+
     // MARK: - 公开流程
+
+    /// 确保传输启动并完成 JSON-RPC `initialize` 握手。幂等，已初始化时直接跳过。
+    func ensureInitialized() async throws {
+        if isAlive { return }
+        close()
+        try await startTransportIfNeeded()
+        _ = try await rpc(method: "initialize", params: [
+            "protocolVersion": "2024-11-05",
+            "capabilities": [:],
+            "clientInfo": ["name": "Kown", "version": "2.0"]
+        ])
+        try await notify(method: "notifications/initialized", params: [:])
+        isInitialized = true
+    }
 
     /// 连接 + 握手 + 拉工具。返回**命名空间化**的工具(`mcp__<slug>__<tool>`)+ 原始名映射。
     /// 任何一步失败抛错;调用方应捕获并跳过这个 server。超时由调用方用 `withTimeout` 包裹
     /// (这里不内置:`[String: Any]` 不是 Sendable,不能穿过 `@Sendable` 闭包的 actor 边界)。
     func connectAndListTools() async throws -> (tools: [LLMTool], routes: [String: String]) {
-        try await startTransportIfNeeded()
-        _ = try await rpc(method: "initialize", params: [
-            "protocolVersion": "2024-11-05",
-            "capabilities": [:],
-            "clientInfo": ["name": "Kown", "version": "1.0"]
-        ])
-        try await notify(method: "notifications/initialized", params: [:])
+        try await ensureInitialized()
         let result = try await rpc(method: "tools/list", params: [:])
         let rawTools = (result["tools"] as? [[String: Any]]) ?? []
         var tools: [LLMTool] = []
@@ -61,20 +87,59 @@ actor MCPConnection {
         return (tools, routes)
     }
 
+    /// 读取 MCP server 暴露的资源目录（`resources/list`）。不支持该能力的 server 会返回空列表或抛错。
+    func listResources() async throws -> [MCPResourceDescriptor] {
+        try await ensureInitialized()
+        let result = try await rpc(method: "resources/list", params: [:])
+        let raw = (result["resources"] as? [[String: Any]]) ?? []
+        return raw.compactMap { item in
+            guard let uri = item["uri"] as? String, !uri.isEmpty else { return nil }
+            let name = (item["name"] as? String) ?? uri
+            let desc = item["description"] as? String
+            let mime = item["mimeType"] as? String
+            return MCPResourceDescriptor(uri: uri, name: name, description: desc, mimeType: mime)
+        }
+    }
+
+    /// 读取指定 URI 的 MCP 资源内容（`resources/read`）。
+    func readResource(uri: String) async throws -> [MCPResourceContent] {
+        try await ensureInitialized()
+        let result = try await rpc(method: "resources/read", params: ["uri": uri])
+        let raw = (result["contents"] as? [[String: Any]]) ?? []
+        return raw.compactMap { item in
+            let itemURI = (item["uri"] as? String) ?? uri
+            let mime = item["mimeType"] as? String
+            if let text = item["text"] as? String {
+                return MCPResourceContent(uri: itemURI, mimeType: mime, text: text)
+            }
+            if let blob = item["blob"] as? String {
+                return MCPResourceContent(uri: itemURI, mimeType: mime, text: "[base64 blob: \(blob.count) chars]")
+            }
+            return nil
+        }
+    }
+
     /// 调用一个工具(`originalName` 已去命名空间)。返回给模型看的内容字符串 + 是否出错。
     /// 超时由调用方用 `withTimeout` 包裹。
     func call(originalName: String, argumentsJSON: String) async throws -> (content: String, isError: Bool) {
+        try await ensureInitialized()
         let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
         let result = try await rpc(method: "tools/call", params: [
             "name": originalName,
             "arguments": args
         ])
-        // result.content 是 [{type:"text",text:"..."}] / image 等;把所有 text 拼起来给模型。
+        // result.content 是 [{type:"text",text:"..."}] / image / resource 等;把所有可读文本拼起来给模型。
         let content = (result["content"] as? [[String: Any]]) ?? []
         var texts: [String] = []
         for block in content {
-            if let text = block["text"] as? String { texts.append(text) }
-            else if let type = block["type"] as? String { texts.append("[\(type) content]") }
+            if let text = block["text"] as? String {
+                texts.append(text)
+            } else if let resource = block["resource"] as? [String: Any],
+                      let text = resource["text"] as? String {
+                texts.append(text)
+            } else if let type = block["type"] as? String {
+                texts.append("[\(type) content]")
+            }
         }
         let joined = texts.isEmpty ? Self.jsonString(result) : texts.joined(separator: "\n")
         let isError = (result["isError"] as? Bool) ?? false
@@ -82,12 +147,26 @@ actor MCPConnection {
     }
 
     func close() {
+        isInitialized = false
+        sessionID = nil
         #if os(macOS)
-        stdinHandle?.closeFile()
-        process?.terminate()
+        stderrHandle?.readabilityHandler = nil
+        try? stdinHandle?.close()
+        try? stdoutHandle?.close()
+        try? stderrHandle?.close()
+        if let p = process, p.isRunning {
+            let pid = p.processIdentifier
+            p.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
+                if p.isRunning, pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
         process = nil
         stdinHandle = nil
         stdoutHandle = nil
+        stderrHandle = nil
         stdoutBuffer.removeAll()
         #endif
     }
@@ -179,7 +258,7 @@ actor MCPConnection {
 
     private func startStdio() throws {
         #if os(macOS)
-        guard process == nil else { return }
+        if let p = process, p.isRunning { return }
         guard case let .stdio(command, args, userEnv) = transport else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -195,11 +274,17 @@ actor MCPConnection {
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = errPipe   // 排掉,免得子进程日志阻塞
+        p.standardError = errPipe
+        // 持续排空 stderr，防止子进程日志写满 64KB 管道导致永久阻塞。
+        let errRead = errPipe.fileHandleForReading
+        errRead.readabilityHandler = { handle in
+            _ = handle.availableData
+        }
         try p.run()
         process = p
         stdinHandle = inPipe.fileHandleForWriting
         stdoutHandle = outPipe.fileHandleForReading
+        stderrHandle = errRead
         #else
         throw LLMError.decoding("stdio MCP 仅 macOS 支持")
         #endif
@@ -274,24 +359,97 @@ actor MCPConnection {
     }
 
     /// MCP `inputSchema`(JSON Schema)→ Kown 的 `ToolParameters`。
-    /// 浅层映射:取每个 property 的 `type` + `description`;嵌套对象 / 数组降级为 string 透传
-    /// (模型仍可传 JSON 字符串,server 端自行解析)。`required` 原样保留。
+    /// 2.0 升级：
+    /// 1) 保留向后兼容的浅层 `type`（`object`/`array` 仍安全降级为 `string`，确保既有未修改客户端与测试 100% 兼容）；
+    /// 2) 同步无损保留完整递归 `rawInputSchemaJSON`、`rawInputSchema`、以及每个属性的 `originalType` / `enumValues` / `items` / `nestedProperties` / `nestedRequired`。
     static func mapInputSchema(_ schema: [String: Any]) -> ToolParameters {
         let props = (schema["properties"] as? [String: Any]) ?? [:]
         var mapped: [String: ToolParameterSchema] = [:]
         for (key, value) in props {
             let spec = (value as? [String: Any]) ?? [:]
-            let rawType = (spec["type"] as? String) ?? ((spec["type"] as? [String])?.first) ?? "string"
-            let type: String
-            switch rawType {
-            case "string", "integer", "number", "boolean": type = rawType
-            default: type = "string"   // object / array / null / 联合类型 → string 透传
-            }
-            let desc = (spec["description"] as? String) ?? (spec["title"] as? String) ?? key
-            mapped[key] = ToolParameterSchema(type: type, description: desc)
+            mapped[key] = mapPropertySchema(spec, fallbackName: key, depth: 0)
         }
         let required = (schema["required"] as? [String]) ?? []
-        return ToolParameters(properties: mapped, required: required.filter { mapped[$0] != nil })
+        let filteredRequired = required.filter { mapped[$0] != nil }
+
+        let rawValue = schema.isEmpty ? nil : JSONSchemaValue(any: schema)
+        let rawData: Data? = schema.isEmpty
+            ? nil
+            : (try? JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys]))
+
+        return ToolParameters(
+            properties: mapped,
+            required: filteredRequired,
+            rawInputSchemaJSON: rawData,
+            rawInputSchema: rawValue
+        )
+    }
+
+    private static func mapPropertySchema(
+        _ spec: [String: Any],
+        fallbackName: String,
+        depth: Int
+    ) -> ToolParameterSchema {
+        let rawType = (spec["type"] as? String) ?? ((spec["type"] as? [String])?.first) ?? "string"
+        let flatType: String
+        switch rawType {
+        case "string", "integer", "number", "boolean":
+            flatType = rawType
+        default:
+            flatType = "string"   // object / array / null / 联合类型 → 浅层字段兼容降级为 string
+        }
+
+        let desc = (spec["description"] as? String) ?? (spec["title"] as? String) ?? fallbackName
+
+        // 保留 enum（字符串化数值/字符串枚举项）
+        let enumValues: [String]?
+        if let rawEnum = spec["enum"] as? [Any], !rawEnum.isEmpty {
+            enumValues = rawEnum.map { item in
+                if let s = item as? String { return s }
+                return String(describing: item)
+            }
+        } else {
+            enumValues = nil
+        }
+
+        // 防止恶意循环引用导致无限递归（封顶深度 12）
+        let itemsSchema: ToolParameterSchema?
+        if depth < 12, let itemsSpec = spec["items"] as? [String: Any] {
+            itemsSchema = mapPropertySchema(itemsSpec, fallbackName: "\(fallbackName)[]", depth: depth + 1)
+        } else {
+            itemsSchema = nil
+        }
+
+        let nestedProps: [String: ToolParameterSchema]?
+        let nestedReq: [String]?
+        if depth < 12, let subProps = spec["properties"] as? [String: Any], !subProps.isEmpty {
+            var subMapped: [String: ToolParameterSchema] = [:]
+            for (k, v) in subProps {
+                subMapped[k] = mapPropertySchema((v as? [String: Any]) ?? [:], fallbackName: k, depth: depth + 1)
+            }
+            nestedProps = subMapped
+            if let req = spec["required"] as? [String] {
+                nestedReq = req.filter { subMapped[$0] != nil }
+            } else {
+                nestedReq = nil
+            }
+        } else {
+            nestedProps = nil
+            nestedReq = nil
+        }
+
+        let rawSchemaNode = spec.isEmpty ? nil : JSONSchemaValue(any: spec)
+
+        return ToolParameterSchema(
+            type: flatType,
+            description: desc,
+            originalType: rawType,
+            enumValues: enumValues,
+            items: itemsSchema,
+            nestedProperties: nestedProps,
+            nestedRequired: nestedReq,
+            rawSchema: rawSchemaNode
+        )
     }
 
     private static func jsonString(_ obj: [String: Any]) -> String {

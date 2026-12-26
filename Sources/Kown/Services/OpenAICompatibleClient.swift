@@ -1,12 +1,34 @@
 import Foundation
 
-struct OpenAICompatibleClient: LLMClient {
+struct OpenAICompatibleClient: ResilientGatewayUnwrappable {
+    /// 是否默认经由 `ResilientLLMGateway` 执行首包前退避重试、熔断故障转移与遥测记录。
+    let usesResilientGateway: Bool
+
+    init(usesResilientGateway: Bool = true) {
+        self.usesResilientGateway = usesResilientGateway
+    }
+
+    func unwrappedDirectClient() -> LLMClient {
+        OpenAICompatibleClient(usesResilientGateway: false)
+    }
+
     /// 一次 tool-use 循环里允许的最大轮数。最后一轮强制无工具,且追加一条用户提示让模型 wrap up。
 
     func stream(prompt: String,
                 options: ChatOptions,
                 config: ProviderConfig,
                 apiKey: String) -> AsyncThrowingStream<LLMStreamChunk, Error> {
+        if usesResilientGateway {
+            return ResilientLLMGateway(base: unwrappedDirectClient())
+                .stream(prompt: prompt, options: options, config: config, apiKey: apiKey)
+        }
+        return directStream(prompt: prompt, options: options, config: config, apiKey: apiKey)
+    }
+
+    private func directStream(prompt: String,
+                              options: ChatOptions,
+                              config: ProviderConfig,
+                              apiKey: String) -> AsyncThrowingStream<LLMStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -27,11 +49,16 @@ struct OpenAICompatibleClient: LLMClient {
                         messages.append(["role": "user", "content": turn.userText])
                         messages.append(["role": "assistant", "content": turn.assistantText])
                     }
-                    messages.append(Self.makeUserMessage(prompt: prompt, images: options.images))
+                    messages.append(Self.makeUserMessage(
+                        prompt: prompt,
+                        images: options.images,
+                        nativeDocuments: options.nativeDocuments
+                    ))
 
                     var cumulativeInput = 0
                     var cumulativeOutput = 0
                     var cumulativeCached = 0
+                    let effectiveThinking = options.thinkingLevel ?? config.thinkingLevel
 
                     let maxRounds = max(1, options.maxToolRounds)
                     for round in 0..<maxRounds {
@@ -53,6 +80,7 @@ struct OpenAICompatibleClient: LLMClient {
                             temperature: options.temperature,
                             topP: options.topP,
                             maxTokens: options.maxTokens,
+                            thinkingLevel: effectiveThinking,
                             yieldText: { continuation.yield(.text($0)) },
                             yieldReasoning: { continuation.yield(.reasoning($0)) }
                         )
@@ -142,11 +170,24 @@ struct OpenAICompatibleClient: LLMClient {
         model.lowercased().contains("deepseek")
     }
 
-    private static func makeUserMessage(prompt: String, images: [Attachment.ImagePayload]) -> [String: Any] {
-        if images.isEmpty {
+    static func makeUserMessage(
+        prompt: String,
+        images: [Attachment.ImagePayload],
+        nativeDocuments: [NativeDocumentPayload] = []
+    ) -> [String: Any] {
+        if images.isEmpty && nativeDocuments.isEmpty {
             return ["role": "user", "content": prompt]
         }
         var content: [[String: Any]] = [["type": "text", "text": prompt]]
+        for doc in nativeDocuments {
+            content.append([
+                "type": "file",
+                "file": [
+                    "filename": doc.fileName,
+                    "file_data": "data:\(doc.mimeType);base64,\(doc.base64)"
+                ]
+            ])
+        }
         for img in images {
             content.append([
                 "type": "image_url",
@@ -156,6 +197,37 @@ struct OpenAICompatibleClient: LLMClient {
             ])
         }
         return ["role": "user", "content": content]
+    }
+
+    static func buildRequestBody(
+        model: String,
+        messages: [[String: Any]],
+        tools: [LLMTool] = [],
+        temperature: Double? = nil,
+        topP: Double? = nil,
+        maxTokens: Int? = nil,
+        thinkingLevel: ThinkingLevel = .auto
+    ) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": model,
+            "stream": true,
+            // 请求 server 在末尾发一个独立 chunk 带 usage(prompt/completion tokens),
+            // OpenAI 兼容的厂家(deepseek/qwen/moonshot/zhipu/glm/openrouter 等)大多支持。
+            // 不支持的厂家会忽略这个字段,我们 fallback 到 inputTokens=0。
+            "stream_options": ["include_usage": true],
+            "messages": messages
+        ]
+        if let temperature { body["temperature"] = temperature }
+        if let topP { body["top_p"] = topP }
+        if let maxTokens { body["max_tokens"] = maxTokens }
+        if let effort = thinkingLevel.openAIReasoningEffort {
+            body["reasoning_effort"] = effort
+        }
+        if !tools.isEmpty {
+            body["tools"] = tools.map(serializeTool)
+            body["tool_choice"] = "auto"
+        }
+        return body
     }
 
     private struct RoundResult {
@@ -181,6 +253,7 @@ struct OpenAICompatibleClient: LLMClient {
         temperature: Double?,
         topP: Double?,
         maxTokens: Int?,
+        thinkingLevel: ThinkingLevel = .auto,
         yieldText: (String) -> Void,
         yieldReasoning: (String) -> Void = { _ in }
     ) async throws -> RoundResult {
@@ -190,22 +263,15 @@ struct OpenAICompatibleClient: LLMClient {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        var body: [String: Any] = [
-            "model": model,
-            "stream": true,
-            // 请求 server 在末尾发一个独立 chunk 带 usage(prompt/completion tokens),
-            // OpenAI 兼容的厂家(deepseek/qwen/moonshot/zhipu/glm/openrouter 等)大多支持。
-            // 不支持的厂家会忽略这个字段,我们 fallback 到 inputTokens=0。
-            "stream_options": ["include_usage": true],
-            "messages": messages
-        ]
-        if let temperature { body["temperature"] = temperature }
-        if let topP { body["top_p"] = topP }
-        if let maxTokens { body["max_tokens"] = maxTokens }
-        if !tools.isEmpty {
-            body["tools"] = tools.map(serializeTool)
-            body["tool_choice"] = "auto"
-        }
+        let body = buildRequestBody(
+            model: model,
+            messages: messages,
+            tools: tools,
+            temperature: temperature,
+            topP: topP,
+            maxTokens: maxTokens,
+            thinkingLevel: thinkingLevel
+        )
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         // 调试日志(默认关):一个 HTTP 请求一条,含完整请求体 + 原始 SSE 返回。
@@ -231,7 +297,7 @@ struct OpenAICompatibleClient: LLMClient {
             var errBody = ""
             for try await line in bytes.lines { errBody += line + "\n" }
             dbgRecord(status: http.statusCode, raw: errBody, error: nil)
-            throw LLMError.httpError(status: http.statusCode, body: errBody)
+            throw LLMError.fromHTTPResponse(http, body: errBody)
         }
 
         var result = RoundResult()
@@ -300,24 +366,17 @@ struct OpenAICompatibleClient: LLMClient {
         return result
     }
 
-    private static func serializeTool(_ tool: LLMTool) -> [String: Any] {
-        var properties: [String: Any] = [:]
-        for (name, schema) in tool.parameters.properties {
-            properties[name] = [
-                "type": schema.type,
-                "description": schema.description
-            ]
+    static func serializeTool(_ tool: LLMTool) -> [String: Any] {
+        var schema = tool.parameters.effectiveJSONSchemaObject()
+        if schema["type"] == nil {
+            schema["type"] = "object"
         }
         return [
             "type": "function",
             "function": [
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": [
-                    "type": "object",
-                    "properties": properties,
-                    "required": tool.parameters.required
-                ]
+                "parameters": schema
             ]
         ]
     }

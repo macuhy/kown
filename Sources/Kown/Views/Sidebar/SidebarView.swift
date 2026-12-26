@@ -37,6 +37,16 @@ struct SidebarView: View {
     @State private var showConversationTree = false
     /// [知识图谱] 是否打开知识↔对话↔记忆关系图。
     @State private var showKnowledgeGraph = false
+    /// [AI 工作台中心] 独立一级生产力工作台弹窗。
+    @State private var showWorkspaceHub = false
+    /// [置顶助手 Bots] 是否折叠侧栏置顶助手区。
+    @State private var botsSectionCollapsed = false
+    /// [小程序表单启动器] 当前打开表单的助手（nil = 未打开）。
+    @State private var formLaunchBot: Persona? = nil
+
+    private var pinnedBots: [Persona] {
+        viewModel.personaStore.personas.filter(\.pinnedToSidebar)
+    }
 
     /// 打开侧栏里的工具页。外层接手时交给外层，否则用侧栏自己的弹窗。
     private func present(_ sheet: SidebarSheet) {
@@ -83,15 +93,28 @@ struct SidebarView: View {
     /// 搜索命中(会话 id → 片段)缓存。每次按键只在 onChange 里算一次,避免
     /// 每个可见行(conversationRow)各自再 search 一遍整段索引(O(可见行数 × 全文))。
     @State private var cachedHitsByID: [UUID: ConversationSearchHit] = [:]
+    /// SQLite FTS5 命中的尚未加载进内存的历史会话列表。
+    @State private var cachedDiskOnlyHits: [ConversationSearchHit] = []
+    /// 是否正在分页加载更多历史会话。
+    @State private var isLoadingMoreHistory = false
 
     /// 跑一次索引搜索得到命中表。无 query 时为空。仅由 searchText 的 onChange 调用。
-    private func computeHitsByID() -> [UUID: ConversationSearchHit] {
-        guard isSearching else { return [:] }
+    private func refreshSearchHits() {
+        guard isSearching else {
+            cachedHitsByID = [:]
+            cachedDiskOnlyHits = []
+            return
+        }
         var map: [UUID: ConversationSearchHit] = [:]
+        var diskOnly: [ConversationSearchHit] = []
         for hit in searchIndex.search(searchText) {
             map[hit.id] = hit
+            if hit.isOnDiskOnly {
+                diskOnly.append(hit)
+            }
         }
-        return map
+        cachedHitsByID = map
+        cachedDiskOnlyHits = diskOnly
     }
 
     /// 过滤后展示的会话:标签过滤 + 搜索命中过滤,然后置顶优先(其余维持数组序)。
@@ -165,10 +188,10 @@ struct SidebarView: View {
             if old.isEmpty && !new.isEmpty {
                 Task {
                     await searchIndex.rebuild(viewModel.conversations)
-                    cachedHitsByID = computeHitsByID()
+                    refreshSearchHits()
                 }
             } else {
-                cachedHitsByID = computeHitsByID()
+                refreshSearchHits()
             }
         }
         .sheet(item: $promptEditTarget) { target in
@@ -182,6 +205,21 @@ struct SidebarView: View {
         }
         .sheet(isPresented: $showKnowledgeGraph) {
             KnowledgeGraphView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showWorkspaceHub) {
+            WorkspaceHubView(viewModel: viewModel, onOpenSettings: onOpenSettings)
+        }
+        .sheet(item: $formLaunchBot) { bot in
+            MiniAppFormLauncherView(
+                persona: bot,
+                onLaunchPrompt: { assembled in
+                    launchPinnedBot(bot, initialPrompt: assembled, openFormIfAvailable: false)
+                },
+                onSendDirectly: { assembled in
+                    launchPinnedBot(bot, initialPrompt: assembled, openFormIfAvailable: false)
+                    viewModel.send()
+                }
+            )
         }
         .alert("编辑标签", isPresented: Binding(
             get: { tagEditTarget != nil },
@@ -414,6 +452,9 @@ struct SidebarView: View {
 
             Spacer(minLength: 8)
 
+            desktopHeaderButton("square.grid.2x2.fill", help: "AI 工作台中心") {
+                showWorkspaceHub = true
+            }
             desktopHeaderMenu
             desktopHeaderButton("square.and.pencil", filled: true, help: "新建会话") { // pragma: allowlist secret
                 viewModel.newConversation(mode: viewModel.currentMode)
@@ -436,6 +477,12 @@ struct SidebarView: View {
 
     private var desktopHeaderMenu: some View {
         Menu {
+            Button {
+                showWorkspaceHub = true
+            } label: {
+                Label("AI 工作台中心", systemImage: "square.grid.2x2.fill")
+            }
+            Divider()
             Button {
                 present(.conversationTree) // pragma: allowlist secret
             } label: {
@@ -608,6 +655,12 @@ struct SidebarView: View {
     private var mobileHeaderOverflowMenu: some View {
         Menu {
             Button {
+                showWorkspaceHub = true
+            } label: {
+                Label("AI 工作台中心", systemImage: "square.grid.2x2.fill")
+            }
+            Divider()
+            Button {
                 present(.conversationTree) // pragma: allowlist secret
             } label: {
                 Label("对话树画布", systemImage: "arrow.triangle.branch")
@@ -702,7 +755,7 @@ struct SidebarView: View {
             }
             .padding(16)
             .frame(maxHeight: .infinity)
-        } else if isSearching && displayed.isEmpty {
+        } else if isSearching && displayed.isEmpty && cachedDiskOnlyHits.isEmpty {
             // 搜索无结果
             VStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -727,6 +780,12 @@ struct SidebarView: View {
             )
             ScrollView {
                 LazyVStack(spacing: isDrawerPresentation ? 9 : 7) {
+                    if !isViewingTrash && !isSearching {
+                        workspaceHubQuickEntryCard
+                        if !pinnedBots.isEmpty {
+                            pinnedBotsSection
+                        }
+                    }
                     if !sections.pinned.isEmpty {
                         pinnedSection(
                             conversations: sections.pinned,
@@ -759,6 +818,73 @@ struct SidebarView: View {
                         ForEach(sections.ungrouped) { conv in
                             conversationRow(conv, branchRelatives: branchRelativesByID[conv.id] ?? [])
                         }
+                    }
+                    if isSearching && !cachedDiskOnlyHits.isEmpty {
+                        groupHeaderLabel(
+                            icon: "internaldrive",
+                            collapsed: nil,
+                            name: "历史归档命中",
+                            count: cachedDiskOnlyHits.count,
+                            tint: .secondary,
+                            hasStreamingActivity: false
+                        )
+                        ForEach(cachedDiskOnlyHits) { hit in
+                            Button {
+                                if viewModel.openConversationByID(hit.id, scrollToTurnID: hit.turnID) {
+                                    onSelectConversation()
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Text((hit.conversationTitle?.isEmpty == false) ? hit.conversationTitle! : "历史会话")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                    }
+                                    if !hit.snippet.isEmpty {
+                                        Text(hit.snippet)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if !isViewingTrash && !isSearching && viewModel.hasMoreStoredConversations {
+                        Button {
+                            guard !isLoadingMoreHistory else { return }
+                            isLoadingMoreHistory = true
+                            Task {
+                                _ = await viewModel.loadNextPage()
+                                isLoadingMoreHistory = false
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isLoadingMoreHistory {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.down.circle")
+                                }
+                                Text(isLoadingMoreHistory ? "正在加载历史会话…" : "加载更多历史会话（共 \(viewModel.totalStoredConversationCount) 条）")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLoadingMoreHistory)
                     }
                 }
                 #if os(iOS)
@@ -878,6 +1004,258 @@ struct SidebarView: View {
         .accessibilityElement(children: .contain)
         // 端到端测试用这一行量会话卡片的顶边，确认它和对话列介绍卡对齐。
         .accessibilityIdentifier("kown.sidebar.conversation")
+    }
+
+    // MARK: - AI 工作台中心快捷入口 & 置顶助手 (Bots)
+
+    /// 侧栏顶部一键打开「AI 工作台中心」的醒目快捷卡片。
+    private var workspaceHubQuickEntryCard: some View {
+        Button {
+            showWorkspaceHub = true
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        LinearGradient(
+                            colors: [currentModeTint, viewModel.currentMode.kownSecondaryTint],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("AI 工作台中心")
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("待办 · 会议交付 · 评测 · 自动化")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(currentModeTint.opacity(0.18), lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("kown.sidebar.workspaceHub")
+    }
+
+    /// 侧栏可折叠的「置顶助手 (Bots)」常驻快捷区：点击即创建或切入绑定好模式/阵容/系统提示的专属会话。
+    private var pinnedBotsSection: some View {
+        let bots = pinnedBots
+        let botTint = PersonaSettingsView.tint
+        return VStack(spacing: isDrawerPresentation ? 7 : 5) {
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        botsSectionCollapsed.toggle()
+                    }
+                } label: {
+                    groupHeaderLabel(
+                        icon: "sparkles.rectangle.stack.fill",
+                        collapsed: botsSectionCollapsed,
+                        name: "置顶助手",
+                        count: bots.count,
+                        tint: botTint,
+                        hasStreamingActivity: false
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Menu {
+                    ForEach(viewModel.personaStore.personas) { persona in
+                        Button {
+                            var updated = persona
+                            updated.pinnedToSidebar.toggle()
+                            viewModel.personaStore.update(updated)
+                        } label: {
+                            if persona.pinnedToSidebar {
+                                Label(persona.name, systemImage: "pin.fill")
+                            } else {
+                                Text(persona.name)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "pin.circle")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(botTint)
+                        .frame(width: 26, height: 26)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help("管理侧栏置顶助手")
+            }
+
+            if !botsSectionCollapsed {
+                ForEach(bots) { bot in
+                    pinnedBotRow(bot, tint: botTint)
+                }
+            }
+        }
+        .padding(8)
+        .background {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(botTint.opacity(0.055))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(botTint.opacity(0.16), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.sidebar.pinnedBotsSection")
+    }
+
+    private func pinnedBotRow(_ bot: Persona, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                launchPinnedBot(bot, initialPrompt: nil, openFormIfAvailable: false)
+            } label: {
+                HStack(spacing: 9) {
+                    PersonaIconView(persona: bot, side: 28, tint: tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(bot.name)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if let mode = bot.preferredMode {
+                                Text(mode.localizedDisplayName)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(mode.kownTint)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(mode.kownTint.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        if !bot.summary.isEmpty {
+                            Text(bot.summary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if bot.hasMiniAppForm {
+                Button {
+                    formLaunchBot = bot
+                } label: {
+                    Image(systemName: "list.bullet.rectangle.portrait")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                        .frame(width: 28, height: 28)
+                        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("打开小程序填空表单")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contextMenu {
+            if bot.hasMiniAppForm {
+                Button {
+                    formLaunchBot = bot
+                } label: {
+                    Label("填写表单启动", systemImage: "list.bullet.rectangle.portrait")
+                }
+            }
+            Button {
+                launchPinnedBot(bot, initialPrompt: nil, openFormIfAvailable: false, forceNewConversation: true)
+            } label: {
+                Label("新建专属会话", systemImage: "square.and.pencil")
+            }
+            Button {
+                if let data = try? bot.exportKownBotJSON(),
+                   let text = String(data: data, encoding: .utf8) {
+                    Platform.copyText(text)
+                }
+            } label: {
+                Label("复制脱敏 .kownbot 包", systemImage: "square.and.arrow.up")
+            }
+            Divider()
+            Button {
+                var updated = bot
+                updated.pinnedToSidebar = false
+                viewModel.personaStore.update(updated)
+            } label: {
+                Label("取消侧栏置顶", systemImage: "pin.slash")
+            }
+        }
+    }
+
+    /// 点击侧栏置顶助手：优先复用已绑定的空白专属会话，否则创建并切入绑定好模式、阵容与系统提示的新会话。
+    private func launchPinnedBot(
+        _ bot: Persona,
+        initialPrompt: String?,
+        openFormIfAvailable: Bool,
+        forceNewConversation: Bool = false
+    ) {
+        if openFormIfAvailable && bot.hasMiniAppForm && initialPrompt == nil {
+            formLaunchBot = bot
+            return
+        }
+        let targetMode = bot.preferredMode ?? viewModel.currentMode
+        if !forceNewConversation,
+           let existing = viewModel.activeConversations.first(where: { $0.personaID == bot.id && $0.turns.isEmpty }) {
+            viewModel.selectConversation(existing.id)
+        } else {
+            viewModel.newConversation(mode: targetMode)
+        }
+        viewModel.setSelectedPersona(bot.id)
+        if let convID = viewModel.selectedConversationID,
+           let idx = viewModel.conversations.firstIndex(where: { $0.id == convID }) {
+            viewModel.conversations[idx].mode = targetMode
+            if viewModel.conversations[idx].turns.isEmpty {
+                viewModel.conversations[idx].title = bot.name
+            }
+            if !bot.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                viewModel.conversations[idx].systemPrompt = bot.systemPrompt
+            }
+            if let panelIDs = bot.panelProviderIDs, !panelIDs.isEmpty {
+                let validProviders = panelIDs.compactMap { pid in
+                    viewModel.providers.first { $0.id == pid }
+                }
+                if !validProviders.isEmpty {
+                    viewModel.conversations[idx].activeProviderIDs = validProviders.map(\.id)
+                    viewModel.conversations[idx].activeModelChoices = validProviders.map {
+                        ProviderModelChoice(providerID: $0.id, model: $0.model)
+                    }
+                }
+            }
+            if let chairID = bot.chairProviderID,
+               viewModel.providers.contains(where: { $0.id == chairID }) {
+                viewModel.setChair(chairID, isChair: true)
+            }
+            viewModel.conversations[idx].updatedAt = Date()
+            viewModel.activeMode = targetMode
+            ConversationStore.save(viewModel.conversations[idx])
+        }
+        if let initialPrompt, !initialPrompt.isEmpty {
+            viewModel.prompt = initialPrompt
+        }
+        onSelectConversation()
     }
 
     // MARK: - 置顶与文件夹分组

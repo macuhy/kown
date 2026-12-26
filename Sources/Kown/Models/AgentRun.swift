@@ -166,6 +166,7 @@ struct AgentRun: Identifiable, Codable, Hashable, Sendable {
         var errorMessage: String?
         var toolCallID: UUID?
         var approvalStatus: ApprovalStatus
+        var checkpointJSON: String?
         var metadata: [String: String]
 
         init(
@@ -179,6 +180,7 @@ struct AgentRun: Identifiable, Codable, Hashable, Sendable {
             errorMessage: String? = nil,
             toolCallID: UUID? = nil,
             approvalStatus: ApprovalStatus = .notRequired,
+            checkpointJSON: String? = nil,
             metadata: [String: String] = [:]
         ) {
             self.id = id
@@ -191,7 +193,13 @@ struct AgentRun: Identifiable, Codable, Hashable, Sendable {
             self.errorMessage = errorMessage
             self.toolCallID = toolCallID
             self.approvalStatus = approvalStatus
+            self.checkpointJSON = checkpointJSON
             self.metadata = metadata
+        }
+
+        var hasCheckpoint: Bool {
+            guard let checkpointJSON else { return false }
+            return !checkpointJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
 
         var durationSeconds: TimeInterval? {

@@ -137,6 +137,7 @@ final class UsageStore {
             for entry in bucket.values {
                 sum.input += entry.input
                 sum.output += entry.output
+                sum.cached += entry.cached
                 sum.callCount += entry.callCount
             }
         }
@@ -148,7 +149,7 @@ final class UsageStore {
     func entries(for day: String) -> [(key: String, value: UsageEntry)] { entries(for: day, scope: .all) }
     var grandTotal: UsageEntry { grandTotal(scope: .all) }
 
-    static func splitKey(_ key: String) -> (providerKind: String, model: String) {
+    nonisolated static func splitKey(_ key: String) -> (providerKind: String, model: String) {
         let parts = key.components(separatedBy: "::")
         if parts.count >= 2 { return (parts[0], parts.dropFirst().joined(separator: "::")) }
         return ("unknown", key)
@@ -156,16 +157,18 @@ final class UsageStore {
 
     // MARK: - 成本聚合(纯读侧派生,不落盘、不迁移)
 
-    /// 单个 (provider::model) 条目的成本(美元)。查不到单价时返回 nil(视为未知)。
+    /// 单个 (provider::model) 条目的成本(美元)，计入 `cached` 提示缓存折扣。查不到单价时返回 nil(视为未知)。
     /// 价格表见 `ProviderModelCatalog.priceTable`。
     static func cost(forKey key: String, entry: UsageEntry) -> Double? {
         let (providerRaw, model) = splitKey(key)
         let kind = ProviderKind(rawValue: providerRaw)
-        guard let price = ProviderModelCatalog.price(forModel: model, providerKind: kind) else {
-            return nil
-        }
-        return Double(entry.input) / 1_000_000 * price.inputPerMTok
-            + Double(entry.output) / 1_000_000 * price.outputPerMTok
+        return ProviderModelCatalog.estimatedCost(
+            model: model,
+            providerKind: kind,
+            input: entry.input,
+            output: entry.output,
+            cached: entry.cached
+        )
     }
 
     /// 把一个 (key → entry) bucket 聚合成成本明细:已知价累加 + 未知价统计。
@@ -198,18 +201,25 @@ final class UsageStore {
         Self.aggregateCost(snapshot(scope: scope).days[day] ?? [:])
     }
 
-    /// 按模型聚合的成本,key 与 usage 记录一致(`providerKind::model`)。
-    func costByModel(scope: Scope) -> [String: CostBreakdown] {
+    /// 按模型聚合的用量，key 与 usage 记录一致(`providerKind::model`)。
+    func usageByModel(scope: Scope) -> [String: UsageEntry] {
         var grouped: [String: UsageEntry] = [:]
         for bucket in snapshot(scope: scope).days.values {
             for (key, entry) in bucket {
                 var e = grouped[key] ?? UsageEntry()
                 e.input += entry.input
                 e.output += entry.output
+                e.cached += entry.cached
                 e.callCount += entry.callCount
                 grouped[key] = e
             }
         }
+        return grouped
+    }
+
+    /// 按模型聚合的成本,key 与 usage 记录一致(`providerKind::model`)。
+    func costByModel(scope: Scope) -> [String: CostBreakdown] {
+        let grouped = usageByModel(scope: scope)
         // 复用单条成本逻辑:每个 key 单独算,合成 breakdown
         var out: [String: CostBreakdown] = [:]
         for (key, entry) in grouped {

@@ -3,6 +3,7 @@ import SwiftUI
 /// Standalone MVP screen for monitoring and controlling agent runs.
 struct AgentRunCenterView: View {
     let store: AgentRunStore
+    let executor: AgentRunExecutor
     let embeddedInSettings: Bool
     var onPause: (@MainActor (AgentRun) -> Void)?
     var onCancel: (@MainActor (AgentRun) -> Void)?
@@ -15,6 +16,7 @@ struct AgentRunCenterView: View {
     @State private var statusFilter: AgentRun.Status?
     @State private var kindFilter: AgentRun.Kind?
     @State private var searchText = ""
+    @State private var forkDraft: ForkStepDraft?
     #if os(iOS)
     /// 设置页里当前推进去看的运行记录。
     @State private var pushedRunID: UUID?
@@ -22,6 +24,7 @@ struct AgentRunCenterView: View {
 
     init(
         store: AgentRunStore = .shared,
+        executor: AgentRunExecutor = .shared,
         embeddedInSettings: Bool = false,
         onPause: (@MainActor (AgentRun) -> Void)? = nil,
         onCancel: (@MainActor (AgentRun) -> Void)? = nil,
@@ -31,6 +34,7 @@ struct AgentRunCenterView: View {
         onReject: (@MainActor (AgentRun) -> Void)? = nil
     ) {
         self.store = store
+        self.executor = executor
         self.embeddedInSettings = embeddedInSettings
         self.onPause = onPause
         self.onCancel = onCancel
@@ -66,6 +70,23 @@ struct AgentRunCenterView: View {
                 self.selectedRunID = ids.first
                 return
             }
+        }
+        .sheet(item: $forkDraft) { draft in
+            ForkStepPromptSheet(
+                draft: draft,
+                tint: tint,
+                onConfirm: { updatedPrompt in
+                    forkDraft = nil
+                    if let fork = executor.forkFromStep(
+                        runID: draft.run.id,
+                        stepID: draft.step.id,
+                        updatedPrompt: updatedPrompt
+                    ) {
+                        showRun(fork.id)
+                    }
+                },
+                onCancel: { forkDraft = nil }
+            )
         }
     }
 
@@ -152,6 +173,9 @@ struct AgentRunCenterView: View {
         AgentRunDetailView(
             run: run,
             tint: tint,
+            isLiveTask: executor.activeRunIDs.contains(run.id),
+            isPausedBarrier: executor.pausedRunIDs.contains(run.id),
+            isPendingApprovalGate: executor.pendingApprovalRunIDs.contains(run.id),
             showsToolbarActions: showsToolbarActions,
             onPause: { handlePause(run) },
             onCancel: { handleCancel(run) },
@@ -387,9 +411,9 @@ struct AgentRunCenterView: View {
         if let onPause {
             onPause(run)
         } else if run.canResume {
-            store.resume(run.id)
+            _ = executor.resume(run.id)
         } else {
-            store.pause(run.id)
+            _ = executor.pause(run.id)
         }
     }
 
@@ -397,14 +421,14 @@ struct AgentRunCenterView: View {
         if let onCancel {
             onCancel(run)
         } else {
-            store.cancel(run.id)
+            _ = executor.cancel(run.id)
         }
     }
 
     private func handleRerun(_ run: AgentRun) {
         if let onRerun {
             onRerun(run)
-        } else if let rerun = store.rerun(run.id) {
+        } else if let rerun = executor.rerun(run.id) {
             showRun(rerun.id)
         }
     }
@@ -412,8 +436,8 @@ struct AgentRunCenterView: View {
     private func handleForkFromStep(_ run: AgentRun, step: AgentRun.Step) {
         if let onForkFromStep {
             onForkFromStep(run, step)
-        } else if let fork = store.forkFromStep(runID: run.id, stepID: step.id) {
-            showRun(fork.id)
+        } else {
+            forkDraft = ForkStepDraft(run: run, step: step)
         }
     }
 
@@ -421,7 +445,7 @@ struct AgentRunCenterView: View {
         if let onApprove {
             onApprove(run)
         } else {
-            store.approve(run.id)
+            _ = executor.approve(run.id)
         }
     }
 
@@ -429,7 +453,7 @@ struct AgentRunCenterView: View {
         if let onReject {
             onReject(run)
         } else {
-            store.reject(run.id)
+            _ = executor.reject(run.id)
         }
     }
 
@@ -598,6 +622,9 @@ private struct AgentRunAttentionCard: View {
 private struct AgentRunDetailView: View {
     let run: AgentRun
     let tint: Color
+    var isLiveTask: Bool = false
+    var isPausedBarrier: Bool = false
+    var isPendingApprovalGate: Bool = false
     /// 设置页的详情里已经有同一排按钮，导航栏不再重复放一遍。
     var showsToolbarActions: Bool = true // pragma: allowlist secret
     let onPause: () -> Void
@@ -662,6 +689,13 @@ private struct AgentRunDetailView: View {
                         Text(run.title.isEmpty ? run.kind.displayName : run.title)
                             .font(.title2.weight(.bold))
                         StatusPill(status: run.status)
+                        if isPendingApprovalGate {
+                            runtimePill("审批门控挂起中", color: .orange)
+                        } else if isPausedBarrier {
+                            runtimePill("屏障已挂起", color: .yellow)
+                        } else if isLiveTask {
+                            runtimePill("真实任务运行中", color: .blue)
+                        }
                     }
                     Text("\(run.kind.displayName) · 创建于 \(formatDate(run.createdAt))")
                         .font(.callout)
@@ -798,6 +832,11 @@ private struct AgentRunDetailView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
                     }
+                    if step.hasCheckpoint {
+                        Label("检查点", systemImage: "bookmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tint)
+                    }
                 }
                 if !step.detail.isEmpty {
                     Text(step.detail).font(.caption).foregroundStyle(.secondary)
@@ -853,6 +892,14 @@ private struct AgentRunDetailView: View {
                     .foregroundStyle(tint)
                 Text(call.displayName).font(.callout.weight(.semibold))
                 StepStatusPill(status: call.status)
+                if let riskRaw = call.metadata["riskLevel"], let risk = ToolRiskLevel(rawValue: riskRaw) {
+                    Text(risk.displayName)
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .foregroundStyle(riskColor(for: risk))
+                        .background(riskColor(for: risk).opacity(0.12), in: Capsule())
+                }
                 Spacer(minLength: 0)
                 if !call.cost.isEmpty {
                     Text(costLabel(call.cost))
@@ -983,6 +1030,24 @@ private struct AgentRunDetailView: View {
         .background((roleColor ?? tint).opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+    private func runtimePill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .foregroundStyle(color)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func riskColor(for level: ToolRiskLevel) -> Color {
+        switch level {
+        case .safe: return .green
+        case .medium: return .blue
+        case .high: return .orange
+        case .critical: return .red
+        }
+    }
+
     @ViewBuilder
     private func stepIcon(_ status: AgentRun.StepStatus) -> some View {
         switch status {
@@ -1085,4 +1150,93 @@ private func formatRelative(_ date: Date) -> String {
 private func costLabel(_ cost: AgentRun.Cost) -> String {
     guard cost.estimatedUSD > 0 else { return "\(cost.totalTokens) tok" }
     return String(format: "$%.4f", cost.estimatedUSD)
+}
+
+private struct ForkStepDraft: Identifiable {
+    var id: String { "\(run.id.uuidString)-\(step.id.uuidString)" }
+    let run: AgentRun
+    let step: AgentRun.Step
+}
+
+private struct ForkStepPromptSheet: View {
+    let draft: ForkStepDraft
+    let tint: Color
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var editedPrompt: String
+
+    init(
+        draft: ForkStepDraft,
+        tint: Color,
+        onConfirm: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.draft = draft
+        self.tint = tint
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+        _editedPrompt = State(initialValue: draft.run.prompt)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("从步骤「\(draft.step.title)」分叉续跑")
+                        .font(.headline.weight(.bold))
+                    Text("可在此修改任务指令；如果该步骤包含 checkpointJSON，续跑时会自动恢复检查点上下文。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let cp = draft.step.checkpointJSON, !cp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("已捕获步骤检查点", systemImage: "bookmark.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(tint)
+                        Text(cp)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.platformControlBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+
+                Text("分叉后的任务指令")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+
+                TextEditor(text: $editedPrompt)
+                    .font(.callout)
+                    .frame(minHeight: 140)
+                    .padding(8)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.platformControlBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Spacer(minLength: 0)
+
+                HStack {
+                    Spacer()
+                    Button("取消", action: onCancel)
+                        .buttonStyle(.bordered)
+                    Button("创建分叉并续跑") {
+                        onConfirm(editedPrompt)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint)
+                }
+            }
+            .padding(20)
+            .navigationTitle("分叉续跑")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 360)
+        #endif
+    }
 }

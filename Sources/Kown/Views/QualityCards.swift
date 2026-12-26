@@ -61,18 +61,45 @@ struct SelfRevisionCard: View {
 }
 
 /// 事实核查结果卡:逐条论断 + 判定徽章(已验证 / 存疑 / 无法核实)+ 来源。
+/// 当存在「存疑(doubtful)」条目时,底部提供「按上述结论一键修订终稿」闭环按钮与修订前后对比视图。
 struct FactCheckCard: View {
     let result: FactCheckResult
     let providerName: String?
+    var turnID: UUID? = nil
 
     private var tint: Color { Color(red: 0.20, green: 0.62, blue: 0.45) }
 
+    /// 存疑条目数 —— 存在存疑条目时开启一键修订闭环。
+    private var doubtfulCount: Int {
+        result.claims.filter { $0.verdict == "doubtful" }.count
+    }
+
+    private var resolvedTurnID: UUID? {
+        MoAAndStitchStore.shared.resolveTurnID(forFactCheck: result, explicitTurnID: turnID)
+    }
+
+    private var patchKey: String? {
+        resolvedTurnID.map { MoAAndStitchStore.patchKey(turnID: $0, source: .factCheck) }
+    }
+
     var body: some View {
+        let store = MoAAndStitchStore.shared
+        let isPatching = patchKey.map { store.patchingKeys.contains($0) } ?? false
+        let patchResult = patchKey.flatMap { store.qualityPatchesByKey[$0] }
+        let patchError = patchKey.flatMap { store.patchErrorsByKey[$0] }
+
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.shield")
                     .font(.caption.weight(.bold)).foregroundStyle(tint)
                 Text("事实核查(\(result.claims.count))").font(.caption.weight(.bold)).foregroundStyle(tint)
+                if doubtfulCount > 0 {
+                    Text("\(doubtfulCount) 条存疑")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color(red: 0.86, green: 0.45, blue: 0.16))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Color(red: 0.86, green: 0.45, blue: 0.16).opacity(0.14), in: Capsule())
+                }
                 Spacer()
                 if let name = providerName {
                     Text(name).font(.caption2.weight(.bold)).foregroundStyle(tint)
@@ -82,6 +109,19 @@ struct FactCheckCard: View {
             }
             ForEach(result.claims) { claim in
                 claimRow(claim)
+            }
+
+            if doubtfulCount > 0 {
+                QualityPatchFooterSection(
+                    tint: tint,
+                    issueDescription: "发现 \(doubtfulCount) 条存疑论断",
+                    isPatching: isPatching,
+                    error: patchError,
+                    patch: patchResult,
+                    onPatch: {
+                        store.triggerFactCheckPatch(result: result, explicitTurnID: turnID)
+                    }
+                )
             }
         }
         .padding(14)
@@ -352,21 +392,36 @@ struct SynthesisSection: View {
 }
 
 /// 红队压测结果卡:逐条「攻击 → 辩护/改口」+ 类型徽章 + 红队整体结论。视觉对齐 `FactCheckCard`(红色调=对抗)。
+/// 当存在「改口(conceded)」条目时,底部提供「按上述结论一键修订终稿」闭环按钮与修订前后对比视图。
 struct RedTeamCard: View {
     let result: RedTeamResult
     /// 红队(对手模型)展示名。
     let redName: String?
     /// 辩护方展示名。
     let defenderName: String?
+    var turnID: UUID? = nil
 
     private var tint: Color { Color(red: 0.82, green: 0.30, blue: 0.26) }
 
-    /// 改口(承认问题)的攻击数 —— 头部摘要用。
+    /// 改口(承认问题)的攻击数 —— 头部摘要与闭环修订触发条件共用。
     private var concededCount: Int {
         result.attacks.filter { $0.resolution == "conceded" }.count
     }
 
+    private var resolvedTurnID: UUID? {
+        MoAAndStitchStore.shared.resolveTurnID(forRedTeam: result, explicitTurnID: turnID)
+    }
+
+    private var patchKey: String? {
+        resolvedTurnID.map { MoAAndStitchStore.patchKey(turnID: $0, source: .redTeam) }
+    }
+
     var body: some View {
+        let store = MoAAndStitchStore.shared
+        let isPatching = patchKey.map { store.patchingKeys.contains($0) } ?? false
+        let patchResult = patchKey.flatMap { store.qualityPatchesByKey[$0] }
+        let patchError = patchKey.flatMap { store.patchErrorsByKey[$0] }
+
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "shield.lefthalf.filled.badge.checkmark")
@@ -398,6 +453,19 @@ struct RedTeamCard: View {
 
             ForEach(result.attacks) { attack in
                 attackRow(attack)
+            }
+
+            if concededCount > 0 {
+                QualityPatchFooterSection(
+                    tint: tint,
+                    issueDescription: "存在 \(concededCount) 处改口项",
+                    isPatching: isPatching,
+                    error: patchError,
+                    patch: patchResult,
+                    onPatch: {
+                        store.triggerRedTeamPatch(result: result, explicitTurnID: turnID)
+                    }
+                )
             }
         }
         .padding(14)
@@ -474,6 +542,215 @@ struct RedTeamCard: View {
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background(color.opacity(0.12), in: Capsule())
             .fixedSize()
+    }
+}
+
+/// 红队压测 / 事实核查底部的「按上述结论一键修订终稿」闭环操作条与修订前后对比视图。
+private struct QualityPatchFooterSection: View {
+    let tint: Color
+    let issueDescription: String
+    let isPatching: Bool
+    let error: String?
+    let patch: QualityPatchResult?
+    let onPatch: () -> Void
+
+    private enum DisplayMode { case diff, revised }
+    @State private var displayMode: DisplayMode = .diff
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Rectangle()
+                .fill(tint.opacity(0.18))
+                .frame(height: 1)
+                .padding(.top, 2)
+
+            HStack(spacing: 8) {
+                Button(action: onPatch) {
+                    HStack(spacing: 6) {
+                        if isPatching {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "wrench.and.screwdriver.fill")
+                                .font(.caption.weight(.bold))
+                        }
+                        Text(isPatching ? "正在定向修订终稿…" : (patch == nil ? "按上述结论一键修订终稿" : "重新按结论修订"))
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background(
+                        LinearGradient(
+                            colors: [tint, tint.opacity(0.78)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isPatching)
+
+                Text(issueDescription)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+            }
+
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let patch {
+                patchComparisonCard(patch)
+            }
+        }
+    }
+
+    private func patchComparisonCard(_ patch: QualityPatchResult) -> some View {
+        let diffLines = TextDiff.diff(old: patch.originalAnswer, new: patch.revisedAnswer)
+        let stats = TextDiff.stats(diffLines)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(patch.source.title, systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color(red: 0.16, green: 0.62, blue: 0.42))
+                Text("+\(stats.added) / -\(stats.removed) 行")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                Spacer(minLength: 4)
+                Text(patch.providerLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if !patch.changeSummary.isEmpty {
+                Text(patch.changeSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    modeTab("修订前后对比", mode: .diff)
+                    modeTab("修补后终稿", mode: .revised)
+                }
+                .padding(2.5)
+                .background(Color.secondary.opacity(0.10), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Button {
+                    Platform.copyText(patch.revisedAnswer)
+                    withAnimation(.easeInOut(duration: 0.16)) { copied = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        withAnimation(.easeInOut(duration: 0.16)) { copied = false }
+                    }
+                } label: {
+                    Label(copied ? "已复制" : "复制修订稿", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copied ? .green : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background((copied ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if displayMode == .diff {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(diffLines) { line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(prefixSymbol(line.kind))
+                                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                .foregroundStyle(lineColor(line.kind))
+                                .frame(width: 12, alignment: .center)
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(line.kind == .equal ? .secondary : .primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(lineBackground(line.kind), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+                .padding(8)
+                .background(Color.platformTextBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                MarkdownText(text: patch.revisedAnswer)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.platformTextBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(red: 0.16, green: 0.62, blue: 0.42).opacity(0.26), lineWidth: 1)
+        }
+    }
+
+    private func modeTab(_ title: String, mode: DisplayMode) -> some View {
+        let selected = displayMode == mode
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) { displayMode = mode }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(selected ? Color.white : .secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background {
+                    if selected { Capsule().fill(tint) }
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func prefixSymbol(_ kind: TextDiff.Kind) -> String {
+        switch kind {
+        case .equal:  return " "
+        case .insert: return "+"
+        case .delete: return "-"
+        }
+    }
+
+    private func lineColor(_ kind: TextDiff.Kind) -> Color {
+        switch kind {
+        case .equal:  return .secondary
+        case .insert: return Color(red: 0.16, green: 0.62, blue: 0.40)
+        case .delete: return Color(red: 0.84, green: 0.28, blue: 0.24)
+        }
+    }
+
+    private func lineBackground(_ kind: TextDiff.Kind) -> Color {
+        switch kind {
+        case .equal:  return .clear
+        case .insert: return Color(red: 0.16, green: 0.62, blue: 0.40).opacity(0.11)
+        case .delete: return Color(red: 0.84, green: 0.28, blue: 0.24).opacity(0.11)
+        }
     }
 }
 
