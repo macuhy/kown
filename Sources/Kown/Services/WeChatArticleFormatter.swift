@@ -1,4 +1,10 @@
 import Foundation
+import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // MARK: - 微信公众号内联 CSS 富文本数据模型
 
@@ -256,6 +262,8 @@ struct WeChatFormattingOptions: Equatable, Sendable {
     var authorName: String?
     /// 发布日期文本（可选）。
     var publishDateText: String?
+    /// SafeShare 导出脱敏配置（默认开启 `.safeDefault`，自动拦截手机号、邮箱、身份证、银行卡与 API 密钥）。
+    var sanitization: ExportSanitizationOptions
 
     init(
         theme: WeChatArticleTheme = .techDeepBlue,
@@ -266,7 +274,8 @@ struct WeChatFormattingOptions: Equatable, Sendable {
         articleTitle: String? = nil,
         leadSummary: String? = nil,
         authorName: String? = nil,
-        publishDateText: String? = nil
+        publishDateText: String? = nil,
+        sanitization: ExportSanitizationOptions = .safeDefault
     ) {
         self.theme = theme
         self.extractExternalLinksToFootnotes = extractExternalLinksToFootnotes
@@ -277,6 +286,7 @@ struct WeChatFormattingOptions: Equatable, Sendable {
         self.leadSummary = leadSummary
         self.authorName = authorName
         self.publishDateText = publishDateText
+        self.sanitization = sanitization
     }
 }
 
@@ -298,6 +308,70 @@ struct WeChatFormattedArticle: Equatable, Sendable {
     let hasRoundtableCard: Bool
     /// SafeShare 脱敏报告（默认 `.clean`，接入脱敏管线后记录实时命中统计）。
     let sanitizationReport: ExportSanitizationReport
+}
+
+// MARK: - 跨平台富文本剪贴板双写模型
+
+/// 面向微信公众号后台一键 `⌘V` 粘贴的富文本剪贴板载荷（HTML + 纯文本双通道）。
+struct WeChatClipboardPayload: Equatable, Sendable {
+    /// 写入剪贴板 `public.html` / `.html` 通道的 UTF-8 内联 CSS 富文本（含 `<meta charset="utf-8">` 防中文乱码，零 `<style>` 残留）。
+    let html: String
+    /// 写入剪贴板 `public.utf8-plain-text` / `.string` 通道的纯文本兜底内容。
+    let plainText: String
+    /// 使用的排版皮肤。
+    let theme: WeChatArticleTheme
+    /// 已提取的文末外链脚注数量。
+    let footnoteCount: Int
+    /// SafeShare 脱敏报告。
+    let sanitizationReport: ExportSanitizationReport
+}
+
+/// 跨平台剪贴板双写执行结果。
+struct WeChatClipboardWriteResult: Equatable, Sendable {
+    let wroteHTML: Bool
+    let wrotePlainText: Bool
+    let htmlByteCount: Int
+    let plainTextByteCount: Int
+    let sanitizationReport: ExportSanitizationReport
+    let statusMessage: String
+
+    /// HTML 与纯文本双通道均写入成功。
+    var succeeded: Bool { wroteHTML && wrotePlainText }
+}
+
+/// 跨平台富文本剪贴板写入后端协议（便于单测注入内存桩，避免污染系统剪贴板）。
+protocol WeChatClipboardBackend: Sendable {
+    @MainActor
+    func write(html: String, plainText: String) -> (wroteHTML: Bool, wrotePlainText: Bool)
+}
+
+/// 默认系统剪贴板双写后端：
+/// - macOS：`NSPasteboard.general` 同时写入 `.html` 与 `.string`；
+/// - iOS：`UIPasteboard.general` 同时写入 `"public.html"`（UTF-8 Data）与 `"public.utf8-plain-text"`。
+struct SystemWeChatClipboardBackend: WeChatClipboardBackend {
+    init() {}
+
+    @MainActor
+    func write(html: String, plainText: String) -> (wroteHTML: Bool, wrotePlainText: Bool) {
+        #if os(macOS)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        let htmlOK = item.setString(html, forType: .html)
+        let plainOK = item.setString(plainText, forType: .string)
+        let committed = pasteboard.writeObjects([item])
+        return (committed && htmlOK, committed && plainOK)
+        #else
+        let pasteboard = UIPasteboard.general
+        let htmlData = Data(html.utf8)
+        let item: [String: Any] = [
+            "public.html": htmlData,
+            UTType.utf8PlainText.identifier: plainText
+        ]
+        pasteboard.setItems([item], options: [:])
+        return (!htmlData.isEmpty, !plainText.isEmpty)
+        #endif
+    }
 }
 
 // MARK: - 微信公众号 100% 内联 CSS 转换引擎
@@ -362,20 +436,31 @@ enum WeChatArticleFormatter {
 
     // MARK: - 公开编译入口
 
-    /// 将 Markdown 文本（及可选 AI 圆桌卡片）编译为 100% 内联 CSS 的微信公众号 `<section style="...">` 富文本。
+    /// 将 Markdown 文本（及可选 AI 圆桌卡片）经 SafeShare 脱敏后，编译为 100% 内联 CSS 的微信公众号 `<section style="...">` 富文本。
     static func format(
         markdown: String,
         options: WeChatFormattingOptions = WeChatFormattingOptions(),
         roundtable: WeChatRoundtableCard? = nil
     ) -> WeChatFormattedArticle {
-        let theme = options.theme
+        let sanitizedInput = applySafeShareSanitization(
+            markdown: markdown,
+            options: options,
+            roundtable: roundtable
+        )
+
+        let safeMarkdown = sanitizedInput.markdown
+        let safeOptions = sanitizedInput.options
+        let safeRoundtable = sanitizedInput.roundtable
+        let report = sanitizedInput.report
+
+        let theme = safeOptions.theme
         let tokens = theme.styleTokens
-        let charCount = effectiveCharacterCount(markdown)
+        let charCount = effectiveCharacterCount(safeMarkdown)
         let readingMinutes = estimatedReadingMinutes(characterCount: charCount)
 
-        let headerHTML = options.includeReadingHeader
+        let headerHTML = safeOptions.includeReadingHeader
             ? renderReadingHeaderHTML(
-                options: options,
+                options: safeOptions,
                 characterCount: charCount,
                 readingMinutes: readingMinutes,
                 theme: theme
@@ -384,8 +469,8 @@ enum WeChatArticleFormatter {
 
         let roundtableHTML: String
         let hasRoundtable: Bool
-        if options.includeRoundtableCard, let roundtable, !roundtable.entries.isEmpty {
-            roundtableHTML = renderRoundtableCardHTML(roundtable, theme: theme)
+        if safeOptions.includeRoundtableCard, let safeRoundtable, !safeRoundtable.entries.isEmpty {
+            roundtableHTML = renderRoundtableCardHTML(safeRoundtable, theme: theme)
             hasRoundtable = true
         } else {
             roundtableHTML = ""
@@ -393,14 +478,146 @@ enum WeChatArticleFormatter {
         }
 
         return compile(
-            markdown: markdown,
-            options: options,
+            markdown: safeMarkdown,
+            options: safeOptions,
             tokens: tokens,
-            sanitizationReport: .clean,
+            sanitizationReport: report,
             headerHTML: headerHTML,
             roundtableHTML: roundtableHTML,
             hasRoundtableCard: hasRoundtable
         )
+    }
+
+    // MARK: - 跨平台富文本剪贴板双写（支持公众号后台 ⌘V 原样粘贴）
+
+    /// 将已编译的公众号文章打包为 HTML + 纯文本双通道剪贴板载荷。
+    static func prepareClipboardPayload(
+        from article: WeChatFormattedArticle
+    ) -> WeChatClipboardPayload {
+        // 头部声明 UTF-8 元信息，防止 macOS/iOS 浏览器富文本粘贴管线将中文按 Latin-1 误解码；严禁注入任何 <style> 标签。
+        let clipboardHTML = "<meta charset=\"utf-8\">\n\(article.inlineHTML)"
+        return WeChatClipboardPayload(
+            html: clipboardHTML,
+            plainText: article.plainTextFallback,
+            theme: article.theme,
+            footnoteCount: article.footnotes.count,
+            sanitizationReport: article.sanitizationReport
+        )
+    }
+
+    /// 一站式编译（含 SafeShare 自动脱敏）并打包为富文本剪贴板载荷。
+    static func prepareClipboardPayload(
+        markdown: String,
+        options: WeChatFormattingOptions = WeChatFormattingOptions(),
+        roundtable: WeChatRoundtableCard? = nil
+    ) -> WeChatClipboardPayload {
+        let article = format(markdown: markdown, options: options, roundtable: roundtable)
+        return prepareClipboardPayload(from: article)
+    }
+
+    /// 将编译后的公众号文章双写到跨平台剪贴板（HTML 富文本 + 纯文本兜底），供公众号后台直接 `⌘V` 原样还原全部样式。
+    @MainActor
+    @discardableResult
+    static func copyToClipboard(
+        _ article: WeChatFormattedArticle,
+        backend: any WeChatClipboardBackend = SystemWeChatClipboardBackend()
+    ) -> WeChatClipboardWriteResult {
+        let payload = prepareClipboardPayload(from: article)
+        let (wroteHTML, wrotePlain) = backend.write(html: payload.html, plainText: payload.plainText)
+        let htmlBytes = payload.html.utf8.count
+        let plainBytes = payload.plainText.utf8.count
+
+        let status: String
+        if wroteHTML && wrotePlain {
+            if payload.sanitizationReport.hasSensitiveContent {
+                status = "已复制「\(payload.theme.displayName)」带样式富文本（可直接粘贴至公众号后台）· \(payload.sanitizationReport.summaryText)"
+            } else {
+                status = "已复制「\(payload.theme.displayName)」带样式富文本（HTML + 纯文本双写），可直接 ⌘V 粘贴至公众号编辑器"
+            }
+        } else {
+            status = "剪贴板写入未完全成功（HTML: \(wroteHTML ? "成功" : "失败"), 纯文本: \(wrotePlain ? "成功" : "失败")）"
+        }
+
+        return WeChatClipboardWriteResult(
+            wroteHTML: wroteHTML,
+            wrotePlainText: wrotePlain,
+            htmlByteCount: htmlBytes,
+            plainTextByteCount: plainBytes,
+            sanitizationReport: payload.sanitizationReport,
+            statusMessage: status
+        )
+    }
+
+    /// 从 Markdown 一键执行 SafeShare 脱敏、内联 CSS 编译并双写至跨平台剪贴板。
+    @MainActor
+    @discardableResult
+    static func copyToClipboard(
+        markdown: String,
+        options: WeChatFormattingOptions = WeChatFormattingOptions(),
+        roundtable: WeChatRoundtableCard? = nil,
+        backend: any WeChatClipboardBackend = SystemWeChatClipboardBackend()
+    ) -> WeChatClipboardWriteResult {
+        let article = format(markdown: markdown, options: options, roundtable: roundtable)
+        return copyToClipboard(article, backend: backend)
+    }
+
+    // MARK: - SafeShare 联动脱敏管线
+
+    private static func applySafeShareSanitization(
+        markdown: String,
+        options: WeChatFormattingOptions,
+        roundtable: WeChatRoundtableCard?
+    ) -> (
+        markdown: String,
+        options: WeChatFormattingOptions,
+        roundtable: WeChatRoundtableCard?,
+        report: ExportSanitizationReport
+    ) {
+        let sanitization = options.sanitization
+        guard sanitization.enabled else {
+            return (markdown, options, roundtable, .bypassed)
+        }
+
+        var aggregate = ExportSanitizationReport.clean
+
+        func clean(_ input: String) -> String {
+            guard !input.isEmpty else { return input }
+            let result = ExportSanitizer.sanitize(input, options: sanitization)
+            aggregate.merge(result.report)
+            return result.text
+        }
+
+        func cleanOptional(_ input: String?) -> String? {
+            guard let input else { return nil }
+            return clean(input)
+        }
+
+        let safeMarkdown = clean(markdown)
+        var safeOptions = options
+        safeOptions.articleTitle = cleanOptional(options.articleTitle)
+        safeOptions.leadSummary = cleanOptional(options.leadSummary)
+        safeOptions.authorName = cleanOptional(options.authorName)
+
+        let safeRoundtable: WeChatRoundtableCard? = roundtable.map { card in
+            WeChatRoundtableCard(
+                topic: clean(card.topic),
+                modeLabel: card.modeLabel,
+                consensusSummary: cleanOptional(card.consensusSummary),
+                divergenceNote: cleanOptional(card.divergenceNote),
+                entries: card.entries.map { entry in
+                    WeChatRoundtableEntry(
+                        id: entry.id,
+                        modelName: clean(entry.modelName),
+                        providerLabel: clean(entry.providerLabel),
+                        stanceBadge: entry.stanceBadge,
+                        summary: clean(entry.summary),
+                        isDissenting: entry.isDissenting
+                    )
+                }
+            )
+        }
+
+        return (safeMarkdown, safeOptions, safeRoundtable, aggregate)
     }
 
     /// 直接把一轮 Kown 多模型对话（`Turn`）编译为带「AI 圆桌观点对照框」与「开头导语/阅读时长栏」的公众号文章。
