@@ -502,3 +502,277 @@ enum SocialPosterSkinCatalog {
         swatchAccent: SocialPosterRGB(hex: 0xFFD98E)
     )
 }
+
+// MARK: - 全社媒画幅比例规范 (1:1 / 3:4 / 9:16 / 16:9)
+
+/// 社交海报排版结构模式。
+enum PosterGlanceAspectLayoutMode: String, Equatable, Sendable {
+    /// 1:1 紧凑方图宫格。
+    case squareCompactGrid
+    /// 3:4 小红书杂志封面比例。
+    case editorialPortrait
+    /// 9:16 抖音 / IG Story 大留白高冲击竖屏排版。
+    case verticalStoryImpact
+    /// 16:9 X / B站 / 公众号横版双区 / 1×4 紧凑排版。
+    case landscapeDualZone
+}
+
+/// 全社媒平台画幅比例枚举（3× 渲染严格对齐主流平台像素规范）。
+enum PosterGlanceAspectStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// 1:1 社交方图（3× = 1080×1080px，适配朋友圈 / Instagram / X）。
+    case square1x1
+    /// 3:4 小红书竖版封面（3× = 1080×1440px）。
+    case portrait3x4
+    /// 9:16 竖屏快拍海报（3× = 1080×1920px，适配抖音 / IG Story / 视频号封面）。
+    case story9x16
+    /// 16:9 横版头图（3× = 1600×900px，适配 X / B站 / 公众号横版头图）。
+    case landscape16x9
+
+    var id: String { rawValue }
+
+    var ratioLabel: String {
+        switch self {
+        case .square1x1: return "1:1"
+        case .portrait3x4: return "3:4"
+        case .story9x16: return "9:16"
+        case .landscape16x9: return "16:9"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .square1x1: return "1:1 经典方图"
+        case .portrait3x4: return "3:4 小红书封面"
+        case .story9x16: return "9:16 竖屏快拍"
+        case .landscape16x9: return "16:9 横版头图"
+        }
+    }
+
+    var platformSubtitle: String {
+        switch self {
+        case .square1x1: return "朋友圈 / X"
+        case .portrait3x4: return "小红书主图"
+        case .story9x16: return "抖音 / Story"
+        case .landscape16x9: return "X / B站 / 公众号"
+        }
+    }
+
+    /// 3× 导出目标像素尺寸。
+    var targetPixelSize3x: (width: Int, height: Int) {
+        switch self {
+        case .square1x1: return (1080, 1080)
+        case .portrait3x4: return (1080, 1440)
+        case .story9x16: return (1080, 1920)
+        case .landscape16x9: return (1600, 900)
+        }
+    }
+
+    var pixelSpecLabel: String {
+        let size = targetPixelSize3x
+        return "\(size.width)×\(size.height)"
+    }
+
+    /// 对应 3× 像素目标的精确逻辑点画布尺寸（pointSize × 3.0 == targetPixelSize3x）。
+    var canvasPointSize: CGSize {
+        let px = targetPixelSize3x
+        return CGSize(width: CGFloat(px.width) / 3.0, height: CGFloat(px.height) / 3.0)
+    }
+
+    var aspectRatio: CGFloat {
+        let px = targetPixelSize3x
+        return CGFloat(px.width) / CGFloat(px.height)
+    }
+
+    var fileNameSlug: String {
+        switch self {
+        case .square1x1: return "1x1"
+        case .portrait3x4: return "3x4"
+        case .story9x16: return "9x16"
+        case .landscape16x9: return "16x9"
+        }
+    }
+
+    var layoutMode: PosterGlanceAspectLayoutMode {
+        switch self {
+        case .square1x1: return .squareCompactGrid
+        case .portrait3x4: return .editorialPortrait
+        case .story9x16: return .verticalStoryImpact
+        case .landscape16x9: return .landscapeDualZone
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .square1x1: return "square"
+        case .portrait3x4: return "rectangle.portrait"
+        case .story9x16: return "iphone"
+        case .landscape16x9: return "rectangle"
+        }
+    }
+}
+
+/// 按画幅、风格、卡片数计算的排版度量参数，确保任意比例 3× 渲染零裁切。
+struct PosterGlanceCanvasMetrics: Equatable, Sendable {
+    let canvasSize: CGSize
+    let outerPaddingHorizontal: CGFloat
+    let outerPaddingTop: CGFloat
+    let outerPaddingBottom: CGFloat
+    let titleFontSize: CGFloat
+    let sectionSpacing: CGFloat
+    let bezelOuterPadding: CGFloat
+    let bezelInnerPadding: CGFloat
+    let bezelCornerRadius: CGFloat
+    let innerTrayCornerRadius: CGFloat
+    let cardCornerRadius: CGFloat
+    let cardSpacing: CGFloat
+    let bannerSummarySize: CGFloat
+    let bannerDivergenceSize: CGFloat
+    let bannerHorizontalPadding: CGFloat
+    let bannerVerticalPadding: CGFloat
+    let cardHeaderSize: CGFloat
+    let cardVerdictSize: CGFloat
+    let cardRationaleSize: CGFloat
+    let cardRationaleLineLimit: Int
+    let cardHorizontalPadding: CGFloat
+    let cardVerticalPadding: CGFloat
+    let promptFontSize: CGFloat
+    let promptBadgeSize: CGFloat
+    let gridColumns: Int
+
+    static func resolve(
+        aspect: PosterGlanceAspectStyle,
+        isCompactStyle: Bool,
+        cardCount: Int,
+        hasCreatorFooter: Bool = false
+    ) -> PosterGlanceCanvasMetrics {
+        let size = aspect.canvasPointSize
+        switch aspect {
+        case .square1x1:
+            let cols = cardCount <= 1 ? 1 : (cardCount >= 5 ? 3 : 2)
+            let isDense = cardCount >= 3 || hasCreatorFooter
+            return PosterGlanceCanvasMetrics(
+                canvasSize: size,
+                outerPaddingHorizontal: isCompactStyle ? 10 : 14,
+                outerPaddingTop: isCompactStyle ? 10 : 12,
+                outerPaddingBottom: isCompactStyle ? 10 : 12,
+                titleFontSize: hasCreatorFooter ? 17 : 19,
+                sectionSpacing: hasCreatorFooter ? 6 : 8,
+                bezelOuterPadding: 6,
+                bezelInnerPadding: 6,
+                bezelCornerRadius: 22,
+                innerTrayCornerRadius: 16,
+                cardCornerRadius: 11,
+                cardSpacing: 6,
+                bannerSummarySize: isDense ? 11.5 : 12.5,
+                bannerDivergenceSize: isDense ? 10 : 11,
+                bannerHorizontalPadding: 10,
+                bannerVerticalPadding: hasCreatorFooter ? 6 : 7,
+                cardHeaderSize: 9.5,
+                cardVerdictSize: hasCreatorFooter ? 21 : (cardCount <= 2 ? 32 : 25),
+                cardRationaleSize: hasCreatorFooter ? 9.2 : 10,
+                cardRationaleLineLimit: hasCreatorFooter ? 2 : 2,
+                cardHorizontalPadding: 9,
+                cardVerticalPadding: hasCreatorFooter ? 6 : 8,
+                promptFontSize: 10,
+                promptBadgeSize: 9.5,
+                gridColumns: cols
+            )
+
+        case .portrait3x4:
+            let cols = cardCount <= 1 ? 1 : (cardCount >= 5 ? 3 : 2)
+            return PosterGlanceCanvasMetrics(
+                canvasSize: size,
+                outerPaddingHorizontal: isCompactStyle ? 12 : 16,
+                outerPaddingTop: isCompactStyle ? 12 : 18,
+                outerPaddingBottom: isCompactStyle ? 12 : 16,
+                titleFontSize: hasCreatorFooter ? 21 : 23,
+                sectionSpacing: hasCreatorFooter ? 8 : 11,
+                bezelOuterPadding: 7,
+                bezelInnerPadding: 7,
+                bezelCornerRadius: 24,
+                innerTrayCornerRadius: 17,
+                cardCornerRadius: 12,
+                cardSpacing: 7,
+                bannerSummarySize: 13,
+                bannerDivergenceSize: 11.5,
+                bannerHorizontalPadding: 12,
+                bannerVerticalPadding: 9,
+                cardHeaderSize: 10.5,
+                cardVerdictSize: hasCreatorFooter ? 29 : (cardCount <= 2 ? 38 : 33),
+                cardRationaleSize: hasCreatorFooter ? 10.5 : 11.5,
+                cardRationaleLineLimit: 3,
+                cardHorizontalPadding: 11,
+                cardVerticalPadding: hasCreatorFooter ? 8 : 10,
+                promptFontSize: 11,
+                promptBadgeSize: 10.5,
+                gridColumns: cols
+            )
+
+        case .story9x16:
+            let cols = cardCount <= 1 ? 1 : (cardCount >= 5 ? 3 : 2)
+            return PosterGlanceCanvasMetrics(
+                canvasSize: size,
+                outerPaddingHorizontal: isCompactStyle ? 14 : 18,
+                outerPaddingTop: isCompactStyle ? 22 : 28,
+                outerPaddingBottom: isCompactStyle ? 20 : 24,
+                titleFontSize: 26,
+                sectionSpacing: 14,
+                bezelOuterPadding: 8,
+                bezelInnerPadding: 8,
+                bezelCornerRadius: 26,
+                innerTrayCornerRadius: 18,
+                cardCornerRadius: 13,
+                cardSpacing: 8,
+                bannerSummarySize: 13.5,
+                bannerDivergenceSize: 12,
+                bannerHorizontalPadding: 12,
+                bannerVerticalPadding: 10,
+                cardHeaderSize: 11,
+                cardVerdictSize: cardCount <= 2 ? 42 : 36,
+                cardRationaleSize: 12,
+                cardRationaleLineLimit: 3,
+                cardHorizontalPadding: 12,
+                cardVerticalPadding: 12,
+                promptFontSize: 11.5,
+                promptBadgeSize: 11,
+                gridColumns: cols
+            )
+
+        case .landscape16x9:
+            // 16:9 紧凑卡片版使用 1×4 横排；大标题海报版使用左信息+右 2×2 双区排版
+            let cols: Int
+            if isCompactStyle {
+                cols = max(1, min(cardCount, 4))
+            } else {
+                cols = cardCount <= 1 ? 1 : 2
+            }
+            return PosterGlanceCanvasMetrics(
+                canvasSize: size,
+                outerPaddingHorizontal: isCompactStyle ? 12 : 16,
+                outerPaddingTop: isCompactStyle ? 10 : 14,
+                outerPaddingBottom: isCompactStyle ? 10 : 14,
+                titleFontSize: hasCreatorFooter ? 17.5 : 19.5,
+                sectionSpacing: 8,
+                bezelOuterPadding: 6,
+                bezelInnerPadding: 6,
+                bezelCornerRadius: 20,
+                innerTrayCornerRadius: 14,
+                cardCornerRadius: 11,
+                cardSpacing: 6,
+                bannerSummarySize: 11.5,
+                bannerDivergenceSize: 10,
+                bannerHorizontalPadding: 10,
+                bannerVerticalPadding: 7,
+                cardHeaderSize: 9.5,
+                cardVerdictSize: isCompactStyle ? 26 : (cardCount <= 2 ? 34 : 26),
+                cardRationaleSize: 10,
+                cardRationaleLineLimit: 3,
+                cardHorizontalPadding: 9,
+                cardVerticalPadding: 8,
+                promptFontSize: 10,
+                promptBadgeSize: 9.5,
+                gridColumns: cols
+            )
+        }
+    }
+}
