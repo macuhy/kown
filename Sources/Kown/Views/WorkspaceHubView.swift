@@ -145,7 +145,7 @@ enum WorkspaceHubSection: String, CaseIterable, Identifiable, Hashable, Sendable
     var subtitle: String {
         switch self {
         case .inboxAndAutonomous:     return "项目启动台、AI 待办、Agent 运行审批、连接器与跨设备配对"
-        case .meetingAndDeliverables: return "会议闭环、交付物、SafeShare、画廊盲测、双人播客与面对面同传"
+        case .meetingAndDeliverables: return "社媒创作中心、会议闭环、交付物、SafeShare、画廊盲测、双人播客与同传"
         case .modelInsightsAndEval:   return "模型体检、胜率榜、回归评测、用量与成本预算"
         case .skillsAndAutomation:    return "技能库、技能包市场、流程模板、自动化与定时任务"
         }
@@ -174,7 +174,12 @@ enum WorkspaceHubSection: String, CaseIterable, Identifiable, Hashable, Sendable
         case .inboxAndAutonomous:
             return [.projectLaunchpad, .taskInbox, .agentRuns, .connectorHub, .devicePairing]
         case .meetingAndDeliverables:
-            return [.meetingWorkflow, .deliverables, .safeShareStudio, .storePreviewStage, .imageArena, .podcastStudio, .duoInterpreter]
+            return [
+                .socialMediaHub, .socialXhsCarousel, .socialWechatStudio, .socialThreadComposer,
+                .socialVideoTeleprompter, .socialAudiogramQuote, .socialHotTopicRadar,
+                .meetingWorkflow, .deliverables, .safeShareStudio, .storePreviewStage,
+                .imageArena, .podcastStudio, .duoInterpreter
+            ]
         case .modelInsightsAndEval:
             return [.modelDoctor, .leaderboard, .eval, .usageDashboard, .costBudget, .evidenceCoverage]
         case .skillsAndAutomation:
@@ -259,7 +264,14 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
     case agentRuns
     case connectorHub
     case devicePairing
-    // 2. 会议与交付创作
+    // 2. 会议与交付创作（含社媒创作中心与核心工坊直达）
+    case socialMediaHub
+    case socialXhsCarousel
+    case socialWechatStudio
+    case socialThreadComposer
+    case socialVideoTeleprompter
+    case socialAudiogramQuote
+    case socialHotTopicRadar
     case meetingWorkflow
     case deliverables
     case safeShareStudio
@@ -290,8 +302,15 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .taskInbox:           return "AI 待办收件箱"
         case .agentRuns:           return "Agent 运行中心"
         case .connectorHub:        return "连接器总览"
-        case .devicePairing:       return "跨设备扫码加密配对"
-        case .meetingWorkflow:     return "会议闭环工作台"
+        case .devicePairing:           return "跨设备扫码加密配对"
+        case .socialMediaHub:          return "社媒创作中心"
+        case .socialXhsCarousel:       return "小红书轮播工坊"
+        case .socialWechatStudio:      return "公众号与朋友圈"
+        case .socialThreadComposer:    return "X 串推 / 微博拆楼"
+        case .socialVideoTeleprompter: return "短视频提词器"
+        case .socialAudiogramQuote:    return "声波视频与金句"
+        case .socialHotTopicRadar:     return "社媒热点雷达"
+        case .meetingWorkflow:         return "会议闭环工作台"
         case .deliverables:        return "交付物工作室"
         case .safeShareStudio:     return "SafeShare 对战分享 & 表格导出"
         case .storePreviewStage:   return "宣传预览舞台"
@@ -319,8 +338,15 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .taskInbox:           return "tray.full.fill"
         case .agentRuns:           return "list.bullet.rectangle.portrait"
         case .connectorHub:        return "point.3.connected.trianglepath.dotted"
-        case .devicePairing:       return "qrcode.viewfinder"
-        case .meetingWorkflow:     return "person.2.wave.2"
+        case .devicePairing:           return "qrcode.viewfinder"
+        case .socialMediaHub:          return "megaphone.fill"
+        case .socialXhsCarousel:       return "square.stack.3d.up.fill"
+        case .socialWechatStudio:      return "doc.richtext.fill"
+        case .socialThreadComposer:    return "text.bubble.fill"
+        case .socialVideoTeleprompter: return "video.fill"
+        case .socialAudiogramQuote:    return "waveform.circle.fill"
+        case .socialHotTopicRadar:     return "flame.fill"
+        case .meetingWorkflow:         return "person.2.wave.2"
         case .deliverables:        return "shippingbox.and.arrow.backward.fill"
         case .safeShareStudio:     return "shield.checkered"
         case .storePreviewStage:   return "rectangle.grid.2x2.fill"
@@ -346,7 +372,10 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .projectLaunchpad, .taskInbox, .agentRuns, .connectorHub, .devicePairing:
             return .inboxAndAutonomous
-        case .meetingWorkflow, .deliverables, .safeShareStudio, .storePreviewStage, .imageArena, .podcastStudio, .duoInterpreter:
+        case .socialMediaHub, .socialXhsCarousel, .socialWechatStudio, .socialThreadComposer,
+             .socialVideoTeleprompter, .socialAudiogramQuote, .socialHotTopicRadar,
+             .meetingWorkflow, .deliverables, .safeShareStudio, .storePreviewStage,
+             .imageArena, .podcastStudio, .duoInterpreter:
             return .meetingAndDeliverables
         case .modelDoctor, .leaderboard, .eval, .usageDashboard, .costBudget, .evidenceCoverage:
             return .modelInsightsAndEval
@@ -371,6 +400,7 @@ struct WorkspaceHubView: View {
     @State private var showStorePreviewStage = false
     @State private var storeStageInitialStoreMode = false
     @State private var activeFlagshipSheet: WorkspaceHubFlagshipLauncher?
+    @State private var activeSocialRequest: SocialStudioTurnRequest?
     @State private var safeShareStatus: String?
     @State private var safeShareSanitizeEnabled: Bool = ExportSanitizer.isDefaultEnabled
     @State private var battleBlindDefault: Bool = true
@@ -442,6 +472,23 @@ struct WorkspaceHubView: View {
                     launchStageQuestion(question)
                 }
             )
+        }
+        .sheet(item: $activeSocialRequest) { req in
+            SocialStudioRouterSheet(
+                viewModel: viewModel,
+                request: req,
+                onDismissParent: {
+                    activeSocialRequest = nil
+                    dismiss()
+                }
+            )
+            #if os(iOS)
+            .presentationDetents([.large])
+            .presentationSizing(.page)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationContentInteraction(.scrolls)
+            #endif
         }
         .kownEraseToAnyView()
     }
@@ -658,6 +705,59 @@ struct WorkspaceHubView: View {
     private var flagshipQuickLaunchStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
+                // 社媒创作中心（Social Studio）旗舰启动卡
+                Button {
+                    selectedSection = .meetingAndDeliverables
+                    selectedTool = .socialMediaHub
+                    activeSocialRequest = SocialStudioTurnRequest(conversation: viewModel.selectedConversation)
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.callout.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.94, green: 0.25, blue: 0.34),
+                                        Color(red: 0.92, green: 0.48, blue: 0.20)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text("社媒创作中心")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("Social Studio")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color(red: 0.92, green: 0.30, blue: 0.32), in: Capsule())
+                            }
+                            Text("小红书轮播 · 公众号排版 · X串推 · 提词器 · 声波视频 · 热点雷达")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(Color(red: 0.94, green: 0.30, blue: 0.32).opacity(0.42), lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开社媒创作中心（Social Studio）")
+
                 // 宣传预览舞台直达卡片（四个 AI，一眼看结论 + App Store 多尺寸 PNG 导出）
                 Button {
                     selectedSection = .meetingAndDeliverables
@@ -807,6 +907,27 @@ struct WorkspaceHubView: View {
             ConnectorHubView()
         case .devicePairing:
             devicePairingHubView
+        case .socialMediaHub:
+            SocialStudioRouterSheet(
+                viewModel: viewModel,
+                request: SocialStudioTurnRequest(conversation: viewModel.selectedConversation),
+                embedded: true,
+                onDismissParent: { dismiss() }
+            )
+            .id("hub-social-\(ctx.conversationID?.uuidString ?? "empty")-\(ctx.turnCount)")
+            .kownEraseToAnyView()
+        case .socialXhsCarousel:
+            socialShortcutToolView(slot: .xhsCarousel, ctx: ctx)
+        case .socialWechatStudio:
+            socialShortcutToolView(slot: .wechatMoments, ctx: ctx)
+        case .socialThreadComposer:
+            socialShortcutToolView(slot: .xThreadWeibo, ctx: ctx)
+        case .socialVideoTeleprompter:
+            socialShortcutToolView(slot: .videoTeleprompter, ctx: ctx)
+        case .socialAudiogramQuote:
+            socialShortcutToolView(slot: .podcastAudiogram, ctx: ctx)
+        case .socialHotTopicRadar:
+            socialShortcutToolView(slot: .hotTopicRadar, ctx: ctx)
         case .meetingWorkflow:
             MeetingWorkflowView(
                 title: ctx.isLiveContext ? ctx.title : MeetingWorkflowExampleCopy.title,
@@ -1286,6 +1407,56 @@ struct WorkspaceHubView: View {
             .padding(20)
             .frame(maxWidth: 880, alignment: .leading)
         }
+    }
+
+    private func socialShortcutToolView(slot: SocialWorkshopSlot, ctx: WorkspaceHubContext) -> AnyView {
+        let snapshot = SocialStudioContextSnapshot.build(from: viewModel)
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Label(slot.title, systemImage: slot.symbol)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(slot.tint)
+                Spacer(minLength: 8)
+                Button {
+                    activeSocialRequest = SocialStudioTurnRequest(
+                        conversation: viewModel.selectedConversation,
+                        initialWorkshop: slot
+                    )
+                } label: {
+                    Label("独立弹窗打开", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    selectedTool = .socialMediaHub
+                } label: {
+                    Label("全部 9 大工坊", systemImage: "megaphone.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color.platformControlBackground.opacity(0.45))
+
+            Divider()
+
+            SocialStudioWorkshopContainer(
+                slot: slot,
+                context: snapshot,
+                onLaunchInCouncil: { prompt in
+                    launchStageQuestion(prompt)
+                },
+                onDismiss: {
+                    selectedTool = .socialMediaHub
+                }
+            )
+            .id("hub-social-slot-\(slot.rawValue)-\(ctx.conversationID?.uuidString ?? "empty")-\(ctx.turnCount)")
+        }
+        .kownEraseToAnyView()
     }
 
     private func launchStageQuestion(_ question: String) {

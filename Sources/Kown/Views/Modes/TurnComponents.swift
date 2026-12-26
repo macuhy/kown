@@ -331,6 +331,8 @@ struct AnswerFooterBar: View {
     var onRegenerate: ((UUID) -> Void)? = nil
     /// 隐式偏好写入目标（默认全局 `.shared`，单测可注入隔离内存实例）。
     var preferenceStore: PreferenceProfileStore = .shared
+    /// 可选自定义「转社媒」回调；未提供时自动走顶层 `@Environment(\.openSocialStudio)`。
+    var onOpenSocialStudio: (() -> Void)? = nil
 
     @State private var copied = false
     @State private var imageCopied = false
@@ -338,6 +340,7 @@ struct AnswerFooterBar: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     @Environment(\.panelColumnWidth) private var panelColumnWidth
+    @Environment(\.openSocialStudio) private var openSocialStudio
 
     private var isCompactEnvironment: Bool {
         #if os(iOS)
@@ -582,6 +585,28 @@ struct AnswerFooterBar: View {
             }
             .buttonStyle(.plain)
             .help("整理为交付物并发布/导出")
+
+            Button {
+                if let onOpenSocialStudio {
+                    onOpenSocialStudio()
+                } else {
+                    openSocialStudio(
+                        SocialStudioTurnRequest(
+                            sourceTitle: deliverableTitle ?? promptContext ?? "\(providerName) 回答",
+                            sourceText: text
+                        )
+                    )
+                }
+            } label: {
+                FooterActionChip(
+                    title: "转社媒",
+                    systemImage: "sparkles.rectangle.stack",
+                    tint: Color(red: 0.90, green: 0.32, blue: 0.34),
+                    density: density
+                )
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .help("一键转小红书轮播、公众号排版、X 串推或短视频提词")
         }
     }
 }
@@ -1118,6 +1143,7 @@ struct HistoricalResponseCard: View {
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     /// 多模型网格中单卡估算宽度（Duo 7.6" 内屏双列约 270–360pt）。
     @Environment(\.panelColumnWidth) private var panelColumnWidth
+    @Environment(\.openSocialStudio) private var openSocialStudio
     /// iOS 紧凑宽度:footer 动作按钮只显示图标,避免窄卡片里文字被逐字竖排。
     /// 窄列也改回短标题。只显示图标时，保存会单独换到下一行，和交付分不清。
     private var compactFooter: Bool {
@@ -1576,6 +1602,23 @@ struct HistoricalResponseCard: View {
             }
             .buttonStyle(.plain)
             .help("整理为交付物并发布/导出")
+
+            Button {
+                openSocialStudio(
+                    SocialStudioTurnRequest(
+                        sourceTitle: "\(config.displayName) 观点精华",
+                        sourceText: text
+                    )
+                )
+            } label: {
+                chipLabel(
+                    "转社媒",
+                    systemImage: "sparkles.rectangle.stack",
+                    tint: Color(red: 0.90, green: 0.32, blue: 0.34)
+                )
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .help("一键转小红书轮播、公众号排版、X 串推或短视频提词")
         }
     }
 

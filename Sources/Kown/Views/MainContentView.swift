@@ -45,6 +45,8 @@ struct MainContentView: View {
     @State private var showBatch = false
     /// 「一眼看结论」多模型分享海报实时预览弹窗载荷。
     @State private var glancePosterRequest: PosterGlanceShareRequest?
+    /// 顶层「转社媒」创作中心弹窗载荷（严守单一顶层 sheet + AnyView 浅栈）。
+    @State private var socialStudioRequest: SocialStudioTurnRequest?
     #if os(iOS)
     /// 很矮的窗口里，更多操作改用可滚动列表，避免菜单底部的导出项落到屏幕外。
     @State private var showSessionActionsSheet = false
@@ -369,6 +371,24 @@ struct MainContentView: View {
                 .presentationCornerRadius(28)
                 .presentationContentInteraction(.scrolls)
                 #endif
+        }
+        .kownEraseToAnyView()
+        .environment(\.openSocialStudio, OpenSocialStudioAction { req in
+            socialStudioRequest = req
+        })
+        .sheet(item: $socialStudioRequest) { req in
+            SocialStudioRouterSheet(
+                viewModel: viewModel,
+                request: req,
+                onDismissParent: { socialStudioRequest = nil }
+            )
+            #if os(iOS)
+            .presentationDetents([.large])
+            .presentationSizing(.page)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationContentInteraction(.scrolls)
+            #endif
         }
         .kownEraseToAnyView()
         .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding( // pragma: allowlist secret

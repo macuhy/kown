@@ -37,6 +37,7 @@ struct CouncilTurnsView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.openSocialStudio) private var openSocialStudio
 
     private var stacksVertically: Bool {
         #if os(iOS)
@@ -97,6 +98,9 @@ struct CouncilTurnsView: View {
                     },
                     onAskAgain: { reaskTurn(turn) },
                     onSharePoster: { shareTurnPoster(turn) },
+                    onOpenSocialStudio: {
+                        openSocialStudio(SocialStudioTurnRequest(conversation: conversation, targetTurn: turn))
+                    },
                     onEditTurn: onEditTurn.map { f in { f(turn.id) } },
                     onFoldTurn: {
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {

@@ -82,6 +82,7 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
 
         static let erasureModifierNames: Set<String> = [
             ".eraseToAnyView",
+            ".kownEraseToAnyView",
             ".anyView"
         ]
 
@@ -142,6 +143,7 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
             let hasErasure = source.contains("AnyView(")
                 || source.contains("eraseView(")
                 || source.contains(".eraseToAnyView(")
+                || source.contains(".kownEraseToAnyView(")
                 || source.contains(".anyView(")
 
             return FileScanReport(
@@ -378,12 +380,52 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
         )
     }
 
+    // MARK: - 1.5. Social Media Suite Views Strict Guard
+
+    /// 0.39.0 社交媒体全栈创作工坊（`Sources/Kown/Views/Social/*.swift`）严格栈深门禁：
+    /// 全部新增社媒视图必须包含显式类型擦除边界，单段未擦除修饰符链 ≤ 10，连续弹窗修饰符 ≤ 2。
+    func testSocialSuiteViewsEnforceShallowModifierChainsAndTypeErasure() throws {
+        let socialRoot = Self.viewsRootURL.appendingPathComponent("Social", isDirectory: true)
+        let socialFiles = try Self.allSwiftFiles(under: socialRoot)
+        XCTAssertGreaterThanOrEqual(
+            socialFiles.count,
+            9,
+            "Expected at least 9 SwiftUI view files under Sources/Kown/Views/Social, found \(socialFiles.count)"
+        )
+
+        var violations: [String] = []
+        for fileURL in socialFiles {
+            let relPath = Self.relativeViewPath(for: fileURL, root: Self.viewsRootURL)
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let report = SwiftUIModifierChainScanner.scan(source: source, relativePath: relPath)
+
+            if !report.hasTypeErasureBoundary {
+                violations.append("[\(relPath)] 缺少 kownEraseToAnyView() / AnyView 类型擦除边界")
+            }
+            if let longest = report.maxChain, longest.count > 10 {
+                violations.append(
+                    "[\(relPath):L\(longest.startLine)-L\(longest.endLine)] 未擦除修饰符链达 \(longest.count) 层（社媒视图上限 ≤ 10）：\(longest.summary)"
+                )
+            }
+            if let deepestPresentation = report.maxPresentationChain,
+               deepestPresentation.presentationModifiers.count > 2 {
+                let mods = deepestPresentation.presentationModifiers.map { "\($0.name)@L\($0.line)" }.joined(separator: ", ")
+                violations.append(
+                    "[\(relPath):L\(deepestPresentation.startLine)-L\(deepestPresentation.endLine)] 连续堆叠 \(deepestPresentation.presentationModifiers.count) 个弹窗修饰符（上限 ≤ 2）：\(mods)"
+                )
+            }
+        }
+
+        XCTAssertTrue(
+            violations.isEmpty,
+            "社媒工坊视图栈深护栏检测到违规：\n" + violations.joined(separator: "\n")
+        )
+    }
+
     // MARK: - 2. Repository-Wide Views Stack-Depth Regression Guard
 
     /// 全仓 `Sources/Kown/Views/` 静态扫描护栏：
-    /// 防止任何新增或修改的视图文件再次出现 13+ 层超长链式修饰符或批量堆叠 `.sheet`/`.alert`/`.fileImporter` 的栈溢出炸弹。
-    /// 注：第一路并行加固的首屏主壳层文件（`RootView.swift` / `SidebarView.swift` / `MainContentView.swift`）
-    /// 保留单调递减的过渡上限（只许下降、禁止反弹），待第一路合入后自动继续通过。
+    /// PR #18 已完成首屏主壳层类型擦除加固，现全面收紧全仓上限：单段未擦除修饰符链 ≤ 12，连续弹窗修饰符 ≤ 4（零豁免）。
     func testAllViewsUnderSourcesKownViewsGuardAgainstStackOverflowRegressions() throws {
         let root = Self.viewsRootURL
         let swiftFiles = try Self.allSwiftFiles(under: root)
@@ -395,12 +437,6 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
 
         let globalMaxChainLength = 12
         let globalMaxPresentationStack = 4
-        let track1TransitionalPresentationCeilings: [String: Int] = [
-            "RootView.swift": 8,
-            "Sidebar/SidebarView.swift": 7,
-            "InputBarView.swift": 7,
-            "MainContentView.swift": 5
-        ]
 
         var violations: [String] = []
 
@@ -415,12 +451,11 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
                 )
             }
 
-            let allowedPresentations = track1TransitionalPresentationCeilings[relPath] ?? globalMaxPresentationStack
             if let deepestPresentation = report.maxPresentationChain,
-               deepestPresentation.presentationModifiers.count > allowedPresentations {
+               deepestPresentation.presentationModifiers.count > globalMaxPresentationStack {
                 let mods = deepestPresentation.presentationModifiers.map { "\($0.name)@L\($0.line)" }.joined(separator: ", ")
                 violations.append(
-                    "[\(relPath):L\(deepestPresentation.startLine)-L\(deepestPresentation.endLine)] 连续堆叠 \(deepestPresentation.presentationModifiers.count) 个 .sheet/.alert/.fileImporter 等弹窗修饰符（上限 ≤ \(allowedPresentations)），请使用 AnyView(...) 分段截断：\(mods)"
+                    "[\(relPath):L\(deepestPresentation.startLine)-L\(deepestPresentation.endLine)] 连续堆叠 \(deepestPresentation.presentationModifiers.count) 个 .sheet/.alert/.fileImporter 等弹窗修饰符（上限 ≤ \(globalMaxPresentationStack)），请使用 kownEraseToAnyView() 分段截断：\(mods)"
                 )
             }
         }
