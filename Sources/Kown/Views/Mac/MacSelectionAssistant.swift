@@ -137,7 +137,7 @@ final class MacSelectionAssistant {
         let host = NSHostingController(rootView: root)
         let panel = NSPanel(contentViewController: host)
         // 避免 preferredContentSize 跟随流式状态频繁改窗口尺寸,macOS 26 上会触发 AppKit 约束重入崩溃。
-        panel.setContentSize(NSSize(width: 428, height: 430))
+        panel.setContentSize(NSSize(width: 452, height: 486))
         // 非激活面板:弹出时不把前台 app 的焦点抢走,点按钮才接收事件。
         panel.styleMask = [.titled, .closable, .nonactivatingPanel, .fullSizeContentView]
         panel.titleVisibility = .hidden
@@ -224,11 +224,17 @@ final class SelectionAssistantState {
     let customTemplates: [PromptTemplate]
 
     private(set) var runningTitle: String?
+    private(set) var statusMessage: String?
     private(set) var result = ""
     private(set) var errorText: String?
     private(set) var providerName = ""
     /// 思考型模型正在输出思考、正文还没来(占位文案显示「思考中…」)。
     private(set) var isThinking = false
+    /// 联网查证或网页抓取命中的参考来源链接（可在结果区直接点击打开）。
+    private(set) var sources: [SourceRef] = []
+
+    /// 划选文本中识别出的首个公开 http/https 链接（供「抓取划选链接全文总结」使用）。
+    let detectedURL: URL?
 
     /// 用户指定的生成模型(nil = 自动:主席优先)。跨次唤起持久化。
     private(set) var chosenProviderID: UUID?
@@ -246,6 +252,7 @@ final class SelectionAssistantState {
         self.sourceText = sourceText
         self.sourceApp = sourceApp
         self.axTrusted = AXIsProcessTrusted()
+        self.detectedURL = SelectionURLDetector.extractFirstURL(from: sourceText)
         let d = UserDefaults.standard
         self.chosenProviderID = d.string(forKey: Self.providerKey).flatMap(UUID.init(uuidString:))
         self.chosenModel = d.string(forKey: Self.modelKey).flatMap { $0.isEmpty ? nil : $0 }
@@ -257,15 +264,19 @@ final class SelectionAssistantState {
     }
 
     /// 跑一个动作:把拼好的指令丢给所选模型流式生成。
-    func run(title: String, prompt: String, viewModel: AppViewModel) {
+    func run(title: String, prompt: String, viewModel: AppViewModel, preserveSources: Bool = false) {
         task?.cancel()
         guard let cfg = resolvedConfig(from: viewModel) else {
             errorText = "没有可用的模型,先到设置里启用一个(CLI 除外)。"
             return
         }
         runningTitle = title
+        statusMessage = nil
         result = ""
         errorText = nil
+        if !preserveSources {
+            sources = []
+        }
         providerName = cfg.displayName
 
         task = Task { [weak self] in
@@ -363,10 +374,207 @@ final class SelectionAssistantState {
         }
     }
 
+    /// 「联网查证真伪」：先调用多引擎 `MultiSearchClient` 检索划选论断，再由模型逐条交叉核对真伪。
+    func runFactCheck(viewModel: AppViewModel) {
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorText = "没有可查证的选中文本。"
+            return
+        }
+        guard resolvedConfig(from: viewModel) != nil else {
+            errorText = "没有可用的模型,先到设置里启用一个(CLI 除外)。"
+            return
+        }
+        guard let webSession = MacQuickAgentToolkit.resolveWebSearchSession(allowWhenGlobalSwitchOff: true) else {
+            errorText = "尚未配置可用的联网搜索引擎。请先到设置 ▸ 联网搜索配置 Firecrawl / Tavily / Exa / Brave 或 SearXNG。"
+            return
+        }
+
+        task?.cancel()
+        runningTitle = "联网查证"
+        statusMessage = "正在通过 \(webSession.config.engine.shortName) 检索相关资料…"
+        result = ""
+        errorText = nil
+        sources = []
+
+        let query = MacSelectionProductivityHelpers.buildFactCheckQuery(from: trimmed)
+        let claim = trimmed.count > 2000 ? String(trimmed.prefix(2000)) + "…" : trimmed
+
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let searchClient = MultiSearchClient(
+                    config: webSession.config,
+                    apiKeys: webSession.effectiveAPIKeys
+                )
+                let response = try await searchClient.search(query: query, limit: 5)
+                guard !Task.isCancelled else { return }
+
+                self.sources = response.hits.map {
+                    SourceRef(title: $0.title, url: $0.url, snippet: String($0.snippet.prefix(200)))
+                }
+                let prompt = MacSelectionProductivityHelpers.buildFactCheckPrompt(
+                    claim: claim,
+                    hits: response.hits,
+                    usedEngine: response.usedEngine,
+                    didFallback: response.didFallback
+                )
+                self.statusMessage = nil
+                self.runningTitle = nil
+                self.run(title: "联网查证", prompt: prompt, viewModel: viewModel, preserveSources: true)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.statusMessage = nil
+                self.runningTitle = nil
+                self.errorText = "联网检索失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 「提取为系统待办提醒」：解析划选文本中的时间与待办事项（优先模型结构化提取并由本地规则兜底），直写系统「提醒事项」。
+    func runExtractReminder(viewModel: AppViewModel) {
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorText = "没有可提取为提醒的选中文本。"
+            return
+        }
+
+        task?.cancel()
+        runningTitle = "提取待办提醒"
+        statusMessage = "正在解析时间与待办事项…"
+        result = ""
+        errorText = nil
+        sources = []
+
+        let cfg = resolvedConfig(from: viewModel)
+        providerName = cfg?.displayName ?? "本地规则解析"
+        let clipped = trimmed.count > 2000 ? String(trimmed.prefix(2000)) : trimmed
+
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.statusMessage = nil
+                self.runningTitle = nil
+            }
+
+            var draft: ExtractedReminderDraft?
+            if let cfg {
+                let apiKey = (try? KeychainStore.load(id: cfg.id)) ?? ""
+                let client = ProviderRegistry.client(for: cfg.kind)
+                let prompt = ReminderDraftParser.buildExtractionPrompt(for: clipped)
+                let options = ChatOptions(systemPrompt: nil, temperature: 0.1, maxTokens: 512)
+                var rawJSON = ""
+                do {
+                    for try await chunk in client.stream(prompt: prompt, options: options, config: cfg, apiKey: apiKey) {
+                        if Task.isCancelled { return }
+                        if case .text(let delta) = chunk {
+                            rawJSON += delta
+                        }
+                    }
+                    draft = ReminderDraftParser.parseLLMJSON(rawJSON, originalText: clipped)
+                } catch {
+                    // 模型提取失败时无感回退本地规则解析，不阻塞直写系统提醒。
+                    draft = ReminderDraftParser.parseLocal(clipped)
+                }
+            } else {
+                draft = ReminderDraftParser.parseLocal(clipped)
+            }
+
+            guard !Task.isCancelled else { return }
+            guard let resolvedDraft = draft else {
+                self.errorText = "未能从选中文本中识别出有效的待办事项。"
+                return
+            }
+
+            self.statusMessage = "正在写入系统「提醒事项」…"
+            #if canImport(EventKit)
+            do {
+                let created = try await EventKitService.shared.createReminder(
+                    title: resolvedDraft.title,
+                    notes: resolvedDraft.notes,
+                    due: resolvedDraft.due
+                )
+                guard !Task.isCancelled else { return }
+                let dueLine: String
+                if let due = created.due {
+                    let df = DateFormatter()
+                    df.locale = Locale(identifier: "zh_CN")
+                    df.dateFormat = "yyyy年M月d日 HH:mm"
+                    dueLine = df.string(from: due)
+                } else {
+                    dueLine = "未指定具体时间"
+                }
+                var lines = [
+                    "✅ 已写入系统「提醒事项」",
+                    "• 事项：\(created.title)",
+                    "• 提醒时间：\(dueLine)"
+                ]
+                if let notes = resolvedDraft.notes, !notes.isEmpty {
+                    let preview = notes.count > 120 ? String(notes.prefix(120)) + "…" : notes
+                    lines.append("• 备注：\(preview)")
+                }
+                self.result = lines.joined(separator: "\n")
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.errorText = "写入系统提醒失败：\(error.localizedDescription)\n（已识别事项：\(resolvedDraft.title)）"
+            }
+            #else
+            self.errorText = "当前平台不支持 EventKit 系统提醒。"
+            #endif
+        }
+    }
+
+    /// 「抓取划选链接全文总结」：识别划选文本中的 URL，调用 `LocalWebFetcher` 抓取全文并流式总结。
+    func runSummarizeSelectedURL(viewModel: AppViewModel) {
+        guard let url = detectedURL ?? SelectionURLDetector.extractFirstURL(from: sourceText) else {
+            errorText = "选中文本中未识别到有效的 http/https 链接。"
+            return
+        }
+        guard resolvedConfig(from: viewModel) != nil else {
+            errorText = "没有可用的模型,先到设置里启用一个(CLI 除外)。"
+            return
+        }
+
+        task?.cancel()
+        runningTitle = "链接全文总结"
+        statusMessage = "正在抓取 \(url.host ?? url.absoluteString) 正文…"
+        result = ""
+        errorText = nil
+        sources = []
+
+        let webSession = MacQuickAgentToolkit.resolveWebSearchSession(allowWhenGlobalSwitchOff: true)
+
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let page = try await LocalWebFetcher.fetch(
+                    url: url.absoluteString,
+                    webSearchSession: webSession,
+                    maxChars: 16_000
+                )
+                guard !Task.isCancelled else { return }
+
+                self.sources = [
+                    SourceRef(title: page.title, url: page.url, snippet: String(page.markdown.prefix(180)))
+                ]
+                let prompt = MacSelectionProductivityHelpers.buildWebSummaryPrompt(page: page)
+                self.statusMessage = nil
+                self.runningTitle = nil
+                self.run(title: "链接全文总结", prompt: prompt, viewModel: viewModel, preserveSources: true)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.statusMessage = nil
+                self.runningTitle = nil
+                self.errorText = "抓取网页失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
     func cancel() {
         task?.cancel()
         task = nil
         runningTitle = nil
+        statusMessage = nil
     }
 
     /// 记住用户指定的模型(providerID = nil 表示回到自动)。
@@ -480,7 +688,7 @@ struct SelectionAssistantView: View {
         }
         .padding(14)
         .padding(.top, 8) // 给隐藏标题栏的关闭按钮留点呼吸空间
-        .frame(width: 400)
+        .frame(width: 424)
         .background(.regularMaterial)
         .onExitCommand(perform: onClose)
     }
@@ -583,6 +791,43 @@ struct SelectionAssistantView: View {
                     actionButton(action)
                 }
             }
+            // 高生产力智能体动作：联网查证真伪 / 提取系统待办提醒 / 抓取划选链接全文总结
+            HStack(spacing: 6) {
+                Button {
+                    state.runFactCheck(viewModel: viewModel)
+                } label: {
+                    Label("查证真伪", systemImage: "checkmark.shield")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(state.isRunning || state.sourceText.isEmpty)
+                .help("调用多引擎联网搜索核实划选论断的真实性，并附带引用来源")
+
+                Button {
+                    state.runExtractReminder(viewModel: viewModel)
+                } label: {
+                    Label("提取提醒", systemImage: "bell.badge")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(state.isRunning || state.sourceText.isEmpty)
+                .help("解析划选文本中的时间与待办事项，直接写入系统「提醒事项」")
+
+                Button {
+                    state.runSummarizeSelectedURL(viewModel: viewModel)
+                } label: {
+                    Label("链接总结", systemImage: "doc.text.magnifyingglass")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(state.detectedURL != nil ? .accentColor : nil)
+                .disabled(state.isRunning || state.sourceText.isEmpty)
+                .help(state.detectedURL.map { "通过 LocalWebFetcher 抓取 \($0.host ?? $0.absoluteString) 全文并总结" }
+                      ?? "从划选文本中识别 http/https 链接，抓取全文并输出要点总结")
+            }
             // 回复聊天:截当前窗口 OCR 识别对话(右=我,左=对方),不依赖选中文本。
             Button {
                 state.runChatReply(viewModel: viewModel)
@@ -634,7 +879,7 @@ struct SelectionAssistantView: View {
             } else {
                 ScrollView {
                     Text(state.result.isEmpty && state.isRunning
-                         ? (state.isThinking ? "思考中…" : "生成中…")
+                         ? (state.statusMessage ?? (state.isThinking ? "思考中…" : "生成中…"))
                          : state.result)
                         .font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -643,6 +888,26 @@ struct SelectionAssistantView: View {
                 }
                 // minHeight 兜底:就算窗口尺寸没跟上,结果区也不会被压扁到不可见。
                 .frame(minHeight: 64, maxHeight: 200)
+
+                if !state.sources.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(Array(state.sources.prefix(5).enumerated()), id: \.element.url) { idx, src in
+                                if let url = URL(string: src.url) {
+                                    Link(destination: url) {
+                                        Text("[\(idx + 1)] \(src.title)")
+                                            .font(.caption2)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: 160)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 HStack {
                     if !state.providerName.isEmpty {
