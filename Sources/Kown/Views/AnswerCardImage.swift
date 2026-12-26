@@ -1,5 +1,7 @@
 import SwiftUI
 import Textual
+import ImageIO
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 typealias PlatformImage = NSImage
@@ -1011,5 +1013,1114 @@ enum AnswerImageExporter {
         UIPasteboard.general.image = ui
         return true
         #endif
+    }
+}
+
+// MARK: - 一眼看结论 · 高清分享海报 (PosterGlance)
+
+/// 「四个 AI，一眼看结论」分享海报官方视觉色板（1:1 复刻参考图配色）。
+enum PosterGlancePalette {
+    /// 外层皇家深海蓝画布 `#071B52`
+    static let royalBlueCanvas = Color(red: 7.0 / 255.0, green: 27.0 / 255.0, blue: 82.0 / 255.0)
+    /// 中央圆角黑色边框容器 `#0B101B`
+    static let bezelBlack = Color(red: 11.0 / 255.0, green: 16.0 / 255.0, blue: 27.0 / 255.0)
+    /// 黑框内部柔和浅灰白托底，令白卡与鹅黄卡边缘干净分明
+    static let innerTraySurface = Color(red: 230.0 / 255.0, green: 234.0 / 255.0, blue: 242.0 / 255.0)
+    /// 顶部琥珀金横幅 `#F7B519`
+    static let amberBanner = Color(red: 247.0 / 255.0, green: 181.0 / 255.0, blue: 25.0 / 255.0)
+    /// 多数派结论卡片清爽白底 `#F5F7FA`
+    static let majorityCardFill = Color(red: 245.0 / 255.0, green: 247.0 / 255.0, blue: 250.0 / 255.0)
+    /// 少数异议派暖鹅黄高亮底 `#FCE39C`
+    static let dissentCardFill = Color(red: 252.0 / 255.0, green: 227.0 / 255.0, blue: 156.0 / 255.0)
+    /// 底部深藏青问题栏 `#0D1B36`
+    static let promptBarNavy = Color(red: 13.0 / 255.0, green: 27.0 / 255.0, blue: 54.0 / 255.0)
+    /// 巨字结论主墨色（深午夜蓝）
+    static let inkPrimary = Color(red: 8.0 / 255.0, green: 22.0 / 255.0, blue: 51.0 / 255.0)
+    /// 精炼理由墨色
+    static let inkSecondary = Color(red: 30.0 / 255.0, green: 43.0 / 255.0, blue: 69.0 / 255.0)
+    /// 卡片左上角模型标签墨色
+    static let inkMutedLabel = Color(red: 60.0 / 255.0, green: 74.0 / 255.0, blue: 102.0 / 255.0)
+    /// 紧凑纯卡片版柔和背景底
+    static let compactOuterCanvas = Color(red: 237.0 / 255.0, green: 241.0 / 255.0, blue: 247.0 / 255.0)
+}
+
+/// 海报呈现风格：深海蓝大标题海报版（1:1 参考图）或紧凑纯卡片版。
+enum PosterGlanceStyle: String, CaseIterable, Identifiable, Sendable {
+    case royalPoster
+    case compactCard
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .royalPoster: return "深海蓝大标题海报版"
+        case .compactCard: return "紧凑纯卡片版"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .royalPoster: return "大标题海报"
+        case .compactCard: return "紧凑纯卡片"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .royalPoster: return "1:1 深海蓝画布与醒目大标题"
+        case .compactCard: return "仅保留中央黑框结论卡，适合直接贴图"
+        }
+    }
+}
+
+/// 卡片左上角模型标识切换：匿名代号（AI A / B / C / D）或真实模型名。
+enum PosterGlanceLabelMode: String, CaseIterable, Identifiable, Sendable {
+    case anonymous
+    case realModel
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .anonymous: return "匿名代号"
+        case .realModel: return "真实模型名"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .anonymous: return "AI A / B / C / D"
+        case .realModel: return "GPT / Claude / Gemini / DeepSeek"
+        }
+    }
+}
+
+/// 结论立场极性，用于多数派与少数异议派聚类。
+enum PosterGlanceStancePolarity: String, Hashable, Sendable {
+    case negative
+    case positive
+    case conditional
+    case neutral
+    case error
+}
+
+/// 海报宫格中的单张 AI 结论卡片数据模型。
+struct PosterGlanceCardItem: Identifiable, Equatable, Sendable {
+    let id: String
+    /// 匿名字母代号，例如 "A"、"B"、"C"、"D"。
+    let anonymousLetter: String
+    /// 精简后的真实模型展示名，例如 "GPT-4o"、"Claude"、"Gemini"、"DeepSeek"。
+    let realDisplayName: String
+    /// 完整原始模型标识。
+    let rawModelName: String
+    /// 卡片超大粗体核心结论词（如「不能」「能」「建议」「谨慎」）。
+    var verdict: String
+    /// 卡片内一句话精炼理由。
+    var rationale: String
+    /// true 表示少数异议派（暖鹅黄高亮 `#FCE39C`）；false 表示多数派（清爽白底 `#F5F7FA`）。
+    var isDissenting: Bool
+    /// 推断出的立场极性。
+    var polarity: PosterGlanceStancePolarity
+    /// 是否为报错响应。
+    var hasError: Bool
+
+    var anonymousLabel: String {
+        "AI \(anonymousLetter)"
+    }
+
+    /// 卡片左上角展示标签。
+    func headerLabel(for mode: PosterGlanceLabelMode) -> String {
+        switch mode {
+        case .anonymous:
+            return anonymousLabel
+        case .realModel:
+            let trimmed = realDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? anonymousLabel : trimmed
+        }
+    }
+
+    /// 琥珀金横幅中引用该模型时用的短称呼（如 `D` 或 `DeepSeek`）。
+    func bannerSubjectName(for mode: PosterGlanceLabelMode) -> String {
+        switch mode {
+        case .anonymous:
+            return anonymousLetter
+        case .realModel:
+            let trimmed = realDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? anonymousLetter : trimmed
+        }
+    }
+}
+
+/// 海报渲染与导出选项。
+struct PosterGlanceRenderOptions: Equatable, Sendable {
+    var style: PosterGlanceStyle = .royalPoster
+    var labelMode: PosterGlanceLabelMode = .anonymous
+    var sanitizePII: Bool = ExportSanitizer.isDefaultEnabled
+    var sanitizationOptions: ExportSanitizationOptions = .safeDefault
+    var exportScale: CGFloat = PosterGlanceRenderer.defaultExportScale
+
+    init(
+        style: PosterGlanceStyle = .royalPoster,
+        labelMode: PosterGlanceLabelMode = .anonymous,
+        sanitizePII: Bool = ExportSanitizer.isDefaultEnabled,
+        sanitizationOptions: ExportSanitizationOptions = .safeDefault,
+        exportScale: CGFloat = PosterGlanceRenderer.defaultExportScale
+    ) {
+        self.style = style
+        self.labelMode = labelMode
+        self.sanitizePII = sanitizePII
+        self.sanitizationOptions = sanitizationOptions
+        self.exportScale = exportScale
+    }
+}
+
+/// 「一眼看结论」分享海报完整载荷，可由多模型 `Turn` 自动构建并支持用户在弹窗内逐项微调。
+struct PosterGlancePayload: Equatable, Sendable {
+    let turnID: UUID
+    let mode: ConversationMode
+    /// 顶部深海蓝画布左上角大标题（如「四个 AI，一眼看结论」）。
+    var posterTitle: String
+    /// 琥珀金横幅第一行汇总语（如「3 个说不能，D 说能」）。
+    var bannerSummary: String
+    /// 琥珀金横幅第二行分歧/焦点语（如「分歧：加热够不够」）。
+    var bannerDivergence: String
+    /// 琥珀金横幅右侧装饰/标识文案（默认「看对比」）。
+    var bannerActionLabel: String
+    /// 底部深藏青问题栏文本。
+    var promptText: String
+    /// 底部问题栏右侧白色胶囊徽章文案（默认「再问一次」）。
+    var promptBadgeLabel: String
+    /// 宫格内各模型结论卡。
+    var cards: [PosterGlanceCardItem]
+    /// 标记用户是否手动覆盖过顶部汇总语；未覆盖时切换匿名/实名会自动同步横幅称呼。
+    var hasCustomBannerSummary: Bool
+
+    init(
+        turnID: UUID = UUID(),
+        mode: ConversationMode = .council,
+        posterTitle: String,
+        bannerSummary: String,
+        bannerDivergence: String,
+        bannerActionLabel: String = "看对比",
+        promptText: String,
+        promptBadgeLabel: String = "再问一次",
+        cards: [PosterGlanceCardItem],
+        hasCustomBannerSummary: Bool = false
+    ) {
+        self.turnID = turnID
+        self.mode = mode
+        self.posterTitle = posterTitle
+        self.bannerSummary = bannerSummary
+        self.bannerDivergence = bannerDivergence
+        self.bannerActionLabel = bannerActionLabel
+        self.promptText = promptText
+        self.promptBadgeLabel = promptBadgeLabel
+        self.cards = cards
+        self.hasCustomBannerSummary = hasCustomBannerSummary
+    }
+
+    /// 结合当前标签模式与 SafeShare 隐私脱敏开关，输出最终用于预览和导出的干净载荷与安全报告。
+    func resolvedForDisplay(
+        options: PosterGlanceRenderOptions
+    ) -> (payload: PosterGlancePayload, report: ExportSanitizationReport) {
+        var working = self
+        if !working.hasCustomBannerSummary {
+            working.bannerSummary = PosterGlanceBuilder.buildBannerSummary(
+                cards: working.cards,
+                labelMode: options.labelMode
+            )
+        }
+
+        guard options.sanitizePII else {
+            return (working, .bypassed)
+        }
+
+        var sanOpts = options.sanitizationOptions
+        sanOpts.enabled = true
+        var aggregate = ExportSanitizationReport.clean
+
+        func clean(_ input: String) -> String {
+            guard !input.isEmpty else { return input }
+            let result = ExportSanitizer.sanitize(input, options: sanOpts)
+            aggregate.merge(result.report)
+            return result.text
+        }
+
+        working.posterTitle = clean(working.posterTitle)
+        working.bannerSummary = clean(working.bannerSummary)
+        working.bannerDivergence = clean(working.bannerDivergence)
+        working.promptText = clean(working.promptText)
+        working.cards = working.cards.map { card in
+            var copy = card
+            copy.verdict = clean(card.verdict)
+            copy.rationale = clean(card.rationale)
+            return copy
+        }
+        return (working, aggregate)
+    }
+}
+
+/// 将多模型会话轮次转为「一眼看结论」海报载荷的纯函数构建器。
+enum PosterGlanceBuilder {
+    /// 支持「一眼看结论」分享海报的多模型模式。
+    static func supportsGlancePoster(mode: ConversationMode) -> Bool {
+        switch mode {
+        case .council, .compare, .debate, .tournament:
+            return true
+        case .direct, .structured, .translate:
+            return false
+        }
+    }
+
+    /// 在当前会话中挑选最近一条适合生成多模型海报的轮次。
+    static func latestEligibleTurn(in conversation: Conversation?) -> Turn? {
+        guard let conversation, supportsGlancePoster(mode: conversation.mode) else { return nil }
+        return conversation.turns.last(where: { turn in
+            !resolvedPanelEntries(from: turn, mode: conversation.mode).isEmpty
+        }) ?? conversation.turns.last
+    }
+
+    /// 根据参与模型数智能生成默认海报大标题。
+    static func defaultPosterTitle(modelCount: Int) -> String {
+        switch modelCount {
+        case 4:
+            return "四个 AI，一眼看结论"
+        case 3:
+            return "三大 AI，一眼看结论"
+        case 2:
+            return "双 AI 对决，一眼看结论"
+        case let count where count >= 5:
+            return "\(count) 个 AI，一眼看结论"
+        default:
+            return "AI 观点，一眼看结论"
+        }
+    }
+
+    /// 将 ProviderConfig 精炼为适合海报卡左上角展示的简短真实模型名（如 GPT-4o / Claude / Gemini / DeepSeek）。
+    static func conciseModelName(providerName: String, model: String) -> String {
+        let p = providerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = "\(p) \(m)".lowercased()
+
+        if combined.contains("deepseek") {
+            return "DeepSeek"
+        }
+        if combined.contains("claude") || combined.contains("anthropic") {
+            return "Claude"
+        }
+        if combined.contains("gemini") || combined.contains("google") {
+            return "Gemini"
+        }
+        if combined.contains("gpt") || combined.contains("openai") || combined.contains("o3") || combined.contains("o4") {
+            if let gptShort = extractShortGPTName(from: m) {
+                return gptShort
+            }
+            return "GPT"
+        }
+        if combined.contains("kimi") || combined.contains("moonshot") {
+            return "Kimi"
+        }
+        if combined.contains("qwen") || combined.contains("通义") {
+            return "Qwen"
+        }
+        if combined.contains("glm") || combined.contains("智谱") {
+            return "GLM"
+        }
+        if combined.contains("apple") || combined.contains("端侧") {
+            return "Apple AI"
+        }
+        if !p.isEmpty {
+            return String(p.prefix(14))
+        }
+        if !m.isEmpty {
+            return String(m.prefix(14))
+        }
+        return "AI"
+    }
+
+    /// 从任意多模型 `Turn` 自动构建「一眼看结论」分享海报载荷。
+    static func build(
+        from turn: Turn,
+        mode: ConversationMode,
+        labelMode: PosterGlanceLabelMode = .anonymous
+    ) -> PosterGlancePayload {
+        let entries = resolvedPanelEntries(from: turn, mode: mode)
+        var cards: [PosterGlanceCardItem] = entries.enumerated().map { idx, entry in
+            let letter = anonymousLetter(for: idx)
+            let extracted = extractVerdictAndRationale(from: entry.text, error: entry.error)
+            return PosterGlanceCardItem(
+                id: entry.id,
+                anonymousLetter: letter,
+                realDisplayName: conciseModelName(providerName: entry.config.displayName, model: entry.config.model),
+                rawModelName: entry.config.model,
+                verdict: extracted.verdict,
+                rationale: extracted.rationale,
+                isDissenting: false,
+                polarity: extracted.polarity,
+                hasError: entry.error != nil && entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+        }
+
+        markDissentingCards(&cards)
+
+        let title = defaultPosterTitle(modelCount: max(cards.count, 1))
+        let summary = buildBannerSummary(cards: cards, labelMode: labelMode)
+        let divergence = buildBannerDivergence(cards: cards, turn: turn)
+        let promptClean = compactPromptText(turn.prompt)
+
+        return PosterGlancePayload(
+            turnID: turn.id,
+            mode: mode,
+            posterTitle: title,
+            bannerSummary: summary,
+            bannerDivergence: divergence,
+            bannerActionLabel: "看对比",
+            promptText: promptClean,
+            promptBadgeLabel: "再问一次",
+            cards: cards,
+            hasCustomBannerSummary: false
+        )
+    }
+
+    /// 从单条回答原文中提炼超大结论词、精炼一句话理由以及立场极性。
+    static func extractVerdictAndRationale(
+        from rawText: String,
+        error: String?
+    ) -> (verdict: String, rationale: String, polarity: PosterGlanceStancePolarity) {
+        let cleaned = stripMarkdown(rawText)
+        if cleaned.isEmpty {
+            if let error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let diag = ResponseCardMetrics.diagnoseError(error)
+                return ("异常", diag.title, .error)
+            }
+            return ("无结论", "该模型暂未返回有效回答。", .neutral)
+        }
+
+        let head = String(cleaned.prefix(96))
+        let (verdict, polarity) = inferVerdict(head: head, fullText: cleaned)
+        let rationale = extractConciseRationale(from: cleaned, verdict: verdict)
+        return (verdict, rationale, polarity)
+    }
+
+    /// 根据各卡片多数/少数派分布，生成顶部琥珀金横幅第一行汇总语（如「3 个说不能，D 说能」）。
+    static func buildBannerSummary(
+        cards: [PosterGlanceCardItem],
+        labelMode: PosterGlanceLabelMode
+    ) -> String {
+        let valid = cards.filter { !$0.hasError }
+        guard !valid.isEmpty else { return "暂无有效结论" }
+        if valid.count == 1 {
+            let only = valid[0]
+            return "\(only.bannerSubjectName(for: labelMode)) 说\(only.verdict)"
+        }
+
+        let dissenters = valid.filter(\.isDissenting)
+        let majority = valid.filter { !$0.isDissenting }
+
+        if dissenters.isEmpty || majority.isEmpty {
+            let leadVerdict = representativeVerdict(of: valid)
+            return "\(valid.count) 个一致：\(leadVerdict)"
+        }
+
+        let majVerdict = representativeVerdict(of: majority)
+        if majority.count == 1 && dissenters.count == 1 {
+            let left = majority[0]
+            let right = dissenters[0]
+            return "\(left.bannerSubjectName(for: labelMode)) 说\(left.verdict)，\(right.bannerSubjectName(for: labelMode)) 说\(right.verdict)"
+        }
+
+        if dissenters.count == 1 {
+            let dissenter = dissenters[0]
+            return "\(majority.count) 个说\(majVerdict)，\(dissenter.bannerSubjectName(for: labelMode)) 说\(dissenter.verdict)"
+        }
+
+        let disVerdict = representativeVerdict(of: dissenters)
+        if majority.count == dissenters.count {
+            return "\(majority.count) 个说\(majVerdict)，\(dissenters.count) 个说\(disVerdict)"
+        }
+        let disNames = dissenters.map { $0.bannerSubjectName(for: labelMode) }.joined(separator: "/")
+        return "\(majority.count) 个说\(majVerdict)，\(disNames) 说\(disVerdict)"
+    }
+
+    /// 生成琥珀金横幅第二行分歧/焦点语（如「分歧：加热够不够」）。
+    static func buildBannerDivergence(cards: [PosterGlanceCardItem], turn: Turn) -> String {
+        let hasDissent = cards.contains(where: \.isDissenting)
+
+        if let point = turn.consensusAnalysis?.disagreementPoints?.first?.point,
+           let concise = compactBannerClause(point, maxChars: 18) {
+            return "分歧：\(concise)"
+        }
+        if let rawDisagreement = turn.consensusAnalysis?.disagreements.first,
+           let concise = compactBannerClause(rawDisagreement, maxChars: 18) {
+            return "分歧：\(concise)"
+        }
+
+        if hasDissent {
+            let combinedRationales = cards.map(\.rationale).joined(separator: " ")
+            if let focusedTopic = inferDivergenceTopic(from: combinedRationales, prompt: turn.prompt) {
+                return "分歧：\(focusedTopic)"
+            }
+            if let verdictRationale = turn.compareVerdict?.rationale ?? turn.councilVotes?.rationale,
+               let concise = compactBannerClause(verdictRationale, maxChars: 16) {
+                return "分歧：\(concise)"
+            }
+            return "分歧：核心判断条件不同"
+        }
+
+        if let agreement = turn.consensusAnalysis?.agreements.first,
+           let concise = compactBannerClause(agreement, maxChars: 18) {
+            return "共识：\(concise)"
+        }
+        if let verdictRationale = turn.compareVerdict?.rationale ?? turn.councilVotes?.rationale,
+           let concise = compactBannerClause(verdictRationale, maxChars: 16) {
+            return "焦点：\(concise)"
+        }
+        return "共识：各模型核心判断一致"
+    }
+
+    // MARK: - 内部解析辅助
+
+    private struct PanelEntry {
+        let id: String
+        let config: ProviderConfig
+        let text: String
+        let error: String?
+    }
+
+    private static func resolvedPanelEntries(from turn: Turn, mode: ConversationMode) -> [PanelEntry] {
+        if mode == .debate, let rounds = turn.debateRounds, let lastRound = rounds.sorted(by: { $0.index < $1.index }).last {
+            let order = lastRound.panelOrder.isEmpty ? turn.panelOrder : lastRound.panelOrder
+            let configs = order.compactMap { turn.providerSnapshot[$0] }
+            if !configs.isEmpty {
+                return configs.map { cfg in
+                    let key = cfg.id.uuidString
+                    let text = lastRound.responses[key] ?? turn.responses[key] ?? ""
+                    let error = lastRound.errors[key] ?? turn.errors[key]
+                    return PanelEntry(id: key, config: cfg, text: text, error: error)
+                }
+            }
+        }
+
+        let ordered = mode == .compare ? Array(turn.orderedPanelConfigs.prefix(2)) : turn.orderedPanelConfigs
+        if !ordered.isEmpty {
+            return ordered.map { cfg in
+                let key = cfg.id.uuidString
+                return PanelEntry(id: key, config: cfg, text: turn.responses[key] ?? "", error: turn.errors[key])
+            }
+        }
+
+        // 兜底：若 panelOrder 为空但 responses 非空，从 snapshot/responses 稳定排序构建
+        let keys = Array(Set(turn.responses.keys).union(turn.errors.keys)).sorted()
+        return keys.map { key in
+            let cfg = turn.providerSnapshot[key] ?? ProviderConfig(
+                displayName: "AI",
+                kind: .openAICompatible,
+                model: key
+            )
+            return PanelEntry(id: key, config: cfg, text: turn.responses[key] ?? "", error: turn.errors[key])
+        }
+    }
+
+    private static func anonymousLetter(for index: Int) -> String {
+        let letters = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        if index < letters.count {
+            return letters[index]
+        }
+        return "\(index + 1)"
+    }
+
+    private static func extractShortGPTName(from model: String) -> String? {
+        let lower = model.lowercased()
+        if lower.contains("gpt-5") { return "GPT-5" }
+        if lower.contains("gpt-4.1") { return "GPT-4.1" }
+        if lower.contains("gpt-4o") { return "GPT-4o" }
+        if lower.contains("gpt-4") { return "GPT-4" }
+        if lower.contains("o4-mini") { return "o4-mini" }
+        if lower.contains("o3") { return "o3" }
+        return nil
+    }
+
+    private static func stripMarkdown(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        // 去掉 fenced code blocks 避免代码噪声污染结论词
+        text = text.replacingOccurrences(
+            of: "```[\\s\\S]*?```",
+            with: " ",
+            options: .regularExpression
+        )
+        // 去掉 Markdown 链接但保留锚文本
+        text = text.replacingOccurrences(
+            of: "\\[([^\\]]+)\\]\\([^\\)]+\\)",
+            with: "$1",
+            options: .regularExpression
+        )
+        // 去掉常见强调、标题、引用与列表符号
+        text = text.replacingOccurrences(
+            of: "(?m)^\\s{0,3}(#{1,6}\\s+|[-*•>]+\\s+|\\d+\\.\\s+)",
+            with: "",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(of: "**", with: "")
+        text = text.replacingOccurrences(of: "__", with: "")
+        text = text.replacingOccurrences(of: "`", with: "")
+        text = text.replacingOccurrences(
+            of: "\\s+",
+            with: " ",
+            options: .regularExpression
+        )
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func inferVerdict(
+        head: String,
+        fullText: String
+    ) -> (verdict: String, polarity: PosterGlanceStancePolarity) {
+        // 先剥离「结论：」「直接说结论：」等引导词
+        let strippedHead = head.replacingOccurrences(
+            of: "^(直接说结论|结论|判断|总结|简短回答|回答|建议)[：:，,\\s]*",
+            with: "",
+            options: .regularExpression
+        )
+        let lowerHead = strippedHead.lowercased()
+
+        // 1. 强否定模式（优先于肯定匹配，避免「不能」被匹配成「能」）
+        let negativeRules: [(pattern: String, verdict: String)] = [
+            ("不能吃|不能用|不能|不可以|不可吃|别吃|不要吃|千万别|绝对不要", "不能"),
+            ("不建议|不推荐|不值得|不划算|没必要|不适合|不赞成", "不建议"),
+            ("不可行|行不通|做不到|不安全|有危险|高风险|不靠谱", "不行"),
+            ("反对|否决|拒绝|不是|不对|不对劲|不成立", "反对"),
+            ("\\b(do not|don't|cannot|can't|unsafe|not safe|no\\b|not recommended|avoid)\\b", "不能")
+        ]
+        for rule in negativeRules {
+            if lowerHead.range(of: rule.pattern, options: .regularExpression) != nil {
+                return (rule.verdict, .negative)
+            }
+        }
+
+        // 2. 条件 / 谨慎模式
+        let conditionalRules: [(pattern: String, verdict: String)] = [
+            ("视情况|分情况|看情况|取决于|不一定|未必|因人而异", "视情况"),
+            ("谨慎|小心|有风险|需注意|需要权衡|权衡", "谨慎"),
+            ("\\b(depends|it depends|caution|careful|conditional)\\b", "视情况")
+        ]
+        for rule in conditionalRules {
+            if lowerHead.range(of: rule.pattern, options: .regularExpression) != nil {
+                return (rule.verdict, .conditional)
+            }
+        }
+
+        // 3. 强肯定模式
+        let positiveRules: [(pattern: String, verdict: String)] = [
+            ("能吃|可以吃|彻底加热就行|彻底加热即可|完全可以|可以|能行|没问题|安全|可行|行得通", "能"),
+            ("强烈推荐|值得买|值得|推荐|建议|支持|赞成|优先选|首选", "推荐"),
+            ("是的|对的|正确|成立|有必要", "是的"),
+            ("\\b(yes\\b|safe to|recommended|go ahead|worth it|feasible)\\b", "可以")
+        ]
+        for rule in positiveRules {
+            if lowerHead.range(of: rule.pattern, options: .regularExpression) != nil {
+                return (rule.verdict, .positive)
+            }
+        }
+
+        // 4. 若首句非常简短（2-5 字独立结论），直接作为结论词
+        let firstClause = firstClauseText(strippedHead)
+        if firstClause.count >= 2 && firstClause.count <= 4 {
+            return (firstClause, .neutral)
+        }
+
+        // 5. 二次扫描全文（前 220 字）捕捉靠后亮出的结论
+        let wider = String(fullText.prefix(220)).lowercased()
+        for rule in negativeRules {
+            if wider.range(of: rule.pattern, options: .regularExpression) != nil {
+                return (rule.verdict, .negative)
+            }
+        }
+        for rule in positiveRules {
+            if wider.range(of: rule.pattern, options: .regularExpression) != nil {
+                return (rule.verdict, .positive)
+            }
+        }
+
+        // 6. 最终中性提炼（如技术对比/架构选型）
+        if !firstClause.isEmpty {
+            let short = String(firstClause.prefix(4))
+            return (short, .neutral)
+        }
+        return ("观点", .neutral)
+    }
+
+    private static func firstClauseText(_ text: String) -> String {
+        let separators = CharacterSet(charactersIn: "。！？!?，,；;：\n")
+        let parts = text.components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.first ?? ""
+    }
+
+    private static func extractConciseRationale(from cleaned: String, verdict: String) -> String {
+        var text = cleaned.replacingOccurrences(
+            of: "^(直接说结论|结论|判断|总结|简短回答|回答)[：:，,\\s]*",
+            with: "",
+            options: .regularExpression
+        )
+        // 如果开头就是「不能，」「不能。」「能，」「推荐：」，去掉重复结论词让理由更精炼
+        let escapedVerdict = NSRegularExpression.escapedPattern(for: verdict)
+        text = text.replacingOccurrences(
+            of: "^\(escapedVerdict)(吃|用|的|哦|啊)?[，,。！!：:\\s]+",
+            with: "",
+            options: .regularExpression
+        )
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            text = cleaned
+        }
+
+        // 取第一个完整短句（保留句末标点）
+        let sentenceEnders: Set<Character> = ["。", "！", "？", "!", "?"]
+        var collected = ""
+        for ch in text {
+            collected.append(ch)
+            if sentenceEnders.contains(ch) && collected.count >= 6 {
+                break
+            }
+            if collected.count >= 30 {
+                break
+            }
+        }
+        var trimmed = collected.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > 30 {
+            trimmed = String(trimmed.prefix(29)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        } else if !trimmed.isEmpty,
+                  let last = trimmed.last,
+                  !sentenceEnders.contains(last),
+                  last != "…" {
+            trimmed.append("。")
+        }
+        return trimmed.isEmpty ? "详见完整回答对比。" : trimmed
+    }
+
+    private static func markDissentingCards(_ cards: inout [PosterGlanceCardItem]) {
+        let validIndices = cards.indices.filter { !cards[$0].hasError }
+        guard validIndices.count >= 2 else { return }
+
+        // 按「极性（若非中性）或精确结论词」分组
+        func bucketKey(for card: PosterGlanceCardItem) -> String {
+            switch card.polarity {
+            case .negative, .positive, .conditional:
+                return card.polarity.rawValue
+            case .neutral, .error:
+                return "v:\(card.verdict)"
+            }
+        }
+
+        var groups: [String: [Int]] = [:]
+        var groupOrder: [String] = []
+        for idx in validIndices {
+            let key = bucketKey(for: cards[idx])
+            if groups[key] == nil {
+                groupOrder.append(key)
+            }
+            groups[key, default: []].append(idx)
+        }
+
+        // 所有模型一致 → 无异议高亮
+        guard groups.count >= 2 else { return }
+
+        // 找出人数最多的多数派（平票时保留最先出现的一派为主流，另一派高亮以突出分歧）
+        let majorityKey = groupOrder.max { lhs, rhs in
+            let lc = groups[lhs]?.count ?? 0
+            let rc = groups[rhs]?.count ?? 0
+            if lc != rc { return lc < rc }
+            // 平票时让较早出现的胜出（max 返回后者为大，故 lhs 更早则不认为 lhs < rhs）
+            return false
+        }
+
+        for idx in validIndices {
+            cards[idx].isDissenting = (bucketKey(for: cards[idx]) != majorityKey)
+        }
+    }
+
+    private static func representativeVerdict(of cards: [PosterGlanceCardItem]) -> String {
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        for card in cards {
+            let v = card.verdict.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !v.isEmpty else { continue }
+            if counts[v] == nil { order.append(v) }
+            counts[v, default: 0] += 1
+        }
+        return order.max { lhs, rhs in
+            let lc = counts[lhs] ?? 0
+            let rc = counts[rhs] ?? 0
+            return lc < rc
+        } ?? (cards.first?.verdict ?? "不同")
+    }
+
+    private static func inferDivergenceTopic(from rationales: String, prompt: String) -> String? {
+        let combined = "\(rationales) \(prompt)"
+        let topicKeywords: [(pattern: String, topic: String)] = [
+            ("加热|复热|微波|热透|毒素", "加热够不够"),
+            ("性能|并发|吞吐|延迟|速度", "性能与扩展性"),
+            ("成本|价格|预算|划算|贵|便宜", "成本与性价比"),
+            ("安全|隐私|风险|合规|漏洞", "安全与风险边界"),
+            ("维护|复杂度|上手|学习曲线|生态", "复杂度与维护成本"),
+            ("时间|工期|效率|周期", "时间成本权衡"),
+            ("体验|手感|续航|屏幕|便携", "体验优先级不同")
+        ]
+        for item in topicKeywords {
+            if combined.range(of: item.pattern, options: .regularExpression) != nil {
+                return item.topic
+            }
+        }
+        return nil
+    }
+
+    private static func compactBannerClause(_ raw: String, maxChars: Int) -> String? {
+        let cleaned = stripMarkdown(raw)
+            .replacingOccurrences(of: "^(分歧|共识|核心分歧|焦点)[：:、\\s]*", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.count <= maxChars {
+            return cleaned
+        }
+        return String(cleaned.prefix(maxChars - 1)) + "…"
+    }
+
+    private static func compactPromptText(_ raw: String) -> String {
+        let singleLine = raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return "多模型结论速览" }
+        if singleLine.count <= 48 {
+            return singleLine
+        }
+        return String(singleLine.prefix(47)) + "…"
+    }
+}
+
+// MARK: - 1:1 海报画布渲染视图 (PosterGlanceCanvasView)
+
+/// 1:1 复刻参考图构图的「一眼看结论」分享海报画布（供实时预览与 `ImageRenderer` 3× 导出共用）。
+struct PosterGlanceCanvasView: View {
+    let payload: PosterGlancePayload
+    let options: PosterGlanceRenderOptions
+
+    private var canvasWidth: CGFloat {
+        options.style == .royalPoster
+            ? PosterGlanceRenderer.posterCanvasWidth
+            : PosterGlanceRenderer.compactCanvasWidth
+    }
+
+    private var gridColumns: Int {
+        payload.cards.count <= 1 ? 1 : 2
+    }
+
+    private var cardRows: [[PosterGlanceCardItem]] {
+        AnswerCardExportLayout.chunkedRows(payload.cards, columns: gridColumns)
+    }
+
+    var body: some View {
+        Group {
+            switch options.style {
+            case .royalPoster:
+                royalPosterBody
+            case .compactCard:
+                compactCardBody
+            }
+        }
+        .environment(\.colorScheme, .light)
+    }
+
+    /// 深海蓝大标题海报版：皇家深海蓝外框 + 左上角纯白大标题 + 中央黑色圆角边框容器。
+    private var royalPosterBody: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(payload.posterTitle.isEmpty ? "四个 AI，一眼看结论" : payload.posterTitle)
+                .font(.system(size: 31, weight: .heavy, design: .rounded))
+                .foregroundStyle(Color.white)
+                .tracking(0.3)
+                .lineLimit(2)
+                .minimumScaleFactor(0.72)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 2)
+
+            bezelCardContainer
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 26)
+        .padding(.bottom, 30)
+        .frame(width: canvasWidth, alignment: .leading)
+        .background(PosterGlancePalette.royalBlueCanvas)
+    }
+
+    /// 紧凑纯卡片版：仅保留中央黑色圆角卡片容器，四周配清爽窄边。
+    private var compactCardBody: some View {
+        bezelCardContainer
+            .padding(14)
+            .frame(width: canvasWidth, alignment: .center)
+            .background(PosterGlancePalette.compactOuterCanvas)
+    }
+
+    /// 中央黑色圆角边框容器（#0B101B）→ 内层浅灰白托底 → 琥珀金横幅 + 2×2 巨字结论宫格 + 深藏青底部问题栏。
+    private var bezelCardContainer: some View {
+        VStack(spacing: 10) {
+            amberSummaryBanner
+            verdictGrid
+            bottomPromptBar
+        }
+        .padding(10)
+        .background(
+            PosterGlancePalette.innerTraySurface,
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .padding(10)
+        .background(
+            PosterGlancePalette.bezelBlack,
+            in: RoundedRectangle(cornerRadius: 31, style: .continuous)
+        )
+        .shadow(color: Color.black.opacity(0.28), radius: 20, x: 0, y: 12)
+    }
+
+    /// 顶部琥珀金横幅（#F7B519）：左侧汇总 + 分歧，右侧「看对比」下划线标识。
+    private var amberSummaryBanner: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(payload.bannerSummary)
+                    .font(.system(size: 16, weight: .heavy))
+                    .foregroundStyle(PosterGlancePalette.inkPrimary)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.82)
+                if !payload.bannerDivergence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(payload.bannerDivergence)
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(PosterGlancePalette.inkPrimary.opacity(0.92))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !payload.bannerActionLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(payload.bannerActionLabel)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(PosterGlancePalette.inkPrimary)
+                    .underline(true, color: PosterGlancePalette.inkPrimary.opacity(0.88))
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .background(
+            PosterGlancePalette.amberBanner,
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+    }
+
+    /// 中部 2×2 巨字结论卡片宫格。
+    private var verdictGrid: some View {
+        VStack(spacing: 9) {
+            ForEach(Array(cardRows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .top, spacing: 9) {
+                    ForEach(row) { card in
+                        verdictCardTile(card)
+                    }
+                }
+            }
+        }
+    }
+
+    private func verdictCardTile(_ card: PosterGlanceCardItem) -> some View {
+        let fill = card.isDissenting
+            ? PosterGlancePalette.dissentCardFill
+            : PosterGlancePalette.majorityCardFill
+        let cardHeight: CGFloat = payload.cards.count <= 2 ? 200 : 194
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(card.headerLabel(for: options.labelMode))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(PosterGlancePalette.inkMutedLabel)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+            Text(card.verdict.isEmpty ? "—" : card.verdict)
+                .font(.system(size: 46, weight: .black))
+                .foregroundStyle(PosterGlancePalette.inkPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.42)
+                .padding(.top, 5)
+
+            Text(card.rationale)
+                .font(.system(size: 15.5, weight: .medium))
+                .foregroundStyle(PosterGlancePalette.inkSecondary)
+                .lineSpacing(4)
+                .lineLimit(3)
+                .minimumScaleFactor(0.85)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 10)
+
+            Spacer(minLength: 6)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, minHeight: cardHeight, alignment: .topLeading)
+        .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    /// 底部深藏青问题栏（#0D1B36）：左侧白色提问原文 + 右侧白色圆角胶囊「再问一次」。
+    private var bottomPromptBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(payload.promptText)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.95))
+                .lineLimit(2)
+                .minimumScaleFactor(0.82)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !payload.promptBadgeLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(payload.promptBadgeLabel)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(PosterGlancePalette.promptBarNavy)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 11)
+        .background(
+            PosterGlancePalette.promptBarNavy,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+}
+
+// MARK: - 3× 高清 PNG 渲染与跨平台导出器 (PosterGlanceRenderer)
+
+/// 使用 SwiftUI `ImageRenderer`（默认 `scale = 3.0`）将「一眼看结论」海报渲染为高清 PNG，
+/// 并提供剪贴板写入、临时文件落盘与建议文件名生成。
+enum PosterGlanceRenderer {
+    static let defaultExportScale: CGFloat = 3.0
+    static let posterCanvasWidth: CGFloat = 460
+    static let compactCanvasWidth: CGFloat = 420
+
+    /// 渲染结果封装。
+    struct RenderOutput: Sendable {
+        let pngData: Data
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let pointSize: CGSize
+        let appliedScale: CGFloat
+        let sanitizationReport: ExportSanitizationReport
+    }
+
+    /// 将海报渲染为 3× 高清 PNG 字节及像素尺寸。
+    @MainActor
+    static func renderPNG(
+        payload: PosterGlancePayload,
+        options: PosterGlanceRenderOptions = PosterGlanceRenderOptions()
+    ) -> RenderOutput? {
+        let resolved = payload.resolvedForDisplay(options: options)
+        let renderer = ImageRenderer(
+            content: PosterGlanceCanvasView(payload: resolved.payload, options: options)
+        )
+        var contentSize: CGSize = .zero
+        renderer.render { size, _ in contentSize = size }
+        guard contentSize.width > 1, contentSize.height > 1 else { return nil }
+
+        let targetScale = AnswerCardExportLayout.renderScale(
+            for: contentSize,
+            preferredScale: options.exportScale
+        )
+        renderer.scale = targetScale
+
+        guard let cgImage = renderer.cgImage,
+              let pngData = encodePNG(cgImage) else {
+            return nil
+        }
+        return RenderOutput(
+            pngData: pngData,
+            pixelWidth: cgImage.width,
+            pixelHeight: cgImage.height,
+            pointSize: contentSize,
+            appliedScale: targetScale,
+            sanitizationReport: resolved.report
+        )
+    }
+
+    /// 一键渲染 3× 高清 PNG 并写入系统剪贴板。
+    @discardableResult
+    @MainActor
+    static func copyToClipboard(
+        payload: PosterGlancePayload,
+        options: PosterGlanceRenderOptions = PosterGlanceRenderOptions()
+    ) -> Bool {
+        guard let output = renderPNG(payload: payload, options: options) else { return false }
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(output.pngData, forType: .png)
+        if let nsImage = NSImage(data: output.pngData), let tiff = nsImage.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+        if pb.writeObjects([item]) {
+            return true
+        }
+        if let nsImage = NSImage(data: output.pngData) {
+            return pb.writeObjects([nsImage])
+        }
+        return false
+        #else
+        guard let uiImage = UIImage(data: output.pngData) else { return false }
+        UIPasteboard.general.image = uiImage
+        return true
+        #endif
+    }
+
+    /// 将 3× 高清 PNG 写入临时目录并返回文件 URL（供 iOS `UIActivityViewController` 分享使用）。
+    @MainActor
+    static func writeTemporaryPNG(
+        payload: PosterGlancePayload,
+        options: PosterGlanceRenderOptions = PosterGlanceRenderOptions()
+    ) -> URL? {
+        guard let output = renderPNG(payload: payload, options: options) else { return nil }
+        let fileName = suggestedFileName(for: payload, style: options.style)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try output.pngData.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// 根据海报标题与风格生成安全的导出文件名（`.png`）。
+    static func suggestedFileName(
+        for payload: PosterGlancePayload,
+        style: PosterGlanceStyle
+    ) -> String {
+        let baseTitle = payload.posterTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = baseTitle.isEmpty ? "Kown-一眼看结论" : String(baseTitle.prefix(24))
+        let suffix = style == .royalPoster ? "海报" : "卡片"
+        return "\(cleanTitle)-\(suffix).png"
+    }
+
+    private static func encodePNG(_ cgImage: CGImage) -> Data? {
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return mutableData as Data
     }
 }

@@ -266,14 +266,14 @@ private struct LaunchSplashView: View {
                         Spacer(minLength: proxy.size.height * (compact ? 0.06 : 0.14))
 
                         ZStack {
-                            // 双屏同心光环:象征多模型并发思考与双屏对称延展。
+                            // 深海蓝 + 琥珀金双同心光环，呼应「四个 AI，一眼看结论」舞台视觉。
                             Circle()
                                 .strokeBorder(
                                     LinearGradient(
                                         colors: [
-                                            ConversationMode.council.kownTint.opacity(0.32),
-                                            ConversationMode.direct.kownTint.opacity(0.26),
-                                            ConversationMode.compare.kownTint.opacity(0.22)
+                                            StageGlancePalette.divergenceAmber.opacity(0.45),
+                                            StageGlancePalette.stageNavy.opacity(0.32),
+                                            ConversationMode.council.kownTint.opacity(0.28)
                                         ],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing
@@ -284,14 +284,11 @@ private struct LaunchSplashView: View {
                                 .scaleEffect(breathing ? 1.04 : 0.96)
                                 .opacity(appeared ? 0.85 : 0)
 
-                            Image("LaunchLogo")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: markSize, height: markSize * (compact ? 0.56 : 0.72))
-                                .scaleEffect(appeared ? 1 : 0.88)
-                                .opacity(appeared ? 1 : 0)
-                                .shadow(color: ConversationMode.direct.kownTint.opacity(0.20),
-                                        radius: 24, x: 0, y: 12)
+                            StageGlanceSplashCard(
+                                compact: compact,
+                                appeared: appeared,
+                                breathing: breathing
+                            )
                         }
 
                         VStack(spacing: compact ? 8 : 10) {
@@ -301,8 +298,8 @@ private struct LaunchSplashView: View {
                                 .foregroundStyle(
                                     LinearGradient(
                                         colors: colorScheme == .dark
-                                            ? [Color.white, Color(red: 0.52, green: 0.88, blue: 0.96)]
-                                            : [Color(red: 0.04, green: 0.22, blue: 0.42), Color(red: 0.06, green: 0.54, blue: 0.78)],
+                                            ? [Color.white, StageGlancePalette.dissenterYellow]
+                                            : [StageGlancePalette.stageNavy, Color(red: 0.08, green: 0.36, blue: 0.72)],
                                         startPoint: .leading,
                                         endPoint: .trailing
                                     )
@@ -311,24 +308,23 @@ private struct LaunchSplashView: View {
                                 .offset(y: appeared ? 0 : 10)
 
                             HStack(spacing: 6) {
-                                Image(systemName: "sparkles")
-                                    .font(.caption2.weight(.bold))
-                                Text("多模型协同工作台")
-                                    .font(.caption.weight(.bold))
-                                    .tracking(0.6)
+                                StageGlanceMicroGridIcon(size: 12)
+                                Text("四个 AI，一眼看结论")
+                                    .font(.caption.weight(.black))
+                                    .tracking(0.4)
                             }
-                            .foregroundStyle(ConversationMode.council.kownTint)
-                            .padding(.horizontal, 12)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 13)
                             .padding(.vertical, 6)
-                            .background(ConversationMode.council.kownTint.opacity(0.12), in: Capsule())
+                            .background(StageGlancePalette.stageNavy, in: Capsule())
                             .overlay {
                                 Capsule()
-                                    .strokeBorder(ConversationMode.council.kownTint.opacity(0.24), lineWidth: 1)
+                                    .strokeBorder(StageGlancePalette.divergenceAmber.opacity(0.65), lineWidth: 1)
                             }
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 10)
 
-                            Text("多模型并发思考 · 双屏自适应洞察")
+                            Text("多数共识与关键异议一眼分明 · 双屏自适应洞察")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -370,7 +366,9 @@ private struct LaunchSplashView: View {
                         VStack(spacing: 8) {
                             HStack(spacing: 8) {
                                 ForEach(0..<3, id: \.self) { index in
-                                    let nodeTint = Self.showcaseModes[index].mode.kownTint
+                                    let nodeTint = index == 2
+                                        ? StageGlancePalette.divergenceAmber
+                                        : Self.showcaseModes[index].mode.kownTint
                                     Circle()
                                         .fill(nodeTint)
                                         .frame(width: 7, height: 7)
@@ -420,30 +418,30 @@ private struct SplashBackdrop: View {
             LinearGradient(
                 colors: isDark
                     ? [
-                        Color(red: 0.06, green: 0.09, blue: 0.14),
-                        Color(red: 0.08, green: 0.10, blue: 0.15),
-                        Color(red: 0.10, green: 0.08, blue: 0.14)
+                        StageGlancePalette.stageNavyDeep,
+                        Color(red: 0.04, green: 0.09, blue: 0.22),
+                        Color(red: 0.06, green: 0.08, blue: 0.16)
                     ]
                     : [
-                        Color(red: 0.96, green: 0.99, blue: 0.995),
+                        Color(red: 0.95, green: 0.97, blue: 1.0),
                         Color.white,
-                        Color(red: 0.965, green: 0.975, blue: 1.0)
+                        Color(red: 0.99, green: 0.97, blue: 0.92)
                     ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
 
             Circle()
-                .fill(ConversationMode.council.kownTint.opacity(isDark ? 0.18 : 0.14))
+                .fill(StageGlancePalette.stageNavy.opacity(isDark ? 0.34 : 0.12))
                 .frame(width: 360, height: 360)
                 .blur(radius: 56)
                 .offset(x: -90, y: appeared ? -100 : -64)
 
             Circle()
-                .fill(ConversationMode.direct.kownTint.opacity(isDark ? 0.18 : 0.12))
-                .frame(width: 320, height: 320)
-                .blur(radius: 52)
-                .offset(x: 118, y: -140)
+                .fill(StageGlancePalette.divergenceAmber.opacity(isDark ? 0.16 : 0.18))
+                .frame(width: 300, height: 300)
+                .blur(radius: 54)
+                .offset(x: 118, y: -120)
 
             Circle()
                 .fill(ConversationMode.compare.kownTint.opacity(isDark ? 0.14 : 0.10))
@@ -452,7 +450,7 @@ private struct SplashBackdrop: View {
                 .offset(x: -110, y: 240)
 
             Circle()
-                .stroke(ConversationMode.direct.kownTint.opacity(isDark ? 0.22 : 0.14), lineWidth: 1)
+                .stroke(StageGlancePalette.divergenceAmber.opacity(isDark ? 0.22 : 0.18), lineWidth: 1)
                 .frame(width: appeared ? 400 : 330, height: appeared ? 400 : 330)
                 .scaleEffect(x: 1.15, y: 0.78)
                 .offset(y: -36)

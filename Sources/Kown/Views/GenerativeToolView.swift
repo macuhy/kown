@@ -40,13 +40,15 @@ enum GenerativeToolNavigationGuard {
 
         let lower = trimmed.lowercased()
 
-        // 放行同文档 `about:blank`（初始加载）与页内锚点 `about:blank#section`
+        // 放行同文档 `about:blank`（初始加载）与页内锚点 `about:blank#section`（兼容旧版 Foundation 将 `#` 编码为 `%23`）
         if lower == "about:blank" {
             return (isInitialLoad && isMainFrame)
                 ? .allow
                 : .block(reason: "拦截重复文档导航", blockedURL: trimmed)
         }
-        if lower.hasPrefix("about:blank#") || trimmed.hasPrefix("#") {
+        if lower.hasPrefix("about:blank#")
+            || lower.hasPrefix("about:blank%23")
+            || trimmed.hasPrefix("#") {
             return isMainFrame
                 ? .allow
                 : .block(reason: "拦截子框架锚点跳转", blockedURL: trimmed)
