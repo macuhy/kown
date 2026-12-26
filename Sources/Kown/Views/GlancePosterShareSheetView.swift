@@ -95,6 +95,7 @@ struct GlancePosterShareSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var selectedTurnID: UUID
     @State private var payload: PosterGlancePayload
     @State private var options: PosterGlanceRenderOptions
@@ -105,6 +106,7 @@ struct GlancePosterShareSheetView: View {
     @State private var expandCardEditors = false
     @State private var previewViewportWidth: CGFloat = 460
     @State private var previewViewportHeight: CGFloat = 580
+    @State private var sheetContainerWidth: CGFloat = 0
     #if os(iOS)
     @State private var activityPayload: PosterGlanceActivityPayload?
     #endif
@@ -155,6 +157,13 @@ struct GlancePosterShareSheetView: View {
         SocialPosterCopyGenerator.generate(payload: payload, options: options)
     }
 
+    private var isCompactHeader: Bool {
+        SocialStudioSheetChromeSpec.usesCompactHeader(
+            posture: duoContext.posture,
+            containerWidth: sheetContainerWidth
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             sheetHeader
@@ -167,9 +176,16 @@ struct GlancePosterShareSheetView: View {
             Divider()
             exportActionFooter
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 120, abs(sheetContainerWidth - width) > 2 {
+                sheetContainerWidth = width
+            }
+        }
         .kownEraseToAnyView()
         #if os(macOS)
-        .frame(minWidth: 940, idealWidth: 1040, minHeight: 720, idealHeight: 800)
+        .frame(minWidth: 780, idealWidth: 1020, minHeight: 640, idealHeight: 780)
         #else
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -194,7 +210,9 @@ struct GlancePosterShareSheetView: View {
     // MARK: - 顶部标题栏
 
     private var sheetHeader: some View {
-        HStack(spacing: 12) {
+        let compact = isCompactHeader
+        let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        let titleCluster = HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(activeSkin.canvasGradient)
@@ -206,49 +224,76 @@ struct GlancePosterShareSheetView: View {
             .kownEraseToAnyView()
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("一眼看结论 · 爆款海报工坊")
+                Text(compact ? "爆款海报工坊" : "一眼看结论 · 爆款海报工坊")
                     .font(.system(.headline, design: .rounded).weight(.bold))
-                Text("\(request.mode.localizedDisplayName)模式 · \(activeSkin.name) · 3× 高清 PNG")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+                Text("\(request.mode.localizedDisplayName)模式 · \(activeSkin.name) · 3× PNG")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-
-            Spacer(minLength: 8)
-
-            if request.turns.count > 1 {
-                Picker("选择轮次", selection: $selectedTurnID) {
-                    ForEach(Array(request.turns.enumerated()), id: \.element.id) { idx, turn in
-                        Text("第 \(idx + 1) 轮 · \(String(turn.prompt.prefix(12)))")
-                            .tag(turn.id)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 180)
-                .kownEraseToAnyView()
-            }
-
-            Button {
-                resetPayloadFromTurn()
-            } label: {
-                Label("重置文案", systemImage: "arrow.counterclockwise")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(.subheadline.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .keyboardShortcut(.cancelAction)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .kownEraseToAnyView()
+
+        let resetBtn = Button {
+            resetPayloadFromTurn()
+        } label: {
+            Label(compact ? "重置" : "重置文案", systemImage: "arrow.counterclockwise")
+                .font(.caption.weight(.semibold))
+                .frame(minHeight: btnHeight)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+        .accessibilityLabel("重置海报文案")
+        .kownEraseToAnyView()
+
+        let doneBtn = Button {
+            dismiss()
+        } label: {
+            Text("完成")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 4)
+                .frame(minHeight: btnHeight)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .fixedSize()
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("完成并关闭爆款海报工坊")
+        .kownEraseToAnyView()
+
+        let turnPicker: AnyView = {
+            guard request.turns.count > 1 else { return EmptyView().kownEraseToAnyView() }
+            return Picker("选择轮次", selection: $selectedTurnID) {
+                ForEach(Array(request.turns.enumerated()), id: \.element.id) { idx, turn in
+                    Text("第 \(idx + 1) 轮 · \(String(turn.prompt.prefix(12)))")
+                        .tag(turn.id)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: compact ? .infinity : 180)
+            .accessibilityLabel("选择要生成海报的对话轮次")
+            .kownEraseToAnyView()
+        }()
+
+        return VStack(spacing: compact && request.turns.count > 1 ? 8 : 0) {
+            HStack(spacing: 8) {
+                titleCluster
+                Spacer(minLength: 6)
+                if !compact && request.turns.count > 1 {
+                    turnPicker
+                }
+                resetBtn
+                doneBtn
+            }
+            if compact && request.turns.count > 1 {
+                turnPicker
+            }
+        }
+        .padding(.horizontal, compact ? 14 : 18)
+        .padding(.vertical, 10)
         .background(.bar)
         .kownEraseToAnyView()
     }
@@ -281,6 +326,7 @@ struct GlancePosterShareSheetView: View {
             }
             .padding(.top, 12)
         }
+        .kownSocialScrollKeyboardDismiss()
         .background(Color.platformWindowBackground)
         .kownEraseToAnyView()
     }
@@ -298,8 +344,8 @@ struct GlancePosterShareSheetView: View {
                     options: options,
                     canvasWidth: activeCanvasWidth,
                     fixedCanvasSize: activeFixedCanvasSize,
-                    availableWidth: max(250, previewViewportWidth - 40),
-                    availableHeight: max(300, previewViewportHeight - 130)
+                    availableWidth: max(220, previewViewportWidth - (isCompactHeader ? 28 : 40)),
+                    availableHeight: max(280, min(isCompactHeader ? 460 : previewViewportHeight, previewViewportHeight) - 110)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .shadow(color: Color.black.opacity(0.22), radius: 22, x: 0, y: 12)
@@ -1055,6 +1101,7 @@ struct GlancePosterShareSheetView: View {
         }
         .buttonStyle(.bordered)
         .disabled(isExporting)
+        .accessibilityLabel("复制配套爆款发帖文案")
         .kownEraseToAnyView()
     }
 

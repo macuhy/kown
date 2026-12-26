@@ -320,9 +320,16 @@ struct ArtifactPreviewPanel: View {
                     viewModel.showArtifactPanel = false
                 }
             } label: {
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .frame(
+                        minWidth: iPhoneDuoChromeMetrics.headerButtonSide,
+                        minHeight: iPhoneDuoChromeMetrics.headerButtonSide
+                    )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭 Canvas 预览")
             .help("关闭预览")
         }
         .padding(.horizontal, 14)

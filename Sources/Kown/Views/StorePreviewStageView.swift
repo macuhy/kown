@@ -1056,20 +1056,23 @@ struct StorePreviewStageView: View {
     // MARK: - 顶部玻璃质感控件栏
 
     private var topGlassBar: some View {
-        HStack(spacing: 12) {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        let capsuleHeight = max(40, side)
+        return HStack(spacing: 12) {
             Button {
                 closeStage()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: max(40, side), height: max(40, side))
                     .background(StageGlancePalette.glassFill, in: Circle())
                     .overlay {
                         Circle().strokeBorder(StageGlancePalette.glassStroke, lineWidth: 1)
                     }
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
             .accessibilityLabel("关闭预览舞台")
 
             Spacer()
@@ -1084,10 +1087,11 @@ struct StorePreviewStageView: View {
                     Image(systemName: showComparison ? "square.grid.2x2" : "bubble.left.and.bubble.right")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(showComparison ? StageGlancePalette.divergenceAmber : .white)
-                        .frame(width: 42, height: 36)
+                        .frame(width: max(42, side), height: max(36, side))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(showComparison ? "返回 2×2 结论宫格" : "翻转查看四模型详细对比")
                 .help(showComparison ? "返回 2×2 结论宫格" : "翻转查看四模型详细对比")
 
                 Button {
@@ -1096,10 +1100,11 @@ struct StorePreviewStageView: View {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 42, height: 36)
+                        .frame(width: max(42, side), height: max(36, side))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("导出当前高清宣传图 PNG")
                 .help("导出当前高清宣传图 PNG")
 
                 Button {
@@ -1110,14 +1115,15 @@ struct StorePreviewStageView: View {
                     Image(systemName: isStoreExportMode ? "sparkles.rectangle.stack.fill" : "ellipsis")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(isStoreExportMode ? StageGlancePalette.divergenceAmber : .white)
-                        .frame(width: 42, height: 36)
+                        .frame(width: max(42, side), height: max(36, side))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isStoreExportMode ? "返回全画幅交互舞台" : "切换到 App Store 宣传图导出")
                 .help(isStoreExportMode ? "返回全画幅交互舞台" : "切换到 App Store 宣传图尺寸预览与批量导出")
             }
             .padding(.horizontal, 6)
-            .frame(height: 40)
+            .frame(height: capsuleHeight)
             .background(StageGlancePalette.glassFill, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(StageGlancePalette.glassStroke, lineWidth: 1)
@@ -1234,6 +1240,7 @@ struct StorePreviewStageView: View {
             }
 
             HStack(spacing: 14) {
+                let navSide = iPhoneDuoChromeMetrics.findControlButtonSide
                 Button {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                         currentSlideIndex = (currentSlideIndex - 1 + slides.count) % slides.count
@@ -1243,10 +1250,11 @@ struct StorePreviewStageView: View {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 28, height: 28)
+                        .frame(width: navSide, height: navSide)
                         .background(StageGlancePalette.glassFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("上一张样板")
 
                 HStack(spacing: 6) {
                     ForEach(0..<slides.count, id: \.self) { idx in
@@ -1265,10 +1273,11 @@ struct StorePreviewStageView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 28, height: 28)
+                        .frame(width: navSide, height: navSide)
                         .background(StageGlancePalette.glassFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("下一张样板")
             }
             .frame(maxWidth: .infinity)
         }

@@ -199,21 +199,20 @@ struct PodcastStudioSheet: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 680, minHeight: 540)
+        .frame(minWidth: 680, idealWidth: 780, minHeight: 540, idealHeight: 620)
         #endif
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
-            Label("双人播客简报", systemImage: "waveform.circle.fill")
-                .font(.headline)
-            Spacer()
+        let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        let actionRow = HStack(spacing: 8) {
             if let vm = viewModel, let conv = vm.selectedConversation, !conv.turns.isEmpty {
                 Button {
                     controller.generate(from: conv, using: vm)
                 } label: {
                     Label("从当前对话生成", systemImage: "sparkles")
                         .font(.caption.weight(.semibold))
+                        .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -229,12 +228,80 @@ struct PodcastStudioSheet: View {
                 } label: {
                     Label("从知识库生成", systemImage: "books.vertical")
                         .font(.caption.weight(.semibold))
+                        .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
                 }
                 .disabled(controller.isGenerating)
             }
-            Button("完成") { dismiss() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Button {
+                dismiss()
+            } label: {
+                Text("完成")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: btnHeight)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("完成并关闭双人播客简报")
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Label("双人播客简报", systemImage: "waveform.circle.fill")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                actionRow
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("双人播客简报", systemImage: "waveform.circle.fill")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("完成")
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: btnHeight)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("完成并关闭双人播客简报")
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if let vm = viewModel, let conv = vm.selectedConversation, !conv.turns.isEmpty {
+                            Button {
+                                controller.generate(from: conv, using: vm)
+                            } label: {
+                                Label("从当前对话生成", systemImage: "sparkles")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(controller.isGenerating)
+                        }
+                        if let vm = viewModel, !vm.knowledgeFolders.isEmpty {
+                            Menu {
+                                ForEach(vm.knowledgeFolders) { folder in
+                                    Button(folder.name) {
+                                        controller.generate(from: folder, using: vm)
+                                    }
+                                }
+                            } label: {
+                                Label("从知识库生成", systemImage: "books.vertical")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+                            }
+                            .disabled(controller.isGenerating)
+                        }
+                    }
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

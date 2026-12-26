@@ -2091,9 +2091,10 @@ struct SettingsView: View {
             }
 
             Button("完成") { dismiss() }
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(.cancelAction)
                 .buttonStyle(.bordered)
                 .controlSize(.large)
+                .accessibilityLabel("完成并关闭设置")
         }
         .padding(.horizontal, 20)
         // 与侧栏一致:避开宿主窗口工具栏下缘,给顶部标题和按钮留出呼吸感。
