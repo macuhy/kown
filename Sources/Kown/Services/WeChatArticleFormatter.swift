@@ -1071,6 +1071,11 @@ enum WeChatArticleFormatter {
         private(set) var footnotes: [WeChatFootnoteReference] = []
         private var urlToIndex: [String: Int] = [:]
 
+        init(extractMarkdownLinks: Bool, extractBareURLs: Bool) {
+            self.extractMarkdownLinks = extractMarkdownLinks
+            self.extractBareURLs = extractBareURLs
+        }
+
         mutating func register(label: String, url: String) -> WeChatFootnoteReference {
             let normalizedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
             if let existingIdx = urlToIndex[normalizedURL],
