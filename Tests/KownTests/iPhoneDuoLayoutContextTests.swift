@@ -97,4 +97,53 @@ final class iPhoneDuoLayoutContextTests: XCTestCase {
         XCTAssertEqual(innerPreview.containerSize, iPhoneDuoSpec.innerLogicalLandscapeSize)
         XCTAssertEqual(innerPreview.hingeGutter, 24)
     }
+
+    func testInnerSplitSidebarWidthKeepsGoldenChatProportion() {
+        // 7.6" 内屏竖屏（669pt）：侧栏收束在黄金比例附近，保证聊天列至少占 60% 宽度。
+        let portraitSidebar = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: 669)
+        XCTAssertGreaterThanOrEqual(portraitSidebar, 252)
+        XCTAssertLessThanOrEqual(portraitSidebar, 270)
+        XCTAssertGreaterThanOrEqual(669 - portraitSidebar, 669 * 0.60)
+
+        // 7.6" 内屏横屏（951pt）：侧栏 312pt，主聊天列 639pt（>66%）。
+        let landscapeSidebar = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: 951)
+        XCTAssertEqual(landscapeSidebar, 312)
+        XCTAssertGreaterThanOrEqual(951 - landscapeSidebar, 600)
+
+        // 宽度未知或异常值时安全回退。
+        XCTAssertEqual(iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: 0), 264)
+        XCTAssertEqual(iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: .nan), 264)
+    }
+
+    func testFoldContinuityPreservesSidebarPreferenceAndHandsOffDrawer() {
+        // 场景 1：外屏正打开会话列表抽屉时展开到内屏 → 收起抽屉并无缝承接为内嵌侧栏。
+        let fromOpenDrawer = DuoFoldContinuityTransition.resolve(
+            movingToSplit: true,
+            wasShowingConversationsSheet: true,
+            wasShowingInlineSidebar: false,
+            rememberedInnerSidebarVisible: false
+        )
+        XCTAssertFalse(fromOpenDrawer.showConversationsSheet)
+        XCTAssertTrue(fromOpenDrawer.showInlineSidebar)
+        XCTAssertTrue(fromOpenDrawer.rememberedInnerSidebarVisible)
+
+        // 场景 2：用户在内屏手动收起侧栏后折叠回外屏，再展开 → 尊重用户收起偏好。
+        let folded = DuoFoldContinuityTransition.resolve(
+            movingToSplit: false,
+            wasShowingConversationsSheet: false,
+            wasShowingInlineSidebar: false,
+            rememberedInnerSidebarVisible: true
+        )
+        XCTAssertFalse(folded.rememberedInnerSidebarVisible)
+        XCTAssertFalse(folded.showConversationsSheet)
+
+        let unfoldedBack = DuoFoldContinuityTransition.resolve(
+            movingToSplit: true,
+            wasShowingConversationsSheet: false,
+            wasShowingInlineSidebar: false,
+            rememberedInnerSidebarVisible: folded.rememberedInnerSidebarVisible
+        )
+        XCTAssertFalse(unfoldedBack.showInlineSidebar)
+        XCTAssertFalse(unfoldedBack.showConversationsSheet)
+    }
 }

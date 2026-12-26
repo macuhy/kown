@@ -165,6 +165,25 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
         }
     }
 
+    /// 内屏展开态侧栏宽度（黄金比例 38.2% : 61.8% 约束）：
+    /// - 保证主聊天列始终占据 ≥60% 可用宽度，同时侧栏列表卡片保持舒适可读（252pt ~ 336pt）。
+    /// - 竖屏内屏（~669pt）：约 264pt（主聊天列 ~405pt，约 60.5%）。
+    /// - 横屏内屏（~951pt）：约 312pt（主聊天列 ~639pt，约 67.2%，适合双栏模型并排对比）。
+    static func innerSplitSidebarWidth(availableWidth: CGFloat) -> CGFloat {
+        guard availableWidth.isFinite, availableWidth > 0 else { return 264 }
+        if availableWidth >= 880 {
+            return min(336, max(296, (availableWidth * 0.328).rounded()))
+        }
+        // 黄金比例收窄，给竖屏内屏主聊天列多释放 ~36pt 呼吸空间。
+        let goldenSidebar = (availableWidth * 0.382).rounded()
+        return min(292, max(252, goldenSidebar))
+    }
+
+    /// 当前上下文对应的推荐侧栏宽度。
+    var preferredSidebarWidth: CGFloat {
+        Self.innerSplitSidebarWidth(availableWidth: containerSize.width)
+    }
+
     /// 根据当前形态与实测聊天列宽度，计算并发模型卡片的推荐列数。
     /// - 外屏 5.4" 紧凑态：始终 1 列（顶部胶囊快切模型或纵向堆叠）。
     /// - 内屏 7.6" 展开态：聊天列宽 ≥ 460pt 时使用 2 列（2-up 或 2×2 网格，确保中央折痕落在两列之间而非穿过卡片）。
@@ -288,5 +307,158 @@ extension View {
     /// 注入 iPhone Duo 形态上下文到视图子树。
     func duoLayoutContext(_ context: iPhoneDuoLayoutContext) -> some View {
         environment(\.duoLayoutContext, context)
+    }
+}
+
+/// 折展切换（外屏单栏 ↔ 内屏分栏）时的侧栏与抽屉连续性纯状态机。
+/// 保证：
+/// 1. 在内屏手动收起侧栏后，折叠到外屏再展开，仍恢复用户收起偏好；
+/// 2. 若在外屏正打开「会话列表」抽屉时展开到内屏，自动无缝承接为内嵌侧栏并收起抽屉；
+/// 3. 工具弹窗（会议纪要 / 语音随手记 / 设置 / 命令面板）由最外层持有，折展全程不中断。
+struct DuoFoldContinuityTransition: Equatable, Sendable {
+    let showConversationsSheet: Bool
+    let showInlineSidebar: Bool
+    let rememberedInnerSidebarVisible: Bool
+
+    static func resolve(
+        movingToSplit: Bool,
+        wasShowingConversationsSheet: Bool,
+        wasShowingInlineSidebar: Bool,
+        rememberedInnerSidebarVisible: Bool
+    ) -> DuoFoldContinuityTransition {
+        if movingToSplit {
+            // 外屏正在看会话列表抽屉 → 展开后直接承接为可见侧栏；否则尊重上次内屏偏好。
+            let nextSidebarVisible = wasShowingConversationsSheet ? true : rememberedInnerSidebarVisible
+            return DuoFoldContinuityTransition(
+                showConversationsSheet: false,
+                showInlineSidebar: nextSidebarVisible,
+                rememberedInnerSidebarVisible: nextSidebarVisible
+            )
+        } else {
+            // 折叠回外屏单栏：记住当前内屏侧栏开关状态，不强行弹出会话抽屉，保留当前对话聚焦。
+            return DuoFoldContinuityTransition(
+                showConversationsSheet: false,
+                showInlineSidebar: false,
+                rememberedInnerSidebarVisible: wasShowingInlineSidebar
+            )
+        }
+    }
+}
+
+/// iPhone Duo 形态预览舞台。
+/// - `.auto` 模式零额外开销，直接透传原生视图；
+/// - `.outer54` / `.inner76` 模式下按真实物理比例居中框出设备视口，并带中央折痕参考线与退出按钮。
+struct DuoPreviewStage<Content: View>: View {
+    let context: iPhoneDuoLayoutContext
+    var onResetAuto: () -> Void
+    @ViewBuilder var content: Content
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let simulated = context.previewMode.simulatedViewportSize {
+            GeometryReader { geo in
+                let maxW = max(320, geo.size.width - 28)
+                let maxH = max(420, geo.size.height - 64)
+                let fittedW = min(simulated.width, maxW)
+                let fittedH = min(simulated.height, maxH)
+                let cornerRadius: CGFloat = context.isOuterCompact ? 34 : 26
+                ZStack {
+                    stageBackdrop
+                    VStack(spacing: 10) {
+                        stageHeader(fittedWidth: fittedW, fittedHeight: fittedH)
+                        ZStack {
+                            content
+                                .frame(width: fittedW, height: fittedH)
+                                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                            if context.isInnerUnfolded {
+                                LinearGradient(
+                                    colors: [
+                                        Color.clear,
+                                        (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)),
+                                        Color.clear
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(width: 1)
+                                .padding(.vertical, 14)
+                                .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: fittedW, height: fittedH)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(colorScheme == .dark ? 0.24 : 0.65),
+                                            Color.primary.opacity(0.14)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 2
+                                )
+                        }
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.18), radius: 26, x: 0, y: 14)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            content
+        }
+    }
+
+    private var stageBackdrop: some View {
+        ZStack {
+            (colorScheme == .dark
+                ? Color(red: 0.05, green: 0.06, blue: 0.08)
+                : Color(red: 0.92, green: 0.94, blue: 0.97))
+                .ignoresSafeArea()
+            RadialGradient(
+                colors: [Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08), Color.clear],
+                center: .top,
+                startRadius: 20,
+                endRadius: 540
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    private func stageHeader(fittedWidth: CGFloat, fittedHeight: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            Label(context.posture.displayName, systemImage: context.posture.symbol)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+            Text(context.posture.specBadge)
+                .font(.system(.caption2, design: .monospaced).weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text("· \(Int(fittedWidth.rounded()))×\(Int(fittedHeight.rounded()))pt")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            Button {
+                onResetAuto()
+            } label: {
+                Label("退出预览", systemImage: "xmark.circle.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出 iPhone Duo 形态预览")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+        }
     }
 }
