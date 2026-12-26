@@ -54,9 +54,13 @@ struct SidebarView: View {
 
     private typealias BranchRelative = (id: UUID, title: String, isParent: Bool)
 
-    private struct FolderConversationGroups {
-        let byFolder: [UUID: [Conversation]]
-        let ungrouped: [Conversation]
+    /// 区分 Duo 外屏底部抽屉(onClose != nil)与内屏固定侧栏(onClose == nil)的密度。
+    private var isDrawerPresentation: Bool {
+        onClose != nil
+    }
+
+    private func isConversationStreaming(_ id: UUID) -> Bool {
+        viewModel.isRunning && viewModel.runningConvID == id
     }
 
     #if os(iOS)
@@ -228,6 +232,10 @@ struct SidebarView: View {
                 } label: {
                     Label("返回会话", systemImage: "chevron.left")
                         .font(.caption.weight(.semibold))
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
                 Spacer()
@@ -237,14 +245,22 @@ struct SidebarView: View {
                     Label("清空", systemImage: "trash")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.red)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .disabled(trashCount == 0)
             }
             .padding(.horizontal, 16)
+            #if os(iOS)
+            .padding(.vertical, 4)
+            #else
             .padding(.vertical, 10)
-            .background(.thinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1) }
+            #endif
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
         } else if trashCount > 0 {
             Button {
                 isViewingTrash = true // pragma: allowlist secret
@@ -253,21 +269,35 @@ struct SidebarView: View {
                     Image(systemName: "trash")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
-                    Text("回收站(\(trashCount))")
+                    Text("回收站")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                    Text("\(trashCount)")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.tertiary)
                 }
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #endif
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 16)
+            #if os(iOS)
+            .padding(.vertical, 4)
+            #else
             .padding(.vertical, 10)
-            .background(.thinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 1) }
+            #endif
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
         }
     }
 
@@ -285,9 +315,9 @@ struct SidebarView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
             }
-            .padding(.bottom, 6)
+            .padding(.bottom, 4)
         }
     }
 
@@ -296,9 +326,17 @@ struct SidebarView: View {
             Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(active ? Color.white : Color.primary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
                 .background(active ? currentModeTint : Color.primary.opacity(0.07), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(active ? Color.white.opacity(0.24) : Color.primary.opacity(0.06), lineWidth: 1)
+                }
+                #if os(iOS)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
         }
         .buttonStyle(.plain)
     }
@@ -682,23 +720,43 @@ struct SidebarView: View {
             .frame(maxHeight: .infinity)
         } else {
             let branchRelativesByID = isViewingTrash ? [:] : makeBranchRelativesByID(from: activeConversations)
-            let folderGroups = groupingActive ? groupedConversationsByFolder(from: activeConversations) : FolderConversationGroups(byFolder: [:], ungrouped: [])
+            let sections = SidebarConversationSections.build(
+                displayed: displayed,
+                groupingActive: groupingActive,
+                isViewingTrash: isViewingTrash
+            )
             ScrollView {
-                LazyVStack(spacing: 7) {
+                LazyVStack(spacing: isDrawerPresentation ? 9 : 7) {
+                    if !sections.pinned.isEmpty {
+                        pinnedSection(
+                            conversations: sections.pinned,
+                            branchRelativesByID: branchRelativesByID
+                        )
+                    }
                     if groupingActive {
                         ForEach(sortedFolders) { folder in
                             folderSection(
                                 folder,
-                                conversations: folderGroups.byFolder[folder.id] ?? [],
+                                conversations: sections.byFolder[folder.id] ?? [],
                                 branchRelativesByID: branchRelativesByID
                             )
                         }
                         ungroupedSection(
-                            conversations: folderGroups.ungrouped,
+                            conversations: sections.ungrouped,
                             branchRelativesByID: branchRelativesByID
                         )
                     } else {
-                        ForEach(displayed) { conv in
+                        if !sections.pinned.isEmpty && !sections.ungrouped.isEmpty {
+                            groupHeaderLabel(
+                                icon: "clock.arrow.circlepath",
+                                collapsed: nil,
+                                name: "最近会话",
+                                count: sections.ungrouped.count,
+                                tint: .secondary,
+                                hasStreamingActivity: false
+                            )
+                        }
+                        ForEach(sections.ungrouped) { conv in
                             conversationRow(conv, branchRelatives: branchRelativesByID[conv.id] ?? [])
                         }
                     }
@@ -708,7 +766,7 @@ struct SidebarView: View {
                 .padding(.horizontal, AdaptiveLayoutPolicy.splitColumnHorizontalInset)
                 // 列表顶部留白和介绍卡相同，第一张会话卡片与介绍卡顶边齐平。
                 .padding(.top, AdaptiveLayoutPolicy.splitSidebarContentTopInset)
-                .padding(.bottom, 20)
+                .padding(.bottom, isDrawerPresentation ? 26 : 20)
                 #else
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
@@ -796,7 +854,9 @@ struct SidebarView: View {
                 onSwitchTo: { id in
                     viewModel.selectConversation(id)
                     onSelectConversation()
-                }
+                },
+                isStreaming: !isViewingTrash && isConversationStreaming(conv.id),
+                isDrawerPresentation: isDrawerPresentation
             )
             if !isViewingTrash, let hit = cachedHitsByID[conv.id], let snippet = highlightedSnippet(hit) {
                 snippet
@@ -820,7 +880,43 @@ struct SidebarView: View {
         .accessibilityIdentifier("kown.sidebar.conversation")
     }
 
-    // MARK: - 文件夹分组
+    // MARK: - 置顶与文件夹分组
+
+    /// 置顶会话独立卡片区:有置顶会话时展示在列表顶部,无置顶时不占位以保持首张卡片与对话列顶边齐平。
+    private func pinnedSection(
+        conversations convs: [Conversation],
+        branchRelativesByID: [UUID: [BranchRelative]]
+    ) -> some View {
+        let hasStreaming = SidebarConversationSections.containsStreamingConversation(
+            convs,
+            isRunning: viewModel.isRunning,
+            runningConversationID: viewModel.runningConvID
+        )
+        return VStack(spacing: isDrawerPresentation ? 8 : 6) {
+            groupHeaderLabel(
+                icon: "pin.fill",
+                collapsed: nil,
+                name: "置顶会话",
+                count: convs.count,
+                tint: currentModeTint,
+                hasStreamingActivity: hasStreaming
+            )
+            ForEach(convs) { conv in
+                conversationRow(conv, branchRelatives: branchRelativesByID[conv.id] ?? [])
+            }
+        }
+        .padding(8)
+        .background {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(currentModeTint.opacity(0.055))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(currentModeTint.opacity(0.16), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.sidebar.pinnedSection")
+    }
 
     /// 仅在「无搜索 + 无标签过滤 + 非回收站 + 有文件夹」时按文件夹分组展示。
     private var groupingActive: Bool {
@@ -831,32 +927,6 @@ struct SidebarView: View {
         viewModel.conversationFolders.sorted { $0.createdAt < $1.createdAt }
     }
 
-    private func groupedConversationsByFolder(from activeConversations: [Conversation]) -> FolderConversationGroups {
-        var byFolderEntries: [UUID: [(offset: Int, conversation: Conversation)]] = [:]
-        var ungroupedEntries: [(offset: Int, conversation: Conversation)] = []
-        for (offset, conversation) in activeConversations.enumerated() {
-            if let folderID = conversation.folderID {
-                byFolderEntries[folderID, default: []].append((offset, conversation))
-            } else {
-                ungroupedEntries.append((offset, conversation))
-            }
-        }
-
-        func sorted(_ entries: [(offset: Int, conversation: Conversation)]) -> [Conversation] {
-            entries
-                .sorted { lhs, rhs in
-                    if lhs.conversation.pinned != rhs.conversation.pinned { return lhs.conversation.pinned }
-                    return lhs.offset < rhs.offset
-                }
-                .map(\.conversation)
-        }
-
-        return FolderConversationGroups(
-            byFolder: byFolderEntries.mapValues(sorted),
-            ungrouped: sorted(ungroupedEntries)
-        )
-    }
-
     @ViewBuilder
     private func folderSection(
         _ folder: ConversationFolder,
@@ -864,19 +934,31 @@ struct SidebarView: View {
         branchRelativesByID: [UUID: [BranchRelative]]
     ) -> some View {
         let collapsed = collapsedFolders.contains(folder.id)
-        VStack(spacing: 7) {
+        let folderTint = folder.color?.swiftUIColor ?? currentModeTint
+        let hasStreaming = SidebarConversationSections.containsStreamingConversation(
+            convs,
+            isRunning: viewModel.isRunning,
+            runningConversationID: viewModel.runningConvID
+        )
+        VStack(spacing: isDrawerPresentation ? 8 : 7) {
             HStack(spacing: 4) {
                 Button {
-                    if collapsed { collapsedFolders.remove(folder.id) } else { collapsedFolders.insert(folder.id) }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        if collapsed { collapsedFolders.remove(folder.id) } else { collapsedFolders.insert(folder.id) }
+                    }
                 } label: {
                     // 项目空间:用项目自己的图标与标识色;未配置时回退 folder.fill + 模式色。
-                    groupHeaderLabel(icon: folder.icon ?? "folder.fill",
-                                     chevron: collapsed ? "chevron.right" : "chevron.down",
-                                     name: folder.name, count: convs.count,
-                                     tint: folder.color?.swiftUIColor ?? currentModeTint)
+                    groupHeaderLabel(
+                        icon: folder.icon ?? "folder.fill",
+                        collapsed: collapsed,
+                        name: folder.name,
+                        count: convs.count,
+                        tint: folderTint,
+                        hasStreamingActivity: collapsed && hasStreaming
+                    )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(collapsed ? "展开" : "折叠")文件夹 \(folder.name)")
+                .accessibilityLabel("\(collapsed ? "展开" : "折叠")文件夹 \(folder.name)，共 \(convs.count) 个会话")
                 #if os(iOS)
                 folderActionsMenu(folder)
                 #endif
@@ -938,8 +1020,15 @@ struct SidebarView: View {
         branchRelativesByID: [UUID: [BranchRelative]]
     ) -> some View {
         if !convs.isEmpty {
-            VStack(spacing: 7) {
-                groupHeaderLabel(icon: "tray", chevron: nil, name: "未分组", count: convs.count, tint: .secondary)
+            VStack(spacing: isDrawerPresentation ? 8 : 7) {
+                groupHeaderLabel(
+                    icon: "tray",
+                    collapsed: nil,
+                    name: "未分组",
+                    count: convs.count,
+                    tint: .secondary,
+                    hasStreamingActivity: false
+                )
                 ForEach(convs) { conv in
                     conversationRow(conv, branchRelatives: branchRelativesByID[conv.id] ?? [])
                 }
@@ -947,18 +1036,49 @@ struct SidebarView: View {
         }
     }
 
-    private func groupHeaderLabel(icon: String, chevron: String?, name: String, count: Int, tint: Color) -> some View {
+    private func groupHeaderLabel(
+        icon: String,
+        collapsed: Bool?,
+        name: String,
+        count: Int,
+        tint: Color,
+        hasStreamingActivity: Bool
+    ) -> some View {
         HStack(spacing: 8) {
-            if let chevron {
-                Image(systemName: chevron).font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            if let collapsed {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 14)
             }
-            Image(systemName: icon).font(.caption.weight(.semibold)).foregroundStyle(tint)
-            Text(name).font(.system(.subheadline, design: .rounded).weight(.bold)).lineLimit(1)
-            Text("\(count)").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).monospacedDigit()
-            Spacer(minLength: 0)
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 24, height: 24)
+                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(name)
+                .font(.system(.subheadline, design: .rounded).weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if hasStreamingActivity {
+                SidebarStreamingDot(tint: tint)
+            }
+            Text("\(count)")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(tint)
+                .monospacedDigit()
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(tint.opacity(0.12), in: Capsule())
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        #if os(iOS)
+        .frame(minHeight: 44)
+        #else
+        .padding(.vertical, 5)
+        #endif
         .contentShape(Rectangle())
     }
 
@@ -1003,6 +1123,50 @@ struct SidebarView: View {
         return Text(pre)
             + Text(match).foregroundColor(.accentColor).fontWeight(.semibold)
             + Text(post)
+    }
+}
+
+/// 侧栏会话列表分区模型(纯数据逻辑,便于单测验证置顶区、文件夹分组与后台流式状态)。
+struct SidebarConversationSections {
+    let pinned: [Conversation]
+    let byFolder: [UUID: [Conversation]]
+    let ungrouped: [Conversation]
+
+    static func build(
+        displayed: [Conversation],
+        groupingActive: Bool,
+        isViewingTrash: Bool
+    ) -> SidebarConversationSections {
+        guard !isViewingTrash else {
+            return SidebarConversationSections(pinned: [], byFolder: [:], ungrouped: displayed)
+        }
+
+        let pinned = displayed.filter(\.pinned)
+        let regular = displayed.filter { !$0.pinned }
+
+        guard groupingActive else {
+            return SidebarConversationSections(pinned: pinned, byFolder: [:], ungrouped: regular)
+        }
+
+        var byFolder: [UUID: [Conversation]] = [:]
+        var ungrouped: [Conversation] = []
+        for conv in regular {
+            if let folderID = conv.folderID {
+                byFolder[folderID, default: []].append(conv)
+            } else {
+                ungrouped.append(conv)
+            }
+        }
+        return SidebarConversationSections(pinned: pinned, byFolder: byFolder, ungrouped: ungrouped)
+    }
+
+    static func containsStreamingConversation(
+        _ conversations: [Conversation],
+        isRunning: Bool,
+        runningConversationID: UUID?
+    ) -> Bool {
+        guard isRunning, let runningConversationID else { return false }
+        return conversations.contains { $0.id == runningConversationID }
     }
 }
 

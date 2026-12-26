@@ -5,6 +5,12 @@ struct RootView: View {
     @State private var showSettings = false
     @State private var showConversations = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// 内置 iPhone Duo 形态预览模式（auto / 外屏 5.4" / 内屏 7.6"）。
+    @AppStorage(DuoPreviewMode.storageKey) private var duoPreviewModeRaw: String = DuoPreviewMode.auto.rawValue
+    /// 跨平台窗口尺寸，用于实时解析 `iPhoneDuoLayoutContext`。
+    @State private var rootWindowSize: CGSize = .zero
+    /// 记录内屏分栏下用户偏好的侧栏展开状态，确保外屏↔内屏折展往返时不丢失用户习惯。
+    @State private var rememberedInnerSidebarVisible = true
     // [MeetingNotes] 录音/会议转写工具 sheet 开关。
     @State private var showMeetingNotes = false
     // [VoiceJournal] 语音随手记 sheet 开关(跨平台)。
@@ -24,11 +30,19 @@ struct RootView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     /// 内屏 / iPad 等宽高都够的窗口走分栏；外屏和普通 iPhone 继续单栏。
+    /// 若用户开启内置形态预览，则按预览形态联动切换单栏/分栏壳层。
     private var usesSplitNavigation: Bool {
-        AdaptiveLayoutPolicy.usesSplitNavigation(
-            horizontal: horizontalSizeClass,
-            vertical: verticalSizeClass
-        )
+        switch duoPreviewMode {
+        case .outer54:
+            return false
+        case .inner76:
+            return true
+        case .auto:
+            return AdaptiveLayoutPolicy.usesSplitNavigation(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
+        }
     }
 
     /// 当前窗口可用宽度。由 onGeometryChange 上报，折叠、旋转、分屏都会更新。
@@ -118,24 +132,68 @@ struct RootView: View {
     }
     #endif
 
+    private var duoPreviewMode: DuoPreviewMode {
+        DuoPreviewMode(rawValue: duoPreviewModeRaw) ?? .auto
+    }
+
+    private var duoLayoutContext: iPhoneDuoLayoutContext {
+        #if os(iOS)
+        return iPhoneDuoLayoutContext.resolve(
+            containerSize: rootWindowSize.width > 0
+                ? rootWindowSize
+                : CGSize(width: availableWindowWidth, height: availableWindowHeight),
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass,
+            previewMode: duoPreviewMode,
+            isMacOS: false
+        )
+        #else
+        return iPhoneDuoLayoutContext.resolve(
+            containerSize: rootWindowSize,
+            horizontalSizeClass: nil,
+            verticalSizeClass: nil,
+            previewMode: duoPreviewMode,
+            isMacOS: true
+        )
+        #endif
+    }
+
     var body: some View {
-        Group {
-            #if os(iOS)
-            // 折叠切屏时按 size class 换壳，会话选中状态留在 viewModel 里。
-            // 外屏和内屏共用同一套结构，只有 iPad 横屏这类更宽的窗口才换成系统分栏。
-            iOSSheets(
-                Group {
-                    if usesSplitNavigation && !usesManualSplitColumns {
-                        iOSRegularBody
-                    } else {
-                        iOSSharedBody
-                    }
+        DuoPreviewStage(
+            context: duoLayoutContext,
+            onResetAuto: {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    duoPreviewModeRaw = DuoPreviewMode.auto.rawValue
                 }
-                .tint(iOSModeTint)
-            )
-            #else
-            desktopBody
-            #endif
+            }
+        ) {
+            Group {
+                #if os(iOS)
+                // 折叠切屏时按 size class 换壳，会话选中状态留在 viewModel 里。
+                // 外屏和内屏共用同一套结构，只有 iPad 横屏这类更宽的窗口才换成系统分栏。
+                iOSSheets(
+                    Group {
+                        if usesSplitNavigation && !usesManualSplitColumns {
+                            iOSRegularBody
+                        } else {
+                            iOSSharedBody
+                        }
+                    }
+                    .tint(iOSModeTint)
+                )
+                #else
+                desktopBody
+                #endif
+            }
+        }
+        .duoLayoutContext(duoLayoutContext)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: duoLayoutContext.posture)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            if rootWindowSize != size {
+                rootWindowSize = size
+            }
         }
         #if os(iOS)
         // 用窗口实际宽度决定分栏方式和 Artifacts 走 inspector 还是 sheet；不看设备型号、idiom 或朝向。
@@ -155,14 +213,26 @@ struct RootView: View {
             windowSafeAreaTrailing = insets.trailing
             refreshSplitLandscapeLeadingBalance()
         }
-        // 切进内屏分栏时收起外屏打开的会话 sheet，避免折叠回外屏后又冒出来。
+        // 折展连续性：切进内屏时若外屏正开着会话抽屉，无缝承接为内嵌侧栏；否则尊重上次内屏侧栏偏好。
+        // 折叠回外屏时记住内屏侧栏状态，所有工具弹窗仍驻留在最外层不被打断。
         .onChange(of: usesSplitNavigation) { _, isSplit in
-            if isSplit {
-                showConversations = false
-                // 进入分栏时展开侧栏，避免 Duo 内屏刚打开时只剩对话列、找不到会话列表。
-                columnVisibility = .all
+            let transition = DuoFoldContinuityTransition.resolve(
+                movingToSplit: isSplit,
+                wasShowingConversationsSheet: showConversations,
+                wasShowingInlineSidebar: columnVisibility != .detailOnly,
+                rememberedInnerSidebarVisible: rememberedInnerSidebarVisible
+            )
+            rememberedInnerSidebarVisible = transition.rememberedInnerSidebarVisible
+            showConversations = transition.showConversationsSheet
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                columnVisibility = transition.showInlineSidebar ? .all : .detailOnly
             }
             refreshSplitLandscapeLeadingBalance()
+        }
+        .onChange(of: columnVisibility) { _, next in
+            if usesSplitNavigation {
+                rememberedInnerSidebarVisible = (next != .detailOnly)
+            }
         }
         #endif
         // 设备码授权:从输入栏发起(设置已关)时用这个全局 sheet 展示验证码。
@@ -310,7 +380,11 @@ struct RootView: View {
     /// 外屏单栏和内屏并排共用这一套结构，只有左侧会话栏会随窗口宽度出现或收起。
     /// 对话页始终是同一个视图。折叠、展开和旋转时，编辑到一半的文字、已经打开的弹窗和滚动位置都会留下。
     private var iOSSharedBody: some View {
-        HStack(spacing: 0) {
+        let effectiveWidth = duoPreviewMode == .auto
+            ? availableWindowWidth
+            : (duoPreviewMode.simulatedViewportSize?.width ?? availableWindowWidth)
+        let sidebarWidth = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: effectiveWidth)
+        return HStack(spacing: 0) {
             if usesSplitNavigation && manualSidebarVisible {
                 NavigationStack {
                     SidebarView(
@@ -323,12 +397,15 @@ struct RootView: View {
                     // 侧栏自己画顶栏。空导航栏会把「会话库」往下推，搜索框就对不上模式栏。
                     .toolbar(.hidden, for: .navigationBar)
                 }
-                // 侧栏固定宽度，把剩下的空间留给对话列。
-                .frame(width: AdaptiveLayoutPolicy.manualSidebarWidth(availableWidth: availableWindowWidth))
+                // 黄金比例侧栏宽度，给内屏主聊天列保留 ≥60% 可读画布。
+                .frame(width: sidebarWidth)
                 // 手动并排时同样把侧栏收成容器，子按钮保留自己的名称和标识。
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("kown.sidebar")
-                Divider()
+                .transition(.move(edge: .leading).combined(with: .opacity))
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(width: 1)
                     .ignoresSafeArea()
             }
             NavigationStack {
@@ -343,7 +420,9 @@ struct RootView: View {
                     },
                     // 只有分栏时才有侧栏开关。单栏改用会话列表按钮。
                     onToggleSidebar: usesSplitNavigation ? {
-                        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                        }
                     } : nil,
                     sidebarVisible: columnVisibility != .detailOnly,
                     onOpenConversations: {
@@ -356,6 +435,7 @@ struct RootView: View {
                 .toolbarBackground(.hidden, for: .navigationBar)
             }
         }
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: manualSidebarVisible)
         // 容器标识不能盖掉侧栏自己的 kown.sidebar，否则端到端测试找不到会话栏。
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(usesSplitNavigation ? "kown.layout.split" : "kown.layout.compact")
@@ -426,6 +506,7 @@ struct RootView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(viewModel: viewModel)
                 .presentationDetents([.large])
+                .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
                 .presentationBackground(.regularMaterial)
@@ -433,6 +514,7 @@ struct RootView: View {
         .sheet(isPresented: $viewModel.showCommandPalette) {
             CommandPaletteView(viewModel: viewModel)
                 .presentationDetents([.medium, .large])
+                .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
                 .presentationBackground(.regularMaterial)
@@ -442,6 +524,7 @@ struct RootView: View {
         .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
             GenerativeToolPanel(viewModel: viewModel)
                 .presentationDetents([.large])
+                .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
         }
@@ -449,12 +532,14 @@ struct RootView: View {
         .sheet(isPresented: $showMeetingNotes) {
             MeetingNotesView(viewModel: viewModel)
                 .presentationDetents([.large])
+                .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
         }
         // [VoiceJournal] 语音随手记(iOS)。
         .sheet(isPresented: $showVoiceJournal) {
             voiceJournalSheet
+                .presentationSizing(.page)
         }
     }
 

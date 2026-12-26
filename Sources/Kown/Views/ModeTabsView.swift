@@ -1,5 +1,64 @@
 import SwiftUI
 
+/// 七模式导航栏在窄宽分页窗口下的纯计算辅助（供视图与单元测试共用）。
+enum DuoModeTabPagination {
+    struct IndicatorState: Equatable, Sendable {
+        let canGoBack: Bool
+        let canGoForward: Bool
+        let pageIndex: Int
+        let pageCount: Int
+    }
+
+    /// 保证当前激活模式始终落在可见图标窗口内；若已在窗口内则保持原起点避免抖动。
+    static func adjustedStartIndex(
+        currentStart: Int,
+        activeIndex: Int,
+        capacity: Int,
+        totalCount: Int
+    ) -> Int {
+        guard totalCount > 0, capacity > 0 else { return 0 }
+        if capacity >= totalCount { return 0 }
+        let maxStart = max(0, totalCount - capacity)
+        let clampedStart = min(max(currentStart, 0), maxStart)
+        let clampedActive = min(max(activeIndex, 0), totalCount - 1)
+        if clampedActive < clampedStart {
+            return clampedActive
+        }
+        if clampedActive >= clampedStart + capacity {
+            return min(maxStart, clampedActive - capacity + 1)
+        }
+        return clampedStart
+    }
+
+    /// 计算分页左右可翻页状态与指示器页码。
+    static func indicatorState(
+        startIndex: Int,
+        capacity: Int,
+        totalCount: Int
+    ) -> IndicatorState {
+        guard totalCount > 0, capacity > 0, capacity < totalCount else {
+            return IndicatorState(canGoBack: false, canGoForward: false, pageIndex: 0, pageCount: 1)
+        }
+        let maxStart = max(0, totalCount - capacity)
+        let clamped = min(max(startIndex, 0), maxStart)
+        let pageCount = max(1, Int(ceil(Double(totalCount) / Double(capacity))))
+        let pageIndex: Int
+        if clamped == 0 {
+            pageIndex = 0
+        } else if clamped >= maxStart {
+            pageIndex = pageCount - 1
+        } else {
+            pageIndex = min(pageCount - 1, Int(round(Double(clamped) / Double(maxStart) * Double(pageCount - 1))))
+        }
+        return IndicatorState(
+            canGoBack: clamped > 0,
+            canGoForward: clamped < maxStart,
+            pageIndex: pageIndex,
+            pageCount: pageCount
+        )
+    }
+}
+
 struct ModeTabsView: View {
     @Bindable var viewModel: AppViewModel
     /// 父视图量到的模式条可用宽度。大于 0 时以它为准，避免只量到图标内容宽度后一直不显示文字。
@@ -12,10 +71,21 @@ struct ModeTabsView: View {
     @State private var availableWidth: CGFloat = 0
     /// 窄格子里图标从第几个模式开始显示。横滑裁切在 Duo 上不可靠，改成只画出放得下的那几个。
     @State private var iconStartIndex = 0
+    @Namespace private var activeTabNamespace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.duoLayoutContext) private var duoContext
 
     /// 用来决定文字、图标或横滑的宽度。
     private var layoutWidth: CGFloat {
         offeredWidth > 0 ? offeredWidth : availableWidth
+    }
+
+    private var showsLabels: Bool {
+        axis == .horizontal && ModeTabBarLayout.showsLabels(availableWidth: layoutWidth)
+    }
+
+    private var activeModeIndex: Int {
+        ConversationMode.allCases.firstIndex(of: viewModel.currentMode) ?? 0
     }
 
     var body: some View {
@@ -25,7 +95,7 @@ struct ModeTabsView: View {
             if axis == .vertical {
                 // 右侧状态轨够高时七个模式全部竖排，不用再分页。
                 verticalTabs
-            } else if ModeTabBarLayout.showsLabels(availableWidth: layoutWidth) {
+            } else if showsLabels {
                 tabs(showLabels: true) // pragma: allowlist secret
             } else {
                 // 窄格子只画出放得下的图标。左右拖动切换窗口，后面的模式不会画到更多和新建下面。
@@ -54,8 +124,19 @@ struct ModeTabsView: View {
         .overlay {
             railBorder(tint: tint)
         }
-        .shadow(color: tint.opacity(0.10), radius: 18, x: 0, y: 9)
-        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: viewModel.currentMode)
+        .shadow(color: tint.opacity(colorScheme == .dark ? 0.16 : 0.10), radius: 18, x: 0, y: 9)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: viewModel.currentMode)
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showsLabels)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: iconStartIndex)
+        .onAppear {
+            syncIconWindowToActiveMode()
+        }
+        .onChange(of: viewModel.currentMode) { _, _ in
+            syncIconWindowToActiveMode()
+        }
+        .onChange(of: duoContext.posture) { _, _ in
+            syncIconWindowToActiveMode()
+        }
         .confirmationDialog(
             "切换模式将开始一个新会话",
             isPresented: $confirmSwitch
@@ -132,29 +213,52 @@ struct ModeTabsView: View {
         return Array(all[start..<min(all.count, start + iconCapacity)])
     }
 
-    /// 图标窗口。放不下时用拖动换下一组，名称仍留给辅助功能。
+    /// 图标窗口。放不下时用拖动或翻页引导切换下一组，底部带微缩页点指示，名称留给辅助功能。
     private var iconWindow: some View {
         let modes = visibleIconModes
-        let canPage = iconCapacity < ConversationMode.allCases.count
+        let total = ConversationMode.allCases.count
+        let canPage = iconCapacity < total
+        let indicator = DuoModeTabPagination.indicatorState(
+            startIndex: iconStartIndex,
+            capacity: iconCapacity,
+            totalCount: total
+        )
+        let tint = viewModel.currentMode.kownTint
         return HStack(spacing: 4) {
             ForEach(modes, id: \.self) { mode in
                 tab(for: mode, showLabel: false)
             }
             if canPage {
-                // 还有模式没露出来时给出方向提示，拖动或点一下都能换页。
+                // 还有模式没露出来时给出方向与分页进度提示，拖动或点一下都能顺滑换页。
                 Button {
-                    pageIcons(forward: iconStartIndex + iconCapacity < ConversationMode.allCases.count)
+                    pageIcons(forward: indicator.canGoForward)
                 } label: {
-                    Image(systemName: iconStartIndex + iconCapacity < ConversationMode.allCases.count ? "chevron.right" : "chevron.left")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        // 翻页箭头保持可点宽度，避免被旁边的模式按钮挤成一条缝。
-                        .frame(width: 28, height: 40)
-                        .contentShape(Rectangle())
+                    VStack(spacing: 3) {
+                        Image(systemName: indicator.canGoForward ? "chevron.right" : "chevron.left")
+                            .font(.system(size: 11, weight: .black))
+                            .foregroundStyle(tint)
+                        if indicator.pageCount > 1 {
+                            HStack(spacing: 2.5) {
+                                ForEach(0..<indicator.pageCount, id: \.self) { idx in
+                                    Capsule()
+                                        .fill(idx == indicator.pageIndex ? tint : Color.secondary.opacity(0.32))
+                                        .frame(width: idx == indicator.pageIndex ? 7 : 3.5, height: 3)
+                                }
+                            }
+                        }
+                    }
+                    // 翻页箭头保持可点宽度与视觉引导，避免被旁边的模式按钮挤成一条缝。
+                    .frame(width: 30, height: 40)
+                    .background(tint.opacity(0.09), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 0.8)
+                    }
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
-                .accessibilityLabel(iconStartIndex + iconCapacity < ConversationMode.allCases.count ? "更多模式" : "前面的模式")
+                .accessibilityLabel(indicator.canGoForward ? "更多模式" : "前面的模式")
+                .accessibilityValue("第 \(indicator.pageIndex + 1) 页，共 \(indicator.pageCount) 页")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -170,21 +274,33 @@ struct ModeTabsView: View {
             }
         )
         .onChange(of: iconCapacity) { _, _ in
-            // 旋转后格子变宽或变窄，窗口不能停在已经越界的起点。
-            let maxStart = max(0, ConversationMode.allCases.count - iconCapacity)
-            if iconStartIndex > maxStart {
-                iconStartIndex = maxStart
-            }
+            // 旋转或侧栏开合后格子变宽或变窄，自动确保当前模式仍在可见窗口内。
+            syncIconWindowToActiveMode()
         }
     }
 
     /// 图标窗口向前或向后翻一页。到头就停住。
     private func pageIcons(forward: Bool) {
         let maxStart = max(0, ConversationMode.allCases.count - iconCapacity)
-        if forward {
-            iconStartIndex = min(iconStartIndex + 1, maxStart)
-        } else {
-            iconStartIndex = max(iconStartIndex - 1, 0)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            if forward {
+                iconStartIndex = min(iconStartIndex + 1, maxStart)
+            } else {
+                iconStartIndex = max(iconStartIndex - 1, 0)
+            }
+        }
+    }
+
+    /// 让当前激活模式始终保留在窄宽图标分页窗口内，防止侧栏开合或外部切模式后高亮消失。
+    private func syncIconWindowToActiveMode() {
+        let next = DuoModeTabPagination.adjustedStartIndex(
+            currentStart: iconStartIndex,
+            activeIndex: activeModeIndex,
+            capacity: iconCapacity,
+            totalCount: ConversationMode.allCases.count
+        )
+        if next != iconStartIndex {
+            iconStartIndex = next
         }
     }
 
@@ -197,10 +313,12 @@ struct ModeTabsView: View {
             HStack(spacing: 6) {
                 Image(systemName: mode.symbol)
                     .font(.system(size: tabIconSize, weight: .bold))
+                    .symbolEffect(.bounce, value: isActive)
                 if showLabel {
                     Text(mode.localizedDisplayName)
                         .lineLimit(1)
                         .minimumScaleFactor(0.76)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
             .font(tabFont)
@@ -219,20 +337,28 @@ struct ModeTabsView: View {
                     Capsule()
                         .fill(
                             LinearGradient(
-                                colors: [tint.opacity(0.98), mode.kownSecondaryTint.opacity(0.78)],
+                                colors: [tint.opacity(0.98), mode.kownSecondaryTint.opacity(0.82)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.36), Color.white.opacity(0.10)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
+                        }
+                        .shadow(color: tint.opacity(colorScheme == .dark ? 0.34 : 0.22), radius: 10, x: 0, y: 5)
+                        .matchedGeometryEffect(id: "kown.modeTab.activePill", in: activeTabNamespace)
                 } else {
                     Capsule().fill(Color.clear)
                 }
             }
-            .overlay {
-                Capsule()
-                    .strokeBorder(isActive ? Color.white.opacity(0.24) : Color.clear, lineWidth: 1)
-            }
-            .shadow(color: isActive ? tint.opacity(0.18) : Color.clear, radius: 10, x: 0, y: 5)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

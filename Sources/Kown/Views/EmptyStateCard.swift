@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// 空状态示例提问在 Duo 外屏单列与内屏双列之间的网格决策。
+enum EmptyStatePromptGridLayout {
+    /// 对话列宽达到该阈值且非紧凑/极矮窗口时,示例提问切换为双列均衡网格。
+    static let twoColumnMinimumWidth: CGFloat = 500
+
+    static func columnCount(
+        availableWidth: CGFloat,
+        compactChrome: Bool,
+        dense: Bool
+    ) -> Int {
+        guard !compactChrome, !dense else { return 1 }
+        guard availableWidth.isFinite, availableWidth >= twoColumnMinimumWidth else { return 1 }
+        return 2
+    }
+}
+
+/// 示例提问与场景芯片的触控按压反馈样式:轻缩放 + 微亮反馈,让空状态首屏交互更跟手。
+private struct EmptyStateCardPressStyle: ButtonStyle {
+    let tint: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.975 : 1)
+            .brightness(configuration.isPressed ? 0.03 : 0)
+            .animation(.spring(response: 0.20, dampingFraction: 0.78), value: configuration.isPressed)
+    }
+}
+
 /// 预设「场景」:一键用某个模式 + 系统提示开聊(代码审查 / 写作 / 头脑风暴等)。
 struct ScenarioTemplate: Identifiable, Hashable {
     let id: String
@@ -38,6 +66,7 @@ struct EmptyStateCard: View {
     /// 和模式栏、输入坞用同一套左右边距，卡片外沿才不会一边宽一边窄。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
     #endif
 
     private var enabledProviders: [ProviderConfig] { providers.filter(\.enabled) }
@@ -690,17 +719,36 @@ struct EmptyStateCard: View {
             }
 
             #if os(iOS)
-            // 手机和 Duo 上每条示例提问拉满同一宽度，左右边缘才和介绍卡、输入坞对齐。
-            // 外屏横屏输入坞更高。示例提问间距再收一点，第四条不会只露出半截。
-            // 间距平分给上下两条提问当点击范围，手指落在缝里也能点中，胶囊之间看起来仍隔着原来的距离。
-            let chipSpacing: CGFloat = dense ? 2 : (compact ? 4 : 8)
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(samplePrompts, id: \.self) { prompt in
-                    // 分栏竖屏不是最紧排版，但窄列提示会折行。提问上下少 2 点，折行提示才能整段停在输入坞上方。
-                    samplePromptChip(prompt, compact: compact, dense: dense, tapOutset: chipSpacing / 2)
+            // 手机和 Duo 外屏单列拉满同一宽度;内屏宽对话列且非极矮窗口时切换双列均衡网格。
+            let gridColumns = EmptyStatePromptGridLayout.columnCount(
+                availableWidth: chatColumnWidth,
+                compactChrome: usesCompactPhoneChrome,
+                dense: dense
+            )
+            if gridColumns == 2 {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 8, alignment: .top),
+                        GridItem(.flexible(), spacing: 8, alignment: .top)
+                    ],
+                    spacing: 8
+                ) {
+                    ForEach(samplePrompts, id: \.self) { prompt in
+                        samplePromptChip(prompt, compact: compact, dense: dense, tapOutset: 0, fillHeight: true)
+                    }
                 }
+            } else {
+                // 外屏横屏输入坞更高。示例提问间距再收一点，第四条不会只露出半截。
+                // 间距平分给上下两条提问当点击范围，手指落在缝里也能点中，胶囊之间看起来仍隔着原来的距离。
+                let chipSpacing: CGFloat = dense ? 2 : (compact ? 4 : 8)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(samplePrompts, id: \.self) { prompt in
+                        // 分栏竖屏不是最紧排版，但窄列提示会折行。提问上下少 2 点，折行提示才能整段停在输入坞上方。
+                        samplePromptChip(prompt, compact: compact, dense: dense, tapOutset: chipSpacing / 2)
+                    }
+                }
+                .padding(.vertical, -chipSpacing / 2)
             }
-            .padding(.vertical, -chipSpacing / 2)
             #else
             FlowLayout(spacing: compact ? 6 : 8, lineSpacing: compact ? 6 : 8) {
                 ForEach(samplePrompts, id: \.self) { prompt in
@@ -769,10 +817,17 @@ struct EmptyStateCard: View {
                         // 场景模板标签至少 44 点高，矮窗口里也不缩小点击范围。
                         .minimumTapHeight()
                         #endif
-                        .background(modeTint.opacity(0.10), in: Capsule())
-                        .overlay { Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1) }
+                        .background(
+                            LinearGradient(
+                                colors: [modeTint.opacity(0.13), mode.kownSecondaryTint.opacity(0.08)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule()
+                        )
+                        .overlay { Capsule().strokeBorder(modeTint.opacity(0.24), lineWidth: 1) }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EmptyStateCardPressStyle(tint: modeTint))
                     #if os(iOS)
                     .contentShape(Capsule())
                     #endif
@@ -789,14 +844,23 @@ struct EmptyStateCard: View {
         }
     }
 
-    private func samplePromptChip(_ prompt: String, compact: Bool = false, dense: Bool = false, tapOutset: CGFloat = 0) -> some View {
-        Button {
+    private func samplePromptChip(
+        _ prompt: String,
+        compact: Bool = false,
+        dense: Bool = false,
+        tapOutset: CGFloat = 0,
+        fillHeight: Bool = false
+    ) -> some View {
+        let cardCorner: CGFloat = dense ? 12 : (compact ? 14 : 16)
+        return Button {
             onUseSamplePrompt(prompt)
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 11, weight: .black))
+                    .font(.system(size: dense ? 10 : 11, weight: .black))
                     .foregroundStyle(modeTint)
+                    .frame(width: dense ? 20 : 24, height: dense ? 20 : 24)
+                    .background(modeTint.opacity(0.14), in: Circle())
                 Text(prompt)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -804,28 +868,51 @@ struct EmptyStateCard: View {
                     .lineLimit(2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
+                #if os(iOS)
+                Spacer(minLength: 4)
+                if !dense {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(modeTint.opacity(0.55))
+                        .accessibilityHidden(true)
+                }
+                #endif
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, dense ? 10 : 12)
             // 示例提问是空会话的主操作，上下多留一点，手指更好点中。
             // 矮窗口和最紧窗口都收到 6 点。外屏横屏的最后一条提问才能整颗停在输入坞上方。
             // 分栏竖屏折行后高度仍高于 40 点，整句继续露出来。
             .padding(.vertical, compact ? 6 : 10)
             #if os(iOS)
             // 标题长短不一。拉满一行后，每条提问的右边缘落在同一条线上。
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // 滚动区够高时，单行提问也加高到 40 点。外屏横屏放不下，保持原来的高度。
+            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .leading)
+            // 滚动区够高时，单行提问也加高到 42 点。外屏横屏放不下，保持原来的高度。
             .frame(minHeight: EmptyStateLayout.samplePromptMinimumHeight(availableHeight: availableHeight))
             #endif
-            .background(modeTint.opacity(0.10), in: Capsule())
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                        .fill(Color.platformControlBackground.opacity(0.54))
+                    RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [modeTint.opacity(0.11), mode.kownSecondaryTint.opacity(0.05), Color.clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
+            }
             .overlay {
-                Capsule().strokeBorder(modeTint.opacity(0.20), lineWidth: 1)
+                RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                    .strokeBorder(modeTint.opacity(0.22), lineWidth: 1)
             }
             #if os(iOS)
             .padding(.vertical, tapOutset)
             .contentShape(Rectangle())
             #endif
         }
-        .buttonStyle(.plain)
+        .buttonStyle(EmptyStateCardPressStyle(tint: modeTint))
     }
 
     private func sectionHeader(title: String, subtitle: String, icon: String, tint: Color) -> some View {

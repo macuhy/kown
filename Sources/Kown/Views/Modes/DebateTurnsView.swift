@@ -60,12 +60,19 @@ struct DebateTurnsView: View {
 
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
+        let rounds = (turn.debateRounds ?? []).sorted { $0.index < $1.index }
+        let roundCount = max(rounds.count, 1)
         return ModeTurnCard(
             title: ConversationMode.debate.turnCardTitle,
-            subtitle: isCollapsed ? TurnFold.preview(turn) : "\(max((turn.debateRounds ?? []).count, 1)) 轮立论 / 反驳 / 修正",
+            subtitle: isCollapsed ? TurnFold.preview(turn) : "\(roundCount) 轮立论 / 反驳 / 修正",
             icon: "quote.bubble.fill",
             tint: debateTint,
             collapsed: isCollapsed,
+            summaryMeta: TurnFold.summaryMeta(
+                panelCount: turn.orderedPanelConfigs.count,
+                imageCount: turn.images?.count ?? 0,
+                badge: "\(roundCount) 轮交锋"
+            ),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
             PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
@@ -75,7 +82,6 @@ struct DebateTurnsView: View {
                          onExportReport: onExportTurn.map { f in { f(turn.id) } },
                          onShareImage: onShareTurn.map { f in { f(turn.id) } })
 
-            let rounds = (turn.debateRounds ?? []).sorted { $0.index < $1.index }
             if rounds.isEmpty {
                 // 兼容极早期/异常数据：没有 debateRounds 时展示最终 panel 结果。
                 panelStack(count: turn.orderedPanelConfigs.count) {
@@ -98,12 +104,20 @@ struct DebateTurnsView: View {
                     }
                 }
             } else {
-                ForEach(rounds) { round in
+                ForEach(Array(rounds.enumerated()), id: \.element.id) { offset, round in
+                    if offset > 0 {
+                        phaseConnector(nextLabel: "进入第 \(round.index) 轮 · \(round.title)", tint: phaseTint(for: round.index))
+                    }
                     historicalRound(round, turn: turn)
                 }
             }
 
             if let moderator = turn.chairConfig {
+                FullWidthConvergenceDivider(
+                    label: "主持跨栏终评",
+                    icon: "person.2.wave.2.fill",
+                    tint: ChairSummaryCard.Role.moderator.tint
+                )
                 ChairSummaryCard(
                     config: moderator,
                     text: turn.chairSummary,
@@ -135,10 +149,12 @@ struct DebateTurnsView: View {
     }
 
     private func historicalRound(_ round: DebateRound, turn: Turn) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            roundHeader(index: round.index, title: round.title, live: false)
-            panelStack(count: configs(for: round, snapshot: turn.providerSnapshot, fallbackOrder: turn.panelOrder).count) {
-                ForEach(configs(for: round, snapshot: turn.providerSnapshot, fallbackOrder: turn.panelOrder)) { cfg in
+        let cfgs = configs(for: round, snapshot: turn.providerSnapshot, fallbackOrder: turn.panelOrder)
+        let tint = phaseTint(for: round.index)
+        return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
+            roundHeader(index: round.index, title: round.title, participantCount: cfgs.count, live: false)
+            panelStack(count: cfgs.count) {
+                ForEach(cfgs) { cfg in
                     let key = cfg.id.uuidString
                     HistoricalResponseCard(
                         config: cfg,
@@ -153,33 +169,44 @@ struct DebateTurnsView: View {
                 }
             }
         }
-        .padding(12)
-        .background(roundBackground)
+        .padding(stacksVertically ? 10 : 14)
+        .background(roundBackground(tint: tint))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(debateTint.opacity(0.13), lineWidth: 1)
+            RoundedRectangle(cornerRadius: stacksVertically ? 16 : 18, style: .continuous)
+                .strokeBorder(tint.opacity(0.20), lineWidth: 1)
         }
     }
 
     private func liveTurn(prompt: String) -> some View {
-        ModeTurnCard(
+        let completed = liveDebateRounds.sorted { $0.index < $1.index }
+        return ModeTurnCard(
             title: ConversationMode.debate.turnCardTitle,
-            subtitle: liveDebateRounds.isEmpty ? "模型正在立论" : "模型正在阅读彼此观点并修正",
+            subtitle: completed.isEmpty ? "模型正在立论" : "模型正在阅读彼此观点并修正",
             icon: "quote.bubble.fill",
             tint: debateTint,
             isLive: isRunning
         ) {
             PromptBubble(prompt: prompt, timestamp: Date(), images: liveImages)
 
-            ForEach(liveDebateRounds.sorted { $0.index < $1.index }) { round in
+            ForEach(Array(completed.enumerated()), id: \.element.id) { offset, round in
+                if offset > 0 {
+                    phaseConnector(nextLabel: "进入第 \(round.index) 轮 · \(round.title)", tint: phaseTint(for: round.index))
+                }
                 liveCompletedRound(round)
             }
 
             if !liveStates.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
+                let nextIndex = completed.count + 1
+                let nextTitle = completed.isEmpty ? "立论" : "反驳 / 修正"
+                let tint = phaseTint(for: nextIndex)
+                if !completed.isEmpty {
+                    phaseConnector(nextLabel: "正在进行第 \(nextIndex) 轮 · \(nextTitle)", tint: tint)
+                }
+                VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
                     roundHeader(
-                        index: liveDebateRounds.count + 1,
-                        title: liveDebateRounds.isEmpty ? "立论" : "反驳 / 修正",
+                        index: nextIndex,
+                        title: nextTitle,
+                        participantCount: livePanel.count,
                         live: isRunning
                     )
                     panelStack(count: livePanel.count) {
@@ -191,15 +218,20 @@ struct DebateTurnsView: View {
                         }
                     }
                 }
-                .padding(12)
-                .background(roundBackground)
+                .padding(stacksVertically ? 10 : 14)
+                .background(roundBackground(tint: tint))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(debateTint.opacity(0.18), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: stacksVertically ? 16 : 18, style: .continuous)
+                        .strokeBorder(tint.opacity(0.26), lineWidth: 1)
                 }
             }
 
             if let moderator = liveChair, let chairState = liveChairState {
+                FullWidthConvergenceDivider(
+                    label: "主持实时总结",
+                    icon: "person.2.wave.2.fill",
+                    tint: ChairSummaryCard.Role.moderator.tint
+                )
                 ChairSummaryCard(
                     config: moderator,
                     text: nil,
@@ -214,10 +246,12 @@ struct DebateTurnsView: View {
     }
 
     private func liveCompletedRound(_ round: DebateRound) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            roundHeader(index: round.index, title: round.title, live: false)
-            panelStack(count: configs(for: round, snapshot: liveSnapshot, fallbackOrder: livePanel.map { $0.id.uuidString }).count) {
-                ForEach(configs(for: round, snapshot: liveSnapshot, fallbackOrder: livePanel.map { $0.id.uuidString })) { cfg in
+        let cfgs = configs(for: round, snapshot: liveSnapshot, fallbackOrder: livePanel.map { $0.id.uuidString })
+        let tint = phaseTint(for: round.index)
+        return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
+            roundHeader(index: round.index, title: round.title, participantCount: cfgs.count, live: false)
+            panelStack(count: cfgs.count) {
+                ForEach(cfgs) { cfg in
                     let key = cfg.id.uuidString
                     HistoricalResponseCard(
                         config: cfg,
@@ -228,33 +262,166 @@ struct DebateTurnsView: View {
                 }
             }
         }
-        .padding(12)
-        .background(roundBackground)
+        .padding(stacksVertically ? 10 : 14)
+        .background(roundBackground(tint: tint))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(debateTint.opacity(0.13), lineWidth: 1)
+            RoundedRectangle(cornerRadius: stacksVertically ? 16 : 18, style: .continuous)
+                .strokeBorder(tint.opacity(0.20), lineWidth: 1)
         }
     }
 
-    private func roundHeader(index: Int, title: String, live: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text("ROUND \(index)")
-                .font(.system(.caption2, design: .monospaced).weight(.bold))
-                .foregroundStyle(debateTint)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(debateTint.opacity(0.12), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(debateTint.opacity(0.20), lineWidth: 1)
-                }
-            Text(title)
-                .font(.system(.headline, design: .rounded).weight(.bold))
-            if live {
-                ProgressView()
-                    .controlSize(.small)
-            }
-            Spacer()
+    /// 辩论阶段标识：区分初轮立论与后续交锋反驳，避免窄列文字挤压与折行破碎。
+    static func phaseTag(for roundIndex: Int) -> String {
+        switch roundIndex {
+        case ...1: return "正反立论"
+        case 2:    return "交锋反驳"
+        default:   return "终局修正"
         }
+    }
+
+    private func phaseIcon(for roundIndex: Int) -> String {
+        switch roundIndex {
+        case ...1: return "megaphone.fill"
+        case 2:    return "arrow.left.arrow.right"
+        default:   return "checkmark.shield.fill"
+        }
+    }
+
+    private func phaseTint(for roundIndex: Int) -> Color {
+        switch roundIndex {
+        case ...1: return debateTint
+        case 2:    return Color(red: 0.88, green: 0.42, blue: 0.24)
+        default:   return Color(red: 0.14, green: 0.62, blue: 0.54)
+        }
+    }
+
+    private func roundHeader(index: Int, title: String, participantCount: Int, live: Bool) -> some View {
+        let tint = phaseTint(for: index)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                roundIndexBadge(index: index, tint: tint)
+                Text(title)
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .lineLimit(1)
+                phaseStageBadge(index: index, tint: tint)
+                Spacer(minLength: 6)
+                roundTrailingMeta(participantCount: participantCount, live: live, tint: tint)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    roundIndexBadge(index: index, tint: tint)
+                    Text(title)
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if live {
+                        livePill(tint: tint)
+                    }
+                }
+                HStack(spacing: 6) {
+                    phaseStageBadge(index: index, tint: tint)
+                    if participantCount > 0 {
+                        participantPill(count: participantCount)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private func roundIndexBadge(index: Int, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: phaseIcon(for: index))
+                .font(.system(size: 10, weight: .bold))
+            Text("R\(index)")
+                .font(.system(.caption2, design: .monospaced).weight(.heavy))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            LinearGradient(colors: [tint, tint.opacity(0.72)], startPoint: .leading, endPoint: .trailing),
+            in: Capsule()
+        )
+        .fixedSize()
+    }
+
+    private func phaseStageBadge(index: Int, tint: Color) -> some View {
+        Text(Self.phaseTag(for: index))
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.11), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 1)
+            }
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private func roundTrailingMeta(participantCount: Int, live: Bool, tint: Color) -> some View {
+        HStack(spacing: 6) {
+            if participantCount > 0 {
+                participantPill(count: participantCount)
+            }
+            if live {
+                livePill(tint: tint)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func participantPill(count: Int) -> some View {
+        Label("\(count) 辩手", systemImage: "person.2.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.secondary.opacity(0.10), in: Capsule())
+            .fixedSize()
+    }
+
+    private func livePill(tint: Color) -> some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.small)
+            Text("交锋中")
+                .font(.caption2.weight(.bold))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(tint.opacity(0.12), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 1)
+        }
+        .fixedSize()
+    }
+
+    private func phaseConnector(nextLabel: String, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(tint.opacity(0.22))
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 10, weight: .bold))
+                Text(nextLabel)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.09), in: Capsule())
+            .fixedSize()
+            Rectangle()
+                .fill(tint.opacity(0.22))
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 1)
     }
 
     @ViewBuilder
@@ -262,18 +429,23 @@ struct DebateTurnsView: View {
         if stacksVertically {
             VStack(alignment: .leading, spacing: 14) { content() }
         } else {
-            AdaptivePanelGrid(count: count) { content() }
+            AdaptivePanelGrid(
+                minColumnWidth: 540,
+                dualColumnThreshold: AdaptivePanelGrid<Content>.duoDualColumnMinWidth,
+                count: count
+            ) { content() }
         }
     }
 
-    private var roundBackground: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.platformControlBackground.opacity(0.26))
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+    private func roundBackground(tint: Color) -> some View {
+        let corner: CGFloat = stacksVertically ? 16 : 18
+        return ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(Color.platformControlBackground.opacity(0.28))
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [debateTint.opacity(0.06), Color.clear],
+                        colors: [tint.opacity(0.08), Color.clear],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )

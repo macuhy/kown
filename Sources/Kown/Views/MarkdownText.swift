@@ -1,9 +1,101 @@
+import Combine
 import SwiftUI
 import Textual
 
-/// 把正文里的 `[n]`(1≤n≤来源数)替换成指向对应来源的 markdown 链接,链接文字仍是 `[n]`。
-/// 这样答卡正文里的引用角标可直接点开来源,且复用现有 markdown 链接渲染(不改渲染器)。
-/// 来源为空、或序号越界、或非引用(如代码里的 `arr[1]`,序号超出来源数)都原样保留。
+/// Markdown 在 iPhone Duo 外屏/内屏双列窄列与桌面宽列下的排版度量（纯函数，便于单测验证）。
+enum MarkdownLayoutMetrics {
+    /// Duo 外屏（~466pt 扣边距）或内屏双列并排单卡（~280–360pt）低于此阈值走窄列排版。
+    static let narrowColumnMaximumWidth: CGFloat = 420
+
+    static func isNarrowColumn(
+        columnWidth: CGFloat,
+        horizontalSizeClass: UserInterfaceSizeClass?
+    ) -> Bool {
+        if horizontalSizeClass == .compact { return true }
+        if columnWidth.isFinite, columnWidth > 0, columnWidth < narrowColumnMaximumWidth {
+            return true
+        }
+        return false
+    }
+
+    static func paragraphLineSpacingScale(isNarrow: Bool) -> CGFloat {
+        isNarrow ? 0.34 : 0.28
+    }
+
+    static func paragraphBottomSpacing(isNarrow: Bool) -> CGFloat {
+        isNarrow ? 11 : 14
+    }
+
+    static func rawLineSpacing(isNarrow: Bool) -> CGFloat {
+        isNarrow ? 5.5 : 5
+    }
+
+    static func codeFontScale(isNarrow: Bool, isFormula: Bool) -> CGFloat {
+        if isFormula {
+            return isNarrow ? 0.90 : 0.94
+        }
+        return isNarrow ? 0.84 : 0.86
+    }
+
+    static func mathFontScale(isNarrow: Bool) -> CGFloat {
+        isNarrow ? 1.04 : 1.16
+    }
+
+    static func tableCellPadding(isNarrow: Bool) -> EdgeInsets {
+        isNarrow
+            ? EdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9)
+            : EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+    }
+
+    /// 规范化代码块/公式块顶栏标签，并识别 LaTeX 公式块。
+    static func normalizedCodeBadge(_ languageHint: String?) -> (label: String, isFormula: Bool) {
+        guard let raw = languageHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return ("代码", false)
+        }
+        let key = raw.lowercased()
+        switch key {
+        case "latex", "tex", "math", "formula":
+            return ("公式 · LaTeX", true)
+        case "swift":
+            return ("Swift", false)
+        case "py", "python":
+            return ("Python", false)
+        case "js", "javascript":
+            return ("JavaScript", false)
+        case "ts", "typescript":
+            return ("TypeScript", false)
+        case "sh", "bash", "zsh", "shell":
+            return ("Shell", false)
+        case "json":
+            return ("JSON", false)
+        case "sql":
+            return ("SQL", false)
+        case "yml", "yaml":
+            return ("YAML", false)
+        case "md", "markdown":
+            return ("Markdown", false)
+        case "cpp", "c++":
+            return ("C++", false)
+        case "objc", "objective-c":
+            return ("Obj-C", false)
+        case "html":
+            return ("HTML", false)
+        case "css":
+            return ("CSS", false)
+        case "go", "golang":
+            return ("Go", false)
+        case "rs", "rust":
+            return ("Rust", false)
+        default:
+            return (key.count <= 4 ? key.uppercased() : key.capitalized, false)
+        }
+    }
+}
+
+/// 把正文里的 `[n]`(1≤n≤来源数)替换成指向对应来源的 markdown 链接,并以等宽角标样式呈现 `[n]`。
+/// 这样答卡正文里的引用角标既可直接点开来源,又在 Duo 窄列与深浅色下具备清晰辨识度。
+/// 来源为空、序号越界、或位于行内代码/代码块内（如 `` `arr[1]` ``）都原样保留。
 ///
 /// 句级溯源:`knowledgeSources` 非空时,落在知识库编号集合里的 `[n]` 映射到自定义
 /// scheme `kown-cite://n`,由 `.knowledgeCitationHost(...)` 拦截弹出原文片段(不走浏览器)。
@@ -17,20 +109,68 @@ func citationLinkified(_ text: String, sources: [SourceRef], knowledgeSources: [
     let key = CitationMemoKey(text: text, sources: sources, knowledgeSources: knowledgeSources)
     if let cached = citationMemo[key] { return cached }
     let knowledgeIndices = Set(knowledgeSources.map(\.index))
-    let result = text.replacing(/\[(\d{1,3})\]/) { match in
-        guard let n = Int(match.1), n >= 1 else { return String(match.0) }
-        // 链接文字里的方括号需转义,否则 markdown 解析器会错配嵌套括号。
+    let result = replaceCitationsSkippingCode(text) { n in
         if n <= sources.count {
-            return "[\\[\(n)\\]](\(sources[n - 1].url))"
+            return "[`[\(n)]`](\(sources[n - 1].url))"
         }
         if knowledgeIndices.contains(n) {
-            return "[\\[\(n)\\]](kown-cite://\(n))"
+            return "[`[\(n)]`](kown-cite://\(n))"
         }
-        return String(match.0)
+        return nil
     }
     if citationMemo.count >= 128 { citationMemo.removeAll(keepingCapacity: true) }
     citationMemo[key] = result
     return result
+}
+
+/// 单遍扫描正文并跳过围栏代码块（```...```）与行内代码（`...`），只替换普通正文中的 `[n]` 角标。
+private func replaceCitationsSkippingCode(_ text: String, linkFor: (Int) -> String?) -> String {
+    var out = ""
+    out.reserveCapacity(text.utf8.count + 32)
+
+    var i = text.startIndex
+    var segmentStart = i
+    var inFencedCode = false
+    var inInlineCode = false
+
+    func flushSegment(upTo end: String.Index) {
+        guard segmentStart < end else { return }
+        let slice = text[segmentStart..<end]
+        if inFencedCode || inInlineCode || !slice.contains("[") {
+            out += slice
+        } else {
+            out += String(slice).replacing(/\[(\d{1,3})\]/) { match in
+                guard let n = Int(match.1), n >= 1, let replacement = linkFor(n) else {
+                    return String(match.0)
+                }
+                return replacement
+            }
+        }
+    }
+
+    while i < text.endIndex {
+        if !inInlineCode, text[i...].hasPrefix("```") {
+            flushSegment(upTo: i)
+            let fenceEnd = text.index(i, offsetBy: 3)
+            out += "```"
+            inFencedCode.toggle()
+            i = fenceEnd
+            segmentStart = i
+            continue
+        }
+        if !inFencedCode, text[i] == "`" {
+            flushSegment(upTo: i)
+            out.append("`")
+            inInlineCode.toggle()
+            i = text.index(after: i)
+            segmentStart = i
+            continue
+        }
+        i = text.index(after: i)
+    }
+
+    flushSegment(upTo: text.endIndex)
+    return out
 }
 
 /// 引用替换的缓存 key:替换结果同时取决于正文与两组来源(序号映射到哪个 url、是否越界都由它们决定),
@@ -47,7 +187,7 @@ private struct CitationMemoKey: Hashable {
 @MainActor private var citationMemo: [CitationMemoKey: String] = [:]
 
 /// 模型输出渲染:
-/// - **streaming=true**: 渲染**节流快照**的 markdown(每 ~150ms 取一次 text),把"每 chunk 重 parse
+/// - **streaming=true**: 渲染**节流快照**的 markdown(每 ~200ms 取一次 text),把"每 chunk 重 parse
 ///   整段"(O(N²))降为按时间节流;未闭合代码围栏临时补全;流式期间不开 textSelection 更轻;超长(>6000 字)退回 raw。
 /// - **finished**: 走 Textual 的 SwiftUI 原生 `StructuredText` 管线,保留代码块/表格/列表视觉,
 ///   同时避免 MarkdownUI/cmark 的重解析和复杂 View 树拖慢长会话滚动。
@@ -59,20 +199,34 @@ struct MarkdownText: View {
     /// that are not already offering copy/export controls.
     var selectable: Bool = true
 
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isNarrow: Bool {
+        MarkdownLayoutMetrics.isNarrowColumn(
+            columnWidth: chatColumnWidth,
+            horizontalSizeClass: horizontalSizeClass
+        )
+    }
+
     var body: some View {
         let allowSelection = selectable && !MD.isLonger(text, than: MD.maxSelectableChars)
         if streaming {
             // 只有正在生成的卡片才进流式分支(它独占一个节流定时器)。
-            StreamingMarkdownText(text: text)
+            StreamingMarkdownText(text: text, isNarrow: isNarrow)
         } else if MD.isLonger(text, than: MD.maxFinishedChars) {
-            MarkdownRawTextView(source: text, selectable: allowSelection)
+            MarkdownRawTextView(source: text, selectable: allowSelection, isNarrow: isNarrow)
                 .equatable()  // 防失控:超长走 raw,避开 anchor/布局重路径
         } else {
             // 完成态允许系统文本选择:纯文本路径可跨段拖选,块级 Markdown 路径也能选中
             // 代码/表格/标题里的片段;流式分支仍关闭,避免每个 chunk 触发选择层重布局。
-            // stylizeMath 走记忆版:静态历史卡的 body 被反复求值时不再重跑数学正则。
-            MarkdownRenderView(source: MD.stylizeMathCached(text), selectable: allowSelection)
-                .equatable()
+            // stylizeMathForDisplayCached 走记忆版:静态历史卡的 body 被反复求值时不再重跑数学正则。
+            MarkdownRenderView(
+                source: MD.stylizeMathForDisplayCached(text),
+                selectable: allowSelection,
+                isNarrow: isNarrow
+            )
+            .equatable()
         }
     }
 }
@@ -82,9 +236,10 @@ struct MarkdownText: View {
 /// 就有几十上百个定时器每 150ms 全部触发,渲染和切换都卡。静态历史卡现在零定时器。
 private struct StreamingMarkdownText: View {
     let text: String
+    let isNarrow: Bool
     /// 节流快照:每 ~200ms 取一次 text,把"每 chunk 重 parse 整段"(O(N²))降为按时间节流。
     @State private var snapshot: String = ""
-    /// 对 snapshot 做完 stylizeMath+balancedFences 的结果,**只在快照更新时**(onAppear/onReceive)算一次。
+    /// 对 snapshot 做完 stylizeMathForDisplay+balancedFences 的结果,**只在快照更新时**(onAppear/onReceive)算一次。
     /// 关键:body 会因父级/兄弟卡片(Council 多列)重渲染而被反复求值;若每次 body 都重跑这条
     /// 转换链(stylizeMath 2 条正则 + balancedFences 整段扫描),N 路并发时主线程被烧满。
     /// 缓存后 body 只读结果,转换频率被钉在节流 tick 上。
@@ -95,14 +250,17 @@ private struct StreamingMarkdownText: View {
         let src = snapshot.isEmpty ? text : snapshot
         return Group {
             if MD.isLonger(src, than: MD.maxLiveChars) {
-                MarkdownRawTextView(source: src, selectable: false)
+                MarkdownRawTextView(source: src, selectable: false, isNarrow: isNarrow)
                     .equatable()
             } else {
                 // 节流快照 + 数学样式 + 补全未闭合代码围栏;不开 textSelection 更轻。
                 // styledSnapshot 为空仅出现在 onAppear 之前的首帧,退化为即时计算一次。
-                MarkdownRenderView(source: styledSnapshot.isEmpty ? MD.balancedFences(MD.stylizeMath(src)) : styledSnapshot,
-                                   selectable: false)
-                    .equatable()
+                MarkdownRenderView(
+                    source: styledSnapshot.isEmpty ? MD.balancedFences(MD.stylizeMathForDisplay(src)) : styledSnapshot,
+                    selectable: false,
+                    isNarrow: isNarrow
+                )
+                .equatable()
             }
         }
         .onAppear { commitSnapshot(text) }
@@ -114,27 +272,29 @@ private struct StreamingMarkdownText: View {
         snapshot = newText
         styledSnapshot = MD.isLonger(newText, than: MD.maxLiveChars)
             ? ""    // 超长走 rawText,不需要 styled
-            : MD.balancedFences(MD.stylizeMath(newText))
+            : MD.balancedFences(MD.stylizeMathForDisplay(newText))
     }
 }
 
-/// Equatable 包装:父视图仍会跟随 live text 高频刷新,但只要节流后的 source 没变,
+/// Equatable 包装:父视图仍会跟随 live text 高频刷新,但只要节流后的 source 与列宽档位没变,
 /// SwiftUI 就不用重新跑 Textual 的 markdown 解析。
 private struct MarkdownRenderView: View, Equatable {
     let source: String
     let selectable: Bool
+    let isNarrow: Bool
 
     var body: some View {
-        MD.rendered(for: source, selectable: selectable)
+        MD.rendered(for: source, selectable: selectable, isNarrow: isNarrow)
     }
 }
 
 private struct MarkdownRawTextView: View, Equatable {
     let source: String
     let selectable: Bool
+    let isNarrow: Bool
 
     var body: some View {
-        MD.rawText(source, selectable: selectable)
+        MD.rawText(source, selectable: selectable, isNarrow: isNarrow)
     }
 }
 
@@ -157,21 +317,32 @@ enum MD {
     }
 
     @ViewBuilder
-    static func rawText(_ s: String, selectable: Bool) -> some View {
+    static func rawText(_ s: String, selectable: Bool, isNarrow: Bool = false) -> some View {
         Text(s)
             .textSelectable(selectable)
             .font(.body)
-            .lineSpacing(5)
+            .lineSpacing(MarkdownLayoutMetrics.rawLineSpacing(isNarrow: isNarrow))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// `selectable` 只在完成态开启;流式期间关闭,避免高频刷新时选择层反复重布局。
     @ViewBuilder
-    static func rendered(for src: String, selectable: Bool) -> some View {
+    static func rendered(for src: String, selectable: Bool, isNarrow: Bool = false) -> some View {
         let view = StructuredText(markdown: linkifiedMarkdownCached(src))
             .textual.structuredTextStyle(.gitHub)
-            .textual.codeBlockStyle(KownTextualCodeBlockStyle())
+            .textual.inlineStyle(kownInlineStyle)
+            .textual.paragraphStyle(KownParagraphStyle(isNarrow: isNarrow))
+            .textual.codeBlockStyle(KownTextualCodeBlockStyle(isNarrow: isNarrow, interactive: true))
+            .textual.blockQuoteStyle(KownBlockQuoteStyle(isNarrow: isNarrow))
+            .textual.tableStyle(KownTableStyle(isNarrow: isNarrow))
+            .textual.tableCellStyle(KownTableCellStyle(isNarrow: isNarrow))
+            .textual.mathProperties(
+                MathProperties(
+                    fontScale: MarkdownLayoutMetrics.mathFontScale(isNarrow: isNarrow),
+                    textAlignment: .center
+                )
+            )
             .textual.overflowMode(.scroll)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -187,9 +358,23 @@ enum MD {
     static func renderedForExport(_ src: String) -> some View {
         StructuredText(markdown: src)
             .textual.structuredTextStyle(.gitHub)
+            .textual.inlineStyle(kownInlineStyle)
+            .textual.paragraphStyle(KownParagraphStyle(isNarrow: true))
+            .textual.codeBlockStyle(KownTextualCodeBlockStyle(isNarrow: true, interactive: false))
+            .textual.blockQuoteStyle(KownBlockQuoteStyle(isNarrow: true))
+            .textual.tableStyle(KownTableStyle(isNarrow: true))
+            .textual.tableCellStyle(KownTableCellStyle(isNarrow: true))
+            .textual.mathProperties(MathProperties(fontScale: 1.06, textAlignment: .center))
             .textual.overflowMode(.wrap)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static var kownInlineStyle: InlineStyle {
+        InlineStyle()
+            .code(.monospaced, .fontScale(0.86), .backgroundColor(inlineCodeBackground))
+            .strong(.fontWeight(.semibold))
+            .link(.foregroundColor(.accentColor), .fontWeight(.semibold))
     }
 
     // 裸 URL → markdown 链接。lookbehind 跳过已是 `](url)` / `<url>` / `"url"` 的情况。
@@ -248,16 +433,38 @@ enum MD {
         return out
     }
 
+    /// 展示增强版数学公式预处理：将块级 `$$...$$` 标记为 `latex` 围栏并清理首尾空行，
+    /// 使 `KownTextualCodeBlock` 以专用公式卡片（带横向滚动与一键复制公式）呈现，
+    /// 同时完整保留货币 `$5` 不误判与既有 `stylizeMath` 接口兼容。
+    static func stylizeMathForDisplay(_ s: String) -> String {
+        guard s.contains("$") else { return s }
+        var out = replaceCapture(s, mathBlockRe) { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\n```latex\n\(trimmed)\n```\n"
+        }
+        out = replaceCapture(out, mathInlineRe) { "`\($0)`" }
+        return out
+    }
+
     /// stylizeMath 记忆表 + 记忆版入口:**仅完成态**走这里(MarkdownText 静态分支),同一段
     /// 不变的历史回答只跑一次数学正则。流式快照每 tick 都在变,缓存只会冲掉历史卡条目,
     /// 仍走 `commitSnapshot` 里的即时计算。key 同样用原文本身,命中即等价。
     private static var stylizeMathMemo: [String: String] = [:]
+    private static var stylizeMathDisplayMemo: [String: String] = [:]
 
     static func stylizeMathCached(_ s: String) -> String {
         if let cached = stylizeMathMemo[s] { return cached }
         let result = stylizeMath(s)
         if stylizeMathMemo.count >= 128 { stylizeMathMemo.removeAll(keepingCapacity: true) }
         stylizeMathMemo[s] = result
+        return result
+    }
+
+    static func stylizeMathForDisplayCached(_ s: String) -> String {
+        if let cached = stylizeMathDisplayMemo[s] { return cached }
+        let result = stylizeMathForDisplay(s)
+        if stylizeMathDisplayMemo.count >= 128 { stylizeMathDisplayMemo.removeAll(keepingCapacity: true) }
+        stylizeMathDisplayMemo[s] = result
         return result
     }
 
@@ -329,81 +536,264 @@ enum MD {
         return result
     }
 
-    static var inlineCodeBackground: Color { Color.primary.opacity(0.08) }
+    static var inlineCodeBackground: Color { Color.primary.opacity(0.085) }
 }
 
-/// Textual 代码块样式:保留 GitHub 风格语法高亮和横向溢出容器,只叠加语言标签/复制按钮。
-/// Textual 不暴露代码块原文给样式层,所以复制走库内置 `CodeBlockProxy` 的原生 pasteboard 支持。
-private struct KownTextualCodeBlockStyle: StructuredText.CodeBlockStyle {
+// MARK: - Duo 适配版 Textual 块级样式
+
+private struct KownParagraphStyle: StructuredText.ParagraphStyle {
+    let isNarrow: Bool
+
     func makeBody(configuration: Configuration) -> some View {
-        KownTextualCodeBlock(configuration: configuration)
+        configuration.label
+            .textual.lineSpacing(.fontScaled(MarkdownLayoutMetrics.paragraphLineSpacingScale(isNarrow: isNarrow)))
+            .textual.blockSpacing(
+                .init(top: 0, bottom: MarkdownLayoutMetrics.paragraphBottomSpacing(isNarrow: isNarrow))
+            )
+    }
+}
+
+private struct KownBlockQuoteStyle: StructuredText.BlockQuoteStyle {
+    let isNarrow: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        KownBlockQuoteContainer(configuration: configuration, isNarrow: isNarrow)
+    }
+}
+
+private struct KownBlockQuoteContainer: View {
+    let configuration: StructuredText.BlockStyleConfiguration
+    let isNarrow: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isDark: Bool { colorScheme == .dark }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(Color.accentColor.opacity(isDark ? 0.65 : 0.48))
+                .frame(width: 3)
+                .padding(.vertical, 3)
+
+            configuration.label
+                .foregroundStyle(.secondary)
+                .padding(.leading, isNarrow ? 10 : 12)
+                .padding(.trailing, isNarrow ? 8 : 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.leading, 6)
+        .background(
+            Color.primary.opacity(isDark ? 0.05 : 0.03),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .textual.blockSpacing(.init(top: 4, bottom: isNarrow ? 10 : 12))
+    }
+}
+
+private struct KownTableStyle: StructuredText.TableStyle {
+    let isNarrow: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        KownTableContainer(configuration: configuration, isNarrow: isNarrow)
+    }
+}
+
+private struct KownTableContainer: View {
+    let configuration: StructuredText.TableStyleConfiguration
+    let isNarrow: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let borderWidth: CGFloat = 1
+    private var isDark: Bool { colorScheme == .dark }
+
+    var body: some View {
+        let headerFill = Color.accentColor.opacity(isDark ? 0.14 : 0.08)
+        let stripeFill = Color.primary.opacity(isDark ? 0.045 : 0.028)
+        let dividerColor = Color.primary.opacity(isDark ? 0.14 : 0.10)
+
+        configuration.label
+            .textual.tableCellSpacing(horizontal: Self.borderWidth, vertical: Self.borderWidth)
+            .textual.blockSpacing(.init(top: 4, bottom: isNarrow ? 12 : 14))
+            .textual.tableBackground { layout in
+                Canvas { context, _ in
+                    if layout.numberOfRows > 0 {
+                        context.fill(
+                            Path(layout.rowBounds(0).integral),
+                            with: .color(headerFill)
+                        )
+                    }
+                    for row in layout.rowIndices.dropFirst() where row.isMultiple(of: 2) {
+                        context.fill(
+                            Path(layout.rowBounds(row).integral),
+                            with: .color(stripeFill)
+                        )
+                    }
+                }
+            }
+            .textual.tableOverlay { layout in
+                Canvas { context, _ in
+                    for divider in layout.dividers() {
+                        context.fill(
+                            Path(divider),
+                            with: .color(dividerColor)
+                        )
+                    }
+                }
+            }
+            .padding(Self.borderWidth)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(dividerColor, lineWidth: Self.borderWidth)
+            }
+    }
+}
+
+private struct KownTableCellStyle: StructuredText.TableCellStyle {
+    let isNarrow: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let insets = MarkdownLayoutMetrics.tableCellPadding(isNarrow: isNarrow)
+        configuration.label
+            .fontWeight(configuration.row == 0 ? .semibold : .regular)
+            .textual.fontScale(isNarrow ? 0.92 : 0.96)
+            .padding(insets)
+            .textual.lineSpacing(.fontScaled(0.24))
+    }
+}
+
+/// Textual 代码块/公式块样式:独立顶栏承载语言标识与复制按钮，彻底避免 Duo 窄列下悬浮按钮遮挡首行代码；
+/// LaTeX 公式块采用高对比公式衬底与更大字号，横向可顺滑滚动。
+private struct KownTextualCodeBlockStyle: StructuredText.CodeBlockStyle {
+    let isNarrow: Bool
+    var interactive: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        KownTextualCodeBlock(
+            configuration: configuration,
+            isNarrow: isNarrow,
+            interactive: interactive
+        )
     }
 }
 
 private struct KownTextualCodeBlock: View {
     let configuration: StructuredText.CodeBlockStyleConfiguration
+    let isNarrow: Bool
+    let interactive: Bool
     @State private var copied = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isDark: Bool { colorScheme == .dark }
+    private var badgeInfo: (label: String, isFormula: Bool) {
+        MarkdownLayoutMetrics.normalizedCodeBadge(configuration.languageHint)
+    }
+    private var isFormula: Bool { badgeInfo.isFormula }
+    private var containerCorner: CGFloat { isNarrow ? 11 : 12 }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        VStack(alignment: .leading, spacing: 0) {
+            if interactive || configuration.languageHint != nil {
+                headerBar
+                Rectangle()
+                    .fill(
+                        isFormula
+                            ? Color.accentColor.opacity(isDark ? 0.22 : 0.14)
+                            : Color.primary.opacity(isDark ? 0.10 : 0.08)
+                    )
+                    .frame(height: 1)
+            }
+
             Overflow {
                 configuration.label
-                    .textual.lineSpacing(.fontScaled(0.225))
-                    .textual.fontScale(0.85)
+                    .textual.lineSpacing(.fontScaled(isFormula ? 0.30 : 0.24))
+                    .textual.fontScale(MarkdownLayoutMetrics.codeFontScale(isNarrow: isNarrow, isFormula: isFormula))
                     .monospaced()
-                    .padding(.horizontal, 12)
-                    .padding(.top, languageTag == nil ? 10 : 24)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, isNarrow ? 10 : 12)
+                    .padding(.vertical, isFormula ? 12 : 10)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(Color.primary.opacity(0.05))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-            }
-
-            if let lang = languageTag {
-                Text(lang)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 4)
-                    .padding(.top, 4)
-            }
-
-            copyButton
-                .padding(8)
         }
-        .textual.blockSpacing(.fontScaled(top: 0.6, bottom: 0.6))
+        .background(containerFill)
+        .clipShape(RoundedRectangle(cornerRadius: containerCorner, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: containerCorner, style: .continuous)
+                .strokeBorder(containerStroke, lineWidth: 1)
+        }
+        .textual.blockSpacing(.fontScaled(top: 0.55, bottom: 0.65))
     }
 
-    private var languageTag: String? {
-        guard let language = configuration.languageHint?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !language.isEmpty else { return nil }
-        return language.lowercased()
+    private var headerBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: isFormula ? "function" : "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(isFormula ? Color.accentColor : Color.secondary)
+
+            Text(badgeInfo.label)
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(isFormula ? Color.accentColor : Color.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            if interactive {
+                copyButton
+            }
+        }
+        .padding(.horizontal, isNarrow ? 10 : 12)
+        .padding(.vertical, 6)
+        .background(
+            isFormula
+                ? Color.accentColor.opacity(isDark ? 0.12 : 0.07)
+                : Color.primary.opacity(isDark ? 0.065 : 0.04)
+        )
+    }
+
+    private var containerFill: Color {
+        if isFormula {
+            return Color.accentColor.opacity(isDark ? 0.08 : 0.04)
+        }
+        return Color.primary.opacity(isDark ? 0.055 : 0.036)
+    }
+
+    private var containerStroke: Color {
+        if isFormula {
+            return Color.accentColor.opacity(isDark ? 0.28 : 0.18)
+        }
+        return Color.primary.opacity(isDark ? 0.12 : 0.09)
     }
 
     private var copyButton: some View {
-        Button {
+        let copyTitle = copied ? "已复制" : (isFormula ? "复制公式" : "复制")
+        return Button {
             configuration.codeBlock.copyToPasteboard()
-            withAnimation { copied = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                withAnimation { copied = false }
+            withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.2))
+                withAnimation(.easeInOut(duration: 0.15)) { copied = false }
             }
         } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(copied ? Color.green : Color.secondary)
-                .padding(6)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(copyTitle)
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(copied ? Color.green : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(minHeight: isNarrow ? 30 : 24)
+            .background(
+                (copied ? Color.green : Color.secondary).opacity(isDark ? 0.18 : 0.10),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(copied ? "已复制" : "复制代码")
-        .accessibilityLabel(copied ? "已复制" : "复制代码")
+        .help(copied ? "已复制" : (isFormula ? "复制公式" : "复制代码"))
+        .accessibilityLabel(copyTitle)
     }
 }
 

@@ -23,13 +23,31 @@ struct ConversationRowView: View {
     /// 分支血缘:与本会话相关的会话(父 + 兄弟分支),用于「切换分支」子菜单。空 = 不显示。
     var branchRelatives: [(id: UUID, title: String, isParent: Bool)] = []
     var onSwitchTo: (UUID) -> Void = { _ in }
+    /// 该会话是否正在后台或前台流式生成回复。
+    var isStreaming: Bool = false
+    /// 是否运行在 Duo 外屏抽屉弹窗中(提供更舒展的触控留白)。
+    var isDrawerPresentation: Bool = false
 
     @State private var confirmPurge = false
     @FocusState private var renameFocused: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            KownModeMark(mode: conversation.mode, size: iconSize, selected: isSelected)
+        HStack(alignment: .center, spacing: 10) {
+            // 左侧模式色彩标识竖条:一眼分辨会话所属模式,选中或流式生成时点亮。
+            Capsule(style: .continuous)
+                .fill(modeColor.opacity(isSelected || isStreaming ? 0.95 : (conversation.pinned ? 0.55 : 0.28)))
+                .frame(width: isSelected || isStreaming ? 3.5 : 2.5)
+                .padding(.vertical, 4)
+
+            ZStack(alignment: .bottomTrailing) {
+                KownModeMark(mode: conversation.mode, size: iconSize, selected: isSelected)
+                if isStreaming {
+                    SidebarStreamingDot(tint: modeColor)
+                        .padding(2)
+                        .background(Color.platformWindowBackground, in: Circle())
+                        .offset(x: 3, y: 3)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 5) {
                 if isRenaming {
@@ -62,6 +80,10 @@ struct ConversationRowView: View {
                             .font(.system(.subheadline, design: .rounded).weight(.bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                        if isStreaming {
+                            SidebarStreamingPill(tint: modeColor)
+                                .fixedSize()
+                        }
                     }
                 }
 
@@ -69,11 +91,11 @@ struct ConversationRowView: View {
                     Text(conversation.lastPromptPreview)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(isDrawerPresentation ? 2 : 1)
                 } else if !isRenaming {
-                    Text("新会话")
+                    Text(isStreaming ? "正在流式生成回答…" : "新会话")
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(isStreaming ? modeColor : .secondary)
                 }
 
                 if !isRenaming {
@@ -94,21 +116,25 @@ struct ConversationRowView: View {
                             .accessibilityHidden(true)
                     }
                 }
-                // 按钮点击范围放大到 44 点后，往上收 2 点，圆点仍停在原来的高度。
-                .padding(.top, -2)
             }
             #endif
         }
-        .padding(.horizontal, 11)
+        .padding(.leading, 8)
+        .padding(.trailing, 10)
         .padding(.vertical, rowVerticalPadding)
+        .frame(minHeight: minimumRowHeight)
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: rowCorner, style: .continuous)
-                    .fill(isSelected ? modeColor.opacity(0.12) : Color.platformControlBackground.opacity(0.24))
+                    .fill(
+                        isSelected
+                            ? modeColor.opacity(0.13)
+                            : (isStreaming ? modeColor.opacity(0.08) : Color.platformControlBackground.opacity(0.28))
+                    )
                 RoundedRectangle(cornerRadius: rowCorner, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [modeColor.opacity(isSelected ? 0.12 : 0.026), Color.clear],
+                            colors: [modeColor.opacity(isSelected ? 0.12 : (isStreaming ? 0.08 : 0.026)), Color.clear],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -117,9 +143,14 @@ struct ConversationRowView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: rowCorner, style: .continuous)
-                .strokeBorder(isSelected ? modeColor.opacity(0.34) : KownTheme.quietStroke, lineWidth: 1)
+                .strokeBorder(
+                    isSelected
+                        ? modeColor.opacity(0.38)
+                        : (isStreaming ? modeColor.opacity(0.32) : KownTheme.quietStroke),
+                    lineWidth: isSelected || isStreaming ? 1.25 : 1
+                )
         )
-        .shadow(color: modeColor.opacity(isSelected ? 0.14 : 0.025), radius: isSelected ? 16 : 7, x: 0, y: isSelected ? 8 : 4)
+        .shadow(color: modeColor.opacity(isSelected ? 0.14 : (isStreaming ? 0.09 : 0.025)), radius: isSelected ? 14 : 7, x: 0, y: isSelected ? 7 : 4)
         // 整行可点 = 选中（重命名状态下不响应，避免点 TextField 退出 rename）
         .contentShape(RoundedRectangle(cornerRadius: rowCorner, style: .continuous))
         .onTapGesture {
@@ -227,9 +258,17 @@ struct ConversationRowView: View {
 
     private var rowVerticalPadding: CGFloat {
         #if os(iOS)
-        return 10
+        return isDrawerPresentation ? 12 : 10
         #else
-        return 11
+        return 10
+        #endif
+    }
+
+    private var minimumRowHeight: CGFloat {
+        #if os(iOS)
+        return isDrawerPresentation ? 66 : 60
+        #else
+        return 52
         #endif
     }
 
@@ -309,5 +348,52 @@ struct ConversationRowView: View {
     private var formattedDate: String {
         // 会话列表日期改成中文月日，避免窄卡片上出现 Dec 19 这种英文缩写。
         ConversationChromeCopy.sidebarDate(conversation.updatedAt)
+    }
+}
+
+/// 侧栏后台流式生成脉冲圆点(用于折叠文件夹角标与会话图标)。
+struct SidebarStreamingDot: View {
+    let tint: Color
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(tint.opacity(0.35))
+                .frame(width: 10, height: 10)
+                .scaleEffect(pulsing ? 1.45 : 0.75)
+                .opacity(pulsing ? 0.15 : 0.75)
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// 侧栏会话行内的动态「生成中」状态胶囊。
+struct SidebarStreamingPill: View {
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            SidebarStreamingDot(tint: tint)
+            Text("生成中")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(tint)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tint.opacity(0.13), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(tint.opacity(0.24), lineWidth: 1)
+        }
+        .accessibilityLabel("正在后台流式生成")
     }
 }

@@ -59,12 +59,19 @@ struct CompareTurnsView: View {
 
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
+        let panelCount = min(2, turn.orderedPanelConfigs.count)
+        let statusTag: String? = (turn.compareVerdict != nil || turn.chairConfig != nil) ? "已裁决" : nil
         return ModeTurnCard(
             title: ConversationMode.compare.turnCardTitle,
             subtitle: isCollapsed ? TurnFold.preview(turn) : "双模型并排对照，裁判给出结论",
             icon: "rectangle.split.2x1.fill",
             tint: compareTint,
             collapsed: isCollapsed,
+            summaryMeta: TurnFold.summaryMeta(
+                panelCount: panelCount,
+                imageCount: turn.images?.count ?? 0,
+                badge: statusTag
+            ),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
             PromptBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
@@ -73,7 +80,7 @@ struct CompareTurnsView: View {
                          onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
                          onExportReport: onExportTurn.map { f in { f(turn.id) } },
                          onShareImage: onShareTurn.map { f in { f(turn.id) } })
-            comparePanels(count: min(2, turn.orderedPanelConfigs.count)) {
+            comparePanels(count: panelCount) {
                 ForEach(Array(turn.orderedPanelConfigs.prefix(2))) { cfg in
                     let key = cfg.id.uuidString
                     HistoricalResponseCard(
@@ -93,6 +100,13 @@ struct CompareTurnsView: View {
                     )
                     .frame(maxWidth: .infinity)
                 }
+            }
+            if turn.compareVerdict != nil || turn.chairConfig != nil {
+                FullWidthConvergenceDivider(
+                    label: "跨栏综合裁决",
+                    icon: "scale.3d",
+                    tint: verdictTint
+                )
             }
             compareVerdictSection(turn)
             if let judge = turn.chairConfig {
@@ -161,6 +175,11 @@ struct CompareTurnsView: View {
                 }
             }
             if let judge = liveChair, let judgeState = liveChairState {
+                FullWidthConvergenceDivider(
+                    label: "裁判实时裁决",
+                    icon: "scale.3d",
+                    tint: verdictTint
+                )
                 ChairSummaryCard(
                     config: judge,
                     text: nil,
@@ -174,13 +193,13 @@ struct CompareTurnsView: View {
         }
     }
 
-    /// iPhone 用 VStack;其他按可用宽度自动换列。
+    /// iPhone 紧凑单列用 VStack; Duo 7.6" 内屏（>=540pt）及桌面端并排双列对照。
     @ViewBuilder
     private func comparePanels<Content: View>(count: Int, @ViewBuilder content: () -> Content) -> some View {
         if stacksVertically {
             VStack(alignment: .leading, spacing: 14) { content() }
         } else {
-            AdaptivePanelGrid(minColumnWidth: 520, count: count) { content() }
+            AdaptivePanelGrid(minColumnWidth: 520, dualColumnThreshold: 540, count: count) { content() }
         }
     }
 
@@ -218,13 +237,22 @@ struct CompareTurnsView: View {
                         Image(systemName: "scalemass.fill")
                     }
                     Text(judging ? "裁判评判中…" : "让裁判评判")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.bold))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(compareTint.opacity(0.12), in: Capsule())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(
+                    LinearGradient(
+                        colors: [compareTint.opacity(0.16), compareTint.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: Capsule()
+                )
                 .foregroundStyle(compareTint)
-                .overlay { Capsule().strokeBorder(compareTint.opacity(0.28), lineWidth: 1) }
+                .overlay { Capsule().strokeBorder(compareTint.opacity(0.32), lineWidth: 1) }
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(judging)
@@ -242,50 +270,137 @@ struct CompareTurnsView: View {
     private func verdictBadge(turn: Turn, verdict: CompareVerdict) -> some View {
         let winner = turn.providerSnapshot[verdict.winnerProviderID]
         let winnerName = winner?.displayName ?? "未知模型"
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "trophy.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(verdictTint)
+        let cardCorner: CGFloat = stacksVertically ? 16 : 18
+        return VStack(alignment: .leading, spacing: 0) {
+            // 顶部金色渐变冠标条，强化裁判结论的跨栏收束感。
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [verdictTint.opacity(0.95), verdictTint.opacity(0.55), verdictTint.opacity(0.18)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 4)
+
+            VStack(alignment: .leading, spacing: stacksVertically ? 9 : 11) {
+                verdictHeader(winnerName: winnerName)
+                if !verdict.rationale.isEmpty {
+                    Text(verdict.rationale)
+                        .font(.callout)
+                        .lineSpacing(2)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let scores = verdict.scores, !scores.isEmpty {
+                    Rectangle()
+                        .fill(verdictTint.opacity(0.18))
+                        .frame(height: 1)
+                        .padding(.vertical, 2)
+                    HStack(spacing: 6) {
+                        Image(systemName: "chart.bar.xaxis")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(verdictTint)
+                        Text("四维评分 · 准确 / 完整 / 可执行 / 清晰")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(scoreRows(turn: turn, scores: scores), id: \.id) { item in
+                            scoreRow(name: item.name, score: item.score,
+                                     isWinner: item.id == verdict.winnerProviderID)
+                        }
+                    }
+                }
+            }
+            .padding(stacksVertically ? 13 : 16)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                    .fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [verdictTint.opacity(0.13), verdictTint.opacity(0.04), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
+                .strokeBorder(verdictTint.opacity(0.34), lineWidth: 1.2)
+        }
+        .shadow(color: verdictTint.opacity(0.09), radius: 16, x: 0, y: 8)
+    }
+
+    private func verdictHeader(winnerName: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) {
+                verdictCrestIcon
                 Text("裁判判定")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
-                Text(winnerName)
-                    .font(.caption.weight(.heavy))
+                    .fixedSize()
+                winnerPill(winnerName)
+                Text("胜出")
+                    .font(.caption2.weight(.heavy))
                     .foregroundStyle(verdictTint)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(verdictTint.opacity(0.14), in: Capsule())
-                    .lineLimit(1).truncationMode(.middle)
-                Text("胜")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
+                    .fixedSize()
                 Spacer(minLength: 0)
             }
-            if !verdict.rationale.isEmpty {
-                Text(verdict.rationale)
-                    .font(.caption)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let scores = verdict.scores, !scores.isEmpty {
-                Divider().padding(.vertical, 2)
-                Text("准确·完整·可执行·清晰")
-                    .font(.caption2).foregroundStyle(.secondary)
-                ForEach(scoreRows(turn: turn, scores: scores), id: \.id) { item in
-                    scoreRow(name: item.name, score: item.score,
-                             isWinner: item.id == verdict.winnerProviderID)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    verdictCrestIcon
+                    Text("裁判判定 · 胜出")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(verdictTint)
+                    Spacer(minLength: 0)
                 }
+                winnerPill(winnerName)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(verdictTint.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var verdictCrestIcon: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [verdictTint, verdictTint.opacity(0.60)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Image(systemName: "trophy.fill")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 26, height: 26)
+        .shadow(color: verdictTint.opacity(0.22), radius: 8, x: 0, y: 4)
+    }
+
+    private func winnerPill(_ name: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "crown.fill")
+                .font(.system(size: 10, weight: .bold))
+            Text(name)
+                .font(.caption.weight(.heavy))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .foregroundStyle(verdictTint)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(verdictTint.opacity(0.15), in: Capsule())
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(verdictTint.opacity(0.22), lineWidth: 1)
+            Capsule().strokeBorder(verdictTint.opacity(0.26), lineWidth: 1)
         }
     }
 
@@ -303,26 +418,52 @@ struct CompareTurnsView: View {
     }
 
     private func scoreRow(name: String, score: CouncilVote.Score, isWinner: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if isWinner {
                     Image(systemName: "crown.fill").font(.caption2).foregroundStyle(verdictTint)
                 }
-                Text(name).font(.caption.weight(.semibold)).lineLimit(1)
+                Text(name)
+                    .font(.caption.weight(isWinner ? .bold : .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer(minLength: 0)
                 Text("\(score.total)").font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(verdictTint)
+                    .foregroundStyle(isWinner ? verdictTint : .primary)
                 Text("/40").font(.caption2).foregroundStyle(.tertiary)
             }
-            HStack(spacing: 6) {
-                dimBar("准", score.accuracy)
-                dimBar("整", score.completeness)
-                dimBar("行", score.actionability)
-                dimBar("晰", score.clarity)
+            if stacksVertically {
+                // Duo 外屏单列较窄：四维条形改为 2×2 网格，避免数字和标签挤成一团。
+                VStack(spacing: 5) {
+                    HStack(spacing: 10) {
+                        dimBar("准确", score.accuracy)
+                        dimBar("完整", score.completeness)
+                    }
+                    HStack(spacing: 10) {
+                        dimBar("执行", score.actionability)
+                        dimBar("清晰", score.clarity)
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    dimBar("准", score.accuracy)
+                    dimBar("整", score.completeness)
+                    dimBar("行", score.actionability)
+                    dimBar("晰", score.clarity)
+                }
             }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(stacksVertically ? 9 : 10)
+        .background(
+            (isWinner ? verdictTint.opacity(0.09) : Color.secondary.opacity(0.06)),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay {
+            if isWinner {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(verdictTint.opacity(0.24), lineWidth: 1)
+            }
+        }
     }
 
     private func dimBar(_ label: String, _ v: Int) -> some View {

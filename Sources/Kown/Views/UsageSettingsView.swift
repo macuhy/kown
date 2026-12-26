@@ -1,5 +1,74 @@
 import SwiftUI
 
+/// 月度预算消耗健康度分级:用于进度条色彩分级与状态徽章展示。
+enum UsageBudgetHealth: Equatable {
+    case unlimited
+    case healthy
+    case elevated
+    case warning
+    case exceeded
+
+    static func evaluate(usedUSD: Double, capUSD: Double, warnPercent: Int) -> UsageBudgetHealth {
+        guard capUSD > 0 else { return .unlimited }
+        let ratio = max(0, usedUSD) / capUSD
+        if ratio >= 1.0 { return .exceeded }
+        let clampedWarn = Double(min(max(warnPercent, 10), 100)) / 100.0
+        if ratio >= clampedWarn { return .warning }
+        if ratio >= clampedWarn * 0.75 { return .elevated }
+        return .healthy
+    }
+
+    static func progressRatio(usedUSD: Double, capUSD: Double) -> Double {
+        guard capUSD > 0 else { return 0 }
+        return min(max(usedUSD / capUSD, 0), 1)
+    }
+
+    var label: String {
+        switch self {
+        case .unlimited: return "不限额"
+        case .healthy:   return "充裕"
+        case .elevated:  return "接近预警"
+        case .warning:   return "达到预警"
+        case .exceeded:  return "已超预算"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .unlimited: return "infinity"
+        case .healthy:   return "checkmark.shield.fill"
+        case .elevated:  return "gauge.with.dots.needle.67percent"
+        case .warning:   return "exclamationmark.triangle.fill"
+        case .exceeded:  return "flame.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .unlimited: return .secondary
+        case .healthy:   return Color(red: 0.14, green: 0.68, blue: 0.44)
+        case .elevated:  return Color(red: 0.92, green: 0.66, blue: 0.14)
+        case .warning:   return Color(red: 0.93, green: 0.46, blue: 0.14)
+        case .exceeded:  return Color(red: 0.90, green: 0.24, blue: 0.22)
+        }
+    }
+
+    var gradientColors: [Color] {
+        switch self {
+        case .unlimited:
+            return [Color.secondary.opacity(0.5), Color.secondary.opacity(0.3)]
+        case .healthy:
+            return [Color(red: 0.14, green: 0.72, blue: 0.50), Color(red: 0.10, green: 0.62, blue: 0.66)]
+        case .elevated:
+            return [Color(red: 0.95, green: 0.74, blue: 0.18), Color(red: 0.92, green: 0.56, blue: 0.16)]
+        case .warning:
+            return [Color(red: 0.96, green: 0.54, blue: 0.16), Color(red: 0.92, green: 0.34, blue: 0.18)]
+        case .exceeded:
+            return [Color(red: 0.94, green: 0.30, blue: 0.24), Color(red: 0.80, green: 0.14, blue: 0.24)]
+        }
+    }
+}
+
 /// Settings → "Token 用量" tab。
 /// 按天分组显示每个 (provider, model) 的 input / output / total tokens + 调用次数。
 struct UsageSettingsView: View {
@@ -287,19 +356,38 @@ struct UsageSettingsView: View {
         }
     }
 
-    /// 预算卡:设置本月成本上限 + 提醒阈值,并显示本月已用进度。
+    /// 预算卡:设置本月成本上限 + 提醒阈值,并显示四档色彩分级进度条。
     private var budgetCard: some View {
         let used = store.monthToDateCostUSD()
         let cap = monthlyCapUSD
         let enabled = cap > 0
-        let percent = enabled ? Int((used / cap * 100).rounded()) : 0
-        let overWarn = enabled && Double(percent) >= Double(warnPercent)
-        return cardShell(tint: secondaryTint) {
+        let ratio = UsageBudgetHealth.progressRatio(usedUSD: used, capUSD: cap)
+        let percent = enabled ? Int((max(0, used) / cap * 100).rounded()) : 0
+        let health = UsageBudgetHealth.evaluate(usedUSD: used, capUSD: cap, warnPercent: warnPercent)
+        let warnRatio = Double(min(max(warnPercent, 10), 100)) / 100.0
+        let remaining = cap - used
+        let cardAccent = enabled ? health.tint : secondaryTint
+        return cardShell(tint: cardAccent) {
             VStack(alignment: .leading, spacing: 14) {
-                sectionHeader("预算", subtitle: "设置本月成本上限和提醒阈值。上限设为 0 表示不限制。", icon: "dollarsign.circle", color: secondaryTint)
+                HStack(alignment: .top, spacing: 10) {
+                    sectionHeader("月度成本预算", subtitle: "设置本月成本上限与预警线；设为 0 表示不限制。", icon: "dollarsign.circle.fill", color: cardAccent)
+                    Spacer(minLength: 4)
+                    statusBadge(health.label, icon: health.symbol, color: health.tint)
+                }
+
+                // 快捷预算档位:移动端一键点选,免去反复键盘输入。
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        budgetPresetChip("不限", value: 0, tint: cardAccent)
+                        budgetPresetChip("$10", value: 10, tint: cardAccent)
+                        budgetPresetChip("$30", value: 30, tint: cardAccent)
+                        budgetPresetChip("$50", value: 50, tint: cardAccent)
+                        budgetPresetChip("$100", value: 100, tint: cardAccent)
+                    }
+                }
 
                 HStack(spacing: 10) {
-                    Text("月度上限")
+                    Text("自定义月度上限")
                         .font(.callout.weight(.semibold))
                     Spacer(minLength: 8)
                     Text("$")
@@ -314,46 +402,159 @@ struct UsageSettingsView: View {
                         .frame(maxWidth: 120)
                         .textFieldStyle(.roundedBorder)
                 }
+                .frame(minHeight: 40)
 
-                HStack(spacing: 10) {
-                    Text("提醒阈值")
-                        .font(.callout.weight(.semibold))
-                    Spacer(minLength: 8)
-                    Picker("", selection: $warnPercent) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("预警阈值")
+                            .font(.callout.weight(.semibold))
+                        Spacer(minLength: 8)
+                        Text("\(warnPercent)%")
+                            .font(.caption.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(enabled ? cardAccent : .secondary)
+                    }
+                    HStack(spacing: 6) {
                         ForEach([50, 70, 80, 90, 100], id: \.self) { p in
-                            Text("\(p)%").tag(p)
+                            let selected = warnPercent == p
+                            Button {
+                                warnPercent = p
+                            } label: {
+                                Text("\(p)%")
+                                    .font(.caption.weight(.bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(selected ? .white : (enabled ? .primary : .secondary))
+                                    .frame(maxWidth: .infinity)
+                                    #if os(iOS)
+                                    .frame(minHeight: 40)
+                                    #else
+                                    .frame(minHeight: 30)
+                                    #endif
+                                    .background(
+                                        selected ? cardAccent : Color.platformControlBackground.opacity(0.65),
+                                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    )
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .strokeBorder(selected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!enabled)
+                            .opacity(enabled ? 1 : 0.45)
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .disabled(!enabled)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 10) {
                     if enabled {
-                        HStack(spacing: 4) {
-                            Text("本月已用 \(CostFormat.usd(used)) / 上限 \(CostFormat.usd(cap))")
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("本月已用 \(CostFormat.usd(used))")
+                                .font(.subheadline.weight(.bold))
+                                .monospacedDigit()
+                            Text("/ \(CostFormat.usd(cap))")
                                 .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
                                 .monospacedDigit()
-                            Text("(\(percent)%)")
-                                .font(.caption.weight(.bold))
+                            Spacer(minLength: 4)
+                            Text("\(percent)%")
+                                .font(.subheadline.weight(.black))
                                 .monospacedDigit()
-                                .foregroundStyle(overWarn ? .red : secondaryTint)
-                            Spacer(minLength: 0)
+                                .foregroundStyle(health.tint)
                         }
-                        ProgressView(value: min(Double(percent), 100), total: 100)
-                            .tint(overWarn ? .red : secondaryTint)
-                    } else {
-                        Text("本月已用 \(CostFormat.usd(used)) · 未设置上限")
+
+                        // 四档色彩分级进度条 + 预警刻度线
+                        GeometryReader { geo in
+                            let trackWidth = max(1, geo.size.width)
+                            let fillWidth = max(ratio > 0 ? 10 : 0, trackWidth * ratio)
+                            let markerX = min(max(trackWidth * warnRatio, 2), trackWidth - 2)
+                            ZStack(alignment: .leading) {
+                                Capsule(style: .continuous)
+                                    .fill(Color.primary.opacity(0.08))
+                                Capsule(style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: health.gradientColors,
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: fillWidth)
+                                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: ratio)
+
+                                // 预警线刻度
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.42))
+                                    .frame(width: 2, height: 16)
+                                    .offset(x: markerX - 1)
+                            }
+                        }
+                        .frame(height: 12)
+
+                        HStack(spacing: 8) {
+                            Label(
+                                remaining >= 0
+                                    ? "剩余 \(CostFormat.usd(remaining))"
+                                    : "已超出 \(CostFormat.usd(abs(remaining)))",
+                                systemImage: remaining >= 0 ? "arrow.down.right.circle.fill" : "exclamationmark.octagon.fill"
+                            )
                             .font(.caption.weight(.semibold))
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(remaining >= 0 ? health.tint : UsageBudgetHealth.exceeded.tint)
+                            Spacer(minLength: 4)
+                            Text("预警线 \(warnPercent)%")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .foregroundStyle(secondaryTint)
+                            Text("本月已用 \(CostFormat.usd(used)) · 未设置月度上限")
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                .padding(12)
-                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(13)
+                .background(cardAccent.opacity(0.06), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(cardAccent.opacity(0.16), lineWidth: 1)
+                }
             }
         }
+    }
+
+    private func budgetPresetChip(_ title: String, value: Double, tint: Color) -> some View {
+        let selected = abs(monthlyCapUSD - value) < 0.001
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                monthlyCapUSD = value
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.bold))
+                .monospacedDigit()
+                .foregroundStyle(selected ? .white : .primary)
+                .padding(.horizontal, 12)
+                #if os(iOS)
+                .frame(minHeight: 40)
+                #else
+                .frame(minHeight: 30)
+                #endif
+                .background(
+                    selected ? tint : Color.platformControlBackground.opacity(0.72),
+                    in: Capsule(style: .continuous)
+                )
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(selected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
     }
 
     /// 按模型汇总卡:所选范围内各模型的用量与成本(总量降序)。

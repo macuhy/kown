@@ -1,0 +1,588 @@
+import SwiftUI
+
+/// iPhone Duo 硬件规格常量，统一服务于布局判定、折痕避让与内置形态预览。
+enum iPhoneDuoSpec {
+    /// 外屏（折叠态）：5.4 英寸 Super Retina XDR OLED，1398 × 2034 px @ 460 ppi（@3x ≈ 466 × 678 pt）。
+    static let outerDiagonalInches: Double = 5.4
+    static let outerPixelSize = CGSize(width: 1398, height: 2034)
+    static let outerPPI: Int = 460
+    static let outerLogicalSize = CGSize(width: 466, height: 678)
+
+    /// 内屏（展开态）：7.6 英寸可折叠 Super Retina XDR OLED，1878 × 2670 px @ 430 ppi（约 669 × 951 pt / 横屏 951 × 669 pt）。
+    static let innerDiagonalInches: Double = 7.6
+    static let innerPixelSize = CGSize(width: 1878, height: 2670)
+    static let innerPPI: Int = 430
+    static let innerLogicalPortraitSize = CGSize(width: 669, height: 951)
+    static let innerLogicalLandscapeSize = CGSize(width: 951, height: 669)
+
+    /// 展开态中央铰链折痕区安全间距（左栏与右栏卡片之间留出 24pt，避免文字/卡片跨越中央折痕）。
+    static let innerHingeSafeGutter: CGFloat = 24
+    /// 展开态允许双栏（2-up）并排对比的最小聊天列宽度。
+    static let innerDualPaneMinimumWidth: CGFloat = 460
+    /// 桌面宽屏态阈值（与 `AdaptiveLayoutPolicy.artifactInspectorMinimumWidth` 对齐）。
+    static let desktopWideMinimumWidth: CGFloat = 1100
+}
+
+/// iPhone Duo 与跨平台当前所处的屏幕形态。
+enum DuoDisplayPosture: String, CaseIterable, Identifiable, Sendable {
+    /// 5.4" 外屏紧凑单列态（单手拇指热区、顶部快速切换模型胶囊）。
+    case outerCompact
+    /// 7.6" 内屏展开双栏态（避开中央折痕安全间距，适合 2-up 或 2×2 并发对比）。
+    case innerUnfolded
+    /// 桌面端 / 大屏 iPad 宽屏画布态。
+    case desktopWide
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .outerCompact: return "外屏 5.4\""
+        case .innerUnfolded: return "内屏 7.6\""
+        case .desktopWide: return "宽屏画布"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .outerCompact: return "外屏单列"
+        case .innerUnfolded: return "内屏双栏"
+        case .desktopWide: return "桌面宽屏"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .outerCompact: return "iphone"
+        case .innerUnfolded: return "rectangle.split.2x1"
+        case .desktopWide: return "macwindow"
+        }
+    }
+
+    var specBadge: String {
+        switch self {
+        case .outerCompact: return "5.4\" · 1398×2034 · 460ppi"
+        case .innerUnfolded: return "7.6\" · 1878×2670 · 430ppi"
+        case .desktopWide: return "Desktop Wide"
+        }
+    }
+}
+
+/// 内置设备形态预览切换模式：支持自动响应真实窗口尺寸，或手动模拟 iPhone Duo 外屏 / 内屏形态。
+enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case outer54
+    case inner76
+
+    static let storageKey = "kown.duo.previewMode.v1"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动响应"
+        case .outer54: return "外屏 5.4\""
+        case .inner76: return "内屏 7.6\""
+        }
+    }
+
+    var detailSubtitle: String {
+        switch self {
+        case .auto: return "跟随当前窗口/屏幕尺寸"
+        case .outer54: return "466×678 pt · 1398×2034 @ 460ppi · 紧凑单列"
+        case .inner76: return "951×669 pt · 1878×2670 @ 430ppi · 双栏折痕避让"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .auto: return "arrow.up.left.and.arrow.down.right"
+        case .outer54: return "iphone"
+        case .inner76: return "rectangle.split.2x1.fill"
+        }
+    }
+
+    /// 预览模式目标逻辑视口尺寸（auto 返回 nil 表示铺满真实容器）。
+    var simulatedViewportSize: CGSize? {
+        switch self {
+        case .auto: return nil
+        case .outer54: return iPhoneDuoSpec.outerLogicalSize
+        case .inner76: return iPhoneDuoSpec.innerLogicalLandscapeSize
+        }
+    }
+}
+
+/// iPhone Duo 屏幕形态与折痕安全感知上下文，通过 SwiftUI Environment 全树共享。
+struct iPhoneDuoLayoutContext: Equatable, Sendable {
+    let posture: DuoDisplayPosture
+    let previewMode: DuoPreviewMode
+    let containerSize: CGSize
+    let isSimulatedPreview: Bool
+
+    static let defaultDesktop = iPhoneDuoLayoutContext(
+        posture: .desktopWide,
+        previewMode: .auto,
+        containerSize: CGSize(width: 1280, height: 800),
+        isSimulatedPreview: false
+    )
+
+    static let defaultOuterCompact = iPhoneDuoLayoutContext(
+        posture: .outerCompact,
+        previewMode: .auto,
+        containerSize: iPhoneDuoSpec.outerLogicalSize,
+        isSimulatedPreview: false
+    )
+
+    /// 是否处于 5.4" 外屏紧凑单列形态。
+    var isOuterCompact: Bool { posture == .outerCompact }
+
+    /// 是否处于 7.6" 内屏展开双栏形态。
+    var isInnerUnfolded: Bool { posture == .innerUnfolded }
+
+    /// 是否处于宽屏桌面形态。
+    var isDesktopWide: Bool { posture == .desktopWide }
+
+    /// 是否显示中央折痕安全间距（内屏展开态启用 24pt 折痕安全槽）。
+    var showsHingeGutter: Bool { posture == .innerUnfolded }
+
+    /// 中央铰链折痕区安全间距（单位 pt）。
+    /// - 内屏展开态：24 pt，保证左右两栏模型卡片与中央折痕保持舒适间距。
+    /// - 桌面宽屏态：16 pt，维持宽松双栏/多栏视觉节奏。
+    /// - 外屏紧凑态：0 pt，单列满宽排版。
+    var hingeGutter: CGFloat {
+        switch posture {
+        case .outerCompact: return 0
+        case .innerUnfolded: return iPhoneDuoSpec.innerHingeSafeGutter
+        case .desktopWide: return 16
+        }
+    }
+
+    /// 外屏紧凑单列态留更克制的水平内边距，内屏展开与宽屏留更舒展的呼吸边距。
+    var contentHorizontalInset: CGFloat {
+        switch posture {
+        case .outerCompact: return 12
+        case .innerUnfolded: return 16
+        case .desktopWide: return 18
+        }
+    }
+
+    /// 内屏展开态侧栏宽度（黄金比例 38.2% : 61.8% 约束）：
+    /// - 保证主聊天列始终占据 ≥60% 可用宽度，同时侧栏列表卡片保持舒适可读（252pt ~ 336pt）。
+    /// - 竖屏内屏（~669pt）：约 264pt（主聊天列 ~405pt，约 60.5%）。
+    /// - 横屏内屏（~951pt）：约 312pt（主聊天列 ~639pt，约 67.2%，适合双栏模型并排对比）。
+    static func innerSplitSidebarWidth(availableWidth: CGFloat) -> CGFloat {
+        guard availableWidth.isFinite, availableWidth > 0 else { return 264 }
+        if availableWidth >= 880 {
+            return min(336, max(296, (availableWidth * 0.328).rounded()))
+        }
+        // 黄金比例收窄，给竖屏内屏主聊天列多释放 ~36pt 呼吸空间。
+        let goldenSidebar = (availableWidth * 0.382).rounded()
+        return min(292, max(252, goldenSidebar))
+    }
+
+    /// 当前上下文对应的推荐侧栏宽度。
+    var preferredSidebarWidth: CGFloat {
+        Self.innerSplitSidebarWidth(availableWidth: containerSize.width)
+    }
+
+    /// 根据当前形态与实测聊天列宽度，计算并发模型卡片的推荐列数。
+    /// - 外屏 5.4" 紧凑态：始终 1 列（顶部胶囊快切模型或纵向堆叠）。
+    /// - 内屏 7.6" 展开态：聊天列宽 ≥ 460pt 时使用 2 列（2-up 或 2×2 网格，确保中央折痕落在两列之间而非穿过卡片）。
+    /// - 桌面宽屏态：按列宽自适应（最少 1 列，最多不超过模型数）。
+    func recommendedComparisonColumns(
+        modelCount: Int,
+        availableWidth: CGFloat,
+        minDesktopColumnWidth: CGFloat = 480
+    ) -> Int {
+        guard modelCount > 1 else { return 1 }
+        switch posture {
+        case .outerCompact:
+            return 1
+        case .innerUnfolded:
+            if availableWidth > 0 && availableWidth < iPhoneDuoSpec.innerDualPaneMinimumWidth {
+                return 1
+            }
+            return 2
+        case .desktopWide:
+            guard availableWidth > 0 else { return min(2, modelCount) }
+            let spacing = hingeGutter
+            let fitted = max(1, Int((availableWidth + spacing) / (minDesktopColumnWidth + spacing)))
+            return min(fitted, modelCount)
+        }
+    }
+
+    /// 供单元测试与 RootView 共享的纯函数形态解析器。
+    static func resolve(
+        containerSize: CGSize,
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?,
+        previewMode: DuoPreviewMode,
+        isMacOS: Bool
+    ) -> iPhoneDuoLayoutContext {
+        switch previewMode {
+        case .outer54:
+            let size = containerSize.width > 0
+                ? CGSize(width: min(containerSize.width, iPhoneDuoSpec.outerLogicalSize.width),
+                         height: min(containerSize.height, iPhoneDuoSpec.outerLogicalSize.height))
+                : iPhoneDuoSpec.outerLogicalSize
+            return iPhoneDuoLayoutContext(
+                posture: .outerCompact,
+                previewMode: .outer54,
+                containerSize: size,
+                isSimulatedPreview: true
+            )
+        case .inner76:
+            let target = iPhoneDuoSpec.innerLogicalLandscapeSize
+            let size = containerSize.width > 0
+                ? CGSize(width: min(containerSize.width, target.width),
+                         height: min(containerSize.height, target.height))
+                : target
+            return iPhoneDuoLayoutContext(
+                posture: .innerUnfolded,
+                previewMode: .inner76,
+                containerSize: size,
+                isSimulatedPreview: true
+            )
+        case .auto:
+            break
+        }
+
+        let width = containerSize.width
+        let posture: DuoDisplayPosture
+        if isMacOS {
+            if width > 0 && width < 560 {
+                posture = .outerCompact
+            } else if width > 0 && width < iPhoneDuoSpec.desktopWideMinimumWidth {
+                posture = .innerUnfolded
+            } else {
+                posture = .desktopWide
+            }
+        } else {
+            let isSplit = AdaptiveLayoutPolicy.usesSplitNavigation(
+                horizontal: horizontalSizeClass,
+                vertical: verticalSizeClass
+            )
+            if !isSplit {
+                // 外屏竖屏/横屏或普通 iPhone：当宽度明显达到内屏展开态（且未受 compact size class 约束）才升格。
+                if horizontalSizeClass == .regular && width >= 620 {
+                    posture = width >= iPhoneDuoSpec.desktopWideMinimumWidth ? .desktopWide : .innerUnfolded
+                } else {
+                    posture = .outerCompact
+                }
+            } else if width >= iPhoneDuoSpec.desktopWideMinimumWidth {
+                posture = .desktopWide
+            } else {
+                // iPhone Duo 7.6" 内屏（竖屏 ~669pt / 横屏 ~951pt）及紧凑 iPad 分栏。
+                posture = .innerUnfolded
+            }
+        }
+
+        return iPhoneDuoLayoutContext(
+            posture: posture,
+            previewMode: .auto,
+            containerSize: containerSize,
+            isSimulatedPreview: false
+        )
+    }
+}
+
+private struct iPhoneDuoLayoutContextKey: EnvironmentKey {
+    static let defaultValue: iPhoneDuoLayoutContext = {
+        #if os(macOS)
+        return .defaultDesktop
+        #else
+        return .defaultOuterCompact
+        #endif
+    }()
+}
+
+extension EnvironmentValues {
+    /// 当前窗口的 iPhone Duo 形态与折痕安全上下文。
+    var duoLayoutContext: iPhoneDuoLayoutContext {
+        get { self[iPhoneDuoLayoutContextKey.self] }
+        set { self[iPhoneDuoLayoutContextKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// 注入 iPhone Duo 形态上下文到视图子树。
+    func duoLayoutContext(_ context: iPhoneDuoLayoutContext) -> some View {
+        environment(\.duoLayoutContext, context)
+    }
+}
+
+/// iPhone Duo 顶栏与导航控件的触控热区度量规范（iOS 强制 ≥44pt，macOS 保持紧凑桌面比例）。
+enum iPhoneDuoChromeMetrics {
+    /// iOS / iPhone Duo 最小触控目标尺寸（Apple HIG 44×44pt）。
+    static let minimumTouchTarget: CGFloat = 44
+
+    /// 跨平台工具按钮边长：iOS 统一 44pt，macOS 32pt。
+    static var headerButtonSide: CGFloat {
+        #if os(iOS)
+        return minimumTouchTarget
+        #else
+        return 32
+        #endif
+    }
+
+    /// 会话内查找条辅助按钮（上/下/清除/关闭）触控边长：iOS 44pt，macOS 28pt。
+    static var findControlButtonSide: CGFloat {
+        #if os(iOS)
+        return minimumTouchTarget
+        #else
+        return 28
+        #endif
+    }
+
+    /// 给定目标平台，返回保证满足最小热区的按钮边长（供单测与视图共用）。
+    static func resolvedTouchTarget(isIOS: Bool, desktopSize: CGFloat = 32) -> CGFloat {
+        isIOS ? minimumTouchTarget : desktopSize
+    }
+}
+
+/// 内置 iPhone Duo 形态预览快捷切换菜单，支持在自动响应、外屏 5.4" 与内屏 7.6" 之间一键切换。
+struct DuoPreviewSwitcherMenu: View {
+    let tint: Color
+    var compactIconOnly: Bool = false
+
+    @AppStorage(DuoPreviewMode.storageKey) private var previewModeRaw: String = DuoPreviewMode.auto.rawValue
+
+    private var currentMode: DuoPreviewMode {
+        DuoPreviewMode(rawValue: previewModeRaw) ?? .auto
+    }
+
+    var body: some View {
+        Menu {
+            Section("iPhone Duo 形态预览") {
+                ForEach(DuoPreviewMode.allCases) { mode in
+                    Button {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            previewModeRaw = mode.rawValue
+                        }
+                    } label: {
+                        if currentMode == mode {
+                            Label("\(mode.displayName) · \(shortSpec(mode))", systemImage: "checkmark")
+                        } else {
+                            Label("\(mode.displayName) · \(shortSpec(mode))", systemImage: mode.symbol)
+                        }
+                    }
+                }
+            }
+        } label: {
+            if compactIconOnly {
+                Image(systemName: currentMode == .auto ? "rectangle.split.2x1" : currentMode.symbol)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(currentMode == .auto ? Color.primary : tint)
+                    .frame(width: iPhoneDuoChromeMetrics.headerButtonSide, height: iPhoneDuoChromeMetrics.headerButtonSide)
+                    .background(
+                        currentMode == .auto
+                            ? Color.platformControlBackground.opacity(0.62)
+                            : tint.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                currentMode == .auto ? Color.primary.opacity(0.08) : tint.opacity(0.32),
+                                lineWidth: 1
+                            )
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: currentMode == .auto ? "rectangle.split.2x1" : currentMode.symbol)
+                        .font(.system(size: 12, weight: .bold))
+                    Text(currentMode == .auto ? "Duo 视图" : currentMode.displayName)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(currentMode == .auto ? tint : Color.white)
+                .padding(.horizontal, 10)
+                .frame(height: iPhoneDuoChromeMetrics.headerButtonSide)
+                .background {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(currentMode == .auto ? Color.platformControlBackground.opacity(0.58) : tint)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            currentMode == .auto ? tint.opacity(0.16) : Color.white.opacity(0.24),
+                            lineWidth: 1
+                        )
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .fixedSize()
+        .accessibilityLabel("切换 iPhone Duo 形态预览")
+        .accessibilityValue(currentMode.displayName)
+        .accessibilityIdentifier("kown.duoPreviewSwitcher")
+        .help("切换 iPhone Duo 外屏 5.4\" / 内屏 7.6\" 形态预览")
+    }
+
+    private func shortSpec(_ mode: DuoPreviewMode) -> String {
+        switch mode {
+        case .auto: return "自适应"
+        case .outer54: return "5.4\" 单列"
+        case .inner76: return "7.6\" 双栏"
+        }
+    }
+}
+
+/// 折展切换（外屏单栏 ↔ 内屏分栏）时的侧栏与抽屉连续性纯状态机。
+/// 保证：
+/// 1. 在内屏手动收起侧栏后，折叠到外屏再展开，仍恢复用户收起偏好；
+/// 2. 若在外屏正打开「会话列表」抽屉时展开到内屏，自动无缝承接为内嵌侧栏并收起抽屉；
+/// 3. 工具弹窗（会议纪要 / 语音随手记 / 设置 / 命令面板）由最外层持有，折展全程不中断。
+struct DuoFoldContinuityTransition: Equatable, Sendable {
+    let showConversationsSheet: Bool
+    let showInlineSidebar: Bool
+    let rememberedInnerSidebarVisible: Bool
+
+    static func resolve(
+        movingToSplit: Bool,
+        wasShowingConversationsSheet: Bool,
+        wasShowingInlineSidebar: Bool,
+        rememberedInnerSidebarVisible: Bool
+    ) -> DuoFoldContinuityTransition {
+        if movingToSplit {
+            // 外屏正在看会话列表抽屉 → 展开后直接承接为可见侧栏；否则尊重上次内屏偏好。
+            let nextSidebarVisible = wasShowingConversationsSheet ? true : rememberedInnerSidebarVisible
+            return DuoFoldContinuityTransition(
+                showConversationsSheet: false,
+                showInlineSidebar: nextSidebarVisible,
+                rememberedInnerSidebarVisible: nextSidebarVisible
+            )
+        } else {
+            // 折叠回外屏单栏：记住当前内屏侧栏开关状态，不强行弹出会话抽屉，保留当前对话聚焦。
+            return DuoFoldContinuityTransition(
+                showConversationsSheet: false,
+                showInlineSidebar: false,
+                rememberedInnerSidebarVisible: wasShowingInlineSidebar
+            )
+        }
+    }
+}
+
+/// iPhone Duo 形态预览舞台。
+/// - `.auto` 模式零额外开销，直接透传原生视图；
+/// - `.outer54` / `.inner76` 模式下按真实物理比例居中框出设备视口，并带中央折痕参考线与退出按钮。
+struct DuoPreviewStage<Content: View>: View {
+    let context: iPhoneDuoLayoutContext
+    var onResetAuto: () -> Void
+    @ViewBuilder var content: Content
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let simulated = context.previewMode.simulatedViewportSize {
+            GeometryReader { geo in
+                let maxW = max(320, geo.size.width - 28)
+                let maxH = max(420, geo.size.height - 64)
+                let fittedW = min(simulated.width, maxW)
+                let fittedH = min(simulated.height, maxH)
+                let cornerRadius: CGFloat = context.isOuterCompact ? 34 : 26
+                ZStack {
+                    stageBackdrop
+                    VStack(spacing: 10) {
+                        stageHeader(fittedWidth: fittedW, fittedHeight: fittedH)
+                        ZStack {
+                            content
+                                .frame(width: fittedW, height: fittedH)
+                                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                            if context.isInnerUnfolded {
+                                LinearGradient(
+                                    colors: [
+                                        Color.clear,
+                                        (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)),
+                                        Color.clear
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(width: 1)
+                                .padding(.vertical, 14)
+                                .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: fittedW, height: fittedH)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(colorScheme == .dark ? 0.24 : 0.65),
+                                            Color.primary.opacity(0.14)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 2
+                                )
+                        }
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.18), radius: 26, x: 0, y: 14)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            content
+        }
+    }
+
+    private var stageBackdrop: some View {
+        ZStack {
+            (colorScheme == .dark
+                ? Color(red: 0.05, green: 0.06, blue: 0.08)
+                : Color(red: 0.92, green: 0.94, blue: 0.97))
+                .ignoresSafeArea()
+            RadialGradient(
+                colors: [Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08), Color.clear],
+                center: .top,
+                startRadius: 20,
+                endRadius: 540
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    private func stageHeader(fittedWidth: CGFloat, fittedHeight: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            Label(context.posture.displayName, systemImage: context.posture.symbol)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+            Text(context.posture.specBadge)
+                .font(.system(.caption2, design: .monospaced).weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text("· \(Int(fittedWidth.rounded()))×\(Int(fittedHeight.rounded()))pt")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            Button {
+                onResetAuto()
+            } label: {
+                Label("退出预览", systemImage: "xmark.circle.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出 iPhone Duo 形态预览")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+        }
+    }
+}

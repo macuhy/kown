@@ -85,204 +85,159 @@ struct PerformanceSettingsView: View {
         #endif
     }
 
+    // MARK: - 开关卡片统一模板
+
+    private func toggleSettingCard(
+        title: String,
+        subtitle: String,
+        icon: String,
+        accent: Color,
+        badge: String? = nil,
+        isOn: Binding<Bool>
+    ) -> some View {
+        let active = isOn.wrappedValue
+        return VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: isOn) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: icon)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(active ? .white : accent)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(active ? accent : accent.opacity(0.12))
+                        )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(title)
+                                .font(.body.weight(.semibold))
+                            if let badge {
+                                Text(badge)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(accent.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .tint(accent)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+        }
+        .padding(cardPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                .strokeBorder(accent.opacity(active ? 0.28 : 0.13), lineWidth: 1)
+        }
+    }
+
     // MARK: - 自动容错
 
     private var autoFailoverCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $autoFailover) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("自动容错切换")
-                        .font(.body.weight(.semibold))
-                    Text("某个模型回答失败时,自动换另一家已启用的模型重试一次(纯文本)。回答会标注已切换到哪家。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(tint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "自动容错切换",
+            subtitle: "某个模型回答失败时,自动换另一家已启用的模型重试一次(纯文本)。回答会标注已切换到哪家。",
+            icon: "arrow.triangle.2.circlepath",
+            accent: tint,
+            isOn: $autoFailover
+        )
     }
 
     // MARK: - 省钱级联
 
     private var costCascadeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $costCascade) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("省钱级联(实验)")
-                        .font(.body.weight(.semibold))
-                    Text("Direct 模式下,先用便宜档模型作答;答完由裁判模型快速打分(1-10),低于 6 分自动换该厂商旗舰档重答一次。两个回答都保留,升级答标注「已自动升级」。会多一次打分调用,触发升级时再多一次旗舰调用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(secondaryTint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(secondaryTint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "省钱级联",
+            subtitle: "Direct 模式下,先用便宜档模型作答;答完由裁判模型快速打分(1-10),低于 6 分自动换该厂商旗舰档重答一次。两个回答都保留,升级答标注「已自动升级」。",
+            icon: "arrow.up.right.and.arrow.down.left.rectangle",
+            accent: secondaryTint,
+            badge: "实验",
+            isOn: $costCascade
+        )
     }
 
     // MARK: - 自动升级建议
 
     private var escalationCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $escalationSuggestions) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("答完给出升级建议")
-                        .font(.body.weight(.semibold))
-                    Text("Direct 模式答完后,本地检测到回答含较多「不确定」措辞或像在回避时,在答卡下方给一条非侵入提示,可一键换更强模型或转 Council 重答。仅建议,绝不自动重跑。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(tint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "答完给出升级建议",
+            subtitle: "Direct 模式答完后,本地检测到回答含较多「不确定」措辞或像在回避时,在答卡下方给一条非侵入提示,可一键换更强模型或转 Council 重答。仅建议,绝不自动重跑。",
+            icon: "sparkles.rectangle.stack",
+            accent: tint,
+            isOn: $escalationSuggestions
+        )
     }
 
     // MARK: - Council 投票
 
     private var councilVotingCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $councilVoting) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Council 投票打分")
-                        .font(.body.weight(.semibold))
-                    Text("Council 模式里,主席综合后再额外跑一次评审,对各家答案按准确/完整/可执行/清晰四维打分并排名。会多一次模型调用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(secondaryTint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(secondaryTint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "Council 投票打分",
+            subtitle: "Council 模式里,主席综合后再额外跑一次评审,对各家答案按准确/完整/可执行/清晰四维打分并排名。会多一次模型调用。",
+            icon: "rosette",
+            accent: secondaryTint,
+            isOn: $councilVoting
+        )
     }
 
     // MARK: - 自动分析共識
 
     private var autoConsensusCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $autoConsensus) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("回答完成后自动分析共識")
-                        .font(.body.weight(.semibold))
-                    Text("Council / Compare 模式答完后,自动用小模型抽取各家回答的「一致度 + 共識 + 分歧点(各模型立场)」并展示。会多一次轻量模型调用。手动「分析分歧」按钮始终保留。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(secondaryTint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(secondaryTint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "回答完成后自动分析共识",
+            subtitle: "Council / Compare 模式答完后,自动用小模型抽取各家回答的「一致度 + 共识 + 分歧点(各模型立场)」并展示。手动「分析分歧」按钮始终保留。",
+            icon: "circle.hexagongrid.fill",
+            accent: secondaryTint,
+            isOn: $autoConsensus
+        )
     }
 
     // MARK: - 自动路由
 
     private var autoRouteCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $autoRoute) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("按难度自动选模型(Direct,实验)")
-                        .font(.body.weight(.semibold))
-                    Text("Direct 模式下,按问题难度在当前模型所属厂商里自动切换档位:简单问题走便宜模型,复杂问题走旗舰。当本地胜率榜(Compare 裁判判定)按任务类别攒够战绩后,还会在同档位里优先选「胜率相当且单价更低」的模型,卡片会标注路由理由。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(secondaryTint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(secondaryTint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "按难度自动选模型",
+            subtitle: "Direct 模式下,按问题难度在当前模型所属厂商里自动切换档位:简单问题走便宜模型,复杂问题走旗舰,结合本地胜率榜优先选性价比最优模型。",
+            icon: "arrow.triangle.branch",
+            accent: secondaryTint,
+            badge: "实验",
+            isOn: $autoRoute
+        )
     }
 
     // MARK: - 自动打标签
 
     private var autoTagCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $autoTag) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("自动打标签")
-                        .font(.body.weight(.semibold))
-                    Text("首轮回答后用小模型给会话推荐 1-3 个主题标签,方便侧栏按标签过滤检索。仅当会话还没有标签时触发,手动改过不覆盖。会多一次轻量模型调用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(secondaryTint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(secondaryTint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "自动打标签",
+            subtitle: "首轮回答后用小模型给会话推荐 1-3 个主题标签,方便侧栏按标签过滤检索。仅当会话还没有标签时触发,手动改过不覆盖。",
+            icon: "tag.fill",
+            accent: secondaryTint,
+            isOn: $autoTag
+        )
     }
 
     // MARK: - Claude 扩展思考
 
     private var claudeThinkingCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $claudeThinking) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Claude 扩展思考")
-                        .font(.body.weight(.semibold))
-                    Text("给 Anthropic 请求开启 extended thinking,回答上方会显示 Claude 的思考过程。仅支持思考的 Claude 模型(如 Opus/Sonnet 4.x)有效;开启时该轮按官方约束自动用 temperature=1,且联网搜索的那一轮不开。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(tint)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(tint.opacity(0.16), lineWidth: 1)
-        }
+        toggleSettingCard(
+            title: "Claude 扩展思考",
+            subtitle: "给 Anthropic 请求开启 extended thinking,回答上方会显示 Claude 的思考过程。仅支持思考的 Claude 模型(如 Opus/Sonnet 4.x)有效。",
+            icon: "brain.head.profile",
+            accent: tint,
+            isOn: $claudeThinking
+        )
     }
 
     // MARK: - Hero
@@ -422,25 +377,85 @@ struct PerformanceSettingsView: View {
 
     // MARK: - 每行面板数
 
+    private struct PanelColumnPreset: Identifiable {
+        let value: Int
+        let title: String
+        let hint: String
+        let symbol: String
+        var id: Int { value }
+    }
+
+    private static let panelColumnPresets: [PanelColumnPreset] = [
+        .init(value: 0, title: "自动", hint: "Duo 推荐", symbol: "sparkles.rectangle.stack"),
+        .init(value: 1, title: "1 列", hint: "外屏专注", symbol: "rectangle.portrait"),
+        .init(value: 2, title: "2 列", hint: "内屏双栏", symbol: "rectangle.split.2x1"),
+        .init(value: 3, title: "3 列", hint: "宽屏并排", symbol: "rectangle.split.3x1"),
+        .init(value: 4, title: "4 列", hint: "四宫格", symbol: "square.grid.2x2")
+    ]
+
     private var panelsPerRowCard: some View {
         card(tint: secondaryTint) {
             VStack(alignment: .leading, spacing: 14) {
-                sectionHeader("每行显示面板数",
-                              subtitle: "Council / Compare / Debate 这类多面板模式,一行并排显示几个回答卡。「自动」按窗口宽度铺(原行为)。即时生效。",
-                              icon: "rectangle.split.3x1",
-                              color: secondaryTint)
-                Picker("每行面板数", selection: $panelsPerRow) {
-                    Text("自动").tag(0)
-                    Text("1 个").tag(1)
-                    Text("2 个").tag(2)
-                    Text("3 个").tag(3)
-                    Text("4 个").tag(4)
+                HStack(alignment: .top, spacing: 8) {
+                    sectionHeader("显示布局 · 每行面板数",
+                                  subtitle: "Council / Compare / Debate 多面板回答卡的并排数量,即时生效。",
+                                  icon: "rectangle.split.3x1",
+                                  color: secondaryTint)
+                    Spacer(minLength: 4)
+                    statusBadge(panelsPerRow == 0 ? "自动" : "\(panelsPerRow) 列", icon: "rectangle.grid.2x2", color: secondaryTint)
                 }
-                #if os(iOS)
-                .pickerStyle(.menu)
-                #else
-                .pickerStyle(.segmented)
-                #endif
+
+                BalancedMetricLayout(minimumItemWidth: 96, spacing: 8) {
+                    ForEach(Self.panelColumnPresets) { option in
+                        let selected = panelsPerRow == option.value
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                panelsPerRow = option.value
+                            }
+                        } label: {
+                            VStack(spacing: 5) {
+                                Image(systemName: option.symbol)
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(selected ? .white : secondaryTint)
+                                Text(option.title)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                Text(option.hint)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(selected ? Color.white.opacity(0.84) : .secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 68)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [secondaryTint, tint.opacity(0.86)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                } else {
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(Color.platformControlBackground.opacity(0.66))
+                                }
+                            }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(selected ? Color.white.opacity(0.26) : secondaryTint.opacity(0.16), lineWidth: 1)
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("每行显示 \(option.title)，\(option.hint)")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+
                 messageBanner(panelsPerRowFooter, icon: "info.circle.fill", color: secondaryTint)
             }
         }
@@ -464,46 +479,84 @@ struct PerformanceSettingsView: View {
     }
 
     private var intervalGuide: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(ResponseState.allowedFlushIntervalsMs, id: \.self) { ms in
-                HStack(spacing: 10) {
-                    Text("\(ms) ms")
-                        .font(.system(.callout, design: .rounded).weight(.bold))
-                        .monospacedDigit()
-                        .frame(width: 72, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(intervalTitle(ms))
-                            .font(.callout.weight(.semibold))
-                        Text(intervalDetail(ms))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                let selected = ms == current
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        intervalRaw = ms
                     }
-                    Spacer(minLength: 0)
-                    if ms == current {
-                        statusBadge("当前", icon: "checkmark", color: performanceColor)
+                } label: {
+                    HStack(spacing: 10) {
+                        Text("\(ms) ms")
+                            .font(.system(.callout, design: .rounded).weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(selected ? performanceColor : .primary)
+                            .frame(width: 68, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(intervalTitle(ms))
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(intervalDetail(ms))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        if selected {
+                            statusBadge("当前", icon: "checkmark", color: performanceColor)
+                        }
                     }
+                    .padding(11)
+                    .frame(minHeight: 48)
+                    .background((selected ? performanceColor : Color.primary).opacity(selected ? 0.10 : 0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder((selected ? performanceColor : Color.primary).opacity(selected ? 0.24 : 0.06), lineWidth: 1)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .padding(11)
-                .background((ms == current ? performanceColor : Color.primary).opacity(ms == current ? 0.10 : 0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder((ms == current ? performanceColor : Color.primary).opacity(ms == current ? 0.18 : 0.06), lineWidth: 1)
-                }
+                .buttonStyle(.plain)
             }
         }
     }
 
+    @ViewBuilder
     private var picker: some View {
+        #if os(iOS)
+        HStack(spacing: 6) {
+            ForEach(ResponseState.allowedFlushIntervalsMs, id: \.self) { ms in
+                let selected = ms == current
+                Button {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                        intervalRaw = ms
+                    }
+                } label: {
+                    Text("\(ms)ms")
+                        .font(.caption.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(selected ? .white : .primary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(
+                            selected ? performanceColor : Color.platformControlBackground.opacity(0.68),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(selected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("流式刷新间隔 \(ms) 毫秒")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        #else
         Picker("刷新间隔", selection: binding) {
             ForEach(ResponseState.allowedFlushIntervalsMs, id: \.self) { ms in
                 Text("\(ms) ms").tag(ms)
             }
         }
-        #if os(iOS)
-        .pickerStyle(.menu)
-        #endif
-        #if os(macOS)
         .pickerStyle(.segmented)
         #endif
     }
