@@ -26,6 +26,7 @@ final class SkillsStore {
         self.seedFlagURL = dir.appendingPathComponent("skills.seeded")
         load()
         seedPresetsIfNeeded()
+        syncSkillsToKeyboardIfNeeded()
     }
 
     // MARK: - 查询
@@ -155,6 +156,14 @@ final class SkillsStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(skills) else { return }
         try? data.write(to: storeURL, options: .atomic)
+        syncSkillsToKeyboardIfNeeded()
+    }
+
+    private func syncSkillsToKeyboardIfNeeded() {
+        guard !isRunningUnderXCTest else { return }
+        #if os(iOS)
+        KeyboardConfigBridge.syncSkills(skills)
+        #endif
     }
 }
 

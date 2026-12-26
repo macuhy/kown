@@ -91,6 +91,7 @@ struct WatchRootView: View {
             model.error = nil
         }
         .onAppear {
+            model.flushPendingTransfersIfPossible()
             withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) {
                 contentVisible = true
             }
@@ -156,10 +157,11 @@ struct WatchRootView: View {
         guard let config = conn.config else {
             return "在 iPhone 上把 Provider 推送到手表"
         }
+        let proto = WatchChatModel.resolveProtocol(for: config).shortBadge
         if webSearch, canUseWebSearch {
-            return "\(config.name) · \(config.model) · 联网"
+            return "\(config.name) · \(proto) · 联网"
         }
-        return "\(config.name) · \(config.model)"
+        return "\(config.name) · \(proto) · \(config.model)"
     }
 
     private var notConfigured: some View {
@@ -172,7 +174,7 @@ struct WatchRootView: View {
                     .font(.headline)
             }
 
-            Text("在 iPhone 打开 Kown，进入「设置 > Provider」，点击「同步到 Apple Watch」。配置会通过手表连接推送过来。")
+            Text("在 iPhone 打开 Kown，进入「设置 > Provider」，点击「同步到 Apple Watch」（支持 OpenAI 兼容 / Claude / Gemini）。配置会通过手表连接推送过来。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -401,6 +403,27 @@ struct WatchRootView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+            }
+
+            if !model.isStreaming {
+                switch model.phoneSyncState {
+                case .synced:
+                    Label("已回传至 iPhone「Apple Watch 速问」", systemImage: "iphone.and.arrow.right.inward")
+                        .font(.caption2)
+                        .foregroundStyle(.mint)
+                        .lineLimit(1)
+                case .queued:
+                    Button {
+                        model.transferLastExchangeToPhone()
+                    } label: {
+                        Label("待回传 iPhone · 点按重试", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                case .idle:
+                    EmptyView()
+                }
             }
         }
         .padding(12)

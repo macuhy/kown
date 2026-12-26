@@ -9,7 +9,8 @@ import FoundationModels
 /// (老系统 / 设备不支持 / 未开启 / 模型未下载)统一抛出清晰的中文错误。
 /// 端侧模型上下文窗口约 4096 token,历史过长时只携带最近若干轮并在
 /// instructions 里注明,尽量避免直接撞 `exceededContextWindowSize`。
-/// 不支持工具调用与图片附件(上层带了会以 toolEvent 提示后忽略)。
+/// 支持离线原生工具调用(本地日程/提醒、知识库检索、个人记忆检索),
+/// 联网/外部工具与图片附件会以 toolEvent 提示后忽略。
 struct AppleFMClient: LLMClient {
 
     func stream(prompt: String,
@@ -91,8 +92,9 @@ extension AppleFMClient {
 
     /// 端侧上下文窗口 4096 token。中文 1 字往往不止 1 token,这里按字符做
     /// 保守预算:全部入参(instructions + 历史 + 当前问题)控制在 ~4500 字以内,
-    /// 留出余量给模型输出。超了就从最旧的历史开始丢。
+    /// 留出余量给模型输出。挂载离线工具时再预留 900 字给 tool schema 与紧凑回执。
     private static let totalBudgetChars = 4_500
+    private static let toolReserveChars = 900
     /// 单轮历史里 user / assistant 各自的截断上限 — 防止一条长回答吃光预算。
     private static let perUserChars = 500
     private static let perAssistantChars = 800
@@ -114,21 +116,49 @@ extension AppleFMClient {
                         throw Self.mapUnavailable(reason)
                     }
 
-                    // 端侧模型不支持工具调用与图片 — 上层带了就提示一句,然后忽略。
-                    if options.toolContext != nil, !options.tools.isEmpty {
-                        continuation.yield(.toolEvent("⚠ Apple 本地模型不支持工具调用,本次跳过"))
+                    // 2) 组装端侧离线原生工具(日程/提醒/本地知识库/个人记忆),联网与外部工具给出明确提示。
+                    var nativeTools: [any FoundationModels.Tool] = []
+                    if options.toolContext != nil {
+                        let (hasKnowledge, hasMemories) = await MainActor.run {
+                            let hasDocs = KnowledgeStore.loadAll().contains { !$0.docs.isEmpty }
+                            let hasMems = !MemoryStore.shared.items.isEmpty
+                            return (hasDocs, hasMems)
+                        }
+                        let sink = AppleFMToolEventSink { chunk in
+                            continuation.yield(chunk)
+                        }
+                        let built = AppleFMToolSet.makeTools(
+                            for: options,
+                            hasKnowledge: hasKnowledge,
+                            hasMemories: hasMemories,
+                            sink: sink
+                        )
+                        nativeTools = built.tools
+                        if !built.skippedNames.isEmpty {
+                            continuation.yield(.toolEvent("⚠ Apple 本地模型离线运行，已跳过云端/外部工具: \(built.skippedNames.joined(separator: "、"))"))
+                        }
+                        if !nativeTools.isEmpty {
+                            continuation.yield(.toolEvent("✦ Apple 本地模型已启用 \(nativeTools.count) 个离线工具"))
+                        }
                     }
+
                     if !options.images.isEmpty {
                         continuation.yield(.toolEvent("⚠ Apple 本地模型不支持图片附件,已忽略"))
                     }
 
-                    // 2) 拼 instructions + 出站 prompt(历史按预算裁剪)。
-                    let payload = Self.buildPayload(prompt: prompt, options: options)
+                    // 3) 拼 instructions + 出站 prompt(历史按预算裁剪,挂载工具时注入当前时间并预留预算)。
+                    let hasTools = !nativeTools.isEmpty
+                    let payload = Self.buildPayload(
+                        prompt: prompt,
+                        options: options,
+                        includeCurrentTime: hasTools,
+                        reserveToolBudget: hasTools
+                    )
                     let session: LanguageModelSession
                     if let instructions = payload.instructions {
-                        session = LanguageModelSession(model: model, instructions: instructions)
+                        session = LanguageModelSession(model: model, tools: nativeTools, instructions: instructions)
                     } else {
-                        session = LanguageModelSession(model: model)
+                        session = LanguageModelSession(model: model, tools: nativeTools)
                     }
 
                     var genOptions = GenerationOptions(temperature: options.temperature ?? config.temperature)
@@ -136,7 +166,7 @@ extension AppleFMClient {
                         genOptions.maximumResponseTokens = maxTokens
                     }
 
-                    // 3) 流式:snapshot 是「到目前为止的全文」,转成增量再发。
+                    // 4) 流式:snapshot 是「到目前为止的全文」,转成增量再发。
                     var emitted = ""
                     for try await snapshot in session.streamResponse(to: payload.outbound, options: genOptions) {
                         let full = snapshot.content
@@ -183,7 +213,13 @@ extension AppleFMClient {
     /// - 历史从最近往前收,装不下就停(最旧的先丢),单轮文本也截断;
     /// - 有裁剪时在 instructions 末尾注明,提示模型「更早内容可能缺失」;
     /// - 当前问题原样保留(单条就超窗的极端情况交给 contextExceeded 错误兜底)。
-    static func buildPayload(prompt: String, options: ChatOptions) -> (instructions: String?, outbound: String) {
+    static func buildPayload(
+        prompt: String,
+        options: ChatOptions,
+        includeCurrentTime: Bool = false,
+        reserveToolBudget: Bool = false
+    ) -> (instructions: String?, outbound: String) {
+        let effectiveBudget = reserveToolBudget ? max(1_200, totalBudgetChars - toolReserveChars) : totalBudgetChars
         // 历史:从最近一轮往前装,超预算即止。
         var kept: [PriorTurn] = []
         var used = prompt.count
@@ -194,13 +230,16 @@ extension AppleFMClient {
             if user.count < turn.userText.count || assistant.count < turn.assistantText.count {
                 truncatedText = true
             }
-            if used + user.count + assistant.count > totalBudgetChars { break }
+            if used + user.count + assistant.count > effectiveBudget { break }
             kept.insert(PriorTurn(userText: user, assistantText: assistant), at: 0)
             used += user.count + assistant.count
         }
         let dropped = options.priorTurns.count - kept.count
 
         var parts: [String] = []
+        if includeCurrentTime {
+            parts.append(currentTimeContextLine())
+        }
         if let system = combineSystem(userSystem: options.systemPrompt,
                                       summary: options.contextSummary,
                                       agentInstruction: options.agentInstruction) {

@@ -16,11 +16,26 @@ struct KeyboardProviderConfig: Codable, Sendable {
     var isAnthropic: Bool { kind == "anthropic" }
 }
 
+/// 主 app `SkillsStore` 经 `KeyboardConfigBridge` 写入 App Group 的自定义技能快照。
+/// 字段必须与 `Sources/Kown/Services/KeyboardConfigBridge.swift` 中的 `KeyboardSkillSnapshot` 一致。
+struct KeyboardSkillItem: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    var name: String
+    var summary: String
+    var instructions: String
+    var icon: String
+
+    var effectiveSystemPrompt: String {
+        "\(instructions)\n\n[AI 键盘输出约束] 直接输出可插入或发送的最终文字，不要附加寒暄、解释或多余标记。"
+    }
+}
+
 /// 键盘扩展侧读取配置。注意:未授予「完全访问」时,键盘进程访问不到 App Group 容器,
 /// 这里会直接读不到 —— UI 层先判 hasFullAccess 再判配置。
 enum KeyboardConfigStore {
     static let appGroupID = "group.com.xiaobo.kown"
     static let configKey = "kown.keyboard.provider.v1"
+    static let skillsKey = "kown.keyboard.skills.v1"
 
     static func load() -> KeyboardProviderConfig? {
         guard let ud = UserDefaults(suiteName: appGroupID),
@@ -29,6 +44,17 @@ enum KeyboardConfigStore {
               !cfg.apiKey.isEmpty, !cfg.baseURL.isEmpty, !cfg.model.isEmpty
         else { return nil }
         return cfg
+    }
+
+    static func loadSkills() -> [KeyboardSkillItem] {
+        guard let ud = UserDefaults(suiteName: appGroupID),
+              let data = ud.data(forKey: skillsKey),
+              let items = try? JSONDecoder().decode([KeyboardSkillItem].self, from: data)
+        else { return [] }
+        return items.filter {
+            !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 }
 
@@ -87,6 +113,7 @@ enum KeyboardAction: String, CaseIterable, Identifiable, Sendable {
 @Observable
 final class KeyboardModel {
     var config: KeyboardProviderConfig?
+    var customSkills: [KeyboardSkillItem] = []
     var hasFullAccess = false
     var needsGlobe = true
 
@@ -96,6 +123,7 @@ final class KeyboardModel {
     /// 正在读最近截图 + OCR(还没开始流式请求)的过渡态,UI 显示「读取最近截图…」。
     var isPreparingShot = false
     var runningAction: KeyboardAction?
+    var runningSkillID: UUID?
     /// 「取材:输入框文字」/「取材:剪贴板」,告诉用户这次 AI 处理的是哪段内容。
     var sourceNote = ""
     var inserted = false
@@ -119,16 +147,38 @@ final class KeyboardModel {
         self.needsGlobe = needsGlobe
         // 没有完全访问时读 App Group 也会失败,直接置空走引导文案。
         config = hasFullAccess ? KeyboardConfigStore.load() : nil
+        customSkills = hasFullAccess ? KeyboardConfigStore.loadSkills() : []
     }
 
-    /// 跑一个 AI 操作。正在跑同一个操作时再点 = 取消。
+    /// 跑一个内置 AI 操作。正在跑时再点 = 取消。
     func run(_ action: KeyboardAction) {
         if isStreaming {
             cancel()
             return
         }
         guard config != nil else { return }
+        guard let (source, note) = resolveInputSource() else { return }
+        startStream(systemPrompt: action.systemPrompt, action: action, skillID: nil, source: source, note: note)
+    }
 
+    /// 跑一个从主 App 技能库同步过来的自定义技能。正在跑时再点 = 取消。
+    func run(skill: KeyboardSkillItem) {
+        if isStreaming {
+            cancel()
+            return
+        }
+        guard config != nil else { return }
+        guard let (source, note) = resolveInputSource() else { return }
+        startStream(
+            systemPrompt: skill.effectiveSystemPrompt,
+            action: nil,
+            skillID: skill.id,
+            source: source,
+            note: "\(note) · 技能:\(skill.name)"
+        )
+    }
+
+    private func resolveInputSource() -> (source: String, note: String)? {
         var source = fetchContext().trimmingCharacters(in: .whitespacesAndNewlines)
         var note = "取材:输入框文字"
         if source.isEmpty {
@@ -137,9 +187,9 @@ final class KeyboardModel {
         }
         guard !source.isEmpty else {
             errorText = "输入框和剪贴板里都没有文字。先在输入框打几个字,或复制一段内容再试。"
-            return
+            return nil
         }
-        startStream(action: action, source: source, note: note)
+        return (source, note)
     }
 
     /// 全自动:键盘打开 → 读最近一张截图 → Vision OCR → 直接生成回复建议。
@@ -195,7 +245,7 @@ final class KeyboardModel {
                 KeyboardScreenshot.lastHandledID = shot.localIdentifier
                 guard let self, !text.isEmpty else { self?.cancelShotPrep(); return }
                 self.isPreparingShot = false
-                self.startStream(action: .reply, source: text, note: note)
+                self.startStream(systemPrompt: KeyboardAction.reply.systemPrompt, action: .reply, skillID: nil, source: text, note: note)
             } catch {
                 // OCR 没识别到文字等:标记已处理避免同一张图反复自动尝试。
                 KeyboardScreenshot.lastHandledID = shot.localIdentifier
@@ -213,7 +263,13 @@ final class KeyboardModel {
     }
 
     /// 真正发起一次流式请求:把已确定的取材文字喂给模型。
-    private func startStream(action: KeyboardAction, source: String, note: String) {
+    private func startStream(
+        systemPrompt: String,
+        action: KeyboardAction?,
+        skillID: UUID?,
+        source: String,
+        note: String
+    ) {
         guard let cfg = config else { return }
         result = ""
         errorText = nil
@@ -222,11 +278,12 @@ final class KeyboardModel {
         sourceNote = note
         isStreaming = true
         runningAction = action
+        runningSkillID = skillID
 
         let client = KeyboardChatClient(config: cfg)
         task = Task { [weak self] in
             do {
-                try await client.stream(system: action.systemPrompt, user: source) { [weak self] delta in
+                try await client.stream(system: systemPrompt, user: source) { [weak self] delta in
                     await self?.append(delta)
                 }
                 self?.finish(error: nil)
@@ -243,6 +300,7 @@ final class KeyboardModel {
         task = nil
         isStreaming = false
         runningAction = nil
+        runningSkillID = nil
     }
 
     func insertResult() {
@@ -274,6 +332,7 @@ final class KeyboardModel {
     private func finish(error: Error?) {
         isStreaming = false
         runningAction = nil
+        runningSkillID = nil
         if let error, !Task.isCancelled {
             errorText = error.localizedDescription
         }

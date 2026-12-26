@@ -1,6 +1,75 @@
 import Foundation
 import Observation
 
+extension Notification.Name {
+    /// `NSMetadataQuery` 监听到云端 `.kown` 会话或配置发生增量变更后广播（已防抖）。
+    /// `userInfo["summary"]` 携带 `ICloudChangeSummary`。
+    static let kownICloudDidDetectRemoteChanges = Notification.Name("kown.iCloud.didDetectRemoteChanges")
+}
+
+/// 一次 iCloud 云端增量变更的结构化摘要，用于上层按需增量刷新会话或配置。
+struct ICloudChangeSummary: Sendable, Equatable {
+    let changedConversationIDs: [UUID]
+    let configChanged: Bool
+    let knowledgeChanged: Bool
+    let memoriesChanged: Bool
+    let pendingDownloadCount: Int
+    let detectedAt: Date
+
+    var hasAnyChange: Bool {
+        !changedConversationIDs.isEmpty || configChanged || knowledgeChanged || memoriesChanged || pendingDownloadCount > 0
+    }
+
+    /// 纯函数:把一组 `.kown` 内部路径分类为具体的会话/配置变更集合（过滤敏感文件如 `apikeys.json`）。
+    nonisolated static func classify(
+        paths: [String],
+        pendingDownloadCount: Int = 0,
+        detectedAt: Date = Date()
+    ) -> ICloudChangeSummary {
+        var convIDs: [UUID] = []
+        var seenConv = Set<UUID>()
+        var configChanged = false
+        var knowledgeChanged = false
+        var memoriesChanged = false
+
+        for rawPath in paths {
+            let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
+            guard let markerRange = normalized.range(of: "/.kown/") else { continue }
+            let relative = String(normalized[markerRange.upperBound...])
+            guard !relative.isEmpty else { continue }
+
+            let filename = (relative as NSString).lastPathComponent
+            if ICloudSync.sensitiveFilenamesExcludedFromCloudCopy.contains(filename) {
+                continue
+            }
+
+            if relative.hasPrefix("conversations/") && filename.hasSuffix(".json") {
+                let stem = String(filename.dropLast(".json".count))
+                // 兼容冲突副本名如 "<uuid> 2.json"，提取前段 UUID
+                let candidate = stem.split(separator: " ").first.map(String.init) ?? stem
+                if let uuid = UUID(uuidString: candidate), seenConv.insert(uuid).inserted {
+                    convIDs.append(uuid)
+                }
+            } else if relative == "config.json" || relative == "web_search.json" || relative == "tts.json" || relative == "folders.json" {
+                configChanged = true
+            } else if relative.hasPrefix("knowledge/") {
+                knowledgeChanged = true
+            } else if relative == "memories.json" {
+                memoriesChanged = true
+            }
+        }
+
+        return ICloudChangeSummary(
+            changedConversationIDs: convIDs,
+            configChanged: configChanged,
+            knowledgeChanged: knowledgeChanged,
+            memoriesChanged: memoriesChanged,
+            pendingDownloadCount: pendingDownloadCount,
+            detectedAt: detectedAt
+        )
+    }
+}
+
 /// iCloud Drive 同步管理器。
 ///
 /// 方案:把会话 / Provider 配置 / Web Search 配置 这三类 JSON 文件,从本地
@@ -30,12 +99,36 @@ final class ICloudSync {
     var isEnabled: Bool {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: Self.prefKey)
+            if isEnabled {
+                startMetadataObserver()
+            } else {
+                stopMetadataObserver()
+            }
         }
     }
 
     /// 容器 Documents 子目录的本地缓存路径(系统会在后台与云端同步)。
     /// nil = entitlement 没配 / 用户没登录 iCloud / 容器不可达。
     private(set) var containerDocumentsURL: URL?
+
+    /// `NSMetadataQuery` 实时云端变更监听是否处于运行中。
+    private(set) var isObservingMetadata: Bool = false
+
+    /// 最近一次收到云端增量变更的时间（防抖落定后更新）。
+    private(set) var lastRemoteChangeAt: Date?
+
+    /// 最近一次云端增量变更摘要。
+    private(set) var lastChangeSummary: ICloudChangeSummary?
+
+    /// 可选回调：上层（如主界面）可注册接收防抖后的增量变更通知。
+    var onRemoteChangesDetected: (@MainActor (ICloudChangeSummary) -> Void)?
+
+    private var metadataQuery: NSMetadataQuery?
+    private var metadataObservers: [NSObjectProtocol] = []
+    private var metadataDebounceTask: Task<Void, Never>?
+    private var pendingChangedPaths: [String] = []
+    private var pendingDownloadTotal: Int = 0
+    private var metadataGatherCompleted: Bool = false
 
     /// 是否允许往 iCloud `.kown` 写入。
     ///
@@ -120,20 +213,33 @@ final class ICloudSync {
             try? FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
         }
         // 立刻 expose URL,UI 状态先到位(reconcile / 闸门关着也能正确显)
-        await MainActor.run {
+        let shouldObserve = await MainActor.run { () -> Bool in
             self.containerDocumentsURL = documents
             self.readyForCloudWrite = false   // 重置闸门
+            self.metadataGatherCompleted = false
+            if documents != nil && self.isEnabled {
+                self.startMetadataObserver()
+                return true
+            } else {
+                self.stopMetadataObserver()
+                return false
+            }
         }
 
         guard let documents else { return }
 
-        // 关键:等 iCloud 把 `.kown` 同步到本地(哪怕只是 placeholder 都算)
-        // 这之前 activeDataDirectory 走本地,避免空 `.kown` 撞云端实数据。
+        // 关键:等 iCloud 把 `.kown` 同步到本地(哪怕只是 placeholder 都算)，
+        // 或等待 NSMetadataQuery 完成首轮云端索引收集（可提前确认云端是否已有 `.kown`，
+        // 消除切前台 10s 盲等以及抢先建空 `.kown` 触发 `.kown 2` 冲突的隐患）。
         let cloudKown = documents.appendingPathComponent(".kown", isDirectory: true)
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if FileManager.default.fileExists(atPath: cloudKown.path) { break }
-            try? await Task.sleep(nanoseconds: 300_000_000)  // 300ms 轮一次
+            if shouldObserve {
+                let gathered = await MainActor.run { self.metadataGatherCompleted }
+                if gathered { break }
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)  // 250ms 轮一次
         }
 
         await MainActor.run {
@@ -142,6 +248,181 @@ final class ICloudSync {
 
         // 闸门已开后再 reconcile;此时 `.kown` 已就位,merge 安全
         Self.reconcileConflictSiblings(in: documents)
+    }
+
+    // MARK: - NSMetadataQuery 实时增量监听
+
+    /// 启动 `NSMetadataQuery` 实时监听 iCloud Ubiquity Documents 中的 `.kown` JSON 变更。
+    /// 重复调用幂等；测试环境下自动跳过以免拉起系统守护查询。
+    func startMetadataObserver() {
+        guard !isRunningUnderXCTest else { return }
+        guard isEnabled, containerDocumentsURL != nil else { return }
+        guard metadataQuery == nil else { return }
+
+        let query = NSMetadataQuery()
+        query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+        query.predicate = NSPredicate(format: "%K LIKE '*.json'", NSMetadataItemFSNameKey)
+        query.notificationBatchingInterval = 0.5
+
+        let center = NotificationCenter.default
+        let gatherObserver = center.addObserver(
+            forName: .NSMetadataQueryDidFinishGathering,
+            object: query,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMetadataGatherFinished()
+            }
+        }
+
+        let updateObserver = center.addObserver(
+            forName: .NSMetadataQueryDidUpdate,
+            object: query,
+            queue: .main
+        ) { [weak self] notification in
+            let extracted = Self.extractMetadataChanges(from: notification.userInfo)
+            Task { @MainActor [weak self] in
+                self?.handleMetadataDidUpdate(paths: extracted.paths, placeholderURLs: extracted.placeholderURLs)
+            }
+        }
+
+        metadataObservers = [gatherObserver, updateObserver]
+        metadataQuery = query
+        isObservingMetadata = query.start()
+    }
+
+    /// 停止 `NSMetadataQuery` 实时监听并清理观察者与防抖任务。
+    func stopMetadataObserver() {
+        metadataDebounceTask?.cancel()
+        metadataDebounceTask = nil
+        pendingChangedPaths.removeAll()
+        pendingDownloadTotal = 0
+
+        if let query = metadataQuery {
+            query.disableUpdates()
+            query.stop()
+            metadataQuery = nil
+        }
+        let center = NotificationCenter.default
+        for token in metadataObservers {
+            center.removeObserver(token)
+        }
+        metadataObservers.removeAll()
+        isObservingMetadata = false
+    }
+
+    private func handleMetadataGatherFinished() {
+        guard let query = metadataQuery else { return }
+        query.disableUpdates()
+        defer { query.enableUpdates() }
+
+        var kownPaths: [String] = []
+        var placeholders: [URL] = []
+
+        for idx in 0..<query.resultCount {
+            guard let item = query.result(at: idx) as? NSMetadataItem else { continue }
+            guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { continue }
+            let path = url.path
+            guard path.contains("/.kown/") else { continue }
+            guard !Self.sensitiveFilenamesExcludedFromCloudCopy.contains(url.lastPathComponent) else { continue }
+            kownPaths.append(path)
+            let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
+            if status != NSMetadataUbiquitousItemDownloadingStatusCurrent {
+                placeholders.append(url)
+            }
+        }
+
+        metadataGatherCompleted = true
+        if !placeholders.isEmpty {
+            Self.startDownloading(urls: placeholders)
+        }
+        // 首轮扫描发现了云端变更或占位文件，走统一防抖通知上层按需增量刷新。
+        if !kownPaths.isEmpty {
+            scheduleDebouncedChangeNotification(paths: kownPaths, pendingDownloads: placeholders.count)
+        }
+    }
+
+    private func handleMetadataDidUpdate(paths: [String], placeholderURLs: [URL]) {
+        guard let query = metadataQuery else { return }
+        query.disableUpdates()
+        defer { query.enableUpdates() }
+
+        if !placeholderURLs.isEmpty {
+            Self.startDownloading(urls: placeholderURLs)
+        }
+        guard !paths.isEmpty || !placeholderURLs.isEmpty else { return }
+        scheduleDebouncedChangeNotification(paths: paths, pendingDownloads: placeholderURLs.count)
+    }
+
+    private func scheduleDebouncedChangeNotification(paths: [String], pendingDownloads: Int) {
+        pendingChangedPaths.append(contentsOf: paths)
+        pendingDownloadTotal += pendingDownloads
+
+        metadataDebounceTask?.cancel()
+        metadataDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled else { return }
+            let collectedPaths = self.pendingChangedPaths
+            let downloadCount = self.pendingDownloadTotal
+            self.pendingChangedPaths.removeAll()
+            self.pendingDownloadTotal = 0
+
+            let summary = ICloudChangeSummary.classify(
+                paths: collectedPaths,
+                pendingDownloadCount: downloadCount
+            )
+            guard summary.hasAnyChange else { return }
+            self.lastRemoteChangeAt = summary.detectedAt
+            self.lastChangeSummary = summary
+            self.onRemoteChangesDetected?(summary)
+            NotificationCenter.default.post(
+                name: .kownICloudDidDetectRemoteChanges,
+                object: self,
+                userInfo: ["summary": summary]
+            )
+        }
+    }
+
+    /// 同步从 `NSMetadataQueryDidUpdate` 的 `userInfo` 提取 Sendable 路径与未下载占位 URL。
+    private nonisolated static func extractMetadataChanges(
+        from userInfo: [AnyHashable: Any]?
+    ) -> (paths: [String], placeholderURLs: [URL]) {
+        guard let userInfo else { return ([], []) }
+        let keys = [
+            NSMetadataQueryUpdateAddedItemsKey,
+            NSMetadataQueryUpdateChangedItemsKey,
+            NSMetadataQueryUpdateRemovedItemsKey
+        ]
+        var paths: [String] = []
+        var placeholders: [URL] = []
+
+        for key in keys {
+            guard let items = userInfo[key] as? [NSMetadataItem] else { continue }
+            for item in items {
+                guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { continue }
+                let path = url.path
+                guard path.contains("/.kown/") else { continue }
+                guard !sensitiveFilenamesExcludedFromCloudCopy.contains(url.lastPathComponent) else { continue }
+                paths.append(path)
+
+                if key != NSMetadataQueryUpdateRemovedItemsKey {
+                    let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
+                    if status != NSMetadataUbiquitousItemDownloadingStatusCurrent {
+                        placeholders.append(url)
+                    }
+                }
+            }
+        }
+        return (paths, placeholders)
+    }
+
+    private nonisolated static func startDownloading(urls: [URL]) {
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            for url in urls {
+                try? fm.startDownloadingUbiquitousItem(at: url)
+            }
+        }
     }
 
     /// 找 iCloud Documents 里所有 ".kown 2" / ".kown 3" 之类的冲突备份目录(已被 reconcile 过的)

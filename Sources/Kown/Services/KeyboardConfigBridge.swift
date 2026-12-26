@@ -1,5 +1,108 @@
-#if os(iOS)
 import Foundation
+
+/// 写给 AI 键盘扩展的精简自定义技能快照（跨平台定义，便于 macOS 单测覆盖序列化）。
+/// 字段必须与 `ios/Keyboard/KeyboardModel.swift` 中的 `KeyboardSkillItem` 保持一致。
+struct KeyboardSkillSnapshot: Codable, Equatable, Identifiable, Sendable {
+    let id: UUID
+    var name: String
+    var summary: String
+    var instructions: String
+    var icon: String
+}
+
+/// 技能快照裁剪与 App Group UserDefaults 编解码器（纯逻辑，跨平台可单测）。
+enum KeyboardSkillBridgeCodec {
+    static let skillsKey = "kown.keyboard.skills.v1"
+    static let maxSkillCount = 12
+    static let maxSummaryChars = 120
+    static let maxInstructionsChars = 1_200
+
+    /// 从主 App 技能列表提取「已启用且用户自定义」的精简快照。
+    static func makeSnapshots(
+        from skills: [Skill],
+        maxCount: Int = maxSkillCount
+    ) -> [KeyboardSkillSnapshot] {
+        var out: [KeyboardSkillSnapshot] = []
+        out.reserveCapacity(min(skills.count, maxCount))
+
+        for skill in skills where skill.enabled && !skill.isPreset {
+            let name = skill.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let instructions = skill.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !instructions.isEmpty else { continue }
+
+            let summary = String(
+                skill.summary
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(maxSummaryChars)
+            )
+            let compactInstructions = String(instructions.prefix(maxInstructionsChars))
+            out.append(KeyboardSkillSnapshot(
+                id: skill.id,
+                name: String(name.prefix(24)),
+                summary: summary,
+                instructions: compactInstructions,
+                icon: inferredIcon(for: skill)
+            ))
+            if out.count >= maxCount { break }
+        }
+        return out
+    }
+
+    static func encode(_ snapshots: [KeyboardSkillSnapshot]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(snapshots)
+    }
+
+    static func decode(_ data: Data) throws -> [KeyboardSkillSnapshot] {
+        try JSONDecoder().decode([KeyboardSkillSnapshot].self, from: data)
+    }
+
+    /// 将筛选后的自定义技能快照写入指定的 `UserDefaults`（App Group 容器或测试套件），返回写入条数。
+    @discardableResult
+    static func sync(_ skills: [Skill], to userDefaults: UserDefaults?) -> Int {
+        let snapshots = makeSnapshots(from: skills)
+        guard let userDefaults else { return snapshots.count }
+        if snapshots.isEmpty {
+            userDefaults.removeObject(forKey: skillsKey)
+            return 0
+        }
+        if let data = try? encode(snapshots) {
+            userDefaults.set(data, forKey: skillsKey)
+        }
+        return snapshots.count
+    }
+
+    static func load(from userDefaults: UserDefaults?) -> [KeyboardSkillSnapshot] {
+        guard let data = userDefaults?.data(forKey: skillsKey),
+              let decoded = try? decode(data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func inferredIcon(for skill: Skill) -> String {
+        let haystack = (skill.name + " " + skill.summary + " " + skill.keywords.joined(separator: " ")).lowercased()
+        if haystack.contains("翻译") || haystack.contains("translate") || haystack.contains("英译") || haystack.contains("中译") {
+            return "globe"
+        }
+        if haystack.contains("代码") || haystack.contains("code") || haystack.contains("sql") || haystack.contains("json") {
+            return "chevron.left.forwardslash.chevron.right"
+        }
+        if haystack.contains("邮件") || haystack.contains("mail") || haystack.contains("周报") || haystack.contains("汇报") {
+            return "envelope"
+        }
+        if haystack.contains("总结") || haystack.contains("摘要") || haystack.contains("提炼") {
+            return "text.alignleft"
+        }
+        if haystack.contains("润色") || haystack.contains("改写") || haystack.contains("文案") {
+            return "wand.and.stars"
+        }
+        return "sparkles"
+    }
+}
+
+#if os(iOS)
 import SwiftUI
 import UIKit
 import Photos
@@ -12,11 +115,13 @@ import Photos
 /// 设置页明确告知「key 会存放在 App 共享容器供键盘扩展使用」。
 ///
 /// 开关关闭时立刻清除共享配置;provider 变更时由 AppViewModel.saveProviders 保持最新。
+/// `SkillsStore` 保存时也会自动调用 `syncSkills(_:)` 同步用户启用的自定义技能快照。
 @MainActor
 enum KeyboardConfigBridge {
     static let appGroupID = "group.com.xiaobo.kown"
     static let enabledKey = "kown.keyboard.bridge.enabled.v1"
     static let configKey  = "kown.keyboard.provider.v1"
+    static let skillsKey  = KeyboardSkillBridgeCodec.skillsKey
 
     /// 写给键盘扩展的精简配置 —— 字段必须与 ios/Keyboard/KeyboardModel.swift
     /// 里的 `KeyboardProviderConfig` 保持一致(JSON 编码)。
@@ -58,6 +163,12 @@ enum KeyboardConfigBridge {
         return true
     }
 
+    /// 将主 App 启用的自定义技能快照同步到 App Group，供 AI 键盘扩展动态展示。
+    @discardableResult
+    static func syncSkills(_ skills: [Skill]) -> Int {
+        KeyboardSkillBridgeCodec.sync(skills, to: defaults)
+    }
+
     static func clear() {
         defaults?.removeObject(forKey: configKey)
     }
@@ -76,7 +187,7 @@ struct KeyboardBridgeSettingsCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("AI 键盘", systemImage: "keyboard.badge.ellipsis")
                 .font(.headline)
-            Text("在任何 app 里切到 Kown 键盘,对正在输入的文字一键润色、翻译、生成回复。需先到 系统设置 → 通用 → 键盘 添加「Kown」并允许「完全访问」(联网必需)。")
+            Text("在任何 app 里切到 Kown 键盘,对正在输入的文字一键润色、翻译、生成回复，并自动同步你在技能库里启用的自定义技能。需先到 系统设置 → 通用 → 键盘 添加「Kown」并允许「完全访问」(联网必需)。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
