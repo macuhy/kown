@@ -175,4 +175,62 @@ final class DuoResponseCardUITests: XCTestCase {
         XCTAssertTrue(linked.contains("let v = arr[1]"))
         XCTAssertFalse(linked.contains("let v = arr[`[1]`]"))
     }
+
+    // MARK: - AnswerCardExportLayout (Round 12)
+
+    func testAnswerCardExportLayoutUsesDuoTwoColumnGrid() {
+        XCTAssertEqual(AnswerCardExportLayout.columnsPerRow(panelCount: 1, mode: .direct), 1)
+        XCTAssertEqual(AnswerCardExportLayout.columnsPerRow(panelCount: 2, mode: .compare), 2)
+        XCTAssertEqual(AnswerCardExportLayout.columnsPerRow(panelCount: 4, mode: .council), 2)
+
+        // 3 张卡片排成 2+1，末张独行自动铺满总宽
+        let rows = AnswerCardExportLayout.chunkedRows(["A", "B", "C"], columns: 2)
+        XCTAssertEqual(rows, [["A", "B"], ["C"]])
+
+        let totalWidth = AnswerCardExportLayout.rowWidth(panelCount: 3, mode: .council)
+        XCTAssertEqual(totalWidth, 694)
+        XCTAssertEqual(AnswerCardExportLayout.panelWidth(forRowCount: 2, totalWidth: totalWidth), 340)
+        XCTAssertEqual(AnswerCardExportLayout.panelWidth(forRowCount: 1, totalWidth: totalWidth), totalWidth)
+    }
+
+    func testAnswerCardExportHighDPIScaleClampsSafely() {
+        // 常规移动端长图保持 3× 清晰渲染
+        XCTAssertEqual(
+            AnswerCardExportLayout.renderScale(for: CGSize(width: 508, height: 1800)),
+            3.0,
+            accuracy: 0.001
+        )
+        // 超长会话自动压缩到 16,000px 位图安全上限内，避免空白图
+        let tallScale = AnswerCardExportLayout.renderScale(for: CGSize(width: 740, height: 10_000))
+        XCTAssertEqual(tallScale, 1.6, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(10_000 * tallScale, AnswerCardExportLayout.maxBitmapPixels + 0.01)
+
+        // 异常尺寸回退至首选倍率
+        XCTAssertEqual(AnswerCardExportLayout.renderScale(for: .zero), 3.0)
+        XCTAssertEqual(AnswerCardExportLayout.renderScale(for: CGSize(width: CGFloat.nan, height: 400)), 3.0)
+    }
+
+    func testAnswerCardExportPromptQuoteAndIdentityInference() {
+        XCTAssertNil(AnswerCardExportLayout.normalizedPromptQuote(nil))
+        XCTAssertNil(AnswerCardExportLayout.normalizedPromptQuote("   \n\t "))
+        XCTAssertEqual(AnswerCardExportLayout.normalizedPromptQuote("  如何优化 iPhone Duo 排版？  "), "如何优化 iPhone Duo 排版？")
+
+        let longPrompt = String(repeating: "测", count: AnswerCardExportLayout.maxPromptQuoteChars + 20)
+        let quoted = AnswerCardExportLayout.normalizedPromptQuote(longPrompt)
+        XCTAssertEqual(quoted?.count, AnswerCardExportLayout.maxPromptQuoteChars + 1)
+        XCTAssertTrue(quoted?.hasSuffix("…") == true)
+
+        XCTAssertEqual(
+            AnswerCardExportLayout.inferredIdentity(providerName: "Claude", model: "claude-sonnet-4").symbol,
+            ProviderKind.anthropic.kownSymbol
+        )
+        XCTAssertEqual(
+            AnswerCardExportLayout.inferredIdentity(providerName: "Gemini", model: "gemini-2.5-pro").symbol,
+            ProviderKind.gemini.kownSymbol
+        )
+        XCTAssertEqual(
+            AnswerCardExportLayout.inferredIdentity(providerName: "自定义", model: "custom", explicitKind: .appleFM).symbol,
+            ProviderKind.appleFM.kownSymbol
+        )
+    }
 }
