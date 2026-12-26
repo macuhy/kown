@@ -145,6 +145,7 @@ enum InteractiveBattleHTMLExporter {
 
         let initialBodyClass = options.startInBlindMode ? "blind-active" : "revealed-active"
         let safeScript = MiniMarkdown.safeInlineScript(javascript)
+        let battleScriptSig = GitHubPagesPublisher.scriptIntegrityToken(for: safeScript)
         let battleDataJSON = encodeBattleScorecardJSON(
             title: title,
             conversation: safeConv,
@@ -215,7 +216,7 @@ enum InteractiveBattleHTMLExporter {
         </footer>
 
         <script type="application/json" id="kown-battle-data">\(battleDataJSON)</script>
-        <script>
+        <script data-kown-builtin="battle" data-kown-sig="\(battleScriptSig)">
         \(safeScript)
         </script>
         </body>

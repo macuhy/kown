@@ -167,6 +167,18 @@ struct SocialShareMetadata: Equatable, Sendable {
     }
 }
 
+/// 阅读时长与字数统计。
+struct HTMLReadingStats: Equatable, Sendable {
+    let characterCount: Int
+    let cjkCount: Int
+    let latinWordCount: Int
+    let estimatedMinutes: Int
+
+    var badgeText: String {
+        "⏱️ 约 \(estimatedMinutes) 分钟阅读 · \(characterCount) 字"
+    }
+}
+
 /// 把会话导出成**自包含、可离线打开**的只读 HTML 快照,用于分享。
 ///
 /// - 不依赖任何外部 CDN / JS:CSS 内联,Markdown 在导出时就转成 HTML(`MiniMarkdown`)。
@@ -175,9 +187,51 @@ struct SocialShareMetadata: Equatable, Sendable {
 /// - 纯函数,不依赖 view / viewModel。
 enum HTMLExporter {
 
-    /// 严格离线防 XSS CSP 护栏：禁止任意外链加载、禁止脚本执行、禁止表单提交与 `<base>` 劫持。
+    /// 严格离线防 XSS CSP 护栏：允许内置阅读交互受控脚本与内联样式，禁止任意外链加载与网络外泄。
     static let contentSecurityPolicy =
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+
+    /// 估算对话正文阅读时长与字数（中文约 380 字/分，英文约 220 词/分，最少 1 分钟）。
+    static func estimateReadingStats(for markdown: String) -> HTMLReadingStats {
+        let plain = GlanceVerdictExtractor.stripMarkdown(markdown)
+        var cjk = 0
+        var latinWords = 0
+        var inLatinWord = false
+        var nonSpaceChars = 0
+
+        for scalar in plain.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                inLatinWord = false
+                continue
+            }
+            nonSpaceChars += 1
+            let v = scalar.value
+            let isCJK = (0x4E00...0x9FFF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0x3040...0x30FF).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+            if isCJK {
+                cjk += 1
+                inLatinWord = false
+            } else if CharacterSet.alphanumerics.contains(scalar) {
+                if !inLatinWord {
+                    latinWords += 1
+                    inLatinWord = true
+                }
+            } else {
+                inLatinWord = false
+            }
+        }
+
+        let minutesRaw = (Double(cjk) / 380.0) + (Double(latinWords) / 220.0)
+        let estimated = max(1, Int(ceil(minutesRaw)))
+        return HTMLReadingStats(
+            characterCount: nonSpaceChars,
+            cjkCount: cjk,
+            latinWordCount: latinWords,
+            estimatedMinutes: estimated
+        )
+    }
 
     /// 整会话 → 完整 HTML 文档字符串（默认经 SafeShare 自动脱敏保护）。
     static func html(
@@ -223,7 +277,9 @@ enum HTMLExporter {
         let title = safeConv.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeTitle = title.isEmpty ? "Kown 对话" : title
         // 已在上方对整会话统一脱敏，避免二次重复扫描。
-        let bodyHTML = MiniMarkdown.toHTML(ConversationExporter.markdown(for: safeConv, sanitization: .disabled))
+        let markdownText = ConversationExporter.markdown(for: safeConv, sanitization: .disabled)
+        let readingStats = estimateReadingStats(for: markdownText)
+        let bodyHTML = MiniMarkdown.toHTML(markdownText)
         var resolvedMeta = customMetadata ?? SocialShareMetadata.derive(from: safeConv, isBattle: false)
         if customMetadata != nil, sanitization.enabled {
             let cleanTitle = ExportSanitizer.sanitize(resolvedMeta.title, options: sanitization)
@@ -237,7 +293,9 @@ enum HTMLExporter {
             title: safeTitle,
             bodyHTML: bodyHTML,
             sanitizationReport: report,
-            socialMeta: resolvedMeta
+            socialMeta: resolvedMeta,
+            readingStats: readingStats,
+            modeLabel: "\(safeConv.mode.localizedDisplayName) · \(safeConv.turns.count) 轮"
         )
         return ExportSanitizationResult(text: doc, report: report)
     }
@@ -258,16 +316,29 @@ enum HTMLExporter {
         title: String,
         bodyHTML: String,
         sanitizationReport: ExportSanitizationReport = .clean,
-        socialMeta: SocialShareMetadata? = nil
+        socialMeta: SocialShareMetadata? = nil,
+        readingStats: HTMLReadingStats? = nil,
+        modeLabel: String? = nil
     ) -> String {
         let escTitle = MiniMarkdown.escape(title)
+        let escTitleAttr = MiniMarkdown.escapeAttribute(title)
         let meta = socialMeta ?? SocialShareMetadata(
             title: title,
             description: "由 Kown 导出的只读对话快照。"
         )
+        let stats = readingStats ?? estimateReadingStats(for: bodyHTML)
+        let modeBadgeHTML: String
+        if let modeLabel, !modeLabel.isEmpty {
+            modeBadgeHTML = "<span class=\"kown-pill kown-pill-mode\">\(MiniMarkdown.escape(modeLabel))</span>"
+        } else {
+            modeBadgeHTML = ""
+        }
+        let safeBadgeHTML = "<span class=\"kown-pill kown-pill-safe\">\(MiniMarkdown.escape(sanitizationReport.summaryText))</span>"
         let footerNote = sanitizationReport.hasSensitiveContent
             ? "由 <strong>Kown</strong> 导出 · 只读快照 · \(MiniMarkdown.escape(sanitizationReport.summaryText))"
             : "由 <strong>Kown</strong> 导出 · 只读快照"
+        let safeReaderScript = MiniMarkdown.safeInlineScript(quoteBarScript)
+        let scriptSig = GitHubPagesPublisher.scriptIntegrityToken(for: safeReaderScript)
         return """
         <!DOCTYPE html>
         <html lang="zh-CN">
@@ -282,11 +353,25 @@ enum HTMLExporter {
         \(css)
         </style>
         </head>
-        <body>
+        <body data-doc-title="\(escTitleAttr)">
         <main class="kown-doc">
+        <aside class="kown-reading-bar" aria-label="阅读信息与社媒金句提示">
+          <span class="kown-pill kown-pill-read" data-reading-minutes="\(stats.estimatedMinutes)" data-char-count="\(stats.characterCount)">\(MiniMarkdown.escape(stats.badgeText))</span>
+          \(modeBadgeHTML)
+          \(safeBadgeHTML)
+          <span class="kown-pill kown-pill-tip">✨ 划选金句一键复制引文</span>
+        </aside>
         \(bodyHTML)
         <footer class="kown-footer">\(footerNote)</footer>
         </main>
+        <div id="kown-quote-bar" class="kown-quote-bar" role="toolbar" aria-label="选中金句快捷复制条" hidden>
+          <button type="button" class="kown-quote-btn" data-quote-action="copy">✂️ 复制金句</button>
+          <button type="button" class="kown-quote-btn kown-quote-btn-accent" data-quote-action="social">📣 复制社媒引文</button>
+        </div>
+        <div id="kown-quote-toast" class="kown-quote-toast" role="status" aria-live="polite" hidden></div>
+        <script data-kown-builtin="reader" data-kown-sig="\(scriptSig)">
+        \(safeReaderScript)
+        </script>
         </body>
         </html>
         """
@@ -303,6 +388,39 @@ enum HTMLExporter {
     }
     .kown-doc {
       max-width: 820px; margin: 0 auto; padding: 40px 24px 80px;
+    }
+    .kown-reading-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      margin: 0 0 22px; padding: 10px 14px; border-radius: 14px;
+      background: rgba(120, 120, 128, 0.08); border: 1px solid rgba(120, 120, 128, 0.16);
+    }
+    .kown-pill {
+      display: inline-flex; align-items: center; font-size: 12px; font-weight: 700;
+      padding: 3px 10px; border-radius: 999px; line-height: 1.4;
+    }
+    .kown-pill-read { background: rgba(37, 99, 235, 0.12); color: #1d4ed8; }
+    .kown-pill-mode { background: rgba(120, 120, 128, 0.12); color: #3f3f46; }
+    .kown-pill-safe { background: rgba(16, 185, 129, 0.14); color: #047857; }
+    .kown-pill-tip { margin-left: auto; color: #6b7280; font-weight: 600; font-size: 11px; }
+    .kown-quote-bar {
+      position: fixed; z-index: 9990; display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 8px; border-radius: 999px;
+      background: #111827; color: #f9fafb;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    .kown-quote-bar[hidden], .kown-quote-toast[hidden] { display: none !important; }
+    .kown-quote-btn {
+      border: none; background: rgba(255, 255, 255, 0.12); color: #f9fafb;
+      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .kown-quote-btn:hover { background: rgba(255, 255, 255, 0.22); }
+    .kown-quote-btn-accent { background: #2563eb; color: #fff; }
+    .kown-quote-btn-accent:hover { background: #1d4ed8; }
+    .kown-quote-toast {
+      position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 9995;
+      background: #0f172a; color: #f8fafc; padding: 8px 16px; border-radius: 999px;
+      font-size: 13px; font-weight: 700; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.25);
     }
     h1 { font-size: 1.9em; font-weight: 800; margin: 0.2em 0 0.6em; letter-spacing: -0.01em; }
     h2 { font-size: 1.35em; font-weight: 700; margin: 1.8em 0 0.5em; padding-top: 0.4em; }
@@ -342,7 +460,103 @@ enum HTMLExporter {
       blockquote { color: #b0b0b5; }
       a { color: #6cf; }
       th { background: rgba(120,120,128,0.18); }
+      .kown-pill-read { background: rgba(96, 165, 250, 0.18); color: #93c5fd; }
+      .kown-pill-mode { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; }
+      .kown-pill-safe { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+      .kown-pill-tip { color: #94a3b8; }
     }
+    """
+
+    private static let quoteBarScript = """
+    (function() {
+      const bar = document.getElementById('kown-quote-bar');
+      const toast = document.getElementById('kown-quote-toast');
+      const doc = document.querySelector('.kown-doc');
+      if (!bar || !doc) return;
+      const docTitle = document.body.dataset.docTitle || document.title || 'Kown 对话';
+      let currentQuote = '';
+      let toastTimer = null;
+
+      function showToast(msg) {
+        if (!toast) return;
+        toast.textContent = msg;
+        toast.hidden = false;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toast.hidden = true; }, 2200);
+      }
+
+      async function copyText(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch (_) {}
+        }
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      function updateSelectionBar() {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+          bar.hidden = true;
+          currentQuote = '';
+          return;
+        }
+        const text = String(sel.toString() || '').trim().replace(/\\s+/g, ' ');
+        if (text.length < 4) {
+          bar.hidden = true;
+          currentQuote = '';
+          return;
+        }
+        const range = sel.getRangeAt(0);
+        if (!doc.contains(range.commonAncestorContainer)) {
+          bar.hidden = true;
+          currentQuote = '';
+          return;
+        }
+        currentQuote = text.length > 240 ? (text.slice(0, 239) + '…') : text;
+        const rect = range.getBoundingClientRect();
+        const barW = 240;
+        const left = Math.max(12, Math.min(window.innerWidth - barW - 12, rect.left + rect.width / 2 - barW / 2));
+        const top = Math.max(12, rect.top - 48);
+        bar.style.left = Math.round(left) + 'px';
+        bar.style.top = Math.round(top) + 'px';
+        bar.hidden = false;
+      }
+
+      document.addEventListener('mouseup', () => setTimeout(updateSelectionBar, 10));
+      document.addEventListener('keyup', () => setTimeout(updateSelectionBar, 10));
+      document.addEventListener('selectionchange', () => {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (!sel || sel.isCollapsed) {
+          bar.hidden = true;
+          currentQuote = '';
+        }
+      });
+
+      bar.querySelectorAll('[data-quote-action]').forEach(btn => {
+        btn.addEventListener('mousedown', e => e.preventDefault());
+        btn.addEventListener('click', async () => {
+          if (!currentQuote) return;
+          const action = btn.dataset.quoteAction;
+          const payload = action === 'social'
+            ? ('「' + currentQuote + '」\\n—— 摘自 Kown《' + docTitle + '》 #Kown #AI对比')
+            : ('「' + currentQuote + '」—— 摘自《' + docTitle + '》 · Kown');
+          const ok = await copyText(payload);
+          showToast(ok ? (action === 'social' ? '✅ 已复制社媒引文' : '✅ 已复制选中金句') : '⚠️ 复制失败，请手动复制');
+          bar.hidden = true;
+        });
+      });
+    })();
     """
 }
 
