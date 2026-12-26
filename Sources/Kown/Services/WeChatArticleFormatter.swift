@@ -16,31 +16,263 @@ struct WeChatFootnoteReference: Identifiable, Equatable, Hashable, Sendable {
     var id: Int { index }
 }
 
+// MARK: - 5 套头部公众号精品排版皮肤
+
+/// 微信公众号 5 套头部精品排版皮肤。
+///
+/// 统一针对手机端屏读调优（1.75x 舒适行距、0.04–0.06em 宽松字距、高对比正文色与专属装饰标题栏），
+/// 全部通过内联 CSS 注入，确保粘贴至公众号后台后 100% 还原。
+enum WeChatArticleTheme: String, CaseIterable, Identifiable, Sendable {
+    /// 科技深蓝：适合 AI、架构、工程与技术前沿分析。
+    case techDeepBlue
+    /// 人文雅致：适合书评、随笔、历史与深度文化专栏。
+    case humanitiesGrace
+    /// 商业研报：适合行业洞察、财报拆解、战略复盘与咨询报告。
+    case businessResearch
+    /// 极客暗码：适合开发者周刊、开源评测、系统底层与终端实战。
+    case geekDarkCode
+    /// 暖阳生活：适合生活方式、效率方法论、育儿/职场温度叙事。
+    case warmSunLife
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .techDeepBlue: return "科技深蓝"
+        case .humanitiesGrace: return "人文雅致"
+        case .businessResearch: return "商业研报"
+        case .geekDarkCode: return "极客暗码"
+        case .warmSunLife: return "暖阳生活"
+        }
+    }
+
+    var tagline: String {
+        switch self {
+        case .techDeepBlue: return "理性克制 · 技术前沿与 AI 深度长文"
+        case .humanitiesGrace: return "朱砂墨韵 · 书卷气随笔与深度人文"
+        case .businessResearch: return "投研结构 · 战略复盘与商业洞察"
+        case .geekDarkCode: return "终端脉络 · 开发者实战与代码专栏"
+        case .warmSunLife: return "柔和暖调 · 效率生活与轻快阅读"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .techDeepBlue: return "cpu"
+        case .humanitiesGrace: return "book.pages"
+        case .businessResearch: return "chart.bar.doc.horizontal"
+        case .geekDarkCode: return "terminal"
+        case .warmSunLife: return "sun.max"
+        }
+    }
+
+    /// 主题主色 Hex（供 UI 色块与内联样式共用）。
+    var accentHex: String { styleTokens.primaryHex }
+
+    /// 主题柔底色 Hex（供 UI 预览卡片使用）。
+    var softSurfaceHex: String { styleTokens.accentSoftBgHex }
+
+    /// 100% 内联 CSS 排版令牌（全皮肤统一 1.75x 舒适屏读行距）。
+    var styleTokens: WeChatArticleFormatter.StyleTokens {
+        switch self {
+        case .techDeepBlue:
+            return WeChatArticleFormatter.StyleTokens(
+                primaryHex: "#1D4ED8",
+                secondaryHex: "#0F2942",
+                accentSoftBgHex: "#EFF6FF",
+                highlightBgHex: "#DBEAFE",
+                highlightTextHex: "#1E3A8A",
+                bodyTextHex: "#24292F",
+                mutedTextHex: "#57606A",
+                borderHex: "#D0DDF0",
+                cardBgHex: "#F8FAFC",
+                quoteBgHex: "#F1F5F9",
+                tableHeaderBgHex: "#EFF6FF",
+                tableStripeBgHex: "#F8FAFC",
+                codeBgHex: "#1E293B",
+                codeHeaderBgHex: "#0F172A",
+                codeTextHex: "#E2E8F0",
+                inlineCodeBgHex: "#EFF6FF",
+                inlineCodeTextHex: "#1D4ED8",
+                fontFamily: "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
+                fontSizePx: 15,
+                lineHeight: 1.75,
+                letterSpacingEm: 0.05
+            )
+
+        case .humanitiesGrace:
+            return WeChatArticleFormatter.StyleTokens(
+                primaryHex: "#9A3412",
+                secondaryHex: "#292524",
+                accentSoftBgHex: "#FAF5F0",
+                highlightBgHex: "#FDE8D7",
+                highlightTextHex: "#7C2D12",
+                bodyTextHex: "#2E2A27",
+                mutedTextHex: "#6B625B",
+                borderHex: "#E5D8CC",
+                cardBgHex: "#FAF7F2",
+                quoteBgHex: "#F7F1EA",
+                tableHeaderBgHex: "#F5ECE3",
+                tableStripeBgHex: "#FCF9F5",
+                codeBgHex: "#292524",
+                codeHeaderBgHex: "#1C1917",
+                codeTextHex: "#F5F5F4",
+                inlineCodeBgHex: "#F5ECE3",
+                inlineCodeTextHex: "#9A3412",
+                fontFamily: "'Songti SC', 'STSong', 'Noto Serif SC', 'PingFang SC', Georgia, serif",
+                fontSizePx: 15,
+                lineHeight: 1.75,
+                letterSpacingEm: 0.06
+            )
+
+        case .businessResearch:
+            return WeChatArticleFormatter.StyleTokens(
+                primaryHex: "#7F1D1D",
+                secondaryHex: "#1E293B",
+                accentSoftBgHex: "#FEF2F2",
+                highlightBgHex: "#FEF3C7",
+                highlightTextHex: "#78350F",
+                bodyTextHex: "#1F2937",
+                mutedTextHex: "#4B5563",
+                borderHex: "#D6DCE5",
+                cardBgHex: "#F9FAFB",
+                quoteBgHex: "#F8F5F2",
+                tableHeaderBgHex: "#F3F4F6",
+                tableStripeBgHex: "#F9FAFB",
+                codeBgHex: "#1F2937",
+                codeHeaderBgHex: "#111827",
+                codeTextHex: "#F3F4F6",
+                inlineCodeBgHex: "#FEF2F2",
+                inlineCodeTextHex: "#991B1B",
+                fontFamily: "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif",
+                fontSizePx: 15,
+                lineHeight: 1.75,
+                letterSpacingEm: 0.04
+            )
+
+        case .geekDarkCode:
+            return WeChatArticleFormatter.StyleTokens(
+                primaryHex: "#059669",
+                secondaryHex: "#0F172A",
+                accentSoftBgHex: "#ECFDF5",
+                highlightBgHex: "#D1FAE5",
+                highlightTextHex: "#065F46",
+                bodyTextHex: "#1E293B",
+                mutedTextHex: "#475569",
+                borderHex: "#CBD5E1",
+                cardBgHex: "#F8FAFC",
+                quoteBgHex: "#F0FDF4",
+                tableHeaderBgHex: "#ECFDF5",
+                tableStripeBgHex: "#F8FAFC",
+                codeBgHex: "#0B1120",
+                codeHeaderBgHex: "#020617",
+                codeTextHex: "#A7F3D0",
+                inlineCodeBgHex: "#0F172A",
+                inlineCodeTextHex: "#34D399",
+                fontFamily: "-apple-system, BlinkMacSystemFont, 'PingFang SC', Menlo, monospace, sans-serif",
+                fontSizePx: 15,
+                lineHeight: 1.75,
+                letterSpacingEm: 0.05
+            )
+
+        case .warmSunLife:
+            return WeChatArticleFormatter.StyleTokens(
+                primaryHex: "#D97706",
+                secondaryHex: "#451A03",
+                accentSoftBgHex: "#FFFBEB",
+                highlightBgHex: "#FEF3C7",
+                highlightTextHex: "#92400E",
+                bodyTextHex: "#3A2E25",
+                mutedTextHex: "#786657",
+                borderHex: "#F3DFC1",
+                cardBgHex: "#FFFDF7",
+                quoteBgHex: "#FEF9EE",
+                tableHeaderBgHex: "#FEF3C7",
+                tableStripeBgHex: "#FFFDF7",
+                codeBgHex: "#2D241E",
+                codeHeaderBgHex: "#1F1814",
+                codeTextHex: "#FDE68A",
+                inlineCodeBgHex: "#FEF3C7",
+                inlineCodeTextHex: "#B45309",
+                fontFamily: "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', sans-serif",
+                fontSizePx: 15,
+                lineHeight: 1.75,
+                letterSpacingEm: 0.06
+            )
+        }
+    }
+}
+
+// MARK: - 多模型议会「AI 圆桌观点对照框」模型
+
+/// AI 圆桌单家模型观点条目。
+struct WeChatRoundtableEntry: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    /// 模型显示名（如 `GPT-4o`、`Claude Sonnet 4.6`）。
+    let modelName: String
+    /// 厂商或角色标签（如 `OpenAI`、`Anthropic`）。
+    let providerLabel: String
+    /// 一句话立场标签（如 `主推方案`、`少数异议`、`风险提示`）。
+    let stanceBadge: String
+    /// 精炼观点摘要。
+    let summary: String
+    /// 是否属于少数派 / 异议视角（内联卡片以暖琥珀框醒目标注）。
+    let isDissenting: Bool
+}
+
+/// 多模型议会专属「AI 圆桌观点对照框」结构化卡片数据。
+struct WeChatRoundtableCard: Equatable, Sendable {
+    /// 讨论议题。
+    let topic: String
+    /// 模式名称（如 `模型议会`、`双模型对比`、`多轮辩论`）。
+    let modeLabel: String
+    /// 多数派共识或主席总结摘要（可选）。
+    let consensusSummary: String?
+    /// 核心分歧点提示（可选）。
+    let divergenceNote: String?
+    /// 各模型观点列表。
+    let entries: [WeChatRoundtableEntry]
+}
+
+// MARK: - 微信公众号排版配置
+
 /// 微信公众号排版配置项。
 struct WeChatFormattingOptions: Equatable, Sendable {
+    /// 精品排版皮肤（默认「科技深蓝」）。
+    var theme: WeChatArticleTheme
     /// 是否自动提取正文外部链接并替换为上标 `[n]` + 文末「参考链接」区块（默认开启，规避公众号外链拦截）。
     var extractExternalLinksToFootnotes: Bool
     /// 是否将正文中未包裹 Markdown 语法的裸 `http(s)://` 链接也收归脚注（默认开启）。
     var extractBareURLsToFootnotes: Bool
+    /// 是否在正文顶部渲染「开头导语 / 阅读时长栏」（默认开启）。
+    var includeReadingHeader: Bool
+    /// 是否渲染「AI 圆桌观点对照框」内联卡片（存在圆桌数据时默认开启）。
+    var includeRoundtableCard: Bool
     /// 正文标题（可选，供头部标题与阅读栏使用）。
     var articleTitle: String?
     /// 开头导语摘要（可选）。
     var leadSummary: String?
-    /// 署名 / 专栏名（可选，默认 `Kown 多模型研报`）。
+    /// 署名 / 专栏名（可选，默认 `Kown 多模型专栏`）。
     var authorName: String?
     /// 发布日期文本（可选）。
     var publishDateText: String?
 
     init(
+        theme: WeChatArticleTheme = .techDeepBlue,
         extractExternalLinksToFootnotes: Bool = true,
         extractBareURLsToFootnotes: Bool = true,
+        includeReadingHeader: Bool = true,
+        includeRoundtableCard: Bool = true,
         articleTitle: String? = nil,
         leadSummary: String? = nil,
         authorName: String? = nil,
         publishDateText: String? = nil
     ) {
+        self.theme = theme
         self.extractExternalLinksToFootnotes = extractExternalLinksToFootnotes
         self.extractBareURLsToFootnotes = extractBareURLsToFootnotes
+        self.includeReadingHeader = includeReadingHeader
+        self.includeRoundtableCard = includeRoundtableCard
         self.articleTitle = articleTitle
         self.leadSummary = leadSummary
         self.authorName = authorName
@@ -50,6 +282,8 @@ struct WeChatFormattingOptions: Equatable, Sendable {
 
 /// 微信公众号 100% 内联 CSS 排版编译产物。
 struct WeChatFormattedArticle: Equatable, Sendable {
+    /// 所使用的排版皮肤。
+    let theme: WeChatArticleTheme
     /// 100% 内联 CSS `<section style="...">` 富文本片段（零 `<style>` 标签、零外部 CSS、零 `class` 依赖）。
     let inlineHTML: String
     /// 纯文本兜底版本（供纯文本剪贴板双写与无样式场景粘贴）。
@@ -60,6 +294,8 @@ struct WeChatFormattedArticle: Equatable, Sendable {
     let estimatedReadingMinutes: Int
     /// 正文有效字符数（去除空白与 Markdown 语法标记后）。
     let characterCount: Int
+    /// 是否包含多模型「AI 圆桌观点对照框」。
+    let hasRoundtableCard: Bool
     /// SafeShare 脱敏报告（默认 `.clean`，接入脱敏管线后记录实时命中统计）。
     let sanitizationReport: ExportSanitizationReport
 }
@@ -126,17 +362,405 @@ enum WeChatArticleFormatter {
 
     // MARK: - 公开编译入口
 
-    /// 将 Markdown 文本编译为 100% 内联 CSS 的微信公众号 `<section style="...">` 富文本。
+    /// 将 Markdown 文本（及可选 AI 圆桌卡片）编译为 100% 内联 CSS 的微信公众号 `<section style="...">` 富文本。
     static func format(
         markdown: String,
-        options: WeChatFormattingOptions = WeChatFormattingOptions()
+        options: WeChatFormattingOptions = WeChatFormattingOptions(),
+        roundtable: WeChatRoundtableCard? = nil
     ) -> WeChatFormattedArticle {
-        compile(
+        let theme = options.theme
+        let tokens = theme.styleTokens
+        let charCount = effectiveCharacterCount(markdown)
+        let readingMinutes = estimatedReadingMinutes(characterCount: charCount)
+
+        let headerHTML = options.includeReadingHeader
+            ? renderReadingHeaderHTML(
+                options: options,
+                characterCount: charCount,
+                readingMinutes: readingMinutes,
+                theme: theme
+            )
+            : ""
+
+        let roundtableHTML: String
+        let hasRoundtable: Bool
+        if options.includeRoundtableCard, let roundtable, !roundtable.entries.isEmpty {
+            roundtableHTML = renderRoundtableCardHTML(roundtable, theme: theme)
+            hasRoundtable = true
+        } else {
+            roundtableHTML = ""
+            hasRoundtable = false
+        }
+
+        return compile(
             markdown: markdown,
             options: options,
-            tokens: .baseline,
-            sanitizationReport: .clean
+            tokens: tokens,
+            sanitizationReport: .clean,
+            headerHTML: headerHTML,
+            roundtableHTML: roundtableHTML,
+            hasRoundtableCard: hasRoundtable
         )
+    }
+
+    /// 直接把一轮 Kown 多模型对话（`Turn`）编译为带「AI 圆桌观点对照框」与「开头导语/阅读时长栏」的公众号文章。
+    static func format(
+        turn: Turn,
+        mode: ConversationMode = .council,
+        options: WeChatFormattingOptions = WeChatFormattingOptions()
+    ) -> WeChatFormattedArticle {
+        var resolvedOptions = options
+        if (resolvedOptions.articleTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedOptions.articleTitle = String(turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(42))
+        }
+        if (resolvedOptions.leadSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let leadSource = turn.synthesizedConclusion?.text
+                ?? turn.chairSummary
+                ?? turn.summaryText
+                ?? turn.responses.values.first
+                ?? ""
+            let cleanedLead = stripMarkdownSyntax(leadSource)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanedLead.isEmpty {
+                resolvedOptions.leadSummary = String(cleanedLead.prefix(110)) + (cleanedLead.count > 110 ? "…" : "")
+            }
+        }
+        if (resolvedOptions.publishDateText ?? "").isEmpty {
+            resolvedOptions.publishDateText = ConversationChromeCopy.exportDate(turn.timestamp)
+        }
+
+        let roundtable = buildRoundtableCard(from: turn, mode: mode)
+        let bodyMarkdown = buildArticleMarkdown(from: turn, mode: mode)
+        return format(markdown: bodyMarkdown, options: resolvedOptions, roundtable: roundtable)
+    }
+
+    /// 从 Kown 多模型轮次自动抽取「AI 圆桌观点对照框」卡片数据。
+    static func buildRoundtableCard(
+        from turn: Turn,
+        mode: ConversationMode = .council
+    ) -> WeChatRoundtableCard? {
+        let orderedIDs: [String]
+        if !turn.panelOrder.isEmpty {
+            orderedIDs = turn.panelOrder.filter { !(turn.responses[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        } else {
+            orderedIDs = turn.responses.keys.sorted().filter { !(turn.responses[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+        guard !orderedIDs.isEmpty else { return nil }
+
+        let dissentModels: Set<String> = {
+            var set = Set<String>()
+            if let points = turn.consensusAnalysis?.disagreementPoints {
+                for pt in points {
+                    if pt.positions.count >= 2, let last = pt.positions.last {
+                        set.insert(last.model.lowercased())
+                    }
+                }
+            }
+            return set
+        }()
+
+        let entries: [WeChatRoundtableEntry] = orderedIDs.enumerated().map { idx, providerID in
+            let config = turn.providerSnapshot[providerID]
+            let providerLabel = config?.displayName ?? "模型 \(idx + 1)"
+            let modelName = (config?.model.isEmpty == false ? config?.model : nil) ?? providerLabel
+            let rawAnswer = turn.responses[providerID] ?? ""
+            let cleaned = stripMarkdownSyntax(rawAnswer)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = cleaned.count > 92 ? String(cleaned.prefix(92)) + "…" : cleaned
+
+            let isWinner = turn.compareVerdict?.winnerProviderID == providerID
+            let isDissent = !isWinner && (
+                dissentModels.contains(modelName.lowercased())
+                || dissentModels.contains(providerLabel.lowercased())
+                || (orderedIDs.count >= 3 && idx == orderedIDs.count - 1 && !(turn.consensusAnalysis?.disagreements.isEmpty ?? true))
+            )
+
+            let badge: String
+            if isWinner {
+                badge = "裁判推荐"
+            } else if isDissent {
+                badge = "异议视角"
+            } else {
+                badge = "核心观点 \(idx + 1)"
+            }
+
+            return WeChatRoundtableEntry(
+                id: providerID,
+                modelName: modelName,
+                providerLabel: providerLabel,
+                stanceBadge: badge,
+                summary: summary,
+                isDissenting: isDissent
+            )
+        }
+
+        let consensusSummary: String? = {
+            if let agreements = turn.consensusAnalysis?.agreements, !agreements.isEmpty {
+                return agreements.prefix(2).joined(separator: "；")
+            }
+            if let chair = turn.chairSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !chair.isEmpty {
+                let plain = stripMarkdownSyntax(chair).replacingOccurrences(of: "\n", with: " ")
+                return String(plain.prefix(88)) + (plain.count > 88 ? "…" : "")
+            }
+            return nil
+        }()
+
+        let divergenceNote: String? = {
+            if let points = turn.consensusAnalysis?.disagreementPoints, let first = points.first {
+                return first.point
+            }
+            if let diffs = turn.consensusAnalysis?.disagreements, let first = diffs.first {
+                return first
+            }
+            return nil
+        }()
+
+        return WeChatRoundtableCard(
+            topic: turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            modeLabel: "\(mode.localizedDisplayName)圆桌",
+            consensusSummary: consensusSummary,
+            divergenceNote: divergenceNote,
+            entries: entries
+        )
+    }
+
+    /// 渲染「开头导语 / 阅读时长栏」纯内联 CSS 区块。
+    static func renderReadingHeaderHTML(
+        options: WeChatFormattingOptions,
+        characterCount: Int,
+        readingMinutes: Int,
+        theme: WeChatArticleTheme
+    ) -> String {
+        let tokens = theme.styleTokens
+        let author = (options.authorName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Kown 多模型专栏"
+        let datePart = (options.publishDateText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        let title = (options.articleTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        let lead = (options.leadSummary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+
+        var parts: [String] = []
+
+        // 顶部阅读元信息条（作者 · 皮肤徽章 · 阅读时长与字数）
+        let metaBarStyle = [
+            "margin:0 0 14px 0",
+            "padding:9px 12px",
+            "background-color:\(tokens.cardBgHex)",
+            "border:1px solid \(tokens.borderHex)",
+            "border-radius:8px",
+            "font-size:12px",
+            "line-height:1.5",
+            "color:\(tokens.mutedTextHex)"
+        ].joined(separator: ";") + ";"
+
+        let tagStyle = [
+            "display:inline-block",
+            "padding:1px 7px",
+            "margin-right:8px",
+            "border-radius:4px",
+            "background-color:\(tokens.primaryHex)",
+            "color:#FFFFFF",
+            "font-size:11px",
+            "font-weight:700"
+        ].joined(separator: ";") + ";"
+
+        var metaItems = ["<span style=\"\(tagStyle)\">\(escapeHTML(theme.displayName))</span>"]
+        metaItems.append("<strong style=\"color:\(tokens.secondaryHex);font-weight:600;\">\(escapeHTML(author))</strong>")
+        if let datePart {
+            metaItems.append("<span> · \(escapeHTML(datePart))</span>")
+        }
+        metaItems.append("<span> · 全文约 \(characterCount) 字 · 预计阅读 \(readingMinutes) 分钟</span>")
+        parts.append("<section style=\"\(metaBarStyle)\">\(metaItems.joined())</section>")
+
+        // 标题装饰块（如提供了文章标题）
+        if let title {
+            let titleBoxStyle = [
+                "margin:0 0 14px 0",
+                "padding:12px 14px",
+                "background-color:\(tokens.accentSoftBgHex)",
+                "border-top:3px solid \(tokens.primaryHex)",
+                "border-radius:6px"
+            ].joined(separator: ";") + ";"
+            let titleTextStyle = [
+                "margin:0",
+                "font-size:21px",
+                "font-weight:700",
+                "line-height:1.4",
+                "color:\(tokens.secondaryHex)",
+                "letter-spacing:0.03em"
+            ].joined(separator: ";") + ";"
+            parts.append("<section style=\"\(titleBoxStyle)\"><p style=\"\(titleTextStyle)\">\(escapeHTML(title))</p></section>")
+        }
+
+        // 开头导语卡
+        if let lead {
+            let leadBoxStyle = [
+                "margin:0 0 20px 0",
+                "padding:12px 15px",
+                "background-color:\(tokens.quoteBgHex)",
+                "border-left:4px solid \(tokens.primaryHex)",
+                "border-radius:0 8px 8px 0"
+            ].joined(separator: ";") + ";"
+            let leadLabelStyle = [
+                "margin:0 0 4px 0",
+                "font-size:12px",
+                "font-weight:700",
+                "color:\(tokens.primaryHex)",
+                "letter-spacing:0.08em"
+            ].joined(separator: ";") + ";"
+            let leadBodyStyle = [
+                "margin:0",
+                "font-size:14px",
+                "line-height:1.75",
+                "color:\(tokens.bodyTextHex)"
+            ].joined(separator: ";") + ";"
+            parts.append("""
+            <section style="\(leadBoxStyle)">
+            <p style="\(leadLabelStyle)">核心导语</p>
+            <p style="\(leadBodyStyle)">\(escapeHTML(lead))</p>
+            </section>
+            """)
+        }
+
+        return parts.joined(separator: "\n")
+    }
+
+    /// 渲染多模型议会专属「AI 圆桌观点对照框」100% 内联 CSS 卡片。
+    static func renderRoundtableCardHTML(
+        _ card: WeChatRoundtableCard,
+        theme: WeChatArticleTheme
+    ) -> String {
+        guard !card.entries.isEmpty else { return "" }
+        let tokens = theme.styleTokens
+
+        let outerStyle = [
+            "margin:16px 0 24px 0",
+            "padding:16px 14px",
+            "background-color:\(tokens.cardBgHex)",
+            "border:1px solid \(tokens.borderHex)",
+            "border-top:4px solid \(tokens.primaryHex)",
+            "border-radius:10px"
+        ].joined(separator: ";") + ";"
+
+        let headerStyle = "margin:0 0 10px 0;padding-bottom:8px;border-bottom:1px solid \(tokens.borderHex);"
+        let badgeStyle = [
+            "display:inline-block",
+            "padding:2px 8px",
+            "margin-right:8px",
+            "border-radius:999px",
+            "background-color:\(tokens.primaryHex)",
+            "color:#FFFFFF",
+            "font-size:11px",
+            "font-weight:700"
+        ].joined(separator: ";") + ";"
+        let headingStyle = "font-size:15px;font-weight:700;color:\(tokens.secondaryHex);"
+
+        var innerParts: [String] = []
+        innerParts.append("""
+        <section style="\(headerStyle)">
+        <span style="\(badgeStyle)">\(escapeHTML(card.modeLabel))</span><span style="\(headingStyle)">AI 圆桌观点对照框</span>
+        </section>
+        """)
+
+        if !card.topic.isEmpty {
+            let topicStyle = "margin:0 0 10px 0;font-size:13px;line-height:1.6;color:\(tokens.mutedTextHex);"
+            innerParts.append("<p style=\"\(topicStyle)\"><strong style=\"color:\(tokens.secondaryHex);\">讨论议题：</strong>\(escapeHTML(card.topic))</p>")
+        }
+
+        if let consensus = card.consensusSummary, !consensus.isEmpty {
+            let consensusStyle = [
+                "margin:0 0 10px 0",
+                "padding:9px 12px",
+                "background-color:\(tokens.accentSoftBgHex)",
+                "border-radius:6px",
+                "font-size:13px",
+                "line-height:1.65",
+                "color:\(tokens.secondaryHex)"
+            ].joined(separator: ";") + ";"
+            innerParts.append("<section style=\"\(consensusStyle)\"><strong style=\"color:\(tokens.primaryHex);\">共识收敛：</strong>\(escapeHTML(consensus))</section>")
+        }
+
+        if let divergence = card.divergenceNote, !divergence.isEmpty {
+            let divStyle = [
+                "margin:0 0 12px 0",
+                "padding:9px 12px",
+                "background-color:#FFFBEB",
+                "border-left:3px solid #D97706",
+                "border-radius:0 6px 6px 0",
+                "font-size:13px",
+                "line-height:1.65",
+                "color:#92400E"
+            ].joined(separator: ";") + ";"
+            innerParts.append("<section style=\"\(divStyle)\"><strong>关键分歧：</strong>\(escapeHTML(divergence))</section>")
+        }
+
+        let entryCards = card.entries.map { entry -> String in
+            let bgHex = entry.isDissenting ? "#FFFBEB" : "#FFFFFF"
+            let borderColor = entry.isDissenting ? "#F59E0B" : tokens.borderHex
+            let badgeBg = entry.isDissenting ? "#FEF3C7" : tokens.accentSoftBgHex
+            let badgeFg = entry.isDissenting ? "#92400E" : tokens.primaryHex
+
+            let itemBox = [
+                "margin:8px 0",
+                "padding:10px 12px",
+                "background-color:\(bgHex)",
+                "border:1px solid \(borderColor)",
+                "border-radius:8px"
+            ].joined(separator: ";") + ";"
+
+            let itemHead = "margin:0 0 5px 0;font-size:13px;line-height:1.4;"
+            let itemBadge = [
+                "display:inline-block",
+                "padding:1px 6px",
+                "margin-left:6px",
+                "border-radius:4px",
+                "background-color:\(badgeBg)",
+                "color:\(badgeFg)",
+                "font-size:11px",
+                "font-weight:700"
+            ].joined(separator: ";") + ";"
+            let itemBody = [
+                "margin:0",
+                "font-size:14px",
+                "line-height:1.75",
+                "color:\(tokens.bodyTextHex)"
+            ].joined(separator: ";") + ";"
+
+            return """
+            <section style="\(itemBox)">
+            <p style="\(itemHead)"><strong style="color:\(tokens.secondaryHex);">\(escapeHTML(entry.providerLabel))</strong><span style="color:\(tokens.mutedTextHex);font-size:12px;"> · \(escapeHTML(entry.modelName))</span><span style="\(itemBadge)">\(escapeHTML(entry.stanceBadge))</span></p>
+            <p style="\(itemBody)">\(escapeHTML(entry.summary))</p>
+            </section>
+            """
+        }.joined(separator: "\n")
+
+        innerParts.append(entryCards)
+        return "<section style=\"\(outerStyle)\">\n\(innerParts.joined(separator: "\n"))\n</section>"
+    }
+
+    private static func buildArticleMarkdown(from turn: Turn, mode: ConversationMode) -> String {
+        var blocks: [String] = []
+        if let synth = turn.synthesizedConclusion?.text.trimmingCharacters(in: .whitespacesAndNewlines), !synth.isEmpty {
+            blocks.append("## 综合最优结论\n\n\(synth)")
+        } else if let chair = turn.chairSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !chair.isEmpty {
+            blocks.append("## 主席收敛结论\n\n\(chair)")
+        }
+
+        let orderedIDs = !turn.panelOrder.isEmpty ? turn.panelOrder : turn.responses.keys.sorted()
+        for providerID in orderedIDs {
+            guard let text = turn.responses[providerID]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                continue
+            }
+            let name = turn.providerSnapshot[providerID]?.displayName ?? "模型观点"
+            let model = turn.providerSnapshot[providerID]?.model ?? ""
+            let heading = model.isEmpty ? name : "\(name)（\(model)）"
+            blocks.append("### \(heading)\n\n\(text)")
+        }
+
+        if blocks.isEmpty {
+            return "# \(mode.localizedDisplayName)记录\n\n\(turn.prompt)"
+        }
+        return blocks.joined(separator: "\n\n")
     }
 
     /// 核心编译管线（供默认入口与皮肤/圆桌扩展复用）。
@@ -146,7 +770,8 @@ enum WeChatArticleFormatter {
         tokens: StyleTokens,
         sanitizationReport: ExportSanitizationReport,
         headerHTML: String = "",
-        roundtableHTML: String = ""
+        roundtableHTML: String = "",
+        hasRoundtableCard: Bool = false
     ) -> WeChatFormattedArticle {
         var collector = FootnoteCollector(
             extractMarkdownLinks: options.extractExternalLinksToFootnotes,
@@ -155,6 +780,7 @@ enum WeChatArticleFormatter {
 
         let bodyHTML = renderMarkdownBlocks(
             markdown,
+            theme: options.theme,
             tokens: tokens,
             collector: &collector
         )
@@ -195,11 +821,13 @@ enum WeChatArticleFormatter {
         let readingMinutes = estimatedReadingMinutes(characterCount: charCount)
 
         return WeChatFormattedArticle(
+            theme: options.theme,
             inlineHTML: fullHTML,
             plainTextFallback: plainText,
             footnotes: collector.footnotes,
             estimatedReadingMinutes: readingMinutes,
             characterCount: charCount,
+            hasRoundtableCard: hasRoundtableCard,
             sanitizationReport: sanitizationReport
         )
     }
@@ -252,6 +880,7 @@ enum WeChatArticleFormatter {
 
     private static func renderMarkdownBlocks(
         _ markdown: String,
+        theme: WeChatArticleTheme,
         tokens: StyleTokens,
         collector: inout FootnoteCollector
     ) -> String {
@@ -324,7 +953,7 @@ enum WeChatArticleFormatter {
             if let heading = parseHeading(trimmed) {
                 flushParagraph()
                 let titleHTML = renderInline(heading.text, tokens: tokens, collector: &collector)
-                output.append(renderHeading(level: heading.level, html: titleHTML, tokens: tokens))
+                output.append(renderHeading(level: heading.level, html: titleHTML, theme: theme, tokens: tokens))
                 i += 1
                 continue
             }
@@ -411,50 +1040,17 @@ enum WeChatArticleFormatter {
 
     // MARK: - 块级组件内联样式渲染
 
-    private static func renderHeading(level: Int, html: String, tokens: StyleTokens) -> String {
+    private static func renderHeading(
+        level: Int,
+        html: String,
+        theme: WeChatArticleTheme,
+        tokens: StyleTokens
+    ) -> String {
         switch level {
         case 1:
-            let container = [
-                "margin:26px 0 18px 0",
-                "padding:10px 14px",
-                "background-color:\(tokens.accentSoftBgHex)",
-                "border-left:4px solid \(tokens.primaryHex)",
-                "border-radius:6px"
-            ].joined(separator: ";") + ";"
-            let textStyle = [
-                "margin:0",
-                "font-size:20px",
-                "font-weight:700",
-                "line-height:1.4",
-                "color:\(tokens.secondaryHex)",
-                "letter-spacing:0.03em"
-            ].joined(separator: ";") + ";"
-            return "<section style=\"\(container)\"><h1 style=\"\(textStyle)\">\(html)</h1></section>"
-
+            return renderDecorativeH1(html: html, theme: theme, tokens: tokens)
         case 2:
-            let container = [
-                "margin:24px 0 14px 0",
-                "padding-bottom:8px",
-                "border-bottom:2px solid \(tokens.primaryHex)"
-            ].joined(separator: ";") + ";"
-            let badge = [
-                "display:inline-block",
-                "width:6px",
-                "height:16px",
-                "margin-right:8px",
-                "vertical-align:-2px",
-                "background-color:\(tokens.primaryHex)",
-                "border-radius:3px"
-            ].joined(separator: ";") + ";"
-            let textStyle = [
-                "margin:0",
-                "font-size:17px",
-                "font-weight:700",
-                "line-height:1.45",
-                "color:\(tokens.secondaryHex)"
-            ].joined(separator: ";") + ";"
-            return "<section style=\"\(container)\"><h2 style=\"\(textStyle)\"><span style=\"\(badge)\"></span>\(html)</h2></section>"
-
+            return renderDecorativeH2(html: html, theme: theme, tokens: tokens)
         case 3:
             let textStyle = [
                 "margin:20px 0 10px 0",
@@ -466,7 +1062,6 @@ enum WeChatArticleFormatter {
                 "color:\(tokens.secondaryHex)"
             ].joined(separator: ";") + ";"
             return "<h3 style=\"\(textStyle)\">\(html)</h3>"
-
         default:
             let textStyle = [
                 "margin:16px 0 8px 0",
@@ -476,6 +1071,77 @@ enum WeChatArticleFormatter {
                 "color:\(tokens.primaryHex)"
             ].joined(separator: ";") + ";"
             return "<h4 style=\"\(textStyle)\">\(html)</h4>"
+        }
+    }
+
+    private static func renderDecorativeH1(
+        html: String,
+        theme: WeChatArticleTheme,
+        tokens: StyleTokens
+    ) -> String {
+        switch theme {
+        case .techDeepBlue:
+            let container = "margin:26px 0 18px 0;padding:10px 14px;background-color:\(tokens.accentSoftBgHex);border-left:4px solid \(tokens.primaryHex);border-radius:6px;"
+            let textStyle = "margin:0;font-size:20px;font-weight:700;line-height:1.4;color:\(tokens.secondaryHex);letter-spacing:0.03em;"
+            return "<section style=\"\(container)\"><h1 style=\"\(textStyle)\">\(html)</h1></section>"
+
+        case .humanitiesGrace:
+            let container = "margin:28px 0 18px 0;padding:12px 16px;text-align:center;border-top:1px solid \(tokens.primaryHex);border-bottom:1px solid \(tokens.primaryHex);background-color:\(tokens.accentSoftBgHex);"
+            let textStyle = "margin:0;font-size:20px;font-weight:700;line-height:1.45;color:\(tokens.secondaryHex);letter-spacing:0.08em;"
+            return "<section style=\"\(container)\"><h1 style=\"\(textStyle)\">\(html)</h1></section>"
+
+        case .businessResearch:
+            let container = "margin:26px 0 18px 0;padding:10px 14px;background-color:\(tokens.secondaryHex);border-left:5px solid \(tokens.primaryHex);border-radius:4px;"
+            let textStyle = "margin:0;font-size:19px;font-weight:700;line-height:1.4;color:#FFFFFF;letter-spacing:0.04em;"
+            return "<section style=\"\(container)\"><h1 style=\"\(textStyle)\">\(html)</h1></section>"
+
+        case .geekDarkCode:
+            let container = "margin:26px 0 18px 0;padding:10px 14px;background-color:#0F172A;border-left:4px solid \(tokens.primaryHex);border-radius:6px;"
+            let prefix = "<span style=\"color:\(tokens.primaryHex);font-family:Menlo,monospace;margin-right:8px;\">&gt;_</span>"
+            let textStyle = "margin:0;font-size:19px;font-weight:700;line-height:1.45;color:#F8FAFC;letter-spacing:0.03em;"
+            return "<section style=\"\(container)\"><h1 style=\"\(textStyle)\">\(prefix)\(html)</h1></section>"
+
+        case .warmSunLife:
+            let container = "margin:26px 0 18px 0;padding:11px 16px;background-color:\(tokens.accentSoftBgHex);border:1px solid \(tokens.borderHex);border-radius:12px;"
+            let dot = "<span style=\"display:inline-block;width:10px;height:10px;border-radius:50%;background-color:\(tokens.primaryHex);margin-right:8px;vertical-align:1px;\"></span>"
+            let textStyle = "margin:0;font-size:20px;font-weight:700;line-height:1.45;color:\(tokens.secondaryHex);letter-spacing:0.05em;"
+            return "<section style=\"\(container)\"><h1 style=\"\(textStyle)\">\(dot)\(html)</h1></section>"
+        }
+    }
+
+    private static func renderDecorativeH2(
+        html: String,
+        theme: WeChatArticleTheme,
+        tokens: StyleTokens
+    ) -> String {
+        switch theme {
+        case .techDeepBlue:
+            let container = "margin:24px 0 14px 0;padding-bottom:8px;border-bottom:2px solid \(tokens.primaryHex);"
+            let badge = "display:inline-block;width:6px;height:16px;margin-right:8px;vertical-align:-2px;background-color:\(tokens.primaryHex);border-radius:3px;"
+            let textStyle = "margin:0;font-size:17px;font-weight:700;line-height:1.45;color:\(tokens.secondaryHex);"
+            return "<section style=\"\(container)\"><h2 style=\"\(textStyle)\"><span style=\"\(badge)\"></span>\(html)</h2></section>"
+
+        case .humanitiesGrace:
+            let container = "margin:24px 0 14px 0;padding:6px 0 6px 12px;border-left:3px double \(tokens.primaryHex);"
+            let textStyle = "margin:0;font-size:17px;font-weight:700;line-height:1.45;color:\(tokens.primaryHex);letter-spacing:0.06em;"
+            return "<section style=\"\(container)\"><h2 style=\"\(textStyle)\">\(html)</h2></section>"
+
+        case .businessResearch:
+            let container = "margin:24px 0 14px 0;padding:6px 12px;background-color:\(tokens.accentSoftBgHex);border-bottom:2px solid \(tokens.primaryHex);"
+            let tag = "<span style=\"display:inline-block;padding:1px 6px;margin-right:8px;background-color:\(tokens.primaryHex);color:#FFFFFF;font-size:11px;border-radius:3px;vertical-align:1px;\">SECTION</span>"
+            let textStyle = "margin:0;font-size:17px;font-weight:700;line-height:1.45;color:\(tokens.secondaryHex);"
+            return "<section style=\"\(container)\"><h2 style=\"\(textStyle)\">\(tag)\(html)</h2></section>"
+
+        case .geekDarkCode:
+            let container = "margin:24px 0 14px 0;padding:6px 12px;background-color:\(tokens.accentSoftBgHex);border-left:3px solid \(tokens.primaryHex);border-radius:4px;"
+            let prefix = "<span style=\"color:\(tokens.primaryHex);font-family:Menlo,monospace;margin-right:6px;\">//</span>"
+            let textStyle = "margin:0;font-size:17px;font-weight:700;line-height:1.45;color:\(tokens.secondaryHex);"
+            return "<section style=\"\(container)\"><h2 style=\"\(textStyle)\">\(prefix)\(html)</h2></section>"
+
+        case .warmSunLife:
+            let container = "margin:24px 0 14px 0;"
+            let pill = "display:inline-block;padding:5px 14px;background-color:\(tokens.highlightBgHex);color:\(tokens.highlightTextHex);border-radius:999px;font-size:16px;font-weight:700;line-height:1.4;"
+            return "<section style=\"\(container)\"><h2 style=\"margin:0;\"><span style=\"\(pill)\">\(html)</span></h2></section>"
         }
     }
 
