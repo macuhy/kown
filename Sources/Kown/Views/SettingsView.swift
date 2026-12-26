@@ -547,6 +547,9 @@ struct SettingsView: View {
     @State private var collapsedGroups: Set<TabGroup> = []
     @State private var promptLibrary = PromptLibraryStore()
     @State private var settingsSearchQuery = ""
+    @AppStorage(KownExperienceMode.storageKey) private var experienceModeRaw: String = KownExperienceMode.pro.rawValue
+    @State private var showWorkspaceHub = false
+    @State private var showOnboardingWizard = false
     #if os(iOS)
     @Namespace private var mobileTabNamespace
     @Namespace private var mobileGroupNamespace
@@ -613,6 +616,104 @@ struct SettingsView: View {
                 selectedGroup = newTab.group
             }
             collapsedGroups.remove(newTab.group)
+        }
+        .sheet(isPresented: $showWorkspaceHub) {
+            WorkspaceHubView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showOnboardingWizard) {
+            OnboardingWizardView(viewModel: viewModel)
+        }
+    }
+
+    private var experienceMode: KownExperienceMode {
+        KownExperienceMode(rawValue: experienceModeRaw) ?? .pro
+    }
+
+    private var experienceModeBinding: Binding<KownExperienceMode> {
+        Binding(
+            get: { experienceMode },
+            set: { experienceModeRaw = $0.rawValue }
+        )
+    }
+
+    /// 根据当前 Lite/Pro 偏好过滤设置分组（搜索态始终跨全部分组展示全部命中项）。
+    private var displayedTabSections: [TabSection] {
+        guard !isSearchingSettings, experienceMode == .lite else {
+            return filteredTabSections
+        }
+        return filteredTabSections.compactMap { section in
+            let liteTabs = section.tabs.filter {
+                KownExperienceMode.liteSettingsTabs.contains($0) || $0 == tab
+            }
+            guard !liteTabs.isEmpty else { return nil }
+            return TabSection(group: section.group, tabs: liteTabs)
+        }
+    }
+
+    private var displayedVisibleGroupTabs: [Tab] {
+        if isSearchingSettings || experienceMode == .pro {
+            return visibleGroupTabs
+        }
+        let filtered = visibleGroupTabs.filter {
+            KownExperienceMode.liteSettingsTabs.contains($0) || $0 == tab
+        }
+        return filtered.isEmpty ? visibleGroupTabs : filtered
+    }
+
+    /// 顶部一键进入「AI 工作台中心」+「Lite / Pro」渐进体验切换条。
+    private var workspaceHubAndModeControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                showWorkspaceHub = true
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "square.grid.2x2.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.18, green: 0.52, blue: 0.84), Color(red: 0.10, green: 0.66, blue: 0.56)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("AI 工作台中心")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("4 大分区 · 透传当前会话")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.platformControlBackground.opacity(0.70), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color(red: 0.18, green: 0.52, blue: 0.84).opacity(0.24), lineWidth: 1)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("kown.settings.openWorkspaceHub")
+
+            Picker("界面体验", selection: experienceModeBinding) {
+                ForEach(KownExperienceMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .accessibilityLabel("切换轻量或专业界面模式")
         }
     }
 
@@ -832,6 +933,7 @@ struct SettingsView: View {
         let sidebarWidth: CGFloat = mobileContentSize.width >= 820 ? 248 : 224
         return HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
+                workspaceHubAndModeControls
                 settingsSearchField
 
                 if isSearchingSettings {
@@ -853,10 +955,10 @@ struct SettingsView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        if filteredTabSections.isEmpty {
+                        if displayedTabSections.isEmpty {
                             settingsSearchEmptyState
                         } else {
-                            ForEach(filteredTabSections) { section in
+                            ForEach(displayedTabSections) { section in
                                 mobileSplitGroupSection(section)
                             }
                         }
@@ -1102,6 +1204,7 @@ struct SettingsView: View {
                     }
                 }
 
+                workspaceHubAndModeControls
                 settingsSearchField
 
                 if isSearchingSettings {
@@ -1147,7 +1250,7 @@ struct SettingsView: View {
                     // 第二层:当前分组内的设置页签胶囊。
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 7) {
-                            ForEach(visibleGroupTabs) { t in
+                            ForEach(displayedVisibleGroupTabs) { t in
                                 mobileTabPill(t, showGroupTag: false)
                                     .id(t.id)
                             }
@@ -1543,6 +1646,20 @@ struct SettingsView: View {
 
                 Spacer(minLength: 4)
 
+                if enabled == 0 {
+                    Button {
+                        showOnboardingWizard = true
+                    } label: {
+                        Label("快配", systemImage: "bolt.shield.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(tint, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 addProviderMenu
                     .labelStyle(.iconOnly)
                     .font(.headline.weight(.bold))
@@ -1750,16 +1867,30 @@ struct SettingsView: View {
                 }
             }
 
+            workspaceHubAndModeControls
+
             settingsSearchField
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
-                    if filteredTabSections.isEmpty {
+                    if displayedTabSections.isEmpty {
                         settingsSearchEmptyState
                     } else {
-                        ForEach(filteredTabSections) { section in
+                        ForEach(displayedTabSections) { section in
                             desktopTabSection(section)
                         }
+                    }
+
+                    if experienceMode == .lite && !isSearchingSettings {
+                        Button {
+                            experienceModeRaw = KownExperienceMode.pro.rawValue
+                        } label: {
+                            Label("切换到专业模式 (查看全部 \(availableTabs.count) 项)", systemImage: "slider.horizontal.3")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 6)
                     }
 
                     sidebarStatusCard
@@ -1937,6 +2068,13 @@ struct SettingsView: View {
 
             if tab == .providers {
                 activeBadge
+                Button {
+                    showOnboardingWizard = true
+                } label: {
+                    Label("粘贴 Key 快配", systemImage: "bolt.shield.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
                 addProviderMenu
                     .menuStyle(.borderlessButton)
                     .buttonStyle(.borderedProminent)

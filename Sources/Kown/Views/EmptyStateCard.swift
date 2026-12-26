@@ -62,6 +62,11 @@ struct EmptyStateCard: View {
     var onUseScenario: (ScenarioTemplate) -> Void = { _ in }
     /// 父视图测到的可用高度。0 表示还没测到，iOS 先保持原来的高窗口排版。
     var availableHeight: CGFloat = 0
+    /// 可选外部传入的 Persona 列表（缺省自动读取本地 PersonaStore）。
+    var personas: [Persona]? = nil
+    @State private var showOnboardingWizard = false
+    @State private var formLaunchBot: Persona? = nil
+    @State private var localPersonaStore = PersonaStore()
     #if os(iOS)
     /// 和模式栏、输入坞用同一套左右边距，卡片外沿才不会一边宽一边窄。
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -71,6 +76,9 @@ struct EmptyStateCard: View {
 
     private var enabledProviders: [ProviderConfig] { providers.filter(\.enabled) }
     private var modeTint: Color { mode.kownTint }
+    private var miniAppBots: [Persona] {
+        (personas ?? localPersonaStore.personas).filter { $0.hasMiniAppForm || $0.pinnedToSidebar }
+    }
 
     /// 覆盖不同模式典型用法的示例提问(对比 / 头脑风暴 / 代码 / 决策等)
     private var samplePrompts: [String] {
@@ -128,32 +136,157 @@ struct EmptyStateCard: View {
         }
     }
 
-    @ViewBuilder
     var body: some View {
-        #if os(iOS)
-        mobileBody
-        #else
-        VStack(spacing: 22) {
-            Spacer(minLength: 12)
+        Group {
+            #if os(iOS)
+            mobileBody
+            #else
+            VStack(spacing: 22) {
+                Spacer(minLength: 12)
 
-            heroCard
-                .frame(maxWidth: 760)
+                heroCard
+                    .frame(maxWidth: 760)
 
-            scenarioCard
-                .frame(maxWidth: 920)
+                if enabledProviders.isEmpty {
+                    quickOnboardingBanner
+                        .frame(maxWidth: 920)
+                }
 
-            samplePromptCard
-                .frame(maxWidth: 920)
+                if !miniAppBots.isEmpty {
+                    miniAppBotsCard
+                        .frame(maxWidth: 920)
+                }
 
-            cardGrid
-                .frame(maxWidth: 920)
+                scenarioCard
+                    .frame(maxWidth: 920)
 
-            Spacer(minLength: 0)
+                samplePromptCard
+                    .frame(maxWidth: 920)
+
+                cardGrid
+                    .frame(maxWidth: 920)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 28)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #endif
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #endif
+        .sheet(isPresented: $showOnboardingWizard) {
+            OnboardingWizardView(onOpenSettings: onOpenSettings)
+        }
+        .sheet(item: $formLaunchBot) { bot in
+            MiniAppFormLauncherView(persona: bot) { assembled in
+                applyMiniAppLaunch(bot: bot, assembledPrompt: assembled)
+            }
+        }
+    }
+
+    private func applyMiniAppLaunch(bot: Persona, assembledPrompt: String) {
+        let scenario = ScenarioTemplate(
+            id: bot.id.uuidString,
+            name: bot.name,
+            icon: bot.iconIsSystemSymbol ? bot.icon : "sparkles",
+            mode: bot.preferredMode ?? mode,
+            systemPrompt: bot.systemPrompt
+        )
+        onUseScenario(scenario)
+        if !assembledPrompt.isEmpty {
+            onUseSamplePrompt(assembledPrompt)
+        }
+    }
+
+    private var quickOnboardingBanner: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "bolt.shield.fill")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(
+                    LinearGradient(colors: [modeTint, Color.orange], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+            VStack(alignment: .leading, spacing: 3) {
+                Text("还没有可用模型？60 秒粘贴一把 API Key 即刻开聊")
+                    .font(.subheadline.weight(.bold))
+                Text("自动识别 Anthropic / Gemini / OpenRouter / OpenAI / DeepSeek / 智谱 / Kimi / 通义，也支持 Apple 端侧零密钥启用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button {
+                showOnboardingWizard = true
+            } label: {
+                Label("60 秒快配向导", systemImage: "wand.and.stars")
+                    .font(.caption.weight(.bold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(modeTint)
+        }
+        .padding(16)
+        .background(cardBackground(tint: .orange, cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+        }
+    }
+
+    private var miniAppBotsCard: some View {
+        let botTint = PersonaSettingsView.tint
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionHeader(
+                title: "小程序助手 (Mini-App)",
+                subtitle: "支持 {{变量}} 结构化填空表单，一键组装提示词开聊",
+                icon: "sparkles.rectangle.stack.fill",
+                tint: botTint
+            )
+            FlowLayout(spacing: 8, lineSpacing: 8) {
+                ForEach(miniAppBots) { bot in
+                    Button {
+                        if bot.hasMiniAppForm {
+                            formLaunchBot = bot
+                        } else {
+                            applyMiniAppLaunch(bot: bot, assembledPrompt: bot.starterPrompts.first ?? "")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if bot.icon.isEmpty || bot.iconIsSystemSymbol {
+                                Image(systemName: bot.icon.isEmpty ? "theatermasks" : bot.icon)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(botTint)
+                            } else {
+                                Text(bot.icon)
+                                    .font(.caption)
+                            }
+                            Text(bot.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if bot.hasMiniAppForm {
+                                Image(systemName: "list.bullet.rectangle.portrait")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(botTint)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(botTint.opacity(0.11), in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(botTint.opacity(0.24), lineWidth: 1)
+                        }
+                    }
+                    .buttonStyle(EmptyStateCardPressStyle(tint: botTint))
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground(tint: botTint.opacity(0.85), cornerRadius: 22))
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(botTint.opacity(0.16), lineWidth: 1)
+        }
     }
 
     #if os(iOS)
@@ -257,6 +390,9 @@ struct EmptyStateCard: View {
                     scenarioSection(compact: true, hidesSubtitle: hidesSectionSubtitle) // pragma: allowlist secret
                 }
             } else {
+                if !miniAppBots.isEmpty {
+                    miniAppBotsCard
+                }
                 scenarioSection(compact: false)
                 samplePromptSection(compact: false, dense: false)
             }
@@ -439,13 +575,25 @@ struct EmptyStateCard: View {
             }
 
             if enabled.isEmpty {
-                Text("打开设置后启用 OpenAI Compatible、Anthropic、Gemini 或 CLI Provider。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("粘贴一把 API Key 即可自动识别厂商并完成连通测试，或直接零密钥启用 Apple 端侧模型。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        showOnboardingWizard = true
+                    } label: {
+                        Label("60 秒智能粘贴 Key 向导", systemImage: "bolt.shield.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(modeTint)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             } else {
                 HStack(spacing: 8) {
                     ForEach(Array(enabled.prefix(3))) { cfg in
@@ -1051,10 +1199,19 @@ struct EmptyStateCard: View {
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             Text("还没启用任何模型")
                 .font(.callout.weight(.semibold))
-            Text("点「调整」在配置里启用至少一个 Provider。")
+            Text("一键启动 60 秒粘贴 Key 向导自动配置，或点「调整」进入完整设置。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+            Button {
+                showOnboardingWizard = true
+            } label: {
+                Label("粘贴 API Key 快速配置", systemImage: "bolt.shield.fill")
+                    .font(.caption.weight(.bold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(modeTint)
+            .padding(.top, 4)
         }
         .padding(.vertical, 18)
         .frame(maxWidth: .infinity)

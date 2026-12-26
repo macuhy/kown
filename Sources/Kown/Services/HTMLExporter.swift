@@ -8,12 +8,26 @@ import Foundation
 /// - 纯函数,不依赖 view / viewModel。
 enum HTMLExporter {
 
-    /// 整会话 → 完整 HTML 文档字符串。
-    static func html(for conversation: Conversation) -> String {
-        let title = conversation.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 整会话 → 完整 HTML 文档字符串（默认经 SafeShare 自动脱敏保护）。
+    static func html(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> String {
+        htmlWithReport(for: conversation, sanitization: sanitization).text
+    }
+
+    /// 整会话 → 完整 HTML 文档 + SafeShare 脱敏统计报告。
+    static func htmlWithReport(
+        for conversation: Conversation,
+        sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions
+    ) -> ExportSanitizationResult {
+        let (safeConv, report) = ExportSanitizer.sanitizeConversation(conversation, options: sanitization)
+        let title = safeConv.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeTitle = title.isEmpty ? "Kown 对话" : title
-        let bodyHTML = MiniMarkdown.toHTML(ConversationExporter.markdown(for: conversation))
-        return document(title: safeTitle, bodyHTML: bodyHTML)
+        // 已在上方对整会话统一脱敏，避免二次重复扫描。
+        let bodyHTML = MiniMarkdown.toHTML(ConversationExporter.markdown(for: safeConv, sanitization: .disabled))
+        let doc = document(title: safeTitle, bodyHTML: bodyHTML, sanitizationReport: report)
+        return ExportSanitizationResult(text: doc, report: report)
     }
 
     /// 建议文件名(`.html`)。
@@ -28,8 +42,15 @@ enum HTMLExporter {
 
     // MARK: - 文档外壳
 
-    private static func document(title: String, bodyHTML: String) -> String {
+    private static func document(
+        title: String,
+        bodyHTML: String,
+        sanitizationReport: ExportSanitizationReport = .clean
+    ) -> String {
         let escTitle = MiniMarkdown.escape(title)
+        let footerNote = sanitizationReport.hasSensitiveContent
+            ? "由 <strong>Kown</strong> 导出 · 只读快照 · \(MiniMarkdown.escape(sanitizationReport.summaryText))"
+            : "由 <strong>Kown</strong> 导出 · 只读快照"
         return """
         <!DOCTYPE html>
         <html lang="zh-CN">
@@ -45,7 +66,7 @@ enum HTMLExporter {
         <body>
         <main class="kown-doc">
         \(bodyHTML)
-        <footer class="kown-footer">由 <strong>Kown</strong> 导出 · 只读快照</footer>
+        <footer class="kown-footer">\(footerNote)</footer>
         </main>
         </body>
         </html>
