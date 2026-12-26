@@ -10,17 +10,21 @@ struct InteractiveBattleExportOptions: Equatable, Sendable {
     var includeScores: Bool
     /// 是否展示淘汰赛对阵图（Tournament 模式）。
     var includeBracket: Bool
+    /// 可选自定义社媒预览卡元数据（未传时自动基于脱敏后的会话生成完整 OpenGraph / Twitter Card）。
+    var shareMetadata: SocialShareMetadata?
 
     init(
         startInBlindMode: Bool = true,
         sanitization: ExportSanitizationOptions = ExportSanitizer.defaultOptions,
         includeScores: Bool = true,
-        includeBracket: Bool = true
+        includeBracket: Bool = true,
+        shareMetadata: SocialShareMetadata? = nil
     ) {
         self.startInBlindMode = startInBlindMode
         self.sanitization = sanitization
         self.includeScores = includeScores
         self.includeBracket = includeBracket
+        self.shareMetadata = shareMetadata
     }
 }
 
@@ -42,13 +46,28 @@ struct InteractiveBattleExportResult: Equatable, Sendable {
 /// - **SafeShare 脱敏保护**：导出前自动经 `ExportSanitizer` 脱敏，页脚附带安全检查摘要。
 enum InteractiveBattleHTMLExporter {
 
+    /// 严格离线防 XSS CSP 护栏：允许单文件内联样式与受控交互脚本，禁止任意外链加载与网络外泄。
+    static let contentSecurityPolicy =
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+
     static func export(
         conversation: Conversation,
         options: InteractiveBattleExportOptions = InteractiveBattleExportOptions()
     ) -> InteractiveBattleExportResult {
-        let (safeConv, report) = ExportSanitizer.sanitizeConversation(conversation, options: options.sanitization)
+        let (safeConv, initialReport) = ExportSanitizer.sanitizeConversation(conversation, options: options.sanitization)
+        var report = initialReport
         let titleRaw = safeConv.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = titleRaw.isEmpty ? "Kown 多模型对战分享" : titleRaw
+
+        var resolvedMeta = options.shareMetadata ?? SocialShareMetadata.derive(from: safeConv, isBattle: true)
+        if options.shareMetadata != nil, options.sanitization.enabled {
+            let cleanTitle = ExportSanitizer.sanitize(resolvedMeta.title, options: options.sanitization)
+            let cleanDesc = ExportSanitizer.sanitize(resolvedMeta.description, options: options.sanitization)
+            resolvedMeta.title = cleanTitle.text
+            resolvedMeta.description = cleanDesc.text
+            report.merge(cleanTitle.report)
+            report.merge(cleanDesc.report)
+        }
 
         var uniqueModels = Set<String>()
         var turnsHTML = ""
@@ -73,19 +92,22 @@ enum InteractiveBattleHTMLExporter {
         }
 
         let initialBodyClass = options.startInBlindMode ? "blind-active" : "revealed-active"
+        let safeScript = MiniMarkdown.safeInlineScript(javascript)
         let html = """
         <!DOCTYPE html>
         <html lang="zh-CN">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="\(contentSecurityPolicy)">
         <meta name="generator" content="Kown Interactive Battle Exporter">
         <title>\(MiniMarkdown.escape(title)) · Kown 互动对战</title>
+        \(resolvedMeta.renderMetaTags())
         <style>
         \(css)
         </style>
         </head>
-        <body class="\(initialBodyClass)" data-mode="\(MiniMarkdown.escape(safeConv.mode.rawValue))" data-blind-default="\(options.startInBlindMode ? "true" : "false")">
+        <body class="\(initialBodyClass)" data-mode="\(MiniMarkdown.escapeAttribute(safeConv.mode.rawValue))" data-blind-default="\(options.startInBlindMode ? "true" : "false")">
         <header class="hero">
           <div class="hero-inner">
             <div class="badge-row">
@@ -118,7 +140,7 @@ enum InteractiveBattleHTMLExporter {
         </footer>
 
         <script>
-        \(javascript)
+        \(safeScript)
         </script>
         </body>
         </html>
@@ -171,7 +193,7 @@ enum InteractiveBattleHTMLExporter {
                 let activeClass = idx == 0 ? " active" : ""
                 html += """
                   <button type="button" class="tab-btn\(activeClass)" data-tab-target="turn-\(turnIndex)-model-\(idx)">
-                    <span class="model-name" data-real="\(MiniMarkdown.escape(realName))" data-alias="\(MiniMarkdown.escape(alias))">\(MiniMarkdown.escape(options.startInBlindMode ? alias : realName))</span>
+                    <span class="model-name" data-real="\(MiniMarkdown.escapeAttribute(realName))" data-alias="\(MiniMarkdown.escapeAttribute(alias))">\(MiniMarkdown.escape(options.startInBlindMode ? alias : realName))</span>
                   </button>
                 """
             }
@@ -194,12 +216,12 @@ enum InteractiveBattleHTMLExporter {
                     <div class="model-card-head">
                       <div>
                         <h3 class="model-title">
-                          <span class="model-name" data-real="\(MiniMarkdown.escape(realName))" data-alias="\(MiniMarkdown.escape(alias))">\(MiniMarkdown.escape(options.startInBlindMode ? alias : realName))</span>
+                          <span class="model-name" data-real="\(MiniMarkdown.escapeAttribute(realName))" data-alias="\(MiniMarkdown.escapeAttribute(alias))">\(MiniMarkdown.escape(options.startInBlindMode ? alias : realName))</span>
                           \(isWinner ? "<span class=\"winner-badge reveal-only\">🏆 裁判胜出</span>" : "")
                         </h3>
                         <div class="model-sub reveal-only">\(MiniMarkdown.escape(modelSlug))</div>
                       </div>
-                      <button type="button" class="vote-btn" data-vote-turn="\(turnIndex)" data-vote-alias="\(MiniMarkdown.escape(alias))" data-vote-real="\(MiniMarkdown.escape(realName))">
+                      <button type="button" class="vote-btn" data-vote-turn="\(turnIndex)" data-vote-alias="\(MiniMarkdown.escapeAttribute(alias))" data-vote-real="\(MiniMarkdown.escapeAttribute(realName))">
                         👍 投它一票
                       </button>
                     </div>
