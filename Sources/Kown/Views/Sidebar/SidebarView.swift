@@ -57,6 +57,9 @@ struct SidebarView: View {
         switch sheet {
         case .conversationTree: showConversationTree = true // pragma: allowlist secret
         case .knowledgeGraph: showKnowledgeGraph = true // pragma: allowlist secret
+        case .workspaceHub: showWorkspaceHub = true // pragma: allowlist secret
+        case .miniAppForm(let personaID):
+            formLaunchBot = viewModel.personaStore.personas.first(where: { $0.id == personaID })
         case .conversationPrompt(let id): promptEditTarget = IdentifiedID(id: id)
         case .projectSettings(let id): projectSettingsTarget = IdentifiedID(id: id)
         }
@@ -453,7 +456,7 @@ struct SidebarView: View {
             Spacer(minLength: 8)
 
             desktopHeaderButton("square.grid.2x2.fill", help: "AI 工作台中心") {
-                showWorkspaceHub = true
+                present(.workspaceHub)
             }
             desktopHeaderMenu
             desktopHeaderButton("square.and.pencil", filled: true, help: "新建会话") { // pragma: allowlist secret
@@ -478,7 +481,7 @@ struct SidebarView: View {
     private var desktopHeaderMenu: some View {
         Menu {
             Button {
-                showWorkspaceHub = true
+                present(.workspaceHub)
             } label: {
                 Label("AI 工作台中心", systemImage: "square.grid.2x2.fill")
             }
@@ -655,7 +658,7 @@ struct SidebarView: View {
     private var mobileHeaderOverflowMenu: some View {
         Menu {
             Button {
-                showWorkspaceHub = true
+                present(.workspaceHub)
             } label: {
                 Label("AI 工作台中心", systemImage: "square.grid.2x2.fill")
             }
@@ -1031,7 +1034,7 @@ struct SidebarView: View {
     /// 侧栏顶部一键打开「AI 工作台中心」的醒目快捷卡片。
     private var workspaceHubQuickEntryCard: some View {
         Button {
-            showWorkspaceHub = true
+            present(.workspaceHub)
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: "square.grid.2x2.fill")
@@ -1187,7 +1190,7 @@ struct SidebarView: View {
                 let hitSize = SidebarTouchMetrics.pinnedBotFormButtonHitTarget(isIOS: false)
                 #endif
                 Button {
-                    formLaunchBot = bot
+                    present(.miniAppForm(bot.id))
                 } label: {
                     Image(systemName: "list.bullet.rectangle.portrait")
                         .font(.caption.weight(.bold))
@@ -1208,7 +1211,7 @@ struct SidebarView: View {
         .contextMenu {
             if bot.hasMiniAppForm {
                 Button {
-                    formLaunchBot = bot
+                    present(.miniAppForm(bot.id))
                 } label: {
                     Label("填写表单启动", systemImage: "list.bullet.rectangle.portrait")
                 }
@@ -1245,48 +1248,15 @@ struct SidebarView: View {
         forceNewConversation: Bool = false
     ) {
         if openFormIfAvailable && bot.hasMiniAppForm && initialPrompt == nil {
-            formLaunchBot = bot
+            present(.miniAppForm(bot.id))
             return
         }
-        let targetMode = bot.preferredMode ?? viewModel.currentMode
-        if !forceNewConversation,
-           let existing = viewModel.activeConversations.first(where: { $0.personaID == bot.id && $0.turns.isEmpty }) {
-            viewModel.selectConversation(existing.id)
-        } else {
-            viewModel.newConversation(mode: targetMode)
-        }
-        viewModel.setSelectedPersona(bot.id)
-        if let convID = viewModel.selectedConversationID,
-           let idx = viewModel.conversations.firstIndex(where: { $0.id == convID }) {
-            viewModel.conversations[idx].mode = targetMode
-            if viewModel.conversations[idx].turns.isEmpty {
-                viewModel.conversations[idx].title = bot.name
-            }
-            if !bot.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                viewModel.conversations[idx].systemPrompt = bot.systemPrompt
-            }
-            if let panelIDs = bot.panelProviderIDs, !panelIDs.isEmpty {
-                let validProviders = panelIDs.compactMap { pid in
-                    viewModel.providers.first { $0.id == pid }
-                }
-                if !validProviders.isEmpty {
-                    viewModel.conversations[idx].activeProviderIDs = validProviders.map(\.id)
-                    viewModel.conversations[idx].activeModelChoices = validProviders.map {
-                        ProviderModelChoice(providerID: $0.id, model: $0.model)
-                    }
-                }
-            }
-            if let chairID = bot.chairProviderID,
-               viewModel.providers.contains(where: { $0.id == chairID }) {
-                viewModel.setChair(chairID, isChair: true)
-            }
-            viewModel.conversations[idx].updatedAt = Date()
-            viewModel.activeMode = targetMode
-            ConversationStore.save(viewModel.conversations[idx])
-        }
-        if let initialPrompt, !initialPrompt.isEmpty {
-            viewModel.prompt = initialPrompt
-        }
+        SidebarBotLauncher.launch(
+            viewModel: viewModel,
+            bot: bot,
+            initialPrompt: initialPrompt,
+            forceNewConversation: forceNewConversation
+        )
         onSelectConversation()
     }
 
@@ -1593,10 +1563,63 @@ struct SidebarConversationSections {
     }
 }
 
+/// 置顶助手与小程序表单提交的公共启动器（供 SidebarView 与 RootView 顶层 Sheet 共用）。
+enum SidebarBotLauncher {
+    @MainActor
+    static func launch(
+        viewModel: AppViewModel,
+        bot: Persona,
+        initialPrompt: String?,
+        forceNewConversation: Bool = false
+    ) {
+        let targetMode = bot.preferredMode ?? viewModel.currentMode
+        if !forceNewConversation,
+           let existing = viewModel.activeConversations.first(where: { $0.personaID == bot.id && $0.turns.isEmpty }) {
+            viewModel.selectConversation(existing.id)
+        } else {
+            viewModel.newConversation(mode: targetMode)
+        }
+        viewModel.setSelectedPersona(bot.id)
+        if let convID = viewModel.selectedConversationID,
+           let idx = viewModel.conversations.firstIndex(where: { $0.id == convID }) {
+            viewModel.conversations[idx].mode = targetMode
+            if viewModel.conversations[idx].turns.isEmpty {
+                viewModel.conversations[idx].title = bot.name
+            }
+            if !bot.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                viewModel.conversations[idx].systemPrompt = bot.systemPrompt
+            }
+            if let panelIDs = bot.panelProviderIDs, !panelIDs.isEmpty {
+                let validProviders = panelIDs.compactMap { pid in
+                    viewModel.providers.first { $0.id == pid }
+                }
+                if !validProviders.isEmpty {
+                    viewModel.conversations[idx].activeProviderIDs = validProviders.map(\.id)
+                    viewModel.conversations[idx].activeModelChoices = validProviders.map {
+                        ProviderModelChoice(providerID: $0.id, model: $0.model)
+                    }
+                }
+            }
+            if let chairID = bot.chairProviderID,
+               viewModel.providers.contains(where: { $0.id == chairID }) {
+                viewModel.setChair(chairID, isChair: true)
+            }
+            viewModel.conversations[idx].updatedAt = Date()
+            viewModel.activeMode = targetMode
+            ConversationStore.save(viewModel.conversations[idx])
+        }
+        if let initialPrompt, !initialPrompt.isEmpty {
+            viewModel.prompt = initialPrompt
+        }
+    }
+}
+
 /// 侧栏能打开的工具页和设置页。
 enum SidebarSheet: Identifiable, Hashable {
     case conversationTree
     case knowledgeGraph
+    case workspaceHub
+    case miniAppForm(UUID)
     case conversationPrompt(UUID)
     case projectSettings(UUID)
 
@@ -1604,6 +1627,8 @@ enum SidebarSheet: Identifiable, Hashable {
         switch self {
         case .conversationTree: return "conversation-tree"
         case .knowledgeGraph: return "knowledge-graph"
+        case .workspaceHub: return "workspace-hub"
+        case .miniAppForm(let id): return "mini-app-form-\(id.uuidString)"
         case .conversationPrompt(let id): return "conversation-prompt-\(id.uuidString)"
         case .projectSettings(let id): return "project-settings-\(id.uuidString)"
         }
@@ -1612,7 +1637,7 @@ enum SidebarSheet: Identifiable, Hashable {
     /// 单条会话和项目的设置关掉后，紧凑布局回到会话列表，可以接着改下一条。
     var returnsToConversationList: Bool {
         switch self {
-        case .conversationTree, .knowledgeGraph: return false
+        case .conversationTree, .knowledgeGraph, .workspaceHub, .miniAppForm: return false
         case .conversationPrompt, .projectSettings: return true // pragma: allowlist secret
         }
     }

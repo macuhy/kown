@@ -427,6 +427,20 @@ final class AppViewModel {
             }
         }
 
+        // 60s 快配向导在任意入口完成保存后广播此通知;
+        // 同步重读 ProviderConfigStore.load() 刷新内存 providers，确保无论从哪个入口快配都立即生效。
+        NotificationCenter.default.addObserver(
+            forName: OnboardingProviderSupport.providersDidQuickConfigureNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let latest = ProviderConfigStore.load()
+                if self.providers != latest {
+                    self.providers = latest
+                }
+            }
+        }
+
         #if os(macOS)
         // CLI 自动发送(macOS only — iOS 没有终端入口)
         if let cliPrompt = CLIPendingPrompt.consume() {

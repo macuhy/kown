@@ -679,8 +679,14 @@ struct RootView: View {
     /// 打开侧栏里的工具页。紧凑布局先收起会话列表，再由最外层弹出，折叠和展开都不会把它关掉。
     private func presentSidebarSheet(_ sheet: SidebarSheet) {
         reopensConversations = showConversations && sheet.returnsToConversationList
-        showConversations = false
-        sidebarSheet = sheet
+        if showConversations {
+            SheetTransitionCoordinator.dismissThenRun(
+                dismiss: { showConversations = false },
+                followUp: { sidebarSheet = sheet }
+            )
+        } else {
+            sidebarSheet = sheet
+        }
     }
 
     @ViewBuilder
@@ -690,6 +696,37 @@ struct RootView: View {
             ConversationTreeView(viewModel: viewModel)
         case .knowledgeGraph:
             KnowledgeGraphView(viewModel: viewModel)
+        case .workspaceHub:
+            WorkspaceHubView(
+                viewModel: viewModel,
+                onOpenSettings: {
+                    showSettings = true // pragma: allowlist secret
+                }
+            )
+        case .miniAppForm(let personaID):
+            if let bot = viewModel.personaStore.personas.first(where: { $0.id == personaID }) {
+                MiniAppFormLauncherView(
+                    persona: bot,
+                    onLaunchPrompt: { assembled in
+                        SidebarBotLauncher.launch(
+                            viewModel: viewModel,
+                            bot: bot,
+                            initialPrompt: assembled
+                        )
+                    },
+                    onSendDirectly: { assembled in
+                        SidebarBotLauncher.launch(
+                            viewModel: viewModel,
+                            bot: bot,
+                            initialPrompt: assembled
+                        )
+                        viewModel.send()
+                    }
+                )
+            } else {
+                Color.clear
+                    .onAppear { sidebarSheet = nil }
+            }
         case .conversationPrompt(let id):
             ConversationPromptSheet(viewModel: viewModel, conversationID: id)
         case .projectSettings(let id):
@@ -705,8 +742,10 @@ struct RootView: View {
                 SidebarView(
                     viewModel: viewModel,
                     onOpenSettings: {
-                        showConversations = false
-                        showSettings = true // pragma: allowlist secret
+                        SheetTransitionCoordinator.dismissThenRun(
+                            dismiss: { showConversations = false },
+                            followUp: { showSettings = true } // pragma: allowlist secret
+                        )
                     },
                     onSelectConversation: {
                         showConversations = false

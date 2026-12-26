@@ -1374,7 +1374,9 @@ struct MainContentView: View {
                         viewModel.startScenario(mode: s.mode, systemPrompt: s.systemPrompt)
                         focusComposerAfterSample()
                     },
-                    availableHeight: emptyStateHeightForLayout
+                    availableHeight: emptyStateHeightForLayout,
+                    personas: viewModel.personaStore.personas,
+                    viewModel: viewModel
                 )
             }
             #if os(iOS)
