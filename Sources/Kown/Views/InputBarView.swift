@@ -214,6 +214,89 @@ enum DuoComposerDockMetrics {
         let dockInset = dockInnerPadding(for: mode, isKeyboardCompact: isKeyboardCompact).horizontal
         return max(0, clamped - dockInset * 2)
     }
+
+    /// iOS 拇指热区最低点击尺寸（Apple HIG 44pt）。
+    static let minimumIOSTapTarget: CGFloat = 44
+
+    /// 工具按钮视觉直径：在紧凑屏保持轻盈不拥挤，热区由 `toolButtonHitTarget` 保证 ≥44pt。
+    static func toolButtonVisualSize(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 34 : 36
+        case .outerCompact:
+            return isKeyboardCompact ? 36 : 38
+        case .innerExpanded:
+            return isKeyboardCompact ? 38 : 40
+        case .desktop:
+            return 30
+        }
+    }
+
+    /// 工具按钮等效点击热区：iOS 任意形态均 ≥44pt，macOS 保持 30pt。
+    static func toolButtonHitTarget(for mode: DuoDockSurfaceMode) -> CGFloat {
+        mode == .desktop ? 30 : minimumIOSTapTarget
+    }
+
+    /// 发送 / 停止按钮视觉直径：iOS 拇指热区明显加大（42–46pt），兼顾视觉份量与按压手感。
+    static func sendButtonVisualSize(for mode: DuoDockSurfaceMode, isKeyboardCompact: Bool) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape:
+            return isKeyboardCompact ? 40 : 42
+        case .outerCompact:
+            return isKeyboardCompact ? 42 : 44
+        case .innerExpanded:
+            return isKeyboardCompact ? 42 : 46
+        case .desktop:
+            return 38
+        }
+    }
+
+    /// 发送 / 停止按钮等效点击热区：iOS 始终 ≥44pt（内屏 46pt）。
+    static func sendButtonHitTarget(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape, .outerCompact:
+            return minimumIOSTapTarget
+        case .innerExpanded:
+            return 46
+        case .desktop:
+            return 38
+        }
+    }
+
+    /// 工具行是否足够宽以展开次级直达快捷项（如知识库 / 润色按钮），避免 Duo 外屏窄栏拥挤。
+    static func showsExpandedSecondaryTools(rowWidth: CGFloat, mode: DuoDockSurfaceMode) -> Bool {
+        switch mode {
+        case .desktop:
+            return true
+        case .innerExpanded:
+            return rowWidth <= 0 || rowWidth >= 460
+        case .outerCompact, .outerShortLandscape:
+            return rowWidth >= 490
+        }
+    }
+
+    /// 计算收折在「更多 / 加号」菜单内的已激活上下文/工具数量，用于统一高光角标提示。
+    static func activeOverflowCount(
+        deviceTools: Bool,
+        mcp: Bool,
+        deepAgent: Bool,
+        deepResearch: Bool,
+        hasSkill: Bool,
+        hasPersona: Bool,
+        hasGitHubRepo: Bool,
+        hasKnowledgeInOverflow: Bool
+    ) -> Int {
+        [
+            deviceTools,
+            mcp,
+            deepAgent,
+            deepResearch,
+            hasSkill,
+            hasPersona,
+            hasGitHubRepo,
+            hasKnowledgeInOverflow
+        ].filter { $0 }.count
+    }
 }
 
 /// 输入栏纯辅助:附件类型、发送禁用原因、workspace 展示名。不碰 UI,方便单测。
@@ -302,6 +385,8 @@ struct InputBarView: View {
     /// 语音听写(STT)。录音中把识别文本接在 dictationBase 后面写入 prompt。
     @ObservedObject private var dictation = SpeechRecognizer.shared
     @State private var dictationBase = ""
+    /// 流式生成中停止按钮呼吸环动效状态。
+    @State private var stopRingPulsing = false
 
     var body: some View {
         let dockMode = currentDockMode
@@ -728,11 +813,16 @@ struct InputBarView: View {
                 }
             }
             if !iOSKeyboardCompact {
-                // 窄对话列放不下整排工具时，收成一个入口，发送按钮保持单独可点。
+                // 窄对话列放不下整排工具时，收成一个精简拇指组，发送按钮始终保持右侧独立拇指热区。
                 HStack(spacing: 8) {
                     if usesCompactToolRow {
-                        iOSCompactToolsMenu
-                        micButton
+                        toolButtonCluster {
+                            iOSCompactToolsMenu
+                            if viewModel.canEnableWebSearch {
+                                webSearchToggle
+                            }
+                            micButton
+                        }
                         Spacer(minLength: 0)
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -1017,34 +1107,59 @@ struct InputBarView: View {
     #endif
 
     #if os(iOS)
+    /// iOS 拇指热区分组工具栏：按「附件与识别 / 上下文与能力 / 语音与更多」清晰分组，避免窄屏堆挤。
     private var iOSToolButtons: some View {
-        toolButtonCluster {
-            iconButton("photo", help: "从相册添加图片") { showPhotoPicker = true } // pragma: allowlist secret
-            iconButton("doc.badge.plus", help: "添加文件") { showFileImporter = true } // pragma: allowlist secret
-                .accessibilityIdentifier("kown.attachFile")
-            iconButton(ocrRunning ? "hourglass" : "doc.viewfinder",
-                       help: ocrRunning ? "正在识别文字" : "扫描图片文字 OCR") {
-                showOCRPicker = true // pragma: allowlist secret
+        let showSecondaryInline = DuoComposerDockMetrics.showsExpandedSecondaryTools(
+            rowWidth: toolRowWidth,
+            mode: currentDockMode
+        )
+        let showKnowledgeInline = showSecondaryInline || viewModel.currentKnowledgeFolder != nil
+        let showPromptImproveInline = showSecondaryInline || !viewModel.promptIsBlank
+        return HStack(spacing: 6) {
+            // 分组 1：附件与图像识别
+            toolButtonCluster {
+                iconButton("photo", help: "从相册添加图片") { showPhotoPicker = true } // pragma: allowlist secret
+                iconButton("doc.badge.plus", help: "添加文件") { showFileImporter = true } // pragma: allowlist secret
+                    .accessibilityIdentifier("kown.attachFile")
+                iconButton(ocrRunning ? "hourglass" : "doc.viewfinder",
+                           help: ocrRunning ? "正在识别文字" : "扫描图片文字 OCR") {
+                    showOCRPicker = true // pragma: allowlist secret
+                }
+                .disabled(ocrRunning)
             }
-            .disabled(ocrRunning)
-            ContextUsageBadge(viewModel: viewModel, buttonSize: toolButtonSize)
-            if viewModel.canEnableWebSearch {
-                webSearchToggle
+
+            // 分组 2：联网、工作区、知识库、润色与用量
+            toolButtonCluster {
+                if viewModel.canEnableWebSearch {
+                    webSearchToggle
+                }
+                workspaceButton
+                if showKnowledgeInline {
+                    knowledgeButton
+                }
+                if showPromptImproveInline {
+                    promptImproveButton
+                }
+                if viewModel.currentMode == .debate {
+                    debateRoundsPicker
+                }
+                ContextUsageBadge(viewModel: viewModel, buttonSize: toolButtonSize)
             }
-            if viewModel.currentMode == .debate {
-                debateRoundsPicker
+
+            // 分组 3：语音与溢出菜单
+            toolButtonCluster {
+                micButton
+                voiceButton
+                moreToolsMenu(knowledgeHiddenInOverflow: !showKnowledgeInline)
             }
-            micButton
-            voiceButton
-            workspaceButton
-            moreToolsMenu
         }
     }
 
-    /// 键盘弹起时只保留一个紧凑入口,把次要动作收进菜单,避免工具栏挤占对话内容。
+    /// 键盘弹起或窄列时只保留一个紧凑入口，把次要动作收进菜单，并用激活计数徽标提示已开上下文。
     private var iOSCompactToolsMenu: some View {
         let tint = viewModel.currentMode.kownTint
-        let active = hasIOSContextChips ||
+        let overflowCount = activeOverflowToolCount(includeKnowledge: true)
+        let active = overflowCount > 0 ||
             (viewModel.canEnableWebSearch && viewModel.webSearchEnabledForNextSend) ||
             (viewModel.currentMode == .debate && viewModel.debateRoundsForNextSend > 1)
         return Menu {
@@ -1100,46 +1215,89 @@ struct InputBarView: View {
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "plus")
-                    .font(.system(size: 15, weight: .black))
-                    .foregroundStyle(active ? tint : .secondary)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(active ? Color.white : .secondary)
                     .frame(width: toolButtonSize, height: toolButtonSize)
-                    .background((active ? tint : Color.primary).opacity(active ? 0.13 : 0.055), in: Circle())
-                    .overlay {
-                        Circle().strokeBorder((active ? tint : Color.primary).opacity(active ? 0.28 : 0.07), lineWidth: 1)
+                    .background {
+                        toolCircleBackground(isActive: active, tint: tint)
                     }
-                if active {
+                    .overlay {
+                        Circle().strokeBorder(
+                            active ? Color.white.opacity(0.28) : Color.primary.opacity(0.08),
+                            lineWidth: 1
+                        )
+                    }
+                    .shadow(color: active ? tint.opacity(0.24) : Color.clear, radius: 6, x: 0, y: 2)
+                if overflowCount > 0 {
+                    Text("\(overflowCount)")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 15, minHeight: 15)
+                        .background(tint, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.platformWindowBackground, lineWidth: 1.5))
+                        .offset(x: 2, y: -2)
+                } else if active {
                     Circle()
                         .fill(tint)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 8, height: 8)
                         .overlay(Circle().strokeBorder(Color.platformWindowBackground, lineWidth: 1.5))
-                        .offset(x: -1, y: 1)
+                        .offset(x: 0, y: 0)
                 }
             }
+            .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+            .contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
         .accessibilityLabel(active ? "更多工具,有已启用上下文" : "更多工具")
     }
 
-    private var moreToolsMenu: some View {
-        Menu {
+    private func moreToolsMenu(knowledgeHiddenInOverflow: Bool) -> some View {
+        let tint = viewModel.currentMode.kownTint
+        let overflowCount = activeOverflowToolCount(includeKnowledge: knowledgeHiddenInOverflow)
+        let isActive = overflowCount > 0
+        return Menu {
             iOSMoreToolsMenuContent
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 14, weight: .semibold))
-                Text("更多")
+            HStack(spacing: 4) {
+                Image(systemName: isActive ? "slider.horizontal.3" : "ellipsis")
+                    .font(.system(size: 13, weight: .bold))
+                Text(isActive ? "更多·\(overflowCount)" : "更多")
                     .font(.caption.weight(.bold))
+                    .monospacedDigit()
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(isActive ? Color.white : .secondary)
             .padding(.horizontal, 10)
             .frame(height: toolButtonSize)
-            .background(Color.primary.opacity(0.055), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+            .background {
+                toolCapsuleBackground(isActive: isActive, tint: tint)
             }
+            .overlay {
+                Capsule().strokeBorder(
+                    isActive ? Color.white.opacity(0.26) : Color.primary.opacity(0.08),
+                    lineWidth: 1
+                )
+            }
+            .shadow(color: isActive ? tint.opacity(0.20) : Color.clear, radius: 6, x: 0, y: 2)
+            .frame(minHeight: toolButtonHitSize)
+            .contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
-        .accessibilityLabel("更多工具")
+        .accessibilityLabel(isActive ? "更多工具，已启用 \(overflowCount) 项" : "更多工具")
+    }
+
+    private func activeOverflowToolCount(includeKnowledge: Bool) -> Int {
+        DuoComposerDockMetrics.activeOverflowCount(
+            deviceTools: viewModel.deviceToolsEnabledForNextSend,
+            mcp: viewModel.mcpEnabledForNextSend,
+            deepAgent: viewModel.deepAgentEnabledForNextSend && viewModel.currentMode == .direct,
+            deepResearch: viewModel.deepResearchEnabledForNextSend && viewModel.currentMode == .direct && viewModel.canEnableWebSearch,
+            hasSkill: viewModel.currentBoundSkill != nil,
+            hasPersona: viewModel.currentPersona != nil,
+            hasGitHubRepo: viewModel.currentGitHubRepo != nil,
+            hasKnowledgeInOverflow: includeKnowledge && viewModel.currentKnowledgeFolder != nil
+        )
     }
 
     @ViewBuilder
@@ -1364,14 +1522,58 @@ struct InputBarView: View {
     #endif
 
     private func toolButtonCluster<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: currentDockMode == .desktop ? 4 : 2) {
             content()
         }
-        .padding(4)
-        .background(.regularMaterial, in: Capsule())
+        .padding(.horizontal, currentDockMode == .desktop ? 4 : 3)
+        .padding(.vertical, currentDockMode == .desktop ? 4 : 1)
+        .background {
+            Capsule()
+                .fill(.thinMaterial)
+                .overlay {
+                    Capsule().fill(Color.platformTextBackground.opacity(0.28))
+                }
+        }
         .overlay {
             Capsule().strokeBorder(viewModel.currentMode.kownTint.opacity(0.14), lineWidth: 1)
         }
+    }
+
+    /// 统一激活态圆形工具底纹：高亮渐变 + 轻柔通透感，非激活保持克制灰阶。
+    private func toolCircleBackground(isActive: Bool, tint: Color, enabled: Bool = true) -> some View {
+        Circle().fill(
+            isActive
+                ? LinearGradient(
+                    colors: [tint, tint.opacity(0.76)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                : LinearGradient(
+                    colors: [
+                        Color.primary.opacity(enabled ? 0.065 : 0.025),
+                        Color.primary.opacity(enabled ? 0.035 : 0.015)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+        )
+    }
+
+    /// 统一激活态胶囊工具底纹，与圆形工具按钮保持一致的高光语言。
+    private func toolCapsuleBackground(isActive: Bool, tint: Color) -> some View {
+        Capsule().fill(
+            isActive
+                ? LinearGradient(
+                    colors: [tint, tint.opacity(0.78)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                : LinearGradient(
+                    colors: [Color.primary.opacity(0.06), Color.primary.opacity(0.035)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+        )
     }
 
     // MARK: - 提示词润色(Prompt Improver)
@@ -1381,11 +1583,33 @@ struct InputBarView: View {
     /// 「润色」按钮:用小模型把当前输入改写得更清晰、具体、结构化(内联预览,非 sheet)。
     private var promptImproveButton: some View {
         let empty = viewModel.promptIsBlank
-        return iconButton(viewModel.improvingPrompt ? "hourglass" : "wand.and.rays",
-                          help: empty ? "先输入问题再润色" : "润色:让提问更清晰、具体、结构化") {
+        let active = viewModel.improvingPrompt || viewModel.promptImprovement != nil
+        let tint = Color.purple
+        return Button {
             viewModel.improvePrompt()
+        } label: {
+            Image(systemName: viewModel.improvingPrompt ? "hourglass" : "wand.and.rays")
+                .font(.system(size: 14, weight: active ? .bold : .semibold))
+                .foregroundStyle(active ? Color.white : (empty ? .secondary : tint))
+                .frame(width: toolButtonSize, height: toolButtonSize)
+                .background {
+                    toolCircleBackground(isActive: active, tint: tint, enabled: !empty)
+                }
+                .overlay {
+                    Circle().strokeBorder(
+                        active ? Color.white.opacity(0.28) : (empty ? Color.primary.opacity(0.07) : tint.opacity(0.24)),
+                        lineWidth: 1
+                    )
+                }
+                .shadow(color: active ? tint.opacity(0.24) : Color.clear, radius: 6, x: 0, y: 2)
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(DuoComposerPressStyle())
         .disabled(empty || viewModel.improvingPrompt)
+        .opacity(empty ? 0.5 : 1)
+        .help(empty ? "先输入问题再润色" : "润色:让提问更清晰、具体、结构化")
+        .accessibilityLabel(viewModel.improvingPrompt ? "正在润色" : "润色提问")
     }
 
     /// Translate 模式专属:目标语言选择 + 润色开关。语言写当前会话(粘性),回退全局默认。
@@ -1586,14 +1810,17 @@ struct InputBarView: View {
                 .foregroundStyle(ready ? tint : .secondary)
                 .frame(width: toolButtonSize, height: toolButtonSize)
                 .background {
-                    Circle().fill((ready ? tint : Color.primary).opacity(ready ? 0.13 : 0.055))
+                    Circle().fill((ready ? tint : Color.primary).opacity(ready ? 0.14 : 0.055))
                 }
                 .overlay {
-                    Circle().strokeBorder((ready ? tint : Color.primary).opacity(ready ? 0.30 : 0.07), lineWidth: 1)
+                    Circle().strokeBorder((ready ? tint : Color.primary).opacity(ready ? 0.30 : 0.08), lineWidth: 1)
                 }
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoComposerPressStyle())
         .disabled(!ready)
+        .opacity(ready ? 1 : 0.5)
         .help(ready ? "语音对话(免手连续对话)" : "语音对话(需启用 provider 且设备支持语音识别)")
         .accessibilityLabel(ready ? "语音对话" : "语音对话不可用")
     }
@@ -1602,7 +1829,8 @@ struct InputBarView: View {
     @ViewBuilder
     private var workspaceButton: some View {
         if let displayPath = viewModel.currentWorkspaceDisplayPath {
-            HStack(spacing: 4) {
+            let tint = viewModel.currentMode.kownTint
+            HStack(spacing: 2) {
                 Button {
                     pickWorkspace()
                 } label: {
@@ -1613,15 +1841,18 @@ struct InputBarView: View {
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .frame(maxWidth: 140)
+                            .frame(maxWidth: 132)
                     }
-                    .foregroundStyle(viewModel.currentMode.kownTint)
-                    .padding(.horizontal, 9)
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 10)
                     .frame(height: toolButtonSize)
-                    .background(viewModel.currentMode.kownTint.opacity(0.12), in: Capsule())
-                    .overlay(Capsule().strokeBorder(viewModel.currentMode.kownTint.opacity(0.26), lineWidth: 1))
+                    .background { toolCapsuleBackground(isActive: true, tint: tint) }
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.26), lineWidth: 1))
+                    .shadow(color: tint.opacity(0.22), radius: 6, x: 0, y: 2)
+                    .frame(minHeight: toolButtonHitSize)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DuoComposerPressStyle())
                 .help("Workspace: \(displayPath)\n点击切换文件夹")
                 .accessibilityLabel("Workspace \(ComposerSupport.workspaceChipTitle(displayPath: displayPath))")
 
@@ -1630,8 +1861,8 @@ struct InputBarView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14))
-                        .foregroundStyle(.tertiary)
-                        // iOS 上移除按钮的点击范围补到 44 点宽、和旁边的标签一样高。
+                        .foregroundStyle(.secondary)
+                        // iOS 上移除按钮的点击范围补到 44 点，和旁边的标签一样高。
                         #if os(iOS)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -1639,7 +1870,7 @@ struct InputBarView: View {
                         .frame(width: 24, height: 30)
                         #endif
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DuoComposerPressStyle())
                 .help("移除 workspace")
                 .accessibilityLabel("移除 workspace")
             }
@@ -1777,6 +2008,8 @@ struct InputBarView: View {
     }
 
     private var debateRoundsPicker: some View {
+        let tint = viewModel.currentMode.kownTint
+        let isCustomRounds = viewModel.debateRoundsForNextSend > 1
         let menu = Menu {
             ForEach(1...4, id: \.self) { n in
                 Button {
@@ -1797,11 +2030,25 @@ struct InputBarView: View {
                     .font(.caption.weight(.bold))
                     .monospacedDigit()
             }
-            .foregroundStyle(viewModel.currentMode.kownTint)
-            .padding(.horizontal, 9)
+            .foregroundStyle(isCustomRounds ? Color.white : tint)
+            .padding(.horizontal, 10)
             .frame(height: toolButtonSize)
-            .background(viewModel.currentMode.kownTint.opacity(0.12), in: Capsule())
-            .overlay(Capsule().strokeBorder(viewModel.currentMode.kownTint.opacity(0.22), lineWidth: 1))
+            .background {
+                if isCustomRounds {
+                    toolCapsuleBackground(isActive: true, tint: tint)
+                } else {
+                    Capsule().fill(tint.opacity(0.12))
+                }
+            }
+            .overlay(
+                Capsule().strokeBorder(
+                    isCustomRounds ? Color.white.opacity(0.26) : tint.opacity(0.24),
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: isCustomRounds ? tint.opacity(0.22) : Color.clear, radius: 6, x: 0, y: 2)
+            .frame(minHeight: toolButtonHitSize)
+            .contentShape(Rectangle())
         }
         .menuIndicator(.hidden)
         .fixedSize()
@@ -1832,7 +2079,9 @@ struct InputBarView: View {
         let isOn = canEnable && viewModel.webSearchEnabledForNextSend
         Button {
             if canEnable {
-                viewModel.webSearchEnabledForNextSend.toggle()
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                    viewModel.webSearchEnabledForNextSend.toggle()
+                }
             }
         } label: {
             Image(systemName: "globe")
@@ -1840,28 +2089,16 @@ struct InputBarView: View {
                 .foregroundStyle(isOn ? Color.white : .secondary)
                 .frame(width: toolButtonSize, height: toolButtonSize)
                 .background {
-                    Circle().fill(
-                        isOn
-                            ? LinearGradient(
-                                colors: [Color.blue, Color.cyan.opacity(0.82)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                            : LinearGradient(
-                                colors: [
-                                    Color.primary.opacity(canEnable ? 0.06 : 0.025),
-                                    Color.primary.opacity(canEnable ? 0.035 : 0.015)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                    )
+                    toolCircleBackground(isActive: isOn, tint: Color.blue, enabled: canEnable)
                 }
                 .overlay {
-                    Circle().strokeBorder(isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.08), lineWidth: 1)
+                    Circle().strokeBorder(isOn ? Color.white.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
                 }
+                .shadow(color: isOn ? Color.blue.opacity(0.26) : Color.clear, radius: 6, x: 0, y: 2)
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoComposerPressStyle())
         .disabled(!canEnable)
         .opacity(canEnable ? 1 : 0.45)
         .help(canEnable
@@ -2042,21 +2279,25 @@ struct InputBarView: View {
     @ViewBuilder
     private var knowledgeButton: some View {
         let bound = viewModel.currentKnowledgeFolder != nil
+        let tint = viewModel.currentMode.kownTint
         Button {
             showKnowledge = true // pragma: allowlist secret
         } label: {
             Image(systemName: bound ? "books.vertical.fill" : "books.vertical")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(bound ? viewModel.currentMode.kownTint : .secondary)
+                .font(.system(size: 14, weight: bound ? .bold : .semibold))
+                .foregroundStyle(bound ? Color.white : .secondary)
                 .frame(width: toolButtonSize, height: toolButtonSize)
                 .background {
-                    Circle().fill((bound ? viewModel.currentMode.kownTint : Color.primary).opacity(bound ? 0.12 : 0.055))
+                    toolCircleBackground(isActive: bound, tint: tint)
                 }
                 .overlay {
-                    Circle().strokeBorder((bound ? viewModel.currentMode.kownTint : Color.primary).opacity(bound ? 0.26 : 0.07), lineWidth: 1)
+                    Circle().strokeBorder(bound ? Color.white.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
                 }
+                .shadow(color: bound ? tint.opacity(0.24) : Color.clear, radius: 6, x: 0, y: 2)
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoComposerPressStyle())
         .help(bound ? "知识库:已绑定「\(viewModel.currentKnowledgeFolder?.name ?? "")」" : "知识库 / 资料夹")
         .accessibilityLabel(bound ? "知识库已绑定" : "知识库")
     }
@@ -2077,17 +2318,20 @@ struct InputBarView: View {
             }
         } label: {
             Image(systemName: recording ? "stop.fill" : "mic.fill")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 14, weight: recording ? .bold : .semibold))
                 .foregroundStyle(recording ? Color.white : .secondary)
                 .frame(width: toolButtonSize, height: toolButtonSize)
                 .background {
-                    Circle().fill(recording ? Color.red : Color.primary.opacity(0.055))
+                    toolCircleBackground(isActive: recording, tint: Color.red)
                 }
                 .overlay {
-                    Circle().strokeBorder(recording ? Color.red.opacity(0.5) : Color.primary.opacity(0.07), lineWidth: 1)
+                    Circle().strokeBorder(recording ? Color.white.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
                 }
+                .shadow(color: recording ? Color.red.opacity(0.28) : Color.clear, radius: 6, x: 0, y: 2)
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoComposerPressStyle())
         .help(recording ? "停止听写" : "语音听写(中文)")
         .accessibilityLabel(recording ? "停止听写" : "语音听写")
     }
@@ -2102,10 +2346,12 @@ struct InputBarView: View {
                     Circle().fill(Color.primary.opacity(0.055))
                 }
                 .overlay {
-                    Circle().strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+                    Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 }
+                .frame(minWidth: toolButtonHitSize, minHeight: toolButtonHitSize)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoComposerPressStyle())
         .help(help)
         .accessibilityLabel(help)
     }
@@ -2238,31 +2484,44 @@ struct InputBarView: View {
     }
 
     private func contextChip(_ title: String, icon: String, tint: Color, onRemove: @escaping () -> Void) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Image(systemName: icon)
                 .font(.caption2.weight(.bold))
             Text(title)
                 .font(.caption.weight(.bold))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(maxWidth: 170, alignment: .leading)
+                .frame(maxWidth: 160, alignment: .leading)
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tint.opacity(0.70))
+                    .frame(width: 32, height: 34)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DuoComposerPressStyle())
             .accessibilityLabel("移除 \(title)")
         }
         .foregroundStyle(tint)
-        .padding(.leading, 9)
-        .padding(.trailing, 7)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.11), in: Capsule(style: .continuous))
+        .padding(.leading, 10)
+        .padding(.trailing, 3)
+        .frame(minHeight: 34)
+        .background {
+            Capsule(style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [tint.opacity(0.16), tint.opacity(0.09)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        }
         .overlay {
             Capsule(style: .continuous)
-                .strokeBorder(tint.opacity(0.20), lineWidth: 1)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
         }
+        .frame(minHeight: toolButtonHitSize)
+        .contentShape(Rectangle())
     }
     #endif
 
@@ -2363,12 +2622,11 @@ struct InputBarView: View {
     }
 
     private var toolButtonSize: CGFloat {
-        #if os(iOS)
-        // 输入坞工具按钮加到 44 点。键盘弹出时收成一行，保持 40 点，仍比旧尺寸大。
-        return iOSKeyboardCompact ? 40 : 44
-        #else
-        return 30
-        #endif
+        DuoComposerDockMetrics.toolButtonVisualSize(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
+    }
+
+    private var toolButtonHitSize: CGFloat {
+        DuoComposerDockMetrics.toolButtonHitTarget(for: currentDockMode)
     }
 
     /// 当前选中的会话是否就是后台正在跑的那个 — 决定停止按钮的行为/显示。
@@ -2378,46 +2636,83 @@ struct InputBarView: View {
     }
 
     private var sendButton: some View {
-        let isEnabled = viewModel.canSend || isViewingRunningConv
-        let tint = isViewingRunningConv ? Color.red : viewModel.currentMode.kownTint
+        let isRunning = isViewingRunningConv
+        let isEnabled = viewModel.canSend || isRunning
+        let tint = isRunning ? Color.red : viewModel.currentMode.kownTint
+        let secondaryTint = isRunning ? Color(red: 0.88, green: 0.22, blue: 0.24) : viewModel.currentMode.kownSecondaryTint
+        let visualSize = sendButtonSize
+        let hitSize = sendButtonHitSize
         return Button {
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: isRunning ? .medium : .light).impactOccurred()
+            #endif
             sendIfCan()
         } label: {
             ZStack {
+                if isRunning {
+                    Circle()
+                        .stroke(Color.red.opacity(stopRingPulsing ? 0.08 : 0.34), lineWidth: stopRingPulsing ? 3.5 : 2)
+                        .frame(width: visualSize + 4, height: visualSize + 4)
+                        .scaleEffect(stopRingPulsing ? 1.18 : 0.98)
+                        .allowsHitTesting(false)
+                }
                 Circle()
                     .fill(
                         isEnabled
                             ? LinearGradient(
-                                colors: [tint, tint.opacity(0.72)],
+                                colors: [tint, secondaryTint],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                             : LinearGradient(
-                                colors: [Color.secondary.opacity(0.26), Color.secondary.opacity(0.18)],
+                                colors: [Color.secondary.opacity(0.22), Color.secondary.opacity(0.14)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                     )
-                    .frame(width: sendButtonSize, height: sendButtonSize)
-                    .shadow(color: isEnabled ? tint.opacity(0.22) : Color.clear, radius: 12, x: 0, y: 6)
-                if isViewingRunningConv {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                } else {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                }
+                    .frame(width: visualSize, height: visualSize)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                isEnabled ? Color.white.opacity(0.30) : Color.primary.opacity(0.08),
+                                lineWidth: 1
+                            )
+                    }
+                    .shadow(color: isEnabled ? tint.opacity(0.28) : Color.clear, radius: isRunning ? 14 : 10, x: 0, y: 5)
+                Image(systemName: isRunning ? "stop.fill" : "arrow.up")
+                    .font(.system(size: isRunning ? 13 : 15, weight: .bold))
+                    .foregroundStyle(isEnabled ? Color.white : Color.secondary.opacity(0.75))
+                    .contentTransition(.symbolEffect(.replace))
             }
+            .frame(minWidth: hitSize, minHeight: hitSize)
+            .contentShape(Circle())
+            .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isRunning)
+            .animation(.easeOut(duration: 0.18), value: isEnabled)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DuoComposerPressStyle())
         .keyboardShortcut(.return, modifiers: .command)
-        .disabled(!viewModel.canSend && !isViewingRunningConv)
-        .help(isViewingRunningConv ? "停止生成" : (sendBlockedReason ?? "⌘↩ 发送"))
-        .accessibilityLabel(isViewingRunningConv ? "停止生成" : "发送")
+        .disabled(!viewModel.canSend && !isRunning)
+        .onAppear { syncStopPulseAnimation(running: isRunning) }
+        .onChange(of: isRunning) { _, running in
+            syncStopPulseAnimation(running: running)
+        }
+        .help(isRunning ? "停止生成" : (sendBlockedReason ?? "⌘↩ 发送"))
+        .accessibilityLabel(isRunning ? "停止生成" : "发送")
         .accessibilityHint(sendBlockedReason ?? "")
         .accessibilityValue(sendBlockedReason ?? "")
+    }
+
+    private func syncStopPulseAnimation(running: Bool) {
+        if running {
+            stopRingPulsing = false
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                stopRingPulsing = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.18)) {
+                stopRingPulsing = false
+            }
+        }
     }
 
     /// 输入非空且本轮没有可用模型时的中文原因;空白输入返回 nil。
@@ -2455,12 +2750,11 @@ struct InputBarView: View {
     }
 
     private var sendButtonSize: CGFloat {
-        #if os(iOS)
-        // 发送按钮保持接近 44 点，Duo 上更容易点中。
-        return iOSKeyboardCompact ? 40 : 44
-        #else
-        return 38
-        #endif
+        DuoComposerDockMetrics.sendButtonVisualSize(for: currentDockMode, isKeyboardCompact: isKeyboardCompactLayout)
+    }
+
+    private var sendButtonHitSize: CGFloat {
+        DuoComposerDockMetrics.sendButtonHitTarget(for: currentDockMode)
     }
 
     #if os(iOS)
@@ -2473,9 +2767,9 @@ struct InputBarView: View {
         )
     }
 
-    /// 工具横滑区宽度。首帧还没测到时先不限制，测到后扣掉发送按钮和间距。
+    /// 工具横滑区宽度。首帧还没测到时先不限制，测到后扣掉发送按钮热区和间距。
     private var toolScrollWidth: CGFloat? {
-        ComposerToolRowLayout.scrollWidth(rowWidth: toolRowWidth, sendButtonSize: sendButtonSize)
+        ComposerToolRowLayout.scrollWidth(rowWidth: toolRowWidth, sendButtonSize: max(sendButtonSize, sendButtonHitSize))
     }
 
     /// 工具行窄于大约一排完整按钮时，改用紧凑菜单。宽度为 0 表示还没测到，先保持原来的工具排。
@@ -2657,6 +2951,18 @@ struct InputBarView: View {
         let headCount = max(6, (maxCharacters - 1) / 2)
         let tailCount = max(6, maxCharacters - headCount - 1)
         return "\(value.prefix(headCount))…\(value.suffix(tailCount))"
+    }
+}
+
+// MARK: - 拇指按压动效样式
+
+/// 输入坞工具与发送按钮统一的按压微缩反馈样式，提供明确的触觉与视觉确认。
+private struct DuoComposerPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .opacity(configuration.isPressed ? 0.84 : 1.0)
+            .animation(.spring(response: 0.20, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
 
