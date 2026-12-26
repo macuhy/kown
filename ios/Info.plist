@@ -43,11 +43,19 @@
 	<string>Kown 可以把你的日程写进系统「日历」,并读取你最近的安排。</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>Kown 可以把你的日程写进系统「日历」,并读取你最近的安排。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Kown 使用相机扫描跨设备加密密钥配对二维码,或在实时音视频副驾模式中共享画面给 AI 分析。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Kown 需要访问本地网络,以便连接你在局域网内自托管的 Ollama 或本地模型服务。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Kown 用麦克风把你的语音转成文字,填进输入框。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Kown 需要照片写入权限,以便将分享海报、回答长图或 AI 生成图片保存到你的系统相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Kown 需要完整照片权限来读取你最近的截图,识别其中文字,在 AI 键盘里帮你生成回复。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Kown 可以把你的待办写进系统「提醒事项」。</string>
+	<key>NSRemindersUsageDescription</key>
 	<string>Kown 可以把你的待办写进系统「提醒事项」。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Kown 用语音识别把你说的话转写成文字。</string>

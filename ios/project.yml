@@ -47,12 +47,18 @@ targets:
         # 语音听写(STT)— 麦克风 + 语音识别授权
         NSMicrophoneUsageDescription: "Kown 用麦克风把你的语音转成文字,填进输入框。"
         NSSpeechRecognitionUsageDescription: "Kown 用语音识别把你说的话转写成文字。"
+        # 相机权限:跨设备加密配对扫码(DevicePairingSheetView)与实时音视频副驾画面采集(RealtimeVideoCapturer)
+        NSCameraUsageDescription: "Kown 使用相机扫描跨设备加密密钥配对二维码,或在实时音视频副驾模式中共享画面给 AI 分析。"
         # 设备工具:在系统「提醒事项」创建提醒、在「日历」创建/读取日程(备忘录在 iOS 走剪贴板+跳转,无需权限)
         NSRemindersFullAccessUsageDescription: "Kown 可以把你的待办写进系统「提醒事项」。"
+        NSRemindersUsageDescription: "Kown 可以把你的待办写进系统「提醒事项」。"
         NSCalendarsFullAccessUsageDescription: "Kown 可以把你的日程写进系统「日历」,并读取你最近的安排。"
         NSCalendarsUsageDescription: "Kown 可以把你的日程写进系统「日历」,并读取你最近的安排。"
-        # AI 键盘截图回复:读最近一张截图、识别其中文字生成回复。授权在主 app 完成,键盘扩展才读得到。
+        # AI 键盘截图回复读取相册 + 分享海报/回答长图/生成图写入系统相册
         NSPhotoLibraryUsageDescription: "Kown 需要完整照片权限来读取你最近的截图,识别其中文字,在 AI 键盘里帮你生成回复。"
+        NSPhotoLibraryAddUsageDescription: "Kown 需要照片写入权限,以便将分享海报、回答长图或 AI 生成图片保存到你的系统相册。"
+        # 局域网自托管模型服务(Ollama / SearXNG / 本地 OpenAI 兼容端点)
+        NSLocalNetworkUsageDescription: "Kown 需要访问本地网络,以便连接你在局域网内自托管的 Ollama 或本地模型服务。"
         UIBackgroundModes:
           - audio      # 流式期间播放无声音频,保持后台网络连接
           - fetch      # BGAppRefreshTask 后台定时简报/任务刷新
