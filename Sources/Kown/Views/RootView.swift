@@ -949,15 +949,7 @@ struct RootView: View {
     private var iOSNavigationIdentity: some View {
         let tint = viewModel.currentMode.kownTint
         return HStack(spacing: 9) {
-            Image("AppIcon")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 26, height: 26)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
-                }
+            KownBrandIcon(size: 26, cornerRadius: 7, tint: tint)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(iOSConversationTitle)
@@ -977,6 +969,8 @@ struct RootView: View {
         .overlay {
             Capsule().strokeBorder(tint.opacity(0.14), lineWidth: 1)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(iOSConversationTitle)，\(viewModel.currentMode.localizedDisplayName)模式")
     }
 
     private var iOSConversationTitle: String {
@@ -990,14 +984,20 @@ struct RootView: View {
         Button {
             viewModel.showArtifactPanel.toggle()
         } label: {
-            Image(systemName: viewModel.showArtifactPanel ? "rectangle.righthalf.inset.filled" : "rectangle.righthalf.inset.filled")
+            Image(systemName: "rectangle.righthalf.inset.filled")
                 #if os(iOS)
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(.primary)
                 .frame(width: 36, height: 36)
                 .background(.thinMaterial, in: Circle())
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
                 #endif
         }
+        #if os(iOS)
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityLabel(viewModel.showArtifactPanel ? "关闭 Artifacts 预览" : "打开 Artifacts 预览")
         .help("Artifacts 预览")
     }
 
@@ -1012,8 +1012,14 @@ struct RootView: View {
                 .foregroundStyle(.primary)
                 .frame(width: 36, height: 36)
                 .background(.thinMaterial, in: Circle())
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
                 #endif
         }
+        #if os(iOS)
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityLabel("会议纪要与录音转写")
         .help("录音 / 会议转写 → AI 纪要")
     }
 
@@ -1028,8 +1034,14 @@ struct RootView: View {
                 .foregroundStyle(.primary)
                 .frame(width: 36, height: 36)
                 .background(.thinMaterial, in: Circle())
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
                 #endif
         }
+        #if os(iOS)
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityLabel("语音随手记")
         .help("语音随手记 → 自动打标归档")
     }
 
@@ -1041,6 +1053,7 @@ struct RootView: View {
         } label: {
             Image(systemName: "eye")
         }
+        .accessibilityLabel("实时屏幕副驾")
         .help("实时屏幕副驾:看屏 + 基于屏幕内容提问")
     }
     #endif
@@ -1058,11 +1071,14 @@ struct RootView: View {
                 .overlay {
                     Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
                 }
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
                 #endif
         }
         #if os(iOS)
         .buttonStyle(.plain)
         #endif
+        .accessibilityLabel("打开设置")
         .help("设置")
     }
 
@@ -1079,11 +1095,14 @@ struct RootView: View {
                 .overlay {
                     Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
                 }
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
                 #endif
         }
         #if os(iOS)
         .buttonStyle(.plain)
         #endif
+        .accessibilityLabel("打开命令面板")
         .help("命令面板")
     }
 
@@ -1100,12 +1119,13 @@ struct RootView: View {
                 .overlay {
                     Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
                 }
+                .contentShape(Circle())
                 #endif
         }
         #if os(iOS)
         .buttonStyle(.plain)
-        .accessibilityLabel("会话列表")
         #endif
+        .accessibilityLabel("会话列表")
         .help("会话列表")
     }
 
@@ -1148,8 +1168,11 @@ struct RootView: View {
                 .overlay {
                     Circle().strokeBorder(viewModel.currentMode.kownTint.opacity(0.12), lineWidth: 1)
                 }
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("更多操作")
         .help("更多操作")
     }
     #endif
