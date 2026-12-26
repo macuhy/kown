@@ -37,6 +37,8 @@ struct MainContentView: View {
     @State private var duoWorkbench = DuoWorkbenchCoordinator.shared
     /// 批量执行 / 提示词队列 sheet 开关。
     @State private var showBatch = false
+    /// 「一眼看结论」多模型分享海报实时预览弹窗载荷。
+    @State private var glancePosterRequest: PosterGlanceShareRequest?
     #if os(iOS)
     /// 很矮的窗口里，更多操作改用可滚动列表，避免菜单底部的导出项落到屏幕外。
     @State private var showSessionActionsSheet = false
@@ -297,6 +299,9 @@ struct MainContentView: View {
         #endif
         .sheet(item: $editRequest) { req in
             EditTurnSheet(viewModel: viewModel, turnID: req.id, initialText: req.text)
+        }
+        .sheet(item: $glancePosterRequest) { req in
+            GlancePosterShareSheetView(request: req)
         }
         .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding( // pragma: allowlist secret
             get: { viewModel.budgetGate != nil },
@@ -734,10 +739,30 @@ struct MainContentView: View {
         #endif
     }
 
-    /// 复制单轮为图片(并排各模型回答)到剪贴板。
+    /// 打开多模型「一眼看结论」分享海报实时预览弹窗。
+    private func presentGlancePoster(for conversation: Conversation?, turnID: UUID? = nil) {
+        guard let conversation,
+              PosterGlanceBuilder.supportsGlancePoster(mode: conversation.mode),
+              let targetTurn = turnID.flatMap({ id in conversation.turns.first(where: { $0.id == id }) })
+                ?? PosterGlanceBuilder.latestEligibleTurn(in: conversation) else {
+            return
+        }
+        glancePosterRequest = PosterGlanceShareRequest(
+            conversationTitle: conversation.title,
+            mode: conversation.mode,
+            turns: conversation.turns,
+            initialTurnID: targetTurn.id
+        )
+    }
+
+    /// 复制单轮为图片：多模型会话（Council / Compare / Debate / Tournament）打开「一眼看结论」海报实时预览，其余模式直接复制并排长图。
     private func shareTurnImage(_ turnID: UUID) {
         guard let conv = viewModel.selectedConversation,
               let turn = conv.turns.first(where: { $0.id == turnID }) else { return }
+        if PosterGlanceBuilder.supportsGlancePoster(mode: conv.mode) {
+            presentGlancePoster(for: conv, turnID: turn.id)
+            return
+        }
         AnswerImageExporter.copyTurnToClipboard(turn: turn, mode: conv.mode)
     }
 
@@ -921,6 +946,19 @@ struct MainContentView: View {
 
     @ViewBuilder
     private func exportMenuItems(conversation conv: Conversation?) -> some View {
+        if let conv, PosterGlanceBuilder.supportsGlancePoster(mode: conv.mode) {
+            Button {
+                #if os(iOS)
+                runSessionAction { presentGlancePoster(for: conv) }
+                #else
+                presentGlancePoster(for: conv)
+                #endif
+            } label: {
+                Label("生成「一眼看结论」分享海报", systemImage: "rectangle.grid.2x2.fill")
+            }
+            .disabled(PosterGlanceBuilder.latestEligibleTurn(in: conv) == nil)
+            Divider()
+        }
         ForEach(ConversationExporter.Format.allCases, id: \.self) { format in
             Button {
                 if let conv { export(conv, as: format) }
@@ -1100,6 +1138,12 @@ struct MainContentView: View {
                            systemImage: "wand.and.stars",
                            disabled: viewModel.generatingTool) {
                 viewModel.generateTool(fromTurnID: turn.id)
+            }
+        }
+        if PosterGlanceBuilder.supportsGlancePoster(mode: viewModel.currentMode) {
+            postActionChip("生成「一眼看结论」分享海报",
+                           systemImage: "rectangle.grid.2x2.fill") {
+                presentGlancePoster(for: viewModel.selectedConversation, turnID: turn.id)
             }
         }
     }
