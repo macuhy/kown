@@ -571,9 +571,10 @@ struct InputBarView: View {
             if showSystemPromptDrawer {
                 systemPromptEditor
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .kownEraseToAnyView()
             }
             if !viewModel.attachments.isEmpty {
-                attachmentsRow
+                attachmentsRow.kownEraseToAnyView()
             }
             if let err = pickerError {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
@@ -587,10 +588,11 @@ struct InputBarView: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(Color.red.opacity(0.18), lineWidth: 1)
                     }
+                    .kownEraseToAnyView()
             }
             // 输入已有内容但本轮没有模型:所有模式(含 Council / Debate)都给出可见原因。
             if let reason = sendBlockedReason {
-                sendBlockedBanner(reason)
+                sendBlockedBanner(reason).kownEraseToAnyView()
             }
             if scraping {
                 HStack(spacing: 8) {
@@ -609,17 +611,18 @@ struct InputBarView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 }
+                .kownEraseToAnyView()
             }
             #if os(iOS)
             if hasIOSContextChips && !iOSKeyboardCompact {
-                iOSContextChips
+                iOSContextChips.kownEraseToAnyView()
             }
             #endif
             if viewModel.currentMode == .translate {
-                translateOptionsBar
+                translateOptionsBar.kownEraseToAnyView()
             }
-            promptImprovePreview
-            barRow
+            promptImprovePreview.kownEraseToAnyView()
+            barRow.kownEraseToAnyView()
         }
         .padding(.horizontal, dockInset.horizontal)
         .padding(.vertical, dockInset.vertical)
@@ -666,6 +669,7 @@ struct InputBarView: View {
             x: 0,
             y: dockMode == .innerExpanded ? 5 : 3
         )
+        .kownEraseToAnyView()
         .animation(.easeOut(duration: 0.2), value: inputFocused)
         .frame(maxWidth: DuoComposerDockMetrics.contentMaxWidth(for: dockMode) ?? .infinity)
         .frame(maxWidth: .infinity)
@@ -679,6 +683,7 @@ struct InputBarView: View {
             measuredShellWidth = width
         }
         #endif
+        .kownEraseToAnyView()
         .onChange(of: viewModel.focusInputRequest) { _, _ in
             inputFocused = true // pragma: allowlist secret
             #if os(iOS)
@@ -713,6 +718,7 @@ struct InputBarView: View {
             inputFocused = true // pragma: allowlist secret
             QuoteReplyCenter.shared.pendingPrompt = nil
         }
+        .kownEraseToAnyView()
         .alert("抓取网页", isPresented: $showURLScrape) {
             TextField("https://…", text: $urlDraft)
                 #if os(iOS)
@@ -749,6 +755,7 @@ struct InputBarView: View {
         .sheet(isPresented: $showKnowledge) {
             KnowledgeView(viewModel: viewModel)
         }
+        .kownEraseToAnyView()
         #if os(iOS)
         .fullScreenCover(isPresented: $showVoice) {
             VoiceConversationView(viewModel: viewModel)
@@ -791,6 +798,7 @@ struct InputBarView: View {
                 }
         }
         #endif
+        .kownEraseToAnyView()
         #if os(iOS)
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in
@@ -840,6 +848,7 @@ struct InputBarView: View {
                 }
             }
         }
+        .kownEraseToAnyView()
         #endif
     }
 
@@ -1117,6 +1126,7 @@ struct InputBarView: View {
             }
         }
         #endif
+        .kownEraseToAnyView()
         // 拖拽文件/图片到输入框 → 分流成附件(图片走缩略图、其它走文本/PDF)。
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in handleDrop(providers) }
         // 用户改动文本就退出历史浏览态(下次 ↑ 从最新一条重新数起)。
@@ -1139,6 +1149,7 @@ struct InputBarView: View {
         .onAppear { installPasteMonitor() }
         .onDisappear { removePasteMonitor() }
         #endif
+        .kownEraseToAnyView()
     }
 
     /// 输入框外观装饰(占位 / 内边距补偿 / 高对比背景 / 聚焦微光描边),compact(TextField)与 large(TextEditor)共用。
@@ -1169,6 +1180,7 @@ struct InputBarView: View {
             // ViewThatFits 会用「无限宽度」探测候选理想尺寸 → 文本编辑器把全文按一行铺开算宽度 → 大文本卡死。
             // 给一个有限 idealWidth,探测时返回有限尺寸,真正布局仍可撑满(maxWidth:.infinity)。
             .frame(idealWidth: 360, maxWidth: .infinity, alignment: .topLeading)
+            .kownEraseToAnyView()
             .overlay(alignment: .bottomTrailing) {
                 if isLargeEditor {
                     Text("\(viewModel.prompt.count) 字")
@@ -1232,6 +1244,7 @@ struct InputBarView: View {
             .shadow(color: inputFocused ? tint.opacity(0.08) : Color.clear, radius: 3, x: 0, y: 1)
             .animation(.easeOut(duration: 0.2), value: inputFocused)
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .kownEraseToAnyView()
     }
 
     /// 是否允许 ↑ 进入历史回溯:输入框为空(光标必在首行)或已经在浏览中。

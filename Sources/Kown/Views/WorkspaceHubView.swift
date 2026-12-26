@@ -431,6 +431,7 @@ struct WorkspaceHubView: View {
                 }
             )
         }
+        .kownEraseToAnyView()
         .sheet(item: $activeFlagshipSheet) { launcher in
             flagshipSheetView(for: launcher)
         }
@@ -442,6 +443,7 @@ struct WorkspaceHubView: View {
                 }
             )
         }
+        .kownEraseToAnyView()
     }
 
     @ViewBuilder

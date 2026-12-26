@@ -184,6 +184,7 @@ struct SidebarView: View {
         #endif
         .frame(minWidth: sidebarMinWidth)
         .background(sidebarBackdrop)
+        .kownEraseToAnyView()
         // 懒重建:索引只在搜索时用到,所以仅在开始搜索(空→非空)那一刻建一次,
         // 而不是每次会话数组变动都全量重扫 + 对整个大数组做相等性比较(都 O(全部文本))。
         .onChange(of: searchText) { old, new in
@@ -206,6 +207,7 @@ struct SidebarView: View {
         .sheet(isPresented: $showConversationTree) {
             ConversationTreeView(viewModel: viewModel)
         }
+        .kownEraseToAnyView()
         .sheet(isPresented: $showKnowledgeGraph) {
             KnowledgeGraphView(viewModel: viewModel)
         }
@@ -224,6 +226,7 @@ struct SidebarView: View {
                 }
             )
         }
+        .kownEraseToAnyView()
         .alert("编辑标签", isPresented: Binding(
             get: { tagEditTarget != nil },
             set: { if !$0 { tagEditTarget = nil } }
@@ -260,6 +263,7 @@ struct SidebarView: View {
             Button("清空回收站", role: .destructive) { viewModel.emptyTrash() }
             Button("取消", role: .cancel) { }
         }
+        .kownEraseToAnyView()
     }
 
     /// 底部回收站条:正常态显示「回收站(n)」入口;回收站态显示「返回 + 清空」。

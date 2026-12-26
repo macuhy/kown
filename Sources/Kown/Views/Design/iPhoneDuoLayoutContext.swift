@@ -376,6 +376,11 @@ extension EnvironmentValues {
 }
 
 extension View {
+    /// 类型擦除并禁止 Release 跨层内联：截断超深 SwiftUI `ModifiedContent<...>` 泛型元数据链，
+    /// 防止 iOS 真机主线程 1MB 栈在首次实例化深层视图树时溢出崩溃。
+    @inline(never)
+    func kownEraseToAnyView() -> AnyView { AnyView(self) }
+
     /// 注入 iPhone Duo 形态上下文到视图子树。
     func duoLayoutContext(_ context: iPhoneDuoLayoutContext) -> some View {
         environment(\.duoLayoutContext, context)
@@ -721,6 +726,7 @@ struct DuoPreviewStage<Content: View>: View {
                                 viewportGlobalOriginY = minY
                             }
                         }
+                        .kownEraseToAnyView()
                     if isSimulated && context.isInnerUnfolded {
                         LinearGradient(
                             colors: [
@@ -745,6 +751,7 @@ struct DuoPreviewStage<Content: View>: View {
                     maxHeight: isSimulated ? nil : .infinity
                 )
                 .clipShape(DuoPreviewViewportClipShape(isSimulated: isSimulated, cornerRadius: cornerRadius))
+                .kownEraseToAnyView()
                 .overlay {
                     if isSimulated {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -767,6 +774,7 @@ struct DuoPreviewStage<Content: View>: View {
                     x: 0,
                     y: isSimulated ? 14 : 0
                 )
+                .kownEraseToAnyView()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -787,6 +795,7 @@ struct DuoPreviewStage<Content: View>: View {
             if abs(hostSafeBottom - geo.safeBottom) >= 0.5 { hostSafeBottom = geo.safeBottom }
             if abs(hostSafeTrailing - geo.safeTrailing) >= 0.5 { hostSafeTrailing = geo.safeTrailing }
         }
+        .kownEraseToAnyView()
     }
 
     private var stageBackdrop: some View {

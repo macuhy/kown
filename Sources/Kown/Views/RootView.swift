@@ -252,15 +252,16 @@ struct RootView: View {
                 iOSSheets(
                     Group {
                         if usesSplitNavigation && !usesManualSplitColumns {
-                            iOSRegularBody
+                            iOSRegularBody.kownEraseToAnyView()
                         } else {
-                            iOSSharedBody
+                            iOSSharedBody.kownEraseToAnyView()
                         }
                     }
                     .tint(iOSModeTint)
+                    .kownEraseToAnyView()
                 )
                 #else
-                desktopBody
+                desktopBody.kownEraseToAnyView()
                 #endif
             }
         }
@@ -271,6 +272,7 @@ struct RootView: View {
                 lastSettledFoldState = currentFoldState
             }
         }
+        .kownEraseToAnyView()
         // 双栏工作台开/关与用户手动侧栏偏好拆离：打开时临时收起侧栏不覆盖 rememberedInnerSidebarVisible，关闭后自动恢复。
         .onChange(of: duoWorkbenchActive) { wasActive, isActive in
             guard wasActive != isActive else { return }
@@ -308,6 +310,7 @@ struct RootView: View {
             refreshSplitLandscapeLeadingBalance()
             #endif
         }
+        .kownEraseToAnyView()
         #if os(iOS)
         // 安全区用来估算左右内容边距。量在补齐之前，补齐不会改安全区读数。
         .onGeometryChange(for: EdgeInsets.self) { proxy in
@@ -337,6 +340,7 @@ struct RootView: View {
                 viewModel.cancelGitHubDeviceFlow()
             }
         }
+        .kownEraseToAnyView()
     }
 
     private var desktopBody: some View {
@@ -401,6 +405,7 @@ struct RootView: View {
         .sheet(isPresented: $showMeetingNotes) {
             MeetingNotesView(viewModel: viewModel)
         }
+        .kownEraseToAnyView()
         // [VoiceJournal] 语音随手记(跨平台)。
         .sheet(isPresented: $showVoiceJournal) {
             voiceJournalSheet
@@ -418,6 +423,7 @@ struct RootView: View {
                 .frame(width: 540, height: 640)
                 #endif
         }
+        .kownEraseToAnyView()
     }
 
     // MARK: - Duo 折展姿态与双栏工作台编排
@@ -431,6 +437,7 @@ struct RootView: View {
             )
             HStack(spacing: 0) {
                 MainContentView(viewModel: viewModel, showSettings: $showSettings)
+                    .kownEraseToAnyView()
                     .frame(width: paneWidths.chatWidth > 0 ? paneWidths.chatWidth : nil)
                     .frame(maxWidth: paneWidths.chatWidth > 0 ? nil : .infinity)
                 DuoHingeGutterDivider(width: duoLayoutContext.hingeGutter)
@@ -443,12 +450,14 @@ struct RootView: View {
                         }
                     }
                 )
+                .kownEraseToAnyView()
                 .frame(width: paneWidths.workbenchWidth > 0 ? paneWidths.workbenchWidth : nil)
                 .frame(maxWidth: paneWidths.workbenchWidth > 0 ? nil : .infinity)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         } else {
             MainContentView(viewModel: viewModel, showSettings: $showSettings)
+                .kownEraseToAnyView()
         }
     }
 
@@ -603,6 +612,7 @@ struct RootView: View {
                         },
                         onPresentSheet: { presentSidebarSheet($0) }
                     )
+                    .kownEraseToAnyView()
                     // 侧栏自己画顶栏。空导航栏会把「会话库」往下推，搜索框就对不上模式栏。
                     .toolbar(.hidden, for: .navigationBar)
                 }
@@ -647,6 +657,7 @@ struct RootView: View {
                         showConversations = true // pragma: allowlist secret
                     }
                 )
+                .kownEraseToAnyView()
                 .navigationBarTitleDisplayMode(.inline)
                 // 顶栏改由对话列自己画。系统导航栏的左右边距和卡片不一致，会话列表按钮会对不齐模式栏。
                 .toolbar(.hidden, for: .navigationBar)
@@ -666,6 +677,7 @@ struct RootView: View {
                         }
                     }
                 )
+                .kownEraseToAnyView()
                 .frame(width: paneWidths.workbenchWidth > 0 ? paneWidths.workbenchWidth : nil)
                 .frame(maxWidth: paneWidths.workbenchWidth > 0 ? nil : .infinity)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -775,6 +787,7 @@ struct RootView: View {
                 .presentationCornerRadius(28)
                 .presentationContentInteraction(.scrolls)
         }
+        .kownEraseToAnyView()
         // 窗口不够宽且未启用 Duo 双栏 Studio 时，工作台（Canvas / PDF）走整页 sheet，样式保持一致。
         .sheet(isPresented: artifactSheetPresented) {
             DuoWorkbenchHostView(
@@ -806,6 +819,7 @@ struct RootView: View {
                 .presentationBackground(.regularMaterial)
                 .presentationContentInteraction(.scrolls)
         }
+        .kownEraseToAnyView()
         // [生成式 UI] AI 现做交互工具面板(iOS sheet)。
         // [生成式 UI] 宽窗口仍用 sheet，避免和 Artifacts inspector 抢同一列。
         .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
@@ -831,6 +845,7 @@ struct RootView: View {
                 .presentationSizing(.page)
                 .presentationContentInteraction(.scrolls)
         }
+        .kownEraseToAnyView()
     }
 
     /// iPad 横屏这类更宽的窗口：左侧会话栏 + 右侧对话。
@@ -855,6 +870,7 @@ struct RootView: View {
                 },
                 onPresentSheet: { presentSidebarSheet($0) }
             )
+            .kownEraseToAnyView()
             // 侧栏自己画顶栏。系统导航栏会把「会话库」往下推，横屏时标题和搜索框都对不齐。
             .toolbar(.hidden, for: .navigationBar)
             // 限制侧栏宽度，给中间对话列留下可用空间，避免 Duo 内屏被挤扁。
@@ -896,6 +912,7 @@ struct RootView: View {
                 }
             }
         )
+        .kownEraseToAnyView()
         .inspector(isPresented: artifactInspectorPresented) {
             DuoWorkbenchHostView(
                 viewModel: viewModel,

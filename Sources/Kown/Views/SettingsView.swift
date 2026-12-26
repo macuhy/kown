@@ -603,9 +603,9 @@ struct SettingsView: View {
     var body: some View {
         Group {
             #if os(iOS)
-            mobileBody
+            mobileBody.kownEraseToAnyView()
             #else
-            desktopBody
+            desktopBody.kownEraseToAnyView()
             #endif
         }
         .onChange(of: settingsSearchQuery) { _, _ in
@@ -617,12 +617,14 @@ struct SettingsView: View {
             }
             collapsedGroups.remove(newTab.group)
         }
+        .kownEraseToAnyView()
         .sheet(isPresented: $showWorkspaceHub) {
             WorkspaceHubView(viewModel: viewModel)
         }
         .sheet(isPresented: $showOnboardingWizard) {
             OnboardingWizardView(viewModel: viewModel)
         }
+        .kownEraseToAnyView()
     }
 
     private var experienceMode: KownExperienceMode {
@@ -782,14 +784,15 @@ struct SettingsView: View {
         NavigationStack {
             Group {
                 if usesMobileSplitLayout {
-                    mobileSplitBody
+                    mobileSplitBody.kownEraseToAnyView()
                 } else {
                     VStack(spacing: 0) {
-                        mobileTabBar
+                        mobileTabBar.kownEraseToAnyView()
                         mobileTabContent
                             // 状态图标停在标签栏上方。正文从标签栏下面开始，右侧空着的那一条也用上。
                             .ignoresSafeArea(.container, edges: usesTrailingStatusColumn ? .trailing : [])
                     }
+                    .kownEraseToAnyView()
                 }
             }
             .onGeometryChange(for: CGSize.self) { proxy in
@@ -803,6 +806,7 @@ struct SettingsView: View {
                 mobileTrailingSafeArea = inset
             }
             .background(SettingsBackdrop())
+            .kownEraseToAnyView()
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -823,109 +827,113 @@ struct SettingsView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
             }
+            .kownEraseToAnyView()
         }
+        .kownEraseToAnyView()
     }
 
-    @ViewBuilder
     private var mobileTabContent: some View {
-        Group {
-            switch tab {
-            case .providers:
-                mobileProvidersList
-            case .modelDoctor:
-                ModelDoctorView(viewModel: viewModel)
-            case .prompts:
-                PromptLibraryView(viewModel: promptLibrary)
-            case .skills:
-                SkillsLibraryView(store: viewModel.skillsStore, viewModel: viewModel)
-            case .connectorHub:
-                ConnectorHubView()
-            case .projectLaunchpad:
-                ProjectLaunchpadView(viewModel: viewModel)
-            case .taskInbox:
-                TaskInboxView()
-            case .agentRuns:
-                AgentRunCenterView(embeddedInSettings: true)
-            case .meetingWorkflow:
-                // 设置页仍保留会议闭环样例,但标明这是示例而不是用户自己的会议。
-                MeetingWorkflowView(
-                    title: MeetingWorkflowExampleCopy.title,
-                    attendees: MeetingWorkflowExampleCopy.attendees,
-                    transcript: MeetingWorkflowExampleCopy.transcript,
-                    embeddedInSettings: true, // pragma: allowlist secret
-                    isExample: true // pragma: allowlist secret
-                )
-            case .deliverables:
-                DeliverableStudioView(request: DeliverableRequest(title: "路线图交付物", sourceKind: .research, sourceText: "# 结论\nKown 下一步应把连接器、Agent 运行、会议闭环、交付物和技能包串成闭环。"))
-            case .skillPackages:
-                SkillPackageMarketView(onInstallPackage: installSkillPackage)
-            case .personas:
-                PersonaSettingsView(viewModel: viewModel)
-            case .workflowTemplates:
-                WorkflowTemplateMarketView()
-            case .automationTemplates:
-                AutomationTemplateHubView(viewModel: viewModel)
-            case .promptQuality:
-                PromptQualityView(store: promptLibrary)
-            case .deviceTools:
-                DeviceToolsSettingsView(viewModel: viewModel)
-            case .mcp:
-                MCPSettingsView(viewModel: viewModel)
-            case .github:
-                gitHubTab
-            case .chains:
-                ChainView()
-            case .webSearch:
-                WebSearchSettingsView(viewModel: viewModel)
-            case .tts:
-                TTSSettingsView()
-            case .secretStore:
-                SecretStoreSettingsView(viewModel: viewModel)
-            case .sync:
-                ICloudSyncSettingsView(viewModel: viewModel)
-            case .backup:
-                BackupSettingsView(viewModel: viewModel)
-            case .usage:
-                UsageSettingsView()
-            case .dashboard:
-                UsageDashboardView()
-            case .costBudget:
-                CostBudgetCenterView(viewModel: viewModel)
-            case .memory:
-                MemorySettingsView(viewModel: viewModel)
-            case .memoryAudit:
-                MemoryAuditView(viewModel: viewModel)
-            case .knowledgeIntake:
-                KnowledgeIntakeAuditView(viewModel: viewModel)
-            case .evidenceCoverage:
-                EvidenceCoverageView(viewModel: viewModel)
-            case .favorites:
-                FavoritesSettingsView()
-            case .leaderboard:
-                LeaderboardView(viewModel: viewModel)
-            case .routing:
-                ModelRoutingSettingsView(viewModel: viewModel)
-            case .eval:
-                EvalView(viewModel: viewModel)
-            case .scheduler:
-                SchedulerView(viewModel: viewModel)
-            case .performance:
-                PerformanceSettingsView()
-            case .releaseReadiness:
-                ReleaseReadinessView(viewModel: viewModel)
-            case .updates:
-                EmptyView()   // iOS 不展示;.updates 已从 availableTabs 过滤
-            case .changelog:
-                ChangelogView(embeddedInSettings: true)
-            case .debugLog:
-                DebugLogSettingsView()
-            // MARK: - [PII]
-            case .privacy:
-                PrivacySettingsView()
-            // MARK: - [PII] end
-            }
+        resolvedMobileTabView
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .kownEraseToAnyView()
+    }
+
+    private var resolvedMobileTabView: AnyView {
+        switch tab {
+        case .providers:
+            return mobileProvidersList.kownEraseToAnyView()
+        case .modelDoctor:
+            return ModelDoctorView(viewModel: viewModel).kownEraseToAnyView()
+        case .prompts:
+            return PromptLibraryView(viewModel: promptLibrary).kownEraseToAnyView()
+        case .skills:
+            return SkillsLibraryView(store: viewModel.skillsStore, viewModel: viewModel).kownEraseToAnyView()
+        case .connectorHub:
+            return ConnectorHubView().kownEraseToAnyView()
+        case .projectLaunchpad:
+            return ProjectLaunchpadView(viewModel: viewModel).kownEraseToAnyView()
+        case .taskInbox:
+            return TaskInboxView().kownEraseToAnyView()
+        case .agentRuns:
+            return AgentRunCenterView(embeddedInSettings: true).kownEraseToAnyView()
+        case .meetingWorkflow:
+            // 设置页仍保留会议闭环样例,但标明这是示例而不是用户自己的会议。
+            return MeetingWorkflowView(
+                title: MeetingWorkflowExampleCopy.title,
+                attendees: MeetingWorkflowExampleCopy.attendees,
+                transcript: MeetingWorkflowExampleCopy.transcript,
+                embeddedInSettings: true, // pragma: allowlist secret
+                isExample: true // pragma: allowlist secret
+            ).kownEraseToAnyView()
+        case .deliverables:
+            return DeliverableStudioView(request: DeliverableRequest(title: "路线图交付物", sourceKind: .research, sourceText: "# 结论\nKown 下一步应把连接器、Agent 运行、会议闭环、交付物和技能包串成闭环。")).kownEraseToAnyView()
+        case .skillPackages:
+            return SkillPackageMarketView(onInstallPackage: installSkillPackage).kownEraseToAnyView()
+        case .personas:
+            return PersonaSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .workflowTemplates:
+            return WorkflowTemplateMarketView().kownEraseToAnyView()
+        case .automationTemplates:
+            return AutomationTemplateHubView(viewModel: viewModel).kownEraseToAnyView()
+        case .promptQuality:
+            return PromptQualityView(store: promptLibrary).kownEraseToAnyView()
+        case .deviceTools:
+            return DeviceToolsSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .mcp:
+            return MCPSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .github:
+            return gitHubTab.kownEraseToAnyView()
+        case .chains:
+            return ChainView().kownEraseToAnyView()
+        case .webSearch:
+            return WebSearchSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .tts:
+            return TTSSettingsView().kownEraseToAnyView()
+        case .secretStore:
+            return SecretStoreSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .sync:
+            return ICloudSyncSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .backup:
+            return BackupSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .usage:
+            return UsageSettingsView().kownEraseToAnyView()
+        case .dashboard:
+            return UsageDashboardView().kownEraseToAnyView()
+        case .costBudget:
+            return CostBudgetCenterView(viewModel: viewModel).kownEraseToAnyView()
+        case .memory:
+            return MemorySettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .memoryAudit:
+            return MemoryAuditView(viewModel: viewModel).kownEraseToAnyView()
+        case .knowledgeIntake:
+            return KnowledgeIntakeAuditView(viewModel: viewModel).kownEraseToAnyView()
+        case .evidenceCoverage:
+            return EvidenceCoverageView(viewModel: viewModel).kownEraseToAnyView()
+        case .favorites:
+            return FavoritesSettingsView().kownEraseToAnyView()
+        case .leaderboard:
+            return LeaderboardView(viewModel: viewModel).kownEraseToAnyView()
+        case .routing:
+            return ModelRoutingSettingsView(viewModel: viewModel).kownEraseToAnyView()
+        case .eval:
+            return EvalView(viewModel: viewModel).kownEraseToAnyView()
+        case .scheduler:
+            return SchedulerView(viewModel: viewModel).kownEraseToAnyView()
+        case .performance:
+            return PerformanceSettingsView().kownEraseToAnyView()
+        case .releaseReadiness:
+            return ReleaseReadinessView(viewModel: viewModel).kownEraseToAnyView()
+        case .updates:
+            return EmptyView().kownEraseToAnyView()   // iOS 不展示;.updates 已从 availableTabs 过滤
+        case .changelog:
+            return ChangelogView(embeddedInSettings: true).kownEraseToAnyView()
+        case .debugLog:
+            return DebugLogSettingsView().kownEraseToAnyView()
+        // MARK: - [PII]
+        case .privacy:
+            return PrivacySettingsView().kownEraseToAnyView()
+        // MARK: - [PII] end
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     /// Duo 内屏展开双栏设置视图:左侧为分组目录与实时搜索,右侧为当前配置详情。
