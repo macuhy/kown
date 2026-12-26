@@ -444,9 +444,13 @@ final class Wave2InteractiveDataCanvasTests: XCTestCase {
         XCTAssertNotNil(anchorURL, "应能构造 about:blank 页内锚点")
         let anchorDecision = GenerativeToolNavigationGuard.evaluate(url: anchorURL, isInitialLoad: false)
         XCTAssertTrue(anchorDecision.isAllowed, "同页锚点应放行，实际是 \(anchorDecision)") // pragma: allowlist secret
-        // 字符串形式的 about:blank# 也要放行，和 WebView 实际给出的地址一致。
+        // 字符串形式的 about:blank# 与旧版 Foundation 编码后的 about:blank%23 也要放行，和 WebView 实际给出的地址一致。
         if let spelled = URL(string: "about:blank#section-2") {
             XCTAssertTrue(GenerativeToolNavigationGuard.evaluate(url: spelled, isInitialLoad: false).isAllowed) // pragma: allowlist secret
+        }
+        if let encodedAnchor = URL(string: "about:blank%23section-2") {
+            XCTAssertTrue(GenerativeToolNavigationGuard.evaluate(url: encodedAnchor, isInitialLoad: false).isAllowed) // pragma: allowlist secret
+            XCTAssertFalse(GenerativeToolNavigationGuard.evaluate(url: encodedAnchor, isInitialLoad: false, isMainFrame: false).isAllowed) // pragma: allowlist secret
         }
 
         // 拦截二次空导航与所有外链/本地文件/危险协议
