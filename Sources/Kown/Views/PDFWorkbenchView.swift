@@ -96,8 +96,11 @@ struct PDFKitCanvasView: NSViewRepresentable {
     let autoScales: Bool
     var onDocumentLoaded: ((Int) -> Void)?
     var onPageChanged: ((Int) -> Void)?
-    var onSelectionChanged: ((String) -> Void)?
+    /// 选区变化：选中文本 + 选区真实所在页（1-based，来自 `currentSelection.pages.first`）。
+    var onSelectionChanged: ((String, Int?) -> Void)?
     var onScaleChanged: ((CGFloat) -> Void)? = nil
+    /// 递增即清空 PDFView 当前选区（引用插入后防连点重复）。
+    var selectionClearToken: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -128,6 +131,10 @@ struct PDFKitCanvasView: NSViewRepresentable {
         context.coordinator.onPageChanged = onPageChanged
         context.coordinator.onSelectionChanged = onSelectionChanged
         context.coordinator.onScaleChanged = onScaleChanged
+        if context.coordinator.appliedSelectionClearToken != selectionClearToken {
+            context.coordinator.appliedSelectionClearToken = selectionClearToken
+            pdfView.clearSelection()
+        }
         applyState(to: pdfView, coordinator: context.coordinator)
     }
 
@@ -165,13 +172,14 @@ struct PDFKitCanvasView: NSViewRepresentable {
         weak var pdfView: PDFView?
         var onDocumentLoaded: ((Int) -> Void)?
         var onPageChanged: ((Int) -> Void)?
-        var onSelectionChanged: ((String) -> Void)?
+        var onSelectionChanged: ((String, Int?) -> Void)?
         var onScaleChanged: ((CGFloat) -> Void)?
+        var appliedSelectionClearToken: Int = 0
 
         init(
             onDocumentLoaded: ((Int) -> Void)?,
             onPageChanged: ((Int) -> Void)?,
-            onSelectionChanged: ((String) -> Void)?,
+            onSelectionChanged: ((String, Int?) -> Void)?,
             onScaleChanged: ((CGFloat) -> Void)? = nil
         ) {
             self.onDocumentLoaded = onDocumentLoaded
@@ -272,9 +280,16 @@ struct PDFKitCanvasView: NSViewRepresentable {
 
         @objc private func handleSelectionChanged(_ note: Notification) {
             guard let view = pdfView else { return }
-            let selected = view.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let selection = view.currentSelection
+            let selected = selection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // 选区页码取选区真实所在页，而非当前视口滚到的页。
+            let selectionPage: Int? = {
+                guard let doc = view.document, let first = selection?.pages.first else { return nil }
+                let index = doc.index(for: first)
+                return index >= 0 && index < doc.pageCount ? index + 1 : nil
+            }()
             Task { @MainActor [weak self] in
-                self?.onSelectionChanged?(selected)
+                self?.onSelectionChanged?(selected, selectionPage)
             }
         }
 
@@ -323,8 +338,11 @@ struct PDFKitCanvasView: UIViewRepresentable {
     let autoScales: Bool
     var onDocumentLoaded: ((Int) -> Void)?
     var onPageChanged: ((Int) -> Void)?
-    var onSelectionChanged: ((String) -> Void)?
+    /// 选区变化：选中文本 + 选区真实所在页（1-based，来自 `currentSelection.pages.first`）。
+    var onSelectionChanged: ((String, Int?) -> Void)?
     var onScaleChanged: ((CGFloat) -> Void)? = nil
+    /// 递增即清空 PDFView 当前选区（引用插入后防连点重复）。
+    var selectionClearToken: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -355,6 +373,10 @@ struct PDFKitCanvasView: UIViewRepresentable {
         context.coordinator.onPageChanged = onPageChanged
         context.coordinator.onSelectionChanged = onSelectionChanged
         context.coordinator.onScaleChanged = onScaleChanged
+        if context.coordinator.appliedSelectionClearToken != selectionClearToken {
+            context.coordinator.appliedSelectionClearToken = selectionClearToken
+            pdfView.clearSelection()
+        }
         applyState(to: pdfView, coordinator: context.coordinator)
     }
 
@@ -392,13 +414,14 @@ struct PDFKitCanvasView: UIViewRepresentable {
         weak var pdfView: PDFView?
         var onDocumentLoaded: ((Int) -> Void)?
         var onPageChanged: ((Int) -> Void)?
-        var onSelectionChanged: ((String) -> Void)?
+        var onSelectionChanged: ((String, Int?) -> Void)?
         var onScaleChanged: ((CGFloat) -> Void)?
+        var appliedSelectionClearToken: Int = 0
 
         init(
             onDocumentLoaded: ((Int) -> Void)?,
             onPageChanged: ((Int) -> Void)?,
-            onSelectionChanged: ((String) -> Void)?,
+            onSelectionChanged: ((String, Int?) -> Void)?,
             onScaleChanged: ((CGFloat) -> Void)? = nil
         ) {
             self.onDocumentLoaded = onDocumentLoaded
@@ -499,9 +522,16 @@ struct PDFKitCanvasView: UIViewRepresentable {
 
         @objc private func handleSelectionChanged(_ note: Notification) {
             guard let view = pdfView else { return }
-            let selected = view.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let selection = view.currentSelection
+            let selected = selection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // 选区页码取选区真实所在页，而非当前视口滚到的页。
+            let selectionPage: Int? = {
+                guard let doc = view.document, let first = selection?.pages.first else { return nil }
+                let index = doc.index(for: first)
+                return index >= 0 && index < doc.pageCount ? index + 1 : nil
+            }()
             Task { @MainActor [weak self] in
-                self?.onSelectionChanged?(selected)
+                self?.onSelectionChanged?(selected, selectionPage)
             }
         }
 
@@ -551,7 +581,20 @@ struct PDFWorkbenchView: View {
     @State private var isLoadingDocument = false
     @State private var loadError: String?
     @State private var toolbarWidth: CGFloat = 0
+    @State private var selectionPage: Int?
+    @State private var selectionClearToken = 0
+    @State private var quoteInsertionGuard = DuoPDFQuoteInsertionGuard()
     @FocusState private var isJumpFieldFocused: Bool
+
+    init(
+        viewModel: AppViewModel,
+        coordinator: DuoWorkbenchCoordinator,
+        onQuoteInserted: (() -> Void)? = nil
+    ) {
+        self.viewModel = viewModel
+        self.coordinator = coordinator
+        self.onQuoteInserted = onQuoteInserted
+    }
 
     private static let maxCachedDocuments = 6
     private static let zoomPresets: [CGFloat] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -593,12 +636,14 @@ struct PDFWorkbenchView: View {
                             onPageChanged: { newPage in
                                 coordinator.setPDFPage(newPage, totalPages: effectiveTotalPages)
                             },
-                            onSelectionChanged: { selected in
+                            onSelectionChanged: { selected, page in
                                 coordinator.pdfSelectedText = selected
+                                selectionPage = selected.isEmpty ? nil : page
                             },
                             onScaleChanged: { newScale in
                                 coordinator.syncPDFZoomFromUserGesture(scale: newScale)
-                            }
+                            },
+                            selectionClearToken: selectionClearToken
                         )
                     } else if let loadError {
                         VStack(spacing: 10) {
@@ -991,7 +1036,11 @@ struct PDFWorkbenchView: View {
 
     private func quoteActionBar(for pdf: DuoPDFDocumentTarget) -> some View {
         let hasSelection = !coordinator.pdfSelectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let current = DuoFoldEscalationPlanner.clampedPDFPage(coordinator.currentPDFPage, pageCount: effectiveTotalPages)
+        let current = DuoPDFQuotePolicy.resolvedQuotePage(
+            selectionPage: hasSelection ? selectionPage : nil,
+            viewportPage: coordinator.currentPDFPage,
+            pageCount: effectiveTotalPages
+        )
         return VStack(alignment: .leading, spacing: 6) {
             if hasSelection {
                 Text("已选中：\(coordinator.pdfSelectedText)")
@@ -1178,6 +1227,8 @@ struct PDFWorkbenchView: View {
     }
 
     private func insertQuote(from pdf: DuoPDFDocumentTarget, page: Int) {
+        // 防连点：短时间内的重复点击直接忽略。
+        guard quoteInsertionGuard.shouldInsert() else { return }
         let selected = coordinator.pdfSelectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         var pageExcerpt: String? = nil
         // 直接从内存已缓存的 PDFDocument 提取文本，严禁在主线程重新读盘构造 PDFDocument。
@@ -1191,6 +1242,12 @@ struct PDFWorkbenchView: View {
             selectedText: selected.isEmpty ? nil : selected,
             pageExcerpt: pageExcerpt
         )
+        // 引用插入后清空待引用缓冲与 PDFView 选区，防止再次点击重复插入同一段选中文本。
+        if !selected.isEmpty {
+            coordinator.pdfSelectedText = DuoPDFQuotePolicy.selectionBufferAfterInsert
+            selectionPage = nil
+            selectionClearToken &+= 1
+        }
         onQuoteInserted?()
     }
 
@@ -1222,5 +1279,40 @@ struct PDFWorkbenchView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - PDF 选区引用页码与防重复插入策略（纯值，可单测）
+
+enum DuoPDFQuotePolicy {
+    /// 引用插入后的待引用选区缓冲（清空）。
+    static let selectionBufferAfterInsert = ""
+
+    /// 引用页码：优先取选区真实所在页，缺失时退回当前视口页码；统一夹取到 `1...pageCount`。
+    static func resolvedQuotePage(selectionPage: Int?, viewportPage: Int, pageCount: Int) -> Int {
+        let preferred = selectionPage ?? viewportPage
+        return DuoFoldEscalationPlanner.clampedPDFPage(preferred, pageCount: max(1, pageCount))
+    }
+}
+
+/// 「引用到输入框」防连点护栏：`debounceInterval` 内的重复点击直接忽略。
+struct DuoPDFQuoteInsertionGuard: Equatable, Sendable {
+    static let debounceInterval: TimeInterval = 0.8
+
+    private(set) var lastInsertedAt: Date?
+
+    init(lastInsertedAt: Date? = nil) {
+        self.lastInsertedAt = lastInsertedAt
+    }
+
+    mutating func shouldInsert(now: Date = Date()) -> Bool {
+        if let last = lastInsertedAt {
+            let elapsed = now.timeIntervalSince(last)
+            if elapsed >= 0 && elapsed < Self.debounceInterval {
+                return false
+            }
+        }
+        lastInsertedAt = now
+        return true
     }
 }

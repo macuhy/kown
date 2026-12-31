@@ -533,6 +533,10 @@ struct EmptyStateCard: View {
                 // 很矮的窗口把启用入口收进标题行，下面才能露出示例提问。
                 if dense {
                     settingsHeroButton
+                    // 极矮窗口（外屏横屏）也保留预览舞台入口：标题行尾部 44pt 图标按钮。
+                    if storePreviewEntryStyle == .icon {
+                        storePreviewStageIconButton
+                    }
                 }
             }
 
@@ -555,10 +559,16 @@ struct EmptyStateCard: View {
                     }
                 }
 
-                if !compact {
+                switch storePreviewEntryStyle {
+                case .card:
                     StageGlanceCompactEntryButton {
                         showStorePreviewStage = true
                     }
+                case .capsule:
+                    // 矮窗口（Duo 内屏横屏 ~669 / 外屏竖屏 ~678）不再永远隐藏入口，改为单行精巧胶囊。
+                    storePreviewStageCapsule
+                case .icon:
+                    EmptyView()
                 }
             }
         }
@@ -687,6 +697,56 @@ struct EmptyStateCard: View {
     }
 
     /// 空会话介绍卡上的模型入口。很矮的窗口把它放进标题行，普通矮窗口仍放在说明下面。
+    /// 预览舞台入口样式：按滚动区高度在完整入口 / 精巧胶囊 / 图标按钮之间切换，任何高度都可达。
+    private var storePreviewEntryStyle: EmptyStateLayout.StorePreviewStageEntryStyle {
+        EmptyStateLayout.storePreviewStageEntryStyle(availableHeight: availableHeight)
+    }
+
+    /// 矮窗口单行预览舞台胶囊（视觉 ~30pt，热区 44pt）。
+    private var storePreviewStageCapsule: some View {
+        Button {
+            showStorePreviewStage = true // pragma: allowlist secret
+        } label: {
+            HStack(spacing: 6) {
+                StageGlanceMicroGridIcon(size: 12)
+                Text("预览舞台 · 四个 AI 一眼看结论")
+                    .font(.caption2.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .foregroundStyle(modeTint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(modeTint.opacity(0.10), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(modeTint.opacity(0.22), lineWidth: 1)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("打开 Store 预览舞台")
+        .accessibilityIdentifier("kown.emptyState.stageGlancePreview")
+    }
+
+    /// 极矮窗口标题行尾部的预览舞台图标按钮。
+    private var storePreviewStageIconButton: some View {
+        Button {
+            showStorePreviewStage = true // pragma: allowlist secret
+        } label: {
+            StageGlanceMicroGridIcon(size: 14)
+                .frame(width: 32, height: 32)
+                .background(modeTint.opacity(0.12), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("打开 Store 预览舞台")
+        .accessibilityIdentifier("kown.emptyState.stageGlancePreview")
+    }
+
     private var settingsHeroButton: some View {
         Button(action: onOpenSettings) {
             Label(enabledProviders.isEmpty ? "启用模型" : "配置模型", systemImage: "slider.horizontal.3")
@@ -1191,6 +1251,14 @@ struct EmptyStateCard: View {
         }
     }
 
+    /// 点击示例提问：先填入草稿；0 个已启用模型时顺势弹出 60 秒快配向导，配好即可直接发送。
+    private func useSamplePrompt(_ prompt: String) {
+        onUseSamplePrompt(prompt)
+        if EmptyStateSamplePromptPolicy.shouldPresentOnboarding(enabledProvidersCount: enabledProviders.count) {
+            showOnboardingWizard = true // pragma: allowlist secret
+        }
+    }
+
     private func samplePromptChip(
         _ prompt: String,
         compact: Bool = false,
@@ -1200,7 +1268,7 @@ struct EmptyStateCard: View {
     ) -> some View {
         let cardCorner: CGFloat = dense ? 12 : (compact ? 14 : 16)
         return Button {
-            onUseSamplePrompt(prompt)
+            useSamplePrompt(prompt)
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.up.right")
@@ -1565,5 +1633,13 @@ private struct FlowLayout: Layout {
         let ideal = subview.sizeThatFits(.unspecified)
         guard maxWidth.isFinite, ideal.width > maxWidth else { return ideal }
         return subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: ideal.height))
+    }
+}
+
+/// 空会话示例提问的冷启动策略。
+enum EmptyStateSamplePromptPolicy {
+    /// 0 个已启用模型时，点示例提问在填入草稿后弹出快配向导。
+    static func shouldPresentOnboarding(enabledProvidersCount: Int) -> Bool {
+        enabledProvidersCount <= 0
     }
 }

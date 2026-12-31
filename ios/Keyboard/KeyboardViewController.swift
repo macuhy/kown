@@ -50,6 +50,13 @@ final class KeyboardViewController: UIInputViewController {
         model.autoReplyFromLatestScreenshot()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // 切走自定义键盘(地球键 / 收起 / 换宿主 App)时立刻停掉流式请求:
+        // 释放 SSE 连接和缓冲,键盘扩展只有约 48MB 内存额度,后台继续跑容易被系统直接杀掉。
+        model.cancel()
+    }
+
     override func updateViewConstraints() {
         super.updateViewConstraints()
         // 面板高度 ~260pt:挂到 window 后再加约束,优先级 999 避免和系统约束打架。

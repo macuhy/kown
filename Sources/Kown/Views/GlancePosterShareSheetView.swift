@@ -92,6 +92,8 @@ struct PosterGlanceShareRequest: Identifiable, Sendable {
 /// 高清「四个 AI，一眼看结论」社交海报工坊弹窗：支持 6 款皮肤色卡秒切、4 大社媒画幅比例、创作者 IP 二维码与一键配套发帖文案。
 struct GlancePosterShareSheetView: View {
     let request: PosterGlanceShareRequest
+    /// 内嵌于工作台 / 社媒总控台时由父容器注入：「完成」与 `Esc` 返回上一级而非系统 dismiss 关掉整个工作台。
+    let onClose: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -107,12 +109,16 @@ struct GlancePosterShareSheetView: View {
     @State private var previewViewportWidth: CGFloat = 460
     @State private var previewViewportHeight: CGFloat = 580
     @State private var sheetContainerWidth: CGFloat = 0
+    // 外屏紧凑单列「看预览也能打字」：软键盘弹起或手动收起时预览缩为顶部迷你横条
+    @State private var isSoftKeyboardVisible = false
+    @State private var userCollapsedPreview = false
     #if os(iOS)
     @State private var activityPayload: PosterGlanceActivityPayload?
     #endif
 
-    init(request: PosterGlanceShareRequest) {
+    init(request: PosterGlanceShareRequest, onClose: (() -> Void)? = nil) {
         self.request = request
+        self.onClose = onClose
         let initialTurn = request.initialTurn ?? Turn(prompt: "", systemPrompt: "")
         let savedCreator = SocialPosterCreatorStore.load()
         let initialOptions = PosterGlanceRenderOptions(
@@ -183,7 +189,7 @@ struct GlancePosterShareSheetView: View {
                 sheetContainerWidth = width
             }
         }
-        .kownEraseToAnyView()
+        .kownTrackSoftKeyboard(isVisible: $isSoftKeyboardVisible)
         #if os(macOS)
         .frame(minWidth: 780, idealWidth: 1020, minHeight: 640, idealHeight: 780)
         #else
@@ -250,7 +256,7 @@ struct GlancePosterShareSheetView: View {
         .kownEraseToAnyView()
 
         let doneBtn = Button {
-            dismiss()
+            SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
         } label: {
             Text("完成")
                 .font(.subheadline.weight(.semibold))
@@ -316,46 +322,145 @@ struct GlancePosterShareSheetView: View {
         .kownEraseToAnyView()
     }
     #else
+    /// iOS 自适应主体：7.6" 内屏 / 宽幅（≥ 600pt）左右双栏实时预览 + 右侧调参；外屏紧凑单列去除同向嵌套 ScrollView。
     private var iosAdaptiveBody: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                previewStage
-                controlsPanel
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-            }
-            .padding(.top, 12)
+        let layout = GlancePosterWorkshopLayout.resolve(
+            posture: duoContext.posture,
+            containerWidth: sheetContainerWidth
+        )
+        if layout.usesDualPane {
+            return iosDualPaneBody(layout: layout)
         }
-        .kownSocialScrollKeyboardDismiss()
-        .background(Color.platformWindowBackground)
+        return iosCompactBody
+    }
+
+    private func iosDualPaneBody(layout: GlancePosterWorkshopLayout) -> AnyView {
+        HStack(spacing: 0) {
+            previewStage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ZStack {
+                Color.platformWindowBackground
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(width: 1)
+                    .padding(.vertical, 20)
+            }
+            .frame(width: layout.gutterWidth)
+            ScrollView {
+                controlsPanel
+                    .padding(16)
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .frame(width: layout.controlsWidth)
+            .background(Color.platformWindowBackground)
+        }
+        .kownEraseToAnyView()
+    }
+
+    /// 外屏紧凑单列：单一纵向 ScrollView（预览不再自带同向 ScrollView）；
+    /// 预览条与大预览均为可选分支，键盘弹起切换时调参区身份稳定、不丢输入焦点。
+    private var iosCompactBody: AnyView {
+        let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
+            usesCompactLayout: true,
+            keyboardVisible: isSoftKeyboardVisible,
+            userCollapsed: userCollapsedPreview
+        )
+        return VStack(spacing: 0) {
+            if collapsed {
+                glanceMiniPreviewStrip
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider()
+            }
+            ScrollView {
+                VStack(spacing: 18) {
+                    if !collapsed {
+                        SocialWorkshopCollapsePreviewButton(tint: activeSkin.swatchPrimary.color) {
+                            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
+                        }
+                        previewStageContent(availableHeight: 460)
+                            .background(previewStageBackdrop)
+                    }
+                    controlsPanel
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
+                }
+                .padding(.top, collapsed ? 12 : 4)
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                if width > 100, abs(previewViewportWidth - width) > 1 {
+                    previewViewportWidth = width
+                }
+            }
+            .background(Color.platformWindowBackground)
+        }
+        .animation(.easeInOut(duration: 0.22), value: collapsed)
+        .kownEraseToAnyView()
+    }
+
+    private var glanceMiniPreviewStrip: AnyView {
+        let resolved = resolvedOutput
+        let fixed = activeFixedCanvasSize
+        let thumbHeight = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight
+        let thumbWidth: CGFloat = {
+            guard let fixed, fixed.height > 0 else { return 80 }
+            return min(160, fixed.width * thumbHeight / fixed.height)
+        }()
+        let thumbnail = PosterGlanceFittedPreview(
+            payload: resolved.payload,
+            options: options,
+            canvasWidth: activeCanvasWidth,
+            fixedCanvasSize: fixed,
+            availableWidth: thumbWidth,
+            availableHeight: thumbHeight
+        )
+        .kownEraseToAnyView()
+        return SocialWorkshopMiniPreviewStrip(
+            thumbnail: thumbnail,
+            title: "实时预览 · \(activeSkin.shortName)",
+            subtitle: isSoftKeyboardVisible ? "边打字边看效果，收起键盘恢复大图" : "已收起预览，点右侧按钮恢复大图",
+            tint: activeSkin.swatchPrimary.color
+        ) {
+            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
+        }
         .kownEraseToAnyView()
     }
     #endif
 
     // MARK: - 实时海报预览舞台
 
-    private var previewStage: some View {
+    /// 预览舞台内容（不含滚动容器）：双栏 / 桌面由 `previewStage` 包一层独立 ScrollView，外屏紧凑态直接嵌入单一纵向 ScrollView。
+    private func previewStageContent(availableHeight: CGFloat) -> some View {
         let resolved = resolvedOutput
-        return ScrollView([.vertical]) {
-            VStack(spacing: 14) {
-                previewStageHeader
-                PosterGlanceFittedPreview(
-                    payload: resolved.payload,
-                    options: options,
-                    canvasWidth: activeCanvasWidth,
-                    fixedCanvasSize: activeFixedCanvasSize,
-                    availableWidth: max(220, previewViewportWidth - (isCompactHeader ? 28 : 40)),
-                    availableHeight: max(280, min(isCompactHeader ? 460 : previewViewportHeight, previewViewportHeight) - 110)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .shadow(color: Color.black.opacity(0.22), radius: 22, x: 0, y: 12)
-                .kownEraseToAnyView()
+        return VStack(spacing: 14) {
+            previewStageHeader
+            PosterGlanceFittedPreview(
+                payload: resolved.payload,
+                options: options,
+                canvasWidth: activeCanvasWidth,
+                fixedCanvasSize: activeFixedCanvasSize,
+                availableWidth: max(220, previewViewportWidth - (isCompactHeader ? 28 : 40)),
+                availableHeight: max(280, availableHeight - 110)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: Color.black.opacity(0.22), radius: 22, x: 0, y: 12)
+            .kownEraseToAnyView()
 
-                sanitizationBadge(report: resolved.report)
-                    .padding(.horizontal, 16)
-            }
-            .padding(.vertical, 16)
-            .frame(maxWidth: .infinity)
+            sanitizationBadge(report: resolved.report)
+                .padding(.horizontal, 16)
+        }
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .kownEraseToAnyView()
+    }
+
+    private var previewStage: some View {
+        ScrollView([.vertical]) {
+            previewStageContent(
+                availableHeight: min(isCompactHeader ? 460 : previewViewportHeight, previewViewportHeight)
+            )
         }
         .kownEraseToAnyView()
         .background(previewStageBackdrop)
@@ -1274,6 +1379,27 @@ struct GlancePosterShareSheetView: View {
 }
 
 /// 按预览舞台可用宽高比等比缩放海报画布，保证 1:1 / 3:4 / 9:16 / 16:9 在窄屏 iPhone 与桌面宽屏都能完整一屏看清。
+/// 海报工坊 iOS 布局：7.6" 内屏 / 宽幅启用左右双栏实时预览 + 右侧调参（内屏中央 24pt 折痕槽），外屏紧凑单列。
+struct GlancePosterWorkshopLayout: Equatable, Sendable {
+    let usesDualPane: Bool
+    let gutterWidth: CGFloat
+    let controlsWidth: CGFloat
+
+    static let minimumControlsWidth: CGFloat = 300
+    static let maximumControlsWidth: CGFloat = 392
+
+    static func resolve(posture: DuoDisplayPosture, containerWidth: CGFloat) -> GlancePosterWorkshopLayout {
+        guard SocialStudioSheetChromeSpec.usesDualPane(posture: posture, containerWidth: containerWidth),
+              containerWidth.isFinite, containerWidth > 0 else {
+            return GlancePosterWorkshopLayout(usesDualPane: false, gutterWidth: 0, controlsWidth: 0)
+        }
+        let gutter: CGFloat = posture == .innerUnfolded ? iPhoneDuoSpec.innerHingeSafeGutter : 1
+        let usable = max(0, containerWidth - gutter)
+        let controls = min(maximumControlsWidth, max(minimumControlsWidth, (usable * 0.46).rounded()))
+        return GlancePosterWorkshopLayout(usesDualPane: true, gutterWidth: gutter, controlsWidth: controls)
+    }
+}
+
 private struct PosterGlanceFittedPreview: View {
     let payload: PosterGlancePayload
     let options: PosterGlanceRenderOptions

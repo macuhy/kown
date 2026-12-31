@@ -3,6 +3,7 @@ import SwiftUI
 /// iPhone Duo「外屏速查 → 物理展开一键升舱（Fold-to-Escalate）」非侵入式顶部胶囊横幅：
 /// 监测到 `.outerCompact -> .innerUnfolded` 展开跃迁且当前 `.direct` 会话已有最近一轮回答时滑出，
 /// 支持一键「升舱双模型并排对比」（复用首模型回答省 50% Token）或「转议会多模型裁决」，可随时忽略或 8 秒自动轻收。
+/// 触摸 / 悬停 / 辅助功能聚焦横幅时通过 `onInteractionChanged(true)` 通知外层暂停自动倒计时，松手后恢复。
 struct FoldEscalationBannerView: View {
     let candidate: DuoFoldEscalationCandidate
     let isEscalatingCompare: Bool
@@ -10,8 +11,30 @@ struct FoldEscalationBannerView: View {
     var onEscalateCompare: () -> Void
     var onEscalateCouncil: () -> Void
     var onDismiss: () -> Void
+    /// 用户正在与横幅交互（`true`）或交互结束（`false`）。缺省 nil 保持旧调用方零改动。
+    var onInteractionChanged: ((Bool) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @AccessibilityFocusState private var isAccessibilityFocused: Bool
+    @State private var isTouching = false
+
+    init(
+        candidate: DuoFoldEscalationCandidate,
+        isEscalatingCompare: Bool,
+        errorMessage: String?,
+        onEscalateCompare: @escaping () -> Void,
+        onEscalateCouncil: @escaping () -> Void,
+        onDismiss: @escaping () -> Void,
+        onInteractionChanged: ((Bool) -> Void)? = nil
+    ) {
+        self.candidate = candidate
+        self.isEscalatingCompare = isEscalatingCompare
+        self.errorMessage = errorMessage
+        self.onEscalateCompare = onEscalateCompare
+        self.onEscalateCouncil = onEscalateCouncil
+        self.onDismiss = onDismiss
+        self.onInteractionChanged = onInteractionChanged
+    }
 
     private var compareTint: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
     private var compareSolidFill: Color { KownSemanticContrast.compareSolidButtonFill(for: colorScheme) }
@@ -102,8 +125,29 @@ struct FoldEscalationBannerView: View {
                 .strokeBorder(compareTint.opacity(0.24), lineWidth: 1)
         }
         .shadow(color: compareTint.opacity(0.10), radius: 12, x: 0, y: 5)
+        .kownEraseToAnyView()
+        // 手指按住横幅（含按钮）期间暂停 8 秒倒计时；零距离拖动手势与按钮点击并行识别，不吞点击。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard !isTouching else { return }
+                    isTouching = true // pragma: allowlist secret
+                    onInteractionChanged?(true)
+                }
+                .onEnded { _ in
+                    isTouching = false
+                    onInteractionChanged?(false)
+                }
+        )
+        .onHover { hovering in
+            onInteractionChanged?(hovering)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("kown.foldEscalationBanner")
+        .accessibilityFocused($isAccessibilityFocused)
+        .onChange(of: isAccessibilityFocused) { _, focused in
+            onInteractionChanged?(focused)
+        }
         .kownEraseToAnyView()
     }
 

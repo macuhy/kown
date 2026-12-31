@@ -834,16 +834,66 @@ enum AnswerImageExporter {
         return copy(renderer)
     }
 
+    /// 长图里用户附图的最长边像素上限：长图内附图只以缩略尺寸展示，按 ImageIO 缩略降采样预加载，
+    /// 避免多张 12MP 原图全尺寸解码后再被 ImageRenderer 二次缩放，拖慢甚至卡死主线程。
+    static let sessionImageMaxPixelSize: Int = 1_024
+
     /// 整会话 → 一张长图,复制到剪贴板。
+    /// 附图走 ImageIO 缩略降采样，渲染走单遍「测尺寸 + 绘制」，不再双遍全尺寸同步渲染。
     @discardableResult @MainActor
     static func copySessionToClipboard(conversation: Conversation) -> Bool {
         var map: [UUID: [PlatformImage]] = [:]
         for turn in conversation.turns {
-            let imgs = preloadImages(turn)
+            let imgs = preloadImages(turn, maxPixelSize: sessionImageMaxPixelSize)
             if !imgs.isEmpty { map[turn.id] = imgs }
         }
         let renderer = ImageRenderer(content: ShareSessionCard(conversation: conversation, preloaded: map))
         return copy(renderer)
+    }
+
+    /// 整会话长图的异步版本：附图在后台线程按 ImageIO 缩略降采样解码，每轮准备之间 `Task.yield()` 让出主线程，
+    /// 长会话导出期间界面仍可滚动与响应点击；最终 ImageRenderer 仍按要求在主线程单遍渲染。
+    @discardableResult @MainActor
+    static func copySessionToClipboardAsync(conversation: Conversation) async -> Bool {
+        var map: [UUID: [PlatformImage]] = [:]
+        for turn in conversation.turns {
+            let urls = (turn.images ?? []).map { ConversationImageStore.url(for: $0.fileName) }
+            if !urls.isEmpty {
+                let maxPixel = sessionImageMaxPixelSize
+                let decoded: [CGImage] = await Task.detached(priority: .userInitiated) {
+                    urls.compactMap { url in
+                        guard let data = ConversationImageStore.loadData(at: url) else { return nil }
+                        return AnswerImageExporter.downsampledCGImage(data: data, maxPixelSize: maxPixel)
+                    }
+                }.value
+                let imgs = decoded.map(platformImage(from:))
+                if !imgs.isEmpty { map[turn.id] = imgs }
+            }
+            await Task.yield()
+        }
+        let renderer = ImageRenderer(content: ShareSessionCard(conversation: conversation, preloaded: map))
+        return copy(renderer)
+    }
+
+    /// ImageIO 缩略降采样解码：只解码到 `maxPixelSize` 最长边，并应用 EXIF 方向（线程安全，可在后台调用）。
+    nonisolated static func downsampledCGImage(data: Data, maxPixelSize: Int) -> CGImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize)
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+    }
+
+    private static func platformImage(from cgImage: CGImage) -> PlatformImage {
+        #if os(macOS)
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        #else
+        return UIImage(cgImage: cgImage)
+        #endif
     }
 
     /// 整会话 → 多页 PDF(矢量文字、全文不截断)。失败返回 nil。
@@ -971,27 +1021,61 @@ enum AnswerImageExporter {
     }
 
     /// 同步预加载某轮的用户附图(ImageRenderer 同步渲染,不能依赖异步 .task)。
+    /// 传入 `maxPixelSize` 时走 ImageIO 缩略降采样，避免整会话长图把每张原图全尺寸解码。
     @MainActor
-    private static func preloadImages(_ turn: Turn) -> [PlatformImage] {
+    private static func preloadImages(_ turn: Turn, maxPixelSize: Int? = nil) -> [PlatformImage] {
         (turn.images ?? []).compactMap { meta in
             let url = ConversationImageStore.url(for: meta.fileName)
             guard let data = ConversationImageStore.loadData(at: url) else { return nil }
+            if let maxPixelSize, let cg = downsampledCGImage(data: data, maxPixelSize: maxPixelSize) {
+                return platformImage(from: cg)
+            }
             return PlatformImage(data: data)
         }
+    }
+
+    /// 单遍渲染：在同一次 `render` 回调里拿到内容点尺寸、按安全像素预算挑选倍率并直接绘制到位图，
+    /// 取代「先量一遍尺寸、再整图渲染一遍」的双遍全尺寸同步渲染。
+    @MainActor
+    static func renderSinglePass<V: View>(_ renderer: ImageRenderer<V>) -> (image: CGImage, pointSize: CGSize, scale: CGFloat)? {
+        var output: (image: CGImage, pointSize: CGSize, scale: CGFloat)?
+        renderer.render { size, draw in
+            guard size.width > 1, size.height > 1,
+                  size.width.isFinite, size.height.isFinite else { return }
+            let scale = AnswerCardExportLayout.renderScale(for: size)
+            let pixelWidth = Int((size.width * scale).rounded(.up))
+            let pixelHeight = Int((size.height * scale).rounded(.up))
+            guard pixelWidth > 0, pixelHeight > 0,
+                  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(
+                      data: nil,
+                      width: pixelWidth,
+                      height: pixelHeight,
+                      bitsPerComponent: 8,
+                      bytesPerRow: 0,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return }
+            context.interpolationQuality = .high
+            context.scaleBy(x: scale, y: scale)
+            draw(context)
+            if let image = context.makeImage() {
+                output = (image, size, scale)
+            }
+        }
+        return output
     }
 
     /// 把渲染结果以高 DPI 写进系统剪贴板（macOS 同时写入 PNG 数据与 NSImage，iOS 校验非空位图后写入 UIPasteboard）。
     @MainActor
     private static func copy<V: View>(_ renderer: ImageRenderer<V>) -> Bool {
-        // 先量一遍内容点尺寸,据此挑高 DPI scale。整会话长图很高,固定倍率可能超过
+        // 单遍渲染:同一次 render 回调内量内容点尺寸并据此挑高 DPI scale。整会话长图很高,固定倍率可能超过
         // CoreGraphics / Metal 的位图上限(~16384px)导致空白图;按安全像素预算自动封顶。
-        var contentSize: CGSize = .zero
-        renderer.render { size, _ in contentSize = size }
-        guard contentSize.width > 1, contentSize.height > 1 else { return false }
-        renderer.scale = AnswerCardExportLayout.renderScale(for: contentSize)
+        guard let rendered = renderSinglePass(renderer) else { return false }
+        let cg = rendered.image
+        let contentSize = rendered.pointSize
 
         #if os(macOS)
-        guard let cg = renderer.cgImage else { return false }
         let nsImage = NSImage(cgImage: cg, size: contentSize)
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -1008,10 +1092,8 @@ enum AnswerImageExporter {
         }
         return pb.writeObjects([nsImage])
         #else
-        guard let ui = renderer.uiImage,
-              ui.cgImage != nil,
-              ui.size.width > 0,
-              ui.size.height > 0 else { return false }
+        let ui = UIImage(cgImage: cg, scale: rendered.scale, orientation: .up)
+        guard ui.size.width > 0, ui.size.height > 0 else { return false }
         UIPasteboard.general.image = ui
         return true
         #endif
@@ -1374,7 +1456,11 @@ enum PosterGlanceBuilder {
             )
         }
 
-        markDissentingCards(&cards)
+        // 与对话内「一眼看结论」速览卡同源：优先复用 InlineGlanceBuilder 的极性、结论词与多数/少数派判定，
+        // 彻底消除「速览卡写『不能』、点开海报却变成『看情况』」的自相矛盾；Debate 末轮文本与速览源不同，保留海报本地提炼。
+        if !applyInlineGlanceVerdicts(from: turn, mode: mode, to: &cards) {
+            markDissentingCards(&cards)
+        }
 
         let title = defaultPosterTitle(modelCount: max(cards.count, 1))
         let summary = buildBannerSummary(cards: cards, labelMode: labelMode)
@@ -1393,6 +1479,48 @@ enum PosterGlanceBuilder {
             cards: cards,
             hasCustomBannerSummary: false
         )
+    }
+
+    /// 把速览卡极性映射为海报极性。
+    static func posterPolarity(from inline: InlineGlancePolarity) -> PosterGlanceStancePolarity {
+        switch inline {
+        case .affirmative: return .positive
+        case .negative: return .negative
+        case .cautious: return .conditional
+        case .neutral: return .neutral
+        }
+    }
+
+    /// 海报与速览卡同源的前提：非 Debate（或 Debate 无轮次数据）时，两者读取同一份 `turn.responses`。
+    static func sharesInlineGlanceSource(turn: Turn, mode: ConversationMode) -> Bool {
+        guard mode == .debate else { return true }
+        return (turn.debateRounds ?? []).isEmpty
+    }
+
+    /// 用 `InlineGlanceBuilder` 的同源结论覆盖海报卡片的结论词 / 极性 / 少数派标记。成功覆盖返回 true。
+    @discardableResult
+    static func applyInlineGlanceVerdicts(
+        from turn: Turn,
+        mode: ConversationMode,
+        to cards: inout [PosterGlanceCardItem]
+    ) -> Bool {
+        guard sharesInlineGlanceSource(turn: turn, mode: mode),
+              let inline = InlineGlanceBuilder.build(turn: turn, maxPanels: mode == .compare ? 2 : nil) else {
+            return false
+        }
+        let cellsByID = Dictionary(inline.cells.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var matched = 0
+        for idx in cards.indices {
+            guard !cards[idx].hasError, let cell = cellsByID[cards[idx].id] else {
+                cards[idx].isDissenting = false
+                continue
+            }
+            cards[idx].verdict = cell.verdictWord
+            cards[idx].polarity = posterPolarity(from: cell.polarity)
+            cards[idx].isDissenting = cell.isMinority
+            matched += 1
+        }
+        return matched == inline.cells.count
     }
 
     /// 从单条回答原文中提炼超大结论词、精炼一句话理由以及立场极性。
@@ -1429,8 +1557,18 @@ enum PosterGlanceBuilder {
 
         let dissenters = valid.filter(\.isDissenting)
         let majority = valid.filter { !$0.isDissenting }
+        let stanceCards = valid.filter { $0.polarity != .neutral }
+
+        // 开放题 / 代码题：全部无明确立场，与速览卡一致改称「方案速览」，不再硬凑「一致」。
+        if stanceCards.isEmpty {
+            return "\(valid.count) 个 AI 方案速览"
+        }
 
         if dissenters.isEmpty || majority.isEmpty {
+            let neutralCount = valid.count - stanceCards.count
+            if neutralCount > 0 {
+                return "\(stanceCards.count) 个说\(representativeVerdict(of: stanceCards))，\(neutralCount) 个未明确表态"
+            }
             let leadVerdict = representativeVerdict(of: valid)
             return "\(valid.count) 个一致：\(leadVerdict)"
         }
@@ -1487,6 +1625,10 @@ enum PosterGlanceBuilder {
         if let verdictRationale = turn.compareVerdict?.rationale ?? turn.councilVotes?.rationale,
            let concise = compactBannerClause(verdictRationale, maxChars: 16) {
             return "焦点：\(concise)"
+        }
+        let valid = cards.filter { !$0.hasError }
+        if !valid.isEmpty, valid.allSatisfy({ $0.polarity == .neutral }) {
+            return "多模型方案速览 · 点看对比"
         }
         return "共识：各模型核心判断一致"
     }
@@ -1716,20 +1858,20 @@ enum PosterGlanceBuilder {
         let validIndices = cards.indices.filter { !cards[$0].hasError }
         guard validIndices.count >= 2 else { return }
 
-        // 按「极性（若非中性）或精确结论词」分组
-        func bucketKey(for card: PosterGlanceCardItem) -> String {
+        // 只按明确立场（肯定 / 否定 / 条件）分组；中性回答（开放题 / 代码题）不参与分歧，与速览卡规则一致。
+        func bucketKey(for card: PosterGlanceCardItem) -> String? {
             switch card.polarity {
             case .negative, .positive, .conditional:
                 return card.polarity.rawValue
             case .neutral, .error:
-                return "v:\(card.verdict)"
+                return nil
             }
         }
 
         var groups: [String: [Int]] = [:]
         var groupOrder: [String] = []
         for idx in validIndices {
-            let key = bucketKey(for: cards[idx])
+            guard let key = bucketKey(for: cards[idx]) else { continue }
             if groups[key] == nil {
                 groupOrder.append(key)
             }
@@ -1749,7 +1891,8 @@ enum PosterGlanceBuilder {
         }
 
         for idx in validIndices {
-            cards[idx].isDissenting = (bucketKey(for: cards[idx]) != majorityKey)
+            guard let key = bucketKey(for: cards[idx]) else { continue }
+            cards[idx].isDissenting = (key != majorityKey)
         }
     }
 

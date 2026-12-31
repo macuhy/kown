@@ -147,40 +147,123 @@ struct TeleprompterDuoLayout: Equatable, Sendable {
     let creaseHeight: CGFloat
     /// 下半屏盲操控制台分配高度（pt）。
     let lowerConsoleHeight: CGFloat
+    /// 7.6" 内屏纵向折痕（左右分屏）态自动退回全屏提词，并提示「旋转机身半折即可启用近镜头双屏提词」。
+    let showsRotateForSplitHint: Bool
+
+    /// 纵向折痕态的引导文案。
+    static let rotateForSplitHintText = "旋转机身半折即可启用近镜头双屏提词"
+    /// 上半屏滚词区最小高度（保证至少 3 行大字）。
+    static let minimumUpperHeight: CGFloat = 160
+    /// 下半屏盲操控制台最小高度。
+    static let minimumLowerHeight: CGFloat = 120
+    /// 无物理折痕（手动强制双屏）时的上半屏比例。
+    static let forcedSplitUpperRatio: CGFloat = 0.54
+
+    init(
+        usesNearCameraSplit: Bool,
+        upperTeleprompterHeight: CGFloat,
+        creaseHeight: CGFloat,
+        lowerConsoleHeight: CGFloat,
+        showsRotateForSplitHint: Bool = false
+    ) {
+        self.usesNearCameraSplit = usesNearCameraSplit
+        self.upperTeleprompterHeight = upperTeleprompterHeight
+        self.creaseHeight = creaseHeight
+        self.lowerConsoleHeight = lowerConsoleHeight
+        self.showsRotateForSplitHint = showsRotateForSplitHint
+    }
 
     /// 根据当前 `iPhoneDuoLayoutContext` 与容器尺寸解算近镜头双屏布局。
-    /// - 在 iPhone Duo 7.6" 内屏展开态（`posture == .innerUnfolded`）默认自动启用；
-    /// - 也支持创作者在任意设备上手动开启预览/分屏录制。
+    /// - 仅在 7.6" 内屏横向折痕态（上下半折桌面支架，窗口竖长 `height > width`）自动启用，或用户显式开启双屏；
+    /// - 纵向折痕（左右分屏）态自动采用全屏提词并给出旋转引导；
+    /// - 提供 `containerOriginInWindow` 与 `windowMidline`（窗口 `.global` 坐标）时，24pt 折痕带中心精确对齐物理中线，
+    ///   不再写死局部 54% / 46%，避免最后一行台词掉进弯折处。
     static func resolve(
         context: iPhoneDuoLayoutContext,
         containerSize: CGSize,
-        forceDuoSplit: Bool = false
+        forceDuoSplit: Bool = false,
+        containerOriginInWindow: CGFloat? = nil,
+        windowMidline: CGFloat? = nil
     ) -> TeleprompterDuoLayout {
-        let shouldSplit = context.isInnerUnfolded || forceDuoSplit
         let safeHeight = containerSize.height.isFinite && containerSize.height > 0
             ? containerSize.height
             : max(600, context.containerSize.height)
+        let windowSize = context.containerSize.width > 0 && context.containerSize.height > 0
+            ? context.containerSize
+            : containerSize
+        let axis = DuoInterpreterSessionState.resolveSplitAxis(posture: context.posture, containerSize: windowSize)
+        let hasPhysicalHorizontalCrease = context.isInnerUnfolded && axis == .horizontalCrease
+        let shouldSplit = hasPhysicalHorizontalCrease || forceDuoSplit
 
         guard shouldSplit else {
             return TeleprompterDuoLayout(
                 usesNearCameraSplit: false,
                 upperTeleprompterHeight: safeHeight,
                 creaseHeight: 0,
-                lowerConsoleHeight: 0
+                lowerConsoleHeight: 0,
+                showsRotateForSplitHint: context.isInnerUnfolded && axis == .verticalCrease
             )
         }
 
         let crease = creaseSafeHeight
         let usable = max(240, safeHeight - crease)
-        // 上半屏紧贴前置镜头占 54% 给大字滚词，下半屏占 46% 放超大盲操控制台
-        let upper = (usable * 0.54).rounded()
-        let lower = max(120, usable - upper)
+        var upper: CGFloat
+        if hasPhysicalHorizontalCrease {
+            // 物理折痕：以窗口真实中线为准；缺失全局度量时退回容器局部中线。
+            var center = safeHeight / 2
+            if let origin = containerOriginInWindow, let midline = windowMidline,
+               origin.isFinite, midline.isFinite {
+                center = midline - origin
+            }
+            upper = (center - crease / 2).rounded()
+        } else {
+            upper = (usable * forcedSplitUpperRatio).rounded()
+        }
+        let upperCap = max(minimumUpperHeight, usable - minimumLowerHeight)
+        upper = min(max(upper, minimumUpperHeight), upperCap)
+        let lower = max(minimumLowerHeight, usable - upper)
         return TeleprompterDuoLayout(
             usesNearCameraSplit: true,
             upperTeleprompterHeight: upper,
             creaseHeight: crease,
             lowerConsoleHeight: lower
         )
+    }
+}
+
+/// 盲拍防误触「返回分镜」二次确认：录制滚词 / 倒计时期间第一次点击仅武装，
+/// `confirmWindow` 秒内再点一次才真正退出，防止盲拍误碰中断录制。
+struct TeleprompterExitConfirmation: Equatable, Sendable {
+    static let confirmWindow: TimeInterval = 3
+
+    private(set) var armedAt: Date?
+
+    init(armedAt: Date? = nil) {
+        self.armedAt = armedAt
+    }
+
+    func isArmed(at now: Date = Date()) -> Bool {
+        guard let armedAt else { return false }
+        let elapsed = now.timeIntervalSince(armedAt)
+        return elapsed >= 0 && elapsed <= Self.confirmWindow
+    }
+
+    /// 登记一次「返回分镜」点击，返回 `true` 表示应立即退出。
+    mutating func registerExitTap(isRecordingActive: Bool, now: Date = Date()) -> Bool {
+        guard isRecordingActive else {
+            armedAt = nil
+            return true
+        }
+        if isArmed(at: now) {
+            armedAt = nil
+            return true
+        }
+        armedAt = now
+        return false
+    }
+
+    mutating func disarm() {
+        armedAt = nil
     }
 }
 
@@ -281,6 +364,7 @@ struct ShortVideoTeleprompterView: View {
     @State private var settings: TeleprompterSettings
     @State private var playback = TeleprompterPlaybackState()
     @State private var forceDuoNearCameraSplit = false
+    @State private var exitConfirmation = TeleprompterExitConfirmation()
 
     // 流式大模型精编状态
     @State private var isRefining = false
@@ -296,6 +380,7 @@ struct ShortVideoTeleprompterView: View {
     @State private var refineTask: Task<Void, Never>?
 
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
@@ -341,7 +426,18 @@ struct ShortVideoTeleprompterView: View {
 
     var body: some View {
         let base = rootContainer
-            .onDisappear { cleanupTasks() }
+            .onDisappear {
+                cleanupTasks()
+                DuoScreenAwakeGuard.release(DuoScreenAwakeGuard.teleprompterToken)
+            }
+            .onChange(of: playback.isPlaying) { _, playing in
+                // 滚词期间保持亮屏，暂停 / 退出时恢复系统自动锁屏。
+                if playing {
+                    DuoScreenAwakeGuard.acquire(DuoScreenAwakeGuard.teleprompterToken)
+                } else {
+                    DuoScreenAwakeGuard.release(DuoScreenAwakeGuard.teleprompterToken)
+                }
+            }
             .kownEraseToAnyView()
 
         #if os(macOS)
@@ -1091,7 +1187,9 @@ struct ShortVideoTeleprompterView: View {
             let layout = TeleprompterDuoLayout.resolve(
                 context: duoContext,
                 containerSize: proxy.size,
-                forceDuoSplit: forceDuoNearCameraSplit
+                forceDuoSplit: forceDuoNearCameraSplit,
+                containerOriginInWindow: proxy.frame(in: .global).minY,
+                windowMidline: DuoInterpreterSessionState.windowMidline(viewport: viewportMetrics)
             )
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !playback.isPlaying)) { timeline in
                 teleprompterStageBody(layout: layout)
@@ -1117,11 +1215,58 @@ struct ShortVideoTeleprompterView: View {
 
         return VStack(spacing: 0) {
             standardTeleprompterHeader
+            if layout.showsRotateForSplitHint {
+                rotateForSplitHintRow
+            }
             teleprompterReadingViewport(height: nil, isDuoUpperHalf: false)
             standardTeleprompterControlsBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
+    }
+
+    /// 纵向折痕（左右分屏）态的轻量旋转引导条。
+    private var rotateForSplitHintRow: AnyView {
+        HStack(spacing: 6) {
+            Image(systemName: "rotate.right")
+                .font(.caption2.weight(.bold))
+            Text(TeleprompterDuoLayout.rotateForSplitHintText)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .foregroundStyle(settings.theme.focusAccentColor)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(Color.white.opacity(0.06))
+        .accessibilityIdentifier("kown.shortVideoTeleprompter.rotateForSplitHint")
+        .kownEraseToAnyView()
+    }
+
+    /// 「返回分镜」：滚词 / 倒计时期间需 3 秒内二次确认，防止盲拍误碰中断录制。
+    private var isRecordingActive: Bool {
+        playback.isPlaying || playback.countdownRemaining > 0
+    }
+
+    private var exitButtonTitle: String {
+        exitConfirmation.isArmed() ? "再点一次返回" : "返回分镜"
+    }
+
+    private func requestExitToStoryboard() {
+        let shouldExit = exitConfirmation.registerExitTap(isRecordingActive: isRecordingActive)
+        if shouldExit {
+            stopPlayback()
+            workbenchMode = .storyboard
+            return
+        }
+        let armedAt = exitConfirmation.armedAt
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(TeleprompterExitConfirmation.confirmWindow))
+            if exitConfirmation.armedAt == armedAt {
+                exitConfirmation.disarm()
+            }
+        }
     }
 
     /// 上半屏（或全屏）高对比度滚词视口：内置光学水平镜像、前置镜头视线引导与黄金视线聚焦带。
@@ -1315,15 +1460,14 @@ struct ShortVideoTeleprompterView: View {
                 .foregroundStyle(.white.opacity(0.75))
             Spacer()
             Button {
-                stopPlayback()
-                workbenchMode = .storyboard
+                requestExitToStoryboard()
             } label: {
-                Text("返回分镜")
+                Text(exitButtonTitle)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(exitConfirmation.isArmed() ? Color.black : Color.white)
                     .padding(.horizontal, 12)
                     .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .background(exitConfirmation.isArmed() ? Color.orange : Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
@@ -1444,15 +1588,14 @@ struct ShortVideoTeleprompterView: View {
     private var standardTeleprompterHeader: AnyView {
         HStack(spacing: 10) {
             Button {
-                stopPlayback()
-                workbenchMode = .storyboard
+                requestExitToStoryboard()
             } label: {
-                Label("返回分镜", systemImage: "chevron.left")
+                Label(exitButtonTitle, systemImage: "chevron.left")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(exitConfirmation.isArmed() ? Color.black : Color.white)
                     .padding(.horizontal, 12)
                     .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .background(exitConfirmation.isArmed() ? Color.orange : Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)

@@ -787,6 +787,13 @@ private struct ResponseHeaderStatusBadge: View {
     }
 }
 
+/// 直播列内层滚动锚点 ID：每列唯一，不与外层会话列表锚点冲突。
+enum ResponseBodyScrollAnchor {
+    static func id(for configID: UUID) -> String {
+        "kown.response.bottom.\(configID)"
+    }
+}
+
 /// 流式正文与滚动区域独立观察子视图：
 /// 始终保持统一的 `ScrollViewReader` 包裹结构，不在 `isStreamingPhase` 变为 `false` 时切换 `if/else`
 /// 分支销毁内部 `ScrollView`，彻底消除流式完成瞬间跳回顶部的体验断裂。
@@ -805,9 +812,19 @@ private struct ResponseBodyScrollView: View {
     /// 每次都强制一次 anchor 解析 + 布局。用它把每列 scrollTo 合并到 ~8Hz。
     @State private var scrollPending = false
 
-    private let collapseThreshold = 1_400
+    /// 与落盘历史卡 `HistoricalResponseCard` 共用 `LongAnswerFoldPolicy`（3200 字 / 360pt），
+    /// 消除流式结束落盘瞬间「1400 字折叠 → 弹开 → 再按另一阈值折叠」的三次变脸跳动。
+    private let collapseThreshold = LongAnswerFoldPolicy.collapseThreshold
     private let minHeightSkipThreshold = 2_000
-    private let collapsedLineLimit = 14
+
+    /// 每列唯一的内层滚动锚点 ID，避免与外层会话列表的 `"bottom"` 锚点冲突导致整屏误滚。
+    private var bottomAnchorID: String {
+        Self.bottomAnchorID(for: config.id)
+    }
+
+    static func bottomAnchorID(for configID: UUID) -> String {
+        ResponseBodyScrollAnchor.id(for: configID)
+    }
 
     private var isStreamingPhase: Bool {
         if case .streaming = state.phase { return true }
@@ -842,10 +859,12 @@ private struct ResponseBodyScrollView: View {
                     )
                 }
                 bodyContent
-                Color.clear.frame(height: 1).id("bottom")
+                Color.clear.frame(height: 1).id(bottomAnchorID)
             }
             .padding(horizontalPadding)
         }
+        // 内容不足一屏时不回弹，避免短回答在卡内被拖拽出空白与外层列表滚动手势打架。
+        .scrollBounceBehavior(.basedOnSize)
         .background(
             ZStack {
                 Color.platformTextBackground.opacity(isDark ? 0.22 : 0.28)
@@ -876,7 +895,7 @@ private struct ResponseBodyScrollView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 120_000_000)
             scrollPending = false
-            if case .streaming = state.phase { proxy.scrollTo("bottom") }
+            if case .streaming = state.phase { proxy.scrollTo(bottomAnchorID) }
         }
     }
 
@@ -1143,7 +1162,6 @@ private struct ResponseBodyScrollView: View {
                 MarkdownText(text: state.text, streaming: isStreamingPhase, selectable: false)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     // 折叠态:同时限制行数与最大视觉高度 + 多段底部渐隐,避免多段落长文在折叠态依然过长。
-                    .lineLimit(isCollapsed ? collapsedLineLimit : nil)
                     .frame(maxHeight: isCollapsed ? collapsedMaxHeight : nil, alignment: .top)
                     .clipped()
                     .mask(isCollapsed ? AnyView(collapseMask) : AnyView(Rectangle()))
@@ -1156,7 +1174,7 @@ private struct ResponseBodyScrollView: View {
     }
 
     private var collapsedMaxHeight: CGFloat {
-        isNarrow ? 300 : 360
+        LongAnswerFoldPolicy.collapsedMaxHeight
     }
 
     /// 是否具备折叠能力:已完成且文本超过阈值(streaming 期间不折叠,避免影响自动滚动)。

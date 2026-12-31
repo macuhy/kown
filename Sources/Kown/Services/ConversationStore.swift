@@ -22,12 +22,12 @@ enum ConversationStore {
     /// 供同模块扩展(如分页加载/索引同步)获取当前会话目录。
     static var conversationsDirectory: URL { dir }
 
-    private static let encoder: JSONEncoder = {
-        let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        e.dateEncodingStrategy = .iso8601
-        return e
-    }()
+    /// 后台串行落盘器:JSON 编码、原子写文件与 FTS5 索引 upsert 都不在主线程上做。
+    nonisolated static let diskWriter = ConversationDiskWriter.shared
+
+    private static func fileURL(for id: UUID) -> URL {
+        dir.appendingPathComponent("\(id.uuidString).json")
+    }
 
     private static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -261,46 +261,129 @@ enum ConversationStore {
     static func saveImmediately(_ conv: Conversation) {
         pendingSaves.removeValue(forKey: conv.id)
         pendingFlushTasks.removeValue(forKey: conv.id)?.cancel()
-        writeToDisk(conv)
+        diskWriter.writeSync([(conv, fileURL(for: conv.id))])
     }
 
-    /// 把指定会话的 pending 内容真正写盘
+    /// 把指定会话的 pending 内容交给后台串行落盘器(主线程只取快照、不编码不写盘不碰索引锁)。
     private static func flushPending(id: UUID) {
         pendingFlushTasks.removeValue(forKey: id)
         guard let conv = pendingSaves.removeValue(forKey: id) else { return }
-        writeToDisk(conv)
+        diskWriter.enqueueWrite(conv, to: fileURL(for: conv.id))
     }
 
-    /// 强制把所有 pending 立刻刷盘(app willTerminate / iCloud 切换前)
+    /// 强制把所有 pending 立刻刷盘(app willTerminate / 进后台 / iCloud 切换前)。
+    /// 同步兜底只做原子写文件:排在队列里的后台写先按 FIFO 写完,再写本次 pending;
+    /// FTS5 索引照常异步排队,来不及写的下次启动由 `syncDirectory` 按 mtime 补齐。
     static func flushAll() {
         let ids = Array(pendingFlushTasks.keys)
+        var batch: [(Conversation, URL)] = []
         for id in ids {
             pendingFlushTasks.removeValue(forKey: id)?.cancel()
             if let conv = pendingSaves.removeValue(forKey: id) {
-                writeToDisk(conv)
+                batch.append((conv, fileURL(for: id)))
             }
         }
-    }
-
-    private static func writeToDisk(_ conv: Conversation) {
-        let url = dir.appendingPathComponent("\(conv.id.uuidString).json")
-        guard let data = try? encoder.encode(conv) else { return }
-        try? data.write(to: url, options: .atomic)
-        if !isRunningUnderXCTest {
-            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))
-                .flatMap { $0.contentModificationDate } ?? Date()
-            ConversationIndexDB.shared.upsert(conversation: conv, fileMtime: mtime)
-        }
+        // 没有 pending 时也 drain 一次:保证调用返回后已排队的后台写全部落地(读回一致)。
+        diskWriter.writeSync(batch)
     }
 
     static func delete(_ id: UUID) {
         // 删除前先取消 pending 写入(否则等下 flush 会重建文件)
         pendingFlushTasks.removeValue(forKey: id)?.cancel()
         pendingSaves.removeValue(forKey: id)
-        let url = dir.appendingPathComponent("\(id.uuidString).json")
-        try? FileManager.default.removeItem(at: url)
-        if !isRunningUnderXCTest {
-            ConversationIndexDB.shared.delete(conversationID: id)
+        // 走同一条串行队列:排在前面的后台写先完成,删除才不会被迟到的写「复活」。
+        diskWriter.deleteSync(id: id, at: fileURL(for: id))
+    }
+}
+
+/// 会话 JSON 后台串行落盘器。
+///
+/// - `fileQueue`(串行):JSON 编码 + 原子写文件 + 删除。所有写/删都走这一条队列,天然 FIFO,
+///   同步路径(`writeSync` / `deleteSync`)用 `fileQueue.sync` 排在已入队的后台写之后,
+///   不会出现「旧版本后写覆盖新版本」或「删除后被迟到的写复活」。
+/// - `indexQueue`(串行,低优先级):`ConversationIndexDB` upsert / delete。FTS5 写锁只在这里抢,
+///   主线程永远不会因为索引锁被卡住;同步兜底路径也只是把索引任务排进来,不等待它完成。
+final class ConversationDiskWriter: @unchecked Sendable {
+    static let shared = ConversationDiskWriter(
+        indexDBProvider: { isRunningUnderXCTest ? nil : ConversationIndexDB.shared }
+    )
+
+    private let fileQueue: DispatchQueue
+    private let indexQueue: DispatchQueue
+    private let indexDBProvider: @Sendable () -> ConversationIndexDB?
+    /// 只在 fileQueue 上使用(含 fileQueue.sync 内),无需额外加锁。
+    private let encoder: JSONEncoder
+
+    init(
+        label: String = "kown.conversation.disk",
+        indexDBProvider: @escaping @Sendable () -> ConversationIndexDB?
+    ) {
+        self.fileQueue = DispatchQueue(label: label + ".file", qos: .utility)
+        self.indexQueue = DispatchQueue(label: label + ".index", qos: .background)
+        self.indexDBProvider = indexDBProvider
+        self.encoder = Self.makeEncoder()
+    }
+
+    /// 落盘编码:去掉 `.prettyPrinted`(体积约小 30–40%,编码更快),保留 `.sortedKeys`
+    /// 让同内容产生相同字节(避免 iCloud 无谓重传)。解码端不受格式影响,旧的美化文件照常读取。
+    static func makeEncoder() -> JSONEncoder {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }
+
+    /// 异步写:立即返回,编码与写盘在后台串行队列执行,完成后把索引 upsert 排进索引队列。
+    func enqueueWrite(_ conv: Conversation, to url: URL) {
+        fileQueue.async { [self] in
+            writeOnFileQueue(conv, to: url)
+        }
+    }
+
+    /// 同步写(退出 / 进后台兜底):阻塞到本批文件写完为止,索引只排队不等待。
+    /// 传空数组等价于 drain,确保之前排队的后台写都已落地。
+    func writeSync(_ items: [(Conversation, URL)]) {
+        fileQueue.sync { [self] in
+            for (conv, url) in items {
+                writeOnFileQueue(conv, to: url)
+            }
+        }
+    }
+
+    /// 同步删除文件(排在已入队写之后),索引删除排进索引队列。
+    func deleteSync(id: UUID, at url: URL) {
+        fileQueue.sync { [self] in
+            try? FileManager.default.removeItem(at: url)
+            guard let db = indexDBProvider() else { return }
+            indexQueue.async {
+                db.delete(conversationID: id)
+            }
+        }
+    }
+
+    /// 等待已入队的文件写全部完成(不等索引)。
+    func drain() {
+        fileQueue.sync {}
+    }
+
+    /// 等待文件写与其触发的索引写全部完成(单测 / 诊断用)。
+    func drainIncludingIndex() {
+        fileQueue.sync {}
+        indexQueue.sync {}
+    }
+
+    private func writeOnFileQueue(_ conv: Conversation, to url: URL) {
+        guard let data = try? encoder.encode(conv) else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            return
+        }
+        guard let db = indexDBProvider() else { return }
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))
+            .flatMap { $0.contentModificationDate } ?? Date()
+        indexQueue.async {
+            db.upsert(conversation: conv, fileMtime: mtime)
         }
     }
 }

@@ -349,6 +349,27 @@ enum OnboardingProviderSupport {
     }
 }
 
+/// 预览舞台「一键提问」的模式与发送策略（供视图与单测共用）。
+enum OnboardingStageLaunchPolicy {
+    struct Plan: Equatable, Sendable {
+        let mode: ConversationMode
+        let sendsImmediately: Bool
+    }
+
+    /// - 0 个已启用模型：仍新建议会会话并只填入草稿，不发送（等用户配好模型）；
+    /// - 1 个：`.direct` 单模型直答（议会至少要 2 个模型才有意义）；
+    /// - ≥ 2 个：`.council` 多模型议会。
+    static func plan(enabledProvidersCount: Int) -> Plan {
+        if enabledProvidersCount >= 2 {
+            return Plan(mode: .council, sendsImmediately: true)
+        }
+        if enabledProvidersCount == 1 {
+            return Plan(mode: .direct, sendsImmediately: true)
+        }
+        return Plan(mode: .council, sendsImmediately: false)
+    }
+}
+
 /// iOS Sheet 跨弹窗安全衔接调度器：先关闭当前 Sheet，待转场动画完成后再执行后续弹窗跳转，防止冲突被系统吞掉。
 @MainActor
 enum SheetTransitionCoordinator {
@@ -396,6 +417,8 @@ struct OnboardingWizardView: View {
     @State private var configuredEnabledCount: Int = 0
     @State private var showStorePreviewStage = false
     @State private var openStageInStoreMode = false
+    /// 预览舞台里点的提问：等舞台 Sheet 完全退场后再新建会话并发送，避免叠层动画中途切会话。
+    @State private var pendingStageQuestion: String?
 
     private var tint: Color { KownSemanticContrast.councilTealForeground(for: colorScheme) }
     private var positiveColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
@@ -476,7 +499,9 @@ struct OnboardingWizardView: View {
                 applyCandidate(result.matched)
             }
         }
-        .sheet(isPresented: $showStorePreviewStage) {
+        .sheet(isPresented: $showStorePreviewStage, onDismiss: {
+            flushPendingStageQuestion()
+        }) {
             StorePreviewStageView(
                 initialStoreMode: openStageInStoreMode,
                 onAskQuestion: { question in
@@ -484,6 +509,7 @@ struct OnboardingWizardView: View {
                 }
             )
         }
+        .kownEraseToAnyView()
     }
 
     private var heroBanner: some View {
@@ -953,15 +979,34 @@ struct OnboardingWizardView: View {
         completedSuccessfully = true
     }
 
+    /// 预览舞台提问：先记下问题并收起舞台，真正的新建会话与发送放到舞台退场回调里。
     private func launchStageQuestion(_ question: String) {
-        if let vm = viewModel {
-            vm.newConversation(mode: .council)
+        pendingStageQuestion = question
+        if showStorePreviewStage {
+            showStorePreviewStage = false
+        } else {
+            flushPendingStageQuestion()
+        }
+    }
+
+    /// 舞台退场后：按已启用模型数智能选模式（1 个走 Direct，≥2 个走 Council），收起向导后再平滑发送。
+    private func flushPendingStageQuestion() {
+        guard let question = pendingStageQuestion else { return }
+        pendingStageQuestion = nil
+        let vm = viewModel
+        let enabledCount = vm?.providers.filter(\.enabled).count ?? 0
+        let plan = OnboardingStageLaunchPolicy.plan(enabledProvidersCount: enabledCount)
+        if let vm {
+            vm.newConversation(mode: plan.mode)
             vm.prompt = question
-            if vm.providers.contains(where: \.enabled) {
-                vm.send()
-            }
         }
         onCompleted?()
-        dismiss()
+        SheetTransitionCoordinator.dismissThenRun(
+            dismiss: { dismiss() },
+            followUp: {
+                guard plan.sendsImmediately, let vm else { return }
+                vm.send()
+            }
+        )
     }
 }

@@ -183,6 +183,8 @@ struct WeChatPublishingStudioView: View {
 
     private let sourceTurn: Turn?
     private let sourceMode: ConversationMode
+    /// 内嵌于工作台 / 社媒总控台时由父容器注入：「完成」与 `Esc` 返回上一级而非系统 dismiss 关掉整个工作台。
+    private let onClose: (() -> Void)?
 
     // MARK: - 构造器
 
@@ -193,10 +195,12 @@ struct WeChatPublishingStudioView: View {
         leadSummary: String = "对比多家主流大模型的核心观点，浓缩可直接落地的执行清单与避坑要点。",
         authorName: String = "Kown 多模型专栏",
         roundtable: WeChatRoundtableCard? = nil,
-        initialTab: WeChatStudioTab = .officialAccount
+        initialTab: WeChatStudioTab = .officialAccount,
+        onClose: (() -> Void)? = nil
     ) {
         self.sourceTurn = nil
         self.sourceMode = .council
+        self.onClose = onClose
         _activeTab = State(initialValue: initialTab)
         _articleTitle = State(initialValue: articleTitle)
         _leadSummary = State(initialValue: leadSummary)
@@ -211,10 +215,12 @@ struct WeChatPublishingStudioView: View {
         turn: Turn,
         mode: ConversationMode = .council,
         articleTitle: String? = nil,
-        initialTab: WeChatStudioTab = .officialAccount
+        initialTab: WeChatStudioTab = .officialAccount,
+        onClose: (() -> Void)? = nil
     ) {
         self.sourceTurn = turn
         self.sourceMode = mode
+        self.onClose = onClose
 
         let resolvedTitle = (articleTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? String(turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
@@ -402,7 +408,7 @@ struct WeChatPublishingStudioView: View {
 
     private var closeButton: some View {
         Button {
-            dismiss()
+            SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
         } label: {
             Text("完成")
                 .font(.subheadline.weight(.semibold))

@@ -170,14 +170,39 @@ struct DuoWorkbenchHostView: View {
     }
 }
 
+/// 折痕安全槽方向：纵向折痕（左右分栏，默认）或横向折痕（上下分屏）。
+enum DuoHingeGutterAxis: String, Equatable, Sendable {
+    /// 折痕竖直，分隔条只占横向 `thickness` 宽度、纵向铺满。
+    case verticalCrease
+    /// 折痕水平，分隔条只占纵向 `thickness` 高度、横向铺满，不再在竖向额外撑开 24pt 以外的空间。
+    case horizontalCrease
+}
+
 /// iPhone Duo 7.6" 内屏中央 24pt 物理折痕安全槽分隔条：
 /// 确保左对话列与右工作台列完全避开屏幕物理折痕，同时提供克制的视觉中心线提示。
 struct DuoHingeGutterDivider: View {
     let width: CGFloat
+    var axis: DuoHingeGutterAxis = .verticalCrease
     @Environment(\.colorScheme) private var colorScheme
 
+    init(width: CGFloat, axis: DuoHingeGutterAxis = .verticalCrease) {
+        self.width = width
+        self.axis = axis
+    }
+
+    /// 分隔条在布局中实际占用的固定尺寸（`nil` 表示该方向随容器铺满）。
+    static func fixedExtent(axis: DuoHingeGutterAxis, thickness: CGFloat) -> (width: CGFloat?, height: CGFloat?) {
+        let safe = max(1, thickness.isFinite ? thickness : 1)
+        switch axis {
+        case .verticalCrease: return (safe, nil)
+        case .horizontalCrease: return (nil, safe)
+        }
+    }
+
     var body: some View {
-        ZStack {
+        let isVertical = axis == .verticalCrease
+        let extent = Self.fixedExtent(axis: axis, thickness: width)
+        return ZStack {
             Rectangle()
                 .fill(
                     LinearGradient(
@@ -186,17 +211,18 @@ struct DuoHingeGutterDivider: View {
                             Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.07),
                             Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.03)
                         ],
-                        startPoint: .leading,
-                        endPoint: .trailing
+                        startPoint: isVertical ? .leading : .top,
+                        endPoint: isVertical ? .trailing : .bottom
                     )
                 )
             Rectangle()
                 .fill(Color.primary.opacity(colorScheme == .dark ? 0.20 : 0.12))
-                .frame(width: 1)
-                .padding(.vertical, 16)
+                .frame(width: isVertical ? 1 : nil, height: isVertical ? nil : 1)
+                .padding(isVertical ? .vertical : .horizontal, 16)
         }
-        .frame(width: max(1, width))
-        .ignoresSafeArea(edges: .vertical)
+        .frame(width: extent.width, height: extent.height)
+        .frame(maxWidth: isVertical ? nil : .infinity, maxHeight: isVertical ? .infinity : nil)
+        .ignoresSafeArea(edges: isVertical ? .vertical : .horizontal)
         .accessibilityHidden(true)
         .accessibilityIdentifier("kown.duoHingeGutter")
     }
