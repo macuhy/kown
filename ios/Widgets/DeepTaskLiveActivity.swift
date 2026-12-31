@@ -59,9 +59,9 @@ struct DeepTaskLiveActivity: Widget {
                                     .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
-                                Text(context.state.phase)
+                                Text(activityPhaseText(state: context.state, isStale: context.isStale))
                                     .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.75))
+                                    .foregroundStyle(activityIsPausedInBackground(state: context.state, isStale: context.isStale) ? Color.orange.opacity(0.92) : .white.opacity(0.75))
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 4)
@@ -114,6 +114,25 @@ struct DeepTaskLiveActivity: Widget {
             .keylineTint(accent)
         }
     }
+}
+
+/// 运行中卡片过了 staleDate 仍无新帧时的温和提示文案。
+private let activityStalePhaseText = "后台已暂停 · 轻点返回继续"
+
+/// 是否处于「运行中但已过期」态(已完成 / 已停止的终态不提示)。
+private func activityIsPausedInBackground(
+    state: DeepTaskActivityAttributes.ContentState,
+    isStale: Bool
+) -> Bool {
+    isStale && !state.completed && !state.cancelled
+}
+
+/// 灵动岛展开区的阶段文案:过期时换成暂停提示,否则展示原 phase。
+private func activityPhaseText(
+    state: DeepTaskActivityAttributes.ContentState,
+    isStale: Bool
+) -> String {
+    activityIsPausedInBackground(state: state, isStale: isStale) ? activityStalePhaseText : state.phase
 }
 
 private func activitySymbolName(
@@ -189,7 +208,13 @@ private struct LockScreenActivityView: View {
                         .foregroundStyle(.white.opacity(0.92))
                         .lineLimit(1)
 
-                    if context.state.phase != context.state.statusSummaryText {
+                    if activityIsPausedInBackground(state: context.state, isStale: context.isStale) {
+                        // staleDate 已过仍未收到新帧:App 多半被系统挂起,温和提示用户回 App 继续。
+                        Label(activityStalePhaseText, systemImage: "pause.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.orange.opacity(0.92))
+                            .lineLimit(1)
+                    } else if context.state.phase != context.state.statusSummaryText {
                         Text(context.state.phase)
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.72))

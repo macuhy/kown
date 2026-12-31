@@ -441,6 +441,12 @@ extension AppViewModel {
         let workspaceURLForSend = workspaceURL
         let structuredSchemaSnapshot = structuredSchema
 
+        // 生成本轮唯一的 taskID(灵动岛 attributes / MultiModeActivityBridge / 取消信号三方共用),
+        // 并递增发送代次:被取消的上一轮异步收尾看到代次不符就跳过清理,不会冲掉这一轮的状态。
+        let roundID = String(UUID().uuidString.prefix(8))
+        let myGeneration = beginRunGeneration(taskID: roundID)
+        MultiModeActivityBridge.shared.clearPendingCancelSignal()
+
         runningTask?.cancel()
         isRunning = true
         runningConvID = convID
@@ -450,6 +456,8 @@ extension AppViewModel {
         BackgroundAudioKeepalive.shared.start()
         BackgroundCompanion.shared.beginIfNeeded { [weak self] in
             // 系统给的后台时间到了 — 取消流并让 UI 显示"被系统挂起"
+            // 注意不按 myGeneration 过滤:后台 token 跨轮复用(beginIfNeeded 已有 token 时不重新登记),
+            // 到期回调针对的是「此刻正在跑的那一轮」,按当前代次收尾。
             guard let self else { return }
             for state in self.liveStates.values where self.isStreaming(state) {
                 state.fail("iOS 后台时间已到,流被系统挂起 — 切回前台重发可继续")
@@ -460,6 +468,7 @@ extension AppViewModel {
             self.runningTask = nil
             self.isRunning = false
             self.runningConvID = nil
+            self.finishRunGeneration(self.activeRunGeneration)
             BackgroundAudioKeepalive.shared.stop()
             // 深入模式的 Live Activity(若有)同步收掉;没有时是 no-op。
             DeepTaskEvents.postEnded(success: false)
@@ -469,7 +478,6 @@ extension AppViewModel {
         }
 
         let roundDate = Date()
-        let roundID = String(UUID().uuidString.prefix(8))
 
         // 初始化 live 状态
         liveStates.removeAll()
@@ -521,9 +529,13 @@ extension AppViewModel {
             let sysSnapshot = assembled.prompt
             let knowledgeSourcesSnapshot = assembled.knowledgeSources
             if Task.isCancelled {
-                self.liveStates.values.forEach { $0.fail("已取消") }
-                self.isRunning = false
-                self.runningConvID = nil
+                // 只收自己这一轮:已被新一轮顶替时 liveStates 属于新任务,不能 fail / 清空。
+                if self.isCurrentRunGeneration(myGeneration) {
+                    self.liveStates.values.forEach { $0.fail("已取消") }
+                    self.isRunning = false
+                    self.runningConvID = nil
+                    self.finishRunGeneration(myGeneration)
+                }
                 return
             }
 
@@ -542,7 +554,24 @@ extension AppViewModel {
             let agentMaxRounds = deepAgent ? 12 : 6
             let agentInstructionForSend: String? = deepAgent ? Self.deepAgentInstruction : nil
             // 深入模式 → Live Activity(灵动岛):iOS target 侧 LiveActivityController 订阅此事件。
-            if deepAgent { DeepTaskEvents.postStarted(title: String(promptSnapshot.prefix(40)), totalRounds: agentMaxRounds) }
+            if deepAgent {
+                let deepTitle = String(promptSnapshot.prefix(40))
+                // 带上真实 conversationID / taskID:灵动岛「停止任务」回传后能命中本轮并真正 cancel。
+                DeepTaskEvents.postStarted(
+                    title: deepTitle,
+                    totalRounds: agentMaxRounds,
+                    conversationID: convID,
+                    taskID: roundID
+                )
+                // 只登记不广播(Activity 已由 DeepTaskEvents 拉起),让桥接层取消匹配与 Activity 记录一致。
+                MultiModeActivityBridge.shared.track(
+                    mode: .deepResearch,
+                    title: deepTitle,
+                    conversationID: convID,
+                    taskID: roundID,
+                    totalRounds: agentMaxRounds
+                )
+            }
             // 全模式并发实时活动（议会 / 多轮辩论 / 擂台淘汰赛）：经 MultiModeActivityBridge 同步至灵动岛/锁屏。
             let multiModeActivityKind: MultiModeActivityKind? = {
                 switch modeSnapshot {
@@ -1130,9 +1159,15 @@ extension AppViewModel {
                 self.scheduleAutoTag(for: convID)
             }
 
+            // 本轮已被取消且新一轮已开跑:落盘(上面)照常保留,但下面的全局收尾一律跳过,
+            // 否则会把新一轮的 isRunning / liveStates / 音频保活 / 灵动岛全部冲掉。
+            let ownsRunState = self.isCurrentRunGeneration(myGeneration)
+
             // 完成 — 停无声音频 + 释放后台 token + 后台时通知用户
-            BackgroundAudioKeepalive.shared.stop()
-            BackgroundCompanion.shared.end()
+            if ownsRunState {
+                BackgroundAudioKeepalive.shared.stop()
+                BackgroundCompanion.shared.end()
+            }
             let notifyBody = PromptBuilders.notificationPreview(
                 summaryText: summaryText,
                 chairSummary: chairSummary,
@@ -1147,6 +1182,9 @@ extension AppViewModel {
             // 释放 MCP 连接(stdio 子进程退出 / HTTP 会话丢弃)。
             await mcpSession?.closeAll()
 
+            // closeAll 是挂起点,期间可能已开新一轮 → 再校验一次代次。
+            guard ownsRunState, self.isCurrentRunGeneration(myGeneration) else { return }
+            self.finishRunGeneration(myGeneration)
             self.liveStates.removeAll()
             self.liveChairState = nil
             self.liveSummaryState = nil
@@ -1157,7 +1195,14 @@ extension AppViewModel {
             self.isRunning = false
             self.runningConvID = nil
             // 深入模式:收掉 Live Activity(灵动岛显示「已完成」后自动消失)。
-            if deepAgent { DeepTaskEvents.postEnded(success: true) }
+            if deepAgent {
+                let wasCancelled = Task.isCancelled
+                DeepTaskEvents.postEnded(success: !wasCancelled)
+                // 桥接层登记记录同步收尾(不广播,Activity 已由上面的 ended 事件收掉)。
+                if MultiModeActivityBridge.shared.currentProgress?.taskID == roundID {
+                    MultiModeActivityBridge.shared.end(success: !wasCancelled, cancelled: wasCancelled, broadcast: false)
+                }
+            }
             if multiModeActivityKind != nil {
                 let wasCancelled = Task.isCancelled
                 MultiModeActivityBridge.shared.end(success: !wasCancelled, cancelled: wasCancelled)
@@ -2544,5 +2589,69 @@ extension AppViewModel {
             maxTokens: conv?.conversationMaxTokens ?? config.maxTokens,
             thinkingLevel: config.thinkingLevel
         )
+    }
+}
+
+// MARK: - 发送重入代次令牌
+
+/// 发送代次 side-table。Swift 扩展不能加存储属性,而 `AppViewModel` 的存储属性定义在主文件里,
+/// 这里按实例 `ObjectIdentifier` 记录「当前轮代次 + 当前轮 taskID」,全部在 MainActor 上读写。
+@MainActor
+final class SendRunGenerationRegistry {
+    struct Entry: Equatable {
+        var generation: UInt64 = 0
+        var taskID: String?
+    }
+
+    static let shared = SendRunGenerationRegistry()
+
+    private var entries: [ObjectIdentifier: Entry] = [:]
+
+    func entry(for owner: AnyObject) -> Entry {
+        entries[ObjectIdentifier(owner)] ?? Entry()
+    }
+
+    func setEntry(_ entry: Entry, for owner: AnyObject) {
+        entries[ObjectIdentifier(owner)] = entry
+    }
+}
+
+extension AppViewModel {
+    /// 单调递增的发送代次。每次 `runSend` 开跑 +1;异步收尾前比对,不符即说明已被新一轮顶替。
+    var activeRunGeneration: UInt64 {
+        get { SendRunGenerationRegistry.shared.entry(for: self).generation }
+        set {
+            var entry = SendRunGenerationRegistry.shared.entry(for: self)
+            entry.generation = newValue
+            SendRunGenerationRegistry.shared.setEntry(entry, for: self)
+        }
+    }
+
+    /// 当前运行轮次的 taskID(与灵动岛 attributes、`MultiModeActivityBridge` 登记一致);空闲时为 nil。
+    var activeRunTaskID: String? {
+        SendRunGenerationRegistry.shared.entry(for: self).taskID
+    }
+
+    /// 开启新一轮:代次 +1 并记录 taskID,返回本轮专属代次 `myGeneration`。
+    @discardableResult
+    func beginRunGeneration(taskID: String?) -> UInt64 {
+        var entry = SendRunGenerationRegistry.shared.entry(for: self)
+        entry.generation &+= 1
+        entry.taskID = taskID
+        SendRunGenerationRegistry.shared.setEntry(entry, for: self)
+        return entry.generation
+    }
+
+    /// 该代次是否仍是当前轮(收尾清理前必须校验)。
+    func isCurrentRunGeneration(_ generation: UInt64) -> Bool {
+        activeRunGeneration == generation
+    }
+
+    /// 本轮收尾:仅当代次仍匹配时清掉 taskID(代次本身不回退)。
+    func finishRunGeneration(_ generation: UInt64) {
+        guard isCurrentRunGeneration(generation) else { return }
+        var entry = SendRunGenerationRegistry.shared.entry(for: self)
+        entry.taskID = nil
+        SendRunGenerationRegistry.shared.setEntry(entry, for: self)
     }
 }

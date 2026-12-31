@@ -33,6 +33,19 @@ final class LiveActivityController: NSObject {
     private var completedModels = 0
     private var totalModels = 0
     private var currentPhase = "规划中…"
+    /// Activity 远端操作(update / end)的串行链尾:每个新操作先 await 前一个,保证按发出顺序落到系统,
+    /// 不再出现并发 `Task.detached` 下「第 3 轮先到、第 2 轮后到」的进度倒退。
+    private var operationChain: Task<Void, Never>?
+    /// 过期中间帧闸门:排队中的 update 若已被更新的帧或 end 取代,执行时直接跳过。
+    private let frameGate = LiveActivityFrameGate()
+
+    /// 运行中内容的 staleDate 窗口:超过该时间没有新帧(App 被挂起 / 被杀),系统把卡片标成 stale,
+    /// UI 显示「后台已暂停 · 轻点返回继续」温和提示,而不是永远停在一个假的进行中进度。
+    nonisolated static let staleInterval: TimeInterval = 120
+
+    nonisolated static func runningStaleDate(now: Date = Date()) -> Date {
+        now.addingTimeInterval(staleInterval)
+    }
 
     /// Sources/Kown 在 app 启动时经 ObjC runtime 调用(KownApp.task → DeepTaskEvents / MultiModeActivityBridge)。
     /// 启动 .task 在主线程上跑,这里直接 assumeIsolated 安装观察者。
@@ -45,6 +58,10 @@ final class LiveActivityController: NSObject {
     private func installIfNeeded() {
         guard !installed else { return }
         installed = true
+        // 冷启动:此刻内存里没有任何进行中任务,系统里残留的 DeepTaskActivityAttributes 实例
+        // 都是上次进程被杀 / 崩溃留下的孤儿(灵动岛僵尸),同步取 id 后排进串行链统一 end 掉。
+        // 只取「此刻」已存在的 id,之后本进程新 request 的 Activity 不受影响。
+        reclaimOrphanActivities()
         let center = NotificationCenter.default
 
         // 1) 向后兼容：原有深入模式 DeepTaskEvents 订阅
@@ -173,7 +190,7 @@ final class LiveActivityController: NSObject {
         // 防重:上一个还挂着就先立即收掉。
         if let oldID = activityID {
             activityID = nil
-            Self.endActivity(id: oldID, state: nil, dismissAfterSeconds: nil)
+            enqueueEnd(id: oldID, state: nil, dismissAfterSeconds: nil)
         }
 
         self.activeMode = mode
@@ -208,9 +225,17 @@ final class LiveActivityController: NSObject {
         )
         let activity = try? Activity.request(
             attributes: attrs,
-            content: ActivityContent(state: state, staleDate: nil)
+            content: ActivityContent(state: state, staleDate: Self.runningStaleDate())
         )
         activityID = activity?.id
+    }
+
+    private func reclaimOrphanActivities() {
+        let orphanIDs = Activity<DeepTaskActivityAttributes>.activities.map(\.id)
+        guard !orphanIDs.isEmpty else { return }
+        for id in orphanIDs {
+            enqueueEnd(id: id, state: nil, dismissAfterSeconds: nil)
+        }
     }
 
     private func updateLegacyToolStep(round: Int, displayName: String, status: String) {
@@ -260,7 +285,7 @@ final class LiveActivityController: NSObject {
             cancelled: false,
             modeRawValue: self.activeMode.rawValue
         )
-        Self.updateActivity(id: activityID, state: state)
+        enqueueUpdate(id: activityID, state: state)
     }
 
     private func end(
@@ -299,7 +324,7 @@ final class LiveActivityController: NSObject {
             cancelled: cancelled || !success,
             modeRawValue: self.activeMode.rawValue
         )
-        Self.endActivity(id: activityID, state: state, dismissAfterSeconds: cancelled ? 5 : 10)
+        enqueueEnd(id: activityID, state: state, dismissAfterSeconds: cancelled ? 5 : 10)
     }
 
     private func handleExternalCancel(taskID: String?, conversationID: String?) {
@@ -331,33 +356,81 @@ final class LiveActivityController: NSObject {
             cancelled: true,
             modeRawValue: self.activeMode.rawValue
         )
-        Self.endActivity(id: activityID, state: state, dismissAfterSeconds: 4)
+        enqueueEnd(id: activityID, state: state, dismissAfterSeconds: 4)
     }
 
-    // MARK: - 跨 Task 的 Activity 操作(按 id 查回实例,绕开 Activity 非 Sendable)
+    // MARK: - 串行 Activity 操作链(按 id 查回实例,绕开 Activity 非 Sendable)
 
-    private nonisolated static func updateActivity(
-        id: String, state: DeepTaskActivityAttributes.ContentState
-    ) {
-        Task.detached {
-            for act in Activity<DeepTaskActivityAttributes>.activities where act.id == id {
-                await act.update(ActivityContent(state: state, staleDate: nil))
-            }
+    /// 排入一帧 update:先登记帧序号,执行时若已有更新的帧 / end 排在后面就跳过(丢弃过期中间帧)。
+    private func enqueueUpdate(id: String, state: DeepTaskActivityAttributes.ContentState) {
+        let gate = frameGate
+        let ticket = gate.issueTicket()
+        appendOperation { [gate] in
+            guard gate.isLatest(ticket) else { return }
+            await Self.performUpdate(id: id, state: state, staleDate: Self.runningStaleDate())
         }
     }
 
-    /// `state == nil` → 直接立即移除(防重路径);否则按 `dismissAfterSeconds` 延迟消失。
-    private nonisolated static func endActivity(
+    /// 排入 end:作废所有尚未执行的中间帧,保证终态不会被迟到的进度帧覆盖。
+    /// `state == nil` → 直接立即移除(防重 / 孤儿回收);否则按 `dismissAfterSeconds` 延迟消失。
+    private func enqueueEnd(
         id: String, state: DeepTaskActivityAttributes.ContentState?, dismissAfterSeconds: Double?
     ) {
-        Task.detached {
-            for act in Activity<DeepTaskActivityAttributes>.activities where act.id == id {
-                let content = state.map { ActivityContent(state: $0, staleDate: nil) }
-                let policy: ActivityUIDismissalPolicy =
-                    dismissAfterSeconds.map { .after(.now + $0) } ?? .immediate
-                await act.end(content, dismissalPolicy: policy)
-            }
+        frameGate.invalidatePending()
+        appendOperation {
+            await Self.performEnd(id: id, state: state, dismissAfterSeconds: dismissAfterSeconds)
         }
+    }
+
+    /// 串行链:新操作 await 前一个操作完成后再执行。闭包只捕获 Sendable 局部值,不捕获 MainActor 的 self。
+    private func appendOperation(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = operationChain
+        operationChain = Task.detached(priority: .userInitiated) {
+            await previous?.value
+            await operation()
+        }
+    }
+
+    private nonisolated static func performUpdate(
+        id: String, state: DeepTaskActivityAttributes.ContentState, staleDate: Date
+    ) async {
+        for act in Activity<DeepTaskActivityAttributes>.activities where act.id == id {
+            await act.update(ActivityContent(state: state, staleDate: staleDate))
+        }
+    }
+
+    private nonisolated static func performEnd(
+        id: String, state: DeepTaskActivityAttributes.ContentState?, dismissAfterSeconds: Double?
+    ) async {
+        for act in Activity<DeepTaskActivityAttributes>.activities where act.id == id {
+            let content = state.map { ActivityContent(state: $0, staleDate: nil) }
+            let policy: ActivityUIDismissalPolicy =
+                dismissAfterSeconds.map { .after(.now + $0) } ?? .immediate
+            await act.end(content, dismissalPolicy: policy)
+        }
+    }
+}
+
+/// 帧序号闸门(线程安全,可在 detached Task 里读):每次 update 领一个递增 ticket,
+/// 执行时只有最新 ticket 才真正下发;end 会把水位抬到「所有已发 ticket 之后」,作废排队中的中间帧。
+final class LiveActivityFrameGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latestTicket: UInt64 = 0
+
+    func issueTicket() -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        latestTicket &+= 1
+        return latestTicket
+    }
+
+    func isLatest(_ ticket: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return ticket == latestTicket
+    }
+
+    func invalidatePending() {
+        lock.lock(); defer { lock.unlock() }
+        latestTicket &+= 1
     }
 }
 #endif

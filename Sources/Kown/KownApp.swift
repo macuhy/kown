@@ -77,13 +77,14 @@ struct KownApp: App {
                 DeepTaskEvents.activateLiveActivityControllerIfAvailable()
                 MultiModeActivityBridge.shared.activateIfAvailable()
                 let vm = viewModel
+                // 灵动岛 / 锁屏「停止任务」:按 taskID 或 conversationID 严格命中当前这一轮才真正 cancel。
+                // 深入模式此前只发 DeepTaskEvents(无 ID),Activity 带随机 taskID,旧逻辑永远匹配不上 → 假停止。
                 MultiModeActivityBridge.shared.onCancelRequested = { record in
-                    if let activeID = vm.runningConvID,
-                       record.matches(taskID: nil, conversationID: activeID) {
-                        vm.cancel()
-                    } else if record.conversationID == nil && record.taskID == nil {
-                        vm.cancel()
-                    }
+                    Self.cancelActiveRunIfMatched(record, viewModel: vm)
+                }
+                // 冷启动补偿:Intent 在 App 未运行时写入的共享信号,这里补一次消费。
+                if let pending = MultiModeActivityBridge.shared.pendingCancelSignal() {
+                    Self.cancelActiveRunIfMatched(pending, viewModel: vm)
                 }
                 // iOS 后台定时简报/任务刷新桥接：确保注册并刷新下一次唤醒计划（macOS 下为空安全兼容）。
                 BackgroundSchedulerBridge.shared.register()
@@ -145,6 +146,10 @@ struct KownApp: App {
                 _ = BackgroundSchedulerBridge.shared.scheduleNextRefresh()
             }
             guard newPhase == .active else { return }
+            // 回前台补偿:后台期间点了灵动岛「停止任务」但通知没送达时,按共享信号补一次取消。
+            if let pending = MultiModeActivityBridge.shared.pendingCancelSignal() {
+                Self.cancelActiveRunIfMatched(pending, viewModel: viewModel)
+            }
             #if os(iOS)
             // 分享扩展 / 快捷指令送来的文字:取出预填到输入框并聚焦。
             if let shared = SharedInbox.takePending() {
@@ -242,6 +247,22 @@ struct KownApp: App {
         }
         .menuBarExtraStyle(.window)
         #endif
+    }
+
+    /// 灵动岛 / 锁屏「停止任务」→ 命中当前运行轮次才 `vm.cancel()`,并清掉共享信号防 TTL 内误伤下一轮。
+    @MainActor
+    static func cancelActiveRunIfMatched(
+        _ record: MultiModeActivityCancelSignalStore.CancelSignalRecord,
+        viewModel vm: AppViewModel
+    ) {
+        guard MultiModeActivityBridge.shouldCancelActiveRun(
+            record: record,
+            activeTaskID: vm.activeRunTaskID,
+            activeConversationID: vm.runningConvID,
+            isRunning: vm.isRunning
+        ) else { return }
+        vm.cancel()
+        MultiModeActivityBridge.shared.clearPendingCancelSignal()
     }
 }
 

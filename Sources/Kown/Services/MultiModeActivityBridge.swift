@@ -543,6 +543,38 @@ final class MultiModeActivityBridge {
         return progress
     }
 
+    /// 只登记、不广播的任务跟踪入口:深入模式的灵动岛由 `DeepTaskEvents.started` 驱动,
+    /// 这里只把同一份 `conversationID` / `taskID` 记进 `currentProgress`,
+    /// 让「停止任务」取消信号能在桥接层与 `onCancelRequested` 里命中同一条记录,
+    /// 又不会让 `LiveActivityController` 重复 request 第二个 Activity。
+    @discardableResult
+    func track(
+        mode: MultiModeActivityKind,
+        title: String,
+        conversationID: UUID?,
+        taskID: String?,
+        totalRounds: Int = 1,
+        phase: String? = nil
+    ) -> MultiModeActivityProgress {
+        installCancelObserverIfNeeded()
+        cancelStore.clear()
+        let progress = MultiModeActivityProgress(
+            mode: mode,
+            title: title,
+            conversationID: conversationID,
+            taskID: taskID,
+            phase: phase ?? mode.defaultPhase,
+            completedModels: 0,
+            totalModels: 0,
+            currentRound: totalRounds > 0 ? 1 : 0,
+            totalRounds: totalRounds,
+            completed: false,
+            cancelled: false
+        )
+        currentProgress = progress
+        return progress
+    }
+
     @discardableResult
     func update(
         completedModels: Int? = nil,
@@ -689,7 +721,8 @@ final class MultiModeActivityBridge {
     func end(
         success: Bool,
         cancelled: Bool = false,
-        finalPhase: String? = nil
+        finalPhase: String? = nil,
+        broadcast: Bool = true
     ) -> MultiModeActivityProgress? {
         guard var progress = currentProgress else { return nil }
         progress.completed = true
@@ -708,11 +741,13 @@ final class MultiModeActivityBridge {
             progress.phase = "任务已中断"
         }
         currentProgress = progress
-        notificationCenter.post(
-            name: Self.endedNotification,
-            object: nil,
-            userInfo: progress.userInfo
-        )
+        if broadcast {
+            notificationCenter.post(
+                name: Self.endedNotification,
+                object: nil,
+                userInfo: progress.userInfo
+            )
+        }
         return progress
     }
 
@@ -770,6 +805,44 @@ final class MultiModeActivityBridge {
             conversationID: conversationID ?? currentProgress?.conversationID,
             now: now
         )
+    }
+
+    /// 当前共享存储里未过期的取消信号(冷启动 / 回前台补偿检查用),不消费。
+    func pendingCancelSignal(now: Date = Date()) -> MultiModeActivityCancelSignalStore.CancelSignalRecord? {
+        cancelStore.pendingCancelSignal(now: now)
+    }
+
+    /// 已处理完取消后清掉共享信号,避免 5 分钟 TTL 内误伤同会话的下一轮任务。
+    func clearPendingCancelSignal() {
+        cancelStore.clear()
+    }
+
+    /// 灵动岛 / 锁屏「停止任务」信号是否命中 App 当前正在跑的这一轮。
+    ///
+    /// 与 `CancelSignalRecord.matches` 的宽松语义不同,这里是**严格匹配**:
+    /// - 没有任务在跑 → 不取消;
+    /// - 信号不带任何 ID(通配)→ 取消当前任务;
+    /// - 信号 taskID 与当前轮 taskID 相同,或 conversationID 与当前会话相同(忽略大小写)→ 取消;
+    /// - 其余(陈旧 Activity 的旧 taskID、别的会话)→ 不取消,防止误停新任务。
+    nonisolated static func shouldCancelActiveRun(
+        record: MultiModeActivityCancelSignalStore.CancelSignalRecord,
+        activeTaskID: String?,
+        activeConversationID: UUID?,
+        isRunning: Bool
+    ) -> Bool {
+        guard isRunning else { return false }
+        let recordTask = (record.taskID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let recordConv = (record.conversationID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if recordTask.isEmpty && recordConv.isEmpty { return true }
+        let activeTask = (activeTaskID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !recordTask.isEmpty, !activeTask.isEmpty, recordTask == activeTask {
+            return true
+        }
+        if !recordConv.isEmpty, let activeConversationID,
+           recordConv.caseInsensitiveCompare(activeConversationID.uuidString) == .orderedSame {
+            return true
+        }
+        return false
     }
 
     private func installCancelObserverIfNeeded() {
