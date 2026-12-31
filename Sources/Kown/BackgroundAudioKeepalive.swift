@@ -14,16 +14,41 @@ final class BackgroundAudioKeepalive {
 
     #if os(iOS)
     private var player: AVAudioPlayer?
+    /// 本对象是否已把 AVAudioSession 置为激活态。只在自己激活过时才去 deactivate,
+    /// 避免 stop() 在从未 start 的路径(取消 / 后台到期)上误停用别人的音频会话。
+    private var sessionActivatedBySelf = false
+    private var interruptionObserver: NSObjectProtocol?
     #endif
+
+    /// 保活是否在播放中(单测 / 诊断用;macOS 恒为 false)。
+    var isActive: Bool {
+        #if os(iOS)
+        return player != nil
+        #else
+        return false
+        #endif
+    }
+
+    /// 来电 / Siri / 闹钟等打断结束后是否应自动恢复静音保活(纯函数,单测覆盖)。
+    /// 只有「保活本应在跑」且系统给了 `.shouldResume` 时才恢复。
+    nonisolated static func shouldResumeAfterInterruption(
+        ended: Bool,
+        shouldResumeOption: Bool,
+        keepaliveWanted: Bool
+    ) -> Bool {
+        ended && shouldResumeOption && keepaliveWanted
+    }
 
     func start() {
         #if os(iOS)
         guard player == nil else { return }
+        installInterruptionObserverIfNeeded()
         do {
             let session = AVAudioSession.sharedInstance()
             // .playback + .mixWithOthers → 不打断用户正在听的音乐/播客
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true, options: [])
+            sessionActivatedBySelf = true
             let data = Self.makeSilenceWAV(seconds: 1.0)
             let p = try AVAudioPlayer(data: data)
             p.numberOfLoops = -1
@@ -39,11 +64,51 @@ final class BackgroundAudioKeepalive {
 
     func stop() {
         #if os(iOS)
+        let wasActive = player != nil || sessionActivatedBySelf
         player?.stop()
         player = nil
+        guard wasActive else { return }
+        sessionActivatedBySelf = false
+        // 带 .notifyOthersOnDeactivation:被 mixWithOthers 压低音量的音乐/播客能及时恢复。
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         #endif
     }
+
+    #if os(iOS)
+    /// 打断开始时系统已暂停播放;打断结束且带 `.shouldResume` 时重新激活会话并续播,
+    /// 否则流式请求在来电挂断后会因为没有后台音频而被系统挂起。
+    private func installInterruptionObserverIfNeeded() {
+        guard interruptionObserver == nil else { return }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let ended = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) == .ended
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
+            MainActor.assumeIsolated {
+                BackgroundAudioKeepalive.shared.handleInterruption(ended: ended, shouldResume: shouldResume)
+            }
+        }
+    }
+
+    private func handleInterruption(ended: Bool, shouldResume: Bool) {
+        guard Self.shouldResumeAfterInterruption(
+            ended: ended,
+            shouldResumeOption: shouldResume,
+            keepaliveWanted: player != nil
+        ), let player else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true, options: [])
+            sessionActivatedBySelf = true
+            if !player.isPlaying { player.play() }
+        } catch {
+            // best-effort:恢复失败不影响业务,下次 start() 会重建
+        }
+    }
+    #endif
 
     #if os(iOS)
     /// 在内存里手搓一段 1 秒静音的 WAV(16-bit PCM mono 8kHz),约 16KB,不用 bundle 文件。
