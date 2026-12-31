@@ -105,15 +105,141 @@ struct SettingsView: View {
     static let splitSettingsMinimumWidth: CGFloat = 620
 
     /// 设置页是否使用双栏弹窗布局:仅在 regular×regular 分栏窗口且实测宽度足够时开启。
+    ///
+    /// 首帧尚未量到宽度(`availableWidth <= 0`)时不再无条件返回双栏:
+    /// - 有上次实测宽度提示(`widthHint > 0`,例如本次进程上一次打开设置时量到的宽度)→ 按提示判定;
+    /// - 否则按 `horizontal == .regular` 保守判定。
+    /// 这样外屏首帧不会先画双栏再跳单栏。
     static func usesSplitSettingsLayout(
         horizontal: UserInterfaceSizeClass?,
         vertical: UserInterfaceSizeClass?,
-        availableWidth: CGFloat
+        availableWidth: CGFloat,
+        widthHint: CGFloat = 0
     ) -> Bool {
         guard AdaptiveLayoutPolicy.usesSplitNavigation(horizontal: horizontal, vertical: vertical) else {
             return false
         }
-        return availableWidth <= 0 || availableWidth >= splitSettingsMinimumWidth
+        if availableWidth > 0 {
+            return availableWidth >= splitSettingsMinimumWidth
+        }
+        if widthHint > 0 {
+            return widthHint >= splitSettingsMinimumWidth
+        }
+        return horizontal == .regular
+    }
+
+    /// `onGeometryChange` 去抖容差:折展动画 / 键盘弹出时几何会抖动亚像素,
+    /// 变化小于该值就不写回 `@State`,避免整棵设置页无意义重算。
+    static let geometryChangeTolerance: CGFloat = 0.5
+
+    static func exceedsGeometryTolerance(_ old: CGSize, _ new: CGSize) -> Bool {
+        abs(old.width - new.width) >= geometryChangeTolerance
+            || abs(old.height - new.height) >= geometryChangeTolerance
+    }
+
+    static func exceedsGeometryTolerance(_ old: CGFloat, _ new: CGFloat) -> Bool {
+        abs(old - new) >= geometryChangeTolerance
+    }
+
+    /// 本进程最近一次实测的设置内容宽度,作为下次打开设置时首帧单双栏判定的提示。
+    @MainActor static var lastMeasuredContentWidth: CGFloat = 0
+
+    /// 外屏紧凑竖屏的设置头部折叠策略(纯值类型,单测覆盖)。
+    ///
+    /// 原紧凑头部固定约 330pt(标题行 + AI 工作台大卡 + Lite/Pro 分段 + 搜索框 + 分组芯片 + 页签胶囊),
+    /// 外屏 678pt 高只剩一半给正文。现在:
+    /// - AI 工作台中心与 Lite/Pro 收进标题行右侧的快捷菜单,不再常驻;
+    /// - 搜索框默认收成标题行里的放大镜,点开 / 有搜索词 / 聚焦时才展开;
+    /// - 正文上滑或搜索框聚焦(键盘弹出)时折叠分组芯片与副标题,只留标题行 + 页签胶囊。
+    struct CompactHeaderPolicy: Equatable {
+        struct Visibility: Equatable {
+            let showsSubtitle: Bool
+            let showsSearchField: Bool
+            let showsGroupChips: Bool
+            let showsTabPills: Bool
+            let showsSearchHits: Bool
+        }
+
+        static let titleRowHeight: CGFloat = 44
+        static let searchFieldHeight: CGFloat = 40
+        static let groupChipRowHeight: CGFloat = 44
+        static let tabPillRowHeight: CGFloat = 48
+        static let searchHitRowHeight: CGFloat = 24
+        static let rowSpacing: CGFloat = 6
+        static let verticalPadding: CGFloat = 10
+        /// 上滑 / 下拉超过该位移才切换折叠态,防止轻微抖动来回闪。
+        static let collapseDragThreshold: CGFloat = 24
+
+        static func visibility(
+            collapsed: Bool,
+            searchFocused: Bool,
+            searchExpanded: Bool,
+            isSearching: Bool
+        ) -> Visibility {
+            let showsSearch = searchExpanded || isSearching || searchFocused
+            return Visibility(
+                showsSubtitle: !collapsed && !showsSearch,
+                showsSearchField: showsSearch,
+                showsGroupChips: !collapsed && !searchFocused && !isSearching,
+                showsTabPills: true,
+                showsSearchHits: isSearching
+            )
+        }
+
+        static func estimatedHeight(for v: Visibility) -> CGFloat {
+            var rows: [CGFloat] = [titleRowHeight]
+            if v.showsSearchField { rows.append(searchFieldHeight) }
+            if v.showsGroupChips { rows.append(groupChipRowHeight) }
+            if v.showsTabPills { rows.append(tabPillRowHeight) }
+            if v.showsSearchHits { rows.append(searchHitRowHeight) }
+            return rows.reduce(0, +) + CGFloat(max(0, rows.count - 1)) * rowSpacing + verticalPadding
+        }
+
+        /// 正文在给定容器高度(已扣导航栏)下的可视占比。
+        static func contentFraction(containerHeight: CGFloat, navigationBarHeight: CGFloat = 44, v: Visibility) -> CGFloat {
+            let total = containerHeight
+            guard total > 0 else { return 0 }
+            let content = total - navigationBarHeight - estimatedHeight(for: v)
+            return max(0, content) / total
+        }
+
+        /// 根据正文拖动位移决定折叠态:上滑超阈值折叠,下拉超阈值展开,其余保持。
+        static func collapsedState(afterDragTranslation dy: CGFloat, currentlyCollapsed: Bool) -> Bool {
+            if dy <= -collapseDragThreshold { return true }
+            if dy >= collapseDragThreshold { return false }
+            return currentlyCollapsed
+        }
+    }
+
+    /// 移动端最近访问页签历史栈:支持顶部一键「返回上一页签」。
+    struct TabHistory: Equatable {
+        static let capacity = 12
+        private(set) var stack: [Tab]
+
+        init(stack: [Tab] = []) {
+            self.stack = Array(stack.suffix(Self.capacity))
+        }
+
+        var canGoBack: Bool { !stack.isEmpty }
+        var previous: Tab? { stack.last }
+
+        /// 从 `old` 切到 `new` 时记录 `old`;同页签或与栈顶重复时不入栈。
+        mutating func record(from old: Tab, to new: Tab) {
+            guard old != new else { return }
+            if stack.last == old { return }
+            stack.append(old)
+            if stack.count > Self.capacity {
+                stack.removeFirst(stack.count - Self.capacity)
+            }
+        }
+
+        /// 弹出上一页签(跳过与当前页签相同的条目);没有可返回的返回 nil。
+        mutating func popPrevious(current: Tab) -> Tab? {
+            while let last = stack.popLast() {
+                if last != current { return last }
+            }
+            return nil
+        }
     }
 
     /// Provider 卡片状态摘要(用于模型厂商卡片徽章渲染与单测验证)。
@@ -513,6 +639,24 @@ struct SettingsView: View {
             return tokens.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
         }
 
+        /// 搜索命中的功能项标签:返回页签名 / 别名里包含任一搜索词的条目(去重、最多 `limit` 个),
+        /// 用于在页签顶部提示「为什么命中这一页」。
+        func matchedSearchTerms(query: String, limit: Int = 4) -> [String] {
+            let tokens = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: \.isWhitespace).map(String.init)
+            guard !tokens.isEmpty, limit > 0 else { return [] }
+            var seen = Set<String>()
+            var hits: [String] = []
+            for candidate in [label, pillTitle, subtitle] + searchKeywords {
+                guard tokens.contains(where: { candidate.localizedCaseInsensitiveContains($0) }) else { continue }
+                let key = candidate.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                hits.append(candidate)
+                if hits.count >= limit { break }
+            }
+            return hits
+        }
+
         /// 按关键词过滤可用页签。
         static func filter(_ tabs: [Tab], query: String) -> [Tab] {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -559,6 +703,19 @@ struct SettingsView: View {
     /// 设置内容区的尺寸和右侧安全区。竖屏弹窗右侧留着状态列时，用它把正文放宽到右边缘。
     @State private var mobileContentSize: CGSize = .zero
     @State private var mobileTrailingSafeArea: CGFloat = 0
+    /// 紧凑头部折叠态(正文上滑 / 搜索聚焦时折叠分组芯片)。
+    @State private var compactHeaderCollapsed = false
+    /// 紧凑头部的搜索框是否被放大镜按钮展开。
+    @State private var compactSearchExpanded = false
+
+    private var compactHeaderVisibility: CompactHeaderPolicy.Visibility {
+        CompactHeaderPolicy.visibility(
+            collapsed: compactHeaderCollapsed,
+            searchFocused: focusedSearchSlot == .compactHeader,
+            searchExpanded: compactSearchExpanded,
+            isSearching: isSearchingSettings
+        )
+    }
 
     /// Duo 外屏竖屏的时间和 Wi-Fi 在弹窗右上角。标签栏以下已经没有状态图标，正文可以用满整个宽度。
     private var usesTrailingStatusColumn: Bool {
@@ -573,10 +730,22 @@ struct SettingsView: View {
         Self.usesSplitSettingsLayout(
             horizontal: horizontalSizeClass,
             vertical: verticalSizeClass,
-            availableWidth: mobileContentSize.width
+            availableWidth: mobileContentSize.width,
+            widthHint: Self.lastMeasuredContentWidth
         )
     }
     #endif
+    /// 同一设置页里有多个搜索框(紧凑头部 / 双栏侧栏 / 目录弹窗 / macOS 侧栏),按位置区分焦点。
+    private enum SearchFieldSlot: Hashable {
+        case compactHeader
+        case splitSidebar
+        case directory
+        case desktop
+    }
+    @FocusState private var focusedSearchSlot: SearchFieldSlot?
+    @State private var tabHistory = TabHistory()
+    /// 点「返回上一页签」触发的切换不再入历史栈。
+    @State private var isNavigatingBackInHistory = false
     private static let desktopWidth: CGFloat = 960
     private static let desktopHeight: CGFloat = 660
     private static let desktopSheetTopPadding: CGFloat = 14
@@ -611,11 +780,16 @@ struct SettingsView: View {
         .onChange(of: settingsSearchQuery) { _, _ in
             selectFirstVisibleTabIfNeeded()
         }
-        .onChange(of: tab) { _, newTab in
+        .onChange(of: tab) { oldTab, newTab in
             if selectedGroup != newTab.group {
                 selectedGroup = newTab.group
             }
             collapsedGroups.remove(newTab.group)
+            if isNavigatingBackInHistory {
+                isNavigatingBackInHistory = false
+            } else {
+                tabHistory.record(from: oldTab, to: newTab)
+            }
         }
         .kownEraseToAnyView()
         .sheet(isPresented: $showWorkspaceHub) {
@@ -782,29 +956,21 @@ struct SettingsView: View {
     #if os(iOS)
     private var mobileBody: some View {
         NavigationStack {
-            Group {
-                if usesMobileSplitLayout {
-                    mobileSplitBody.kownEraseToAnyView()
-                } else {
-                    VStack(spacing: 0) {
-                        mobileTabBar.kownEraseToAnyView()
-                        mobileTabContent
-                            // 状态图标停在标签栏上方。正文从标签栏下面开始，右侧空着的那一条也用上。
-                            .ignoresSafeArea(.container, edges: usesTrailingStatusColumn ? .trailing : [])
-                    }
-                    .kownEraseToAnyView()
+            mobileAdaptiveLayout
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { size in
+                    // ≥ 0.5pt 才写回:折展动画 / 键盘弹出的亚像素抖动不触发整页重算。
+                    guard Self.exceedsGeometryTolerance(mobileContentSize, size) else { return }
+                    mobileContentSize = size
+                    if size.width > 0 { Self.lastMeasuredContentWidth = size.width }
                 }
-            }
-            .onGeometryChange(for: CGSize.self) { proxy in
-                proxy.size
-            } action: { size in
-                mobileContentSize = size
-            }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.safeAreaInsets.trailing
-            } action: { inset in
-                mobileTrailingSafeArea = inset
-            }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.safeAreaInsets.trailing
+                } action: { inset in
+                    guard Self.exceedsGeometryTolerance(mobileTrailingSafeArea, inset) else { return }
+                    mobileTrailingSafeArea = inset
+                }
             .background(SettingsBackdrop())
             .kownEraseToAnyView()
             .navigationTitle("设置")
@@ -832,8 +998,61 @@ struct SettingsView: View {
         .kownEraseToAnyView()
     }
 
+    /// 单双栏共用同一棵结构:外层 HStack 第 1 槽是可选侧栏,第 2 槽固定是「头部 + 正文」列。
+    /// 折展跨过 620pt 时只切换侧栏与头部,正文 `mobileTabContent` 始终在同一结构位置、
+    /// 同一 `.id(tab)` 标识下,当前页签里的编辑态(输入框、滚动位置、展开项)不会被重建丢失。
+    private var mobileAdaptiveLayout: some View {
+        let split = usesMobileSplitLayout
+        return HStack(alignment: .top, spacing: 0) {
+            if split {
+                mobileSplitSidebar.kownEraseToAnyView()
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(width: 1)
+            }
+            VStack(spacing: 0) {
+                if split {
+                    mobileSplitDetailHeader.kownEraseToAnyView()
+                    Rectangle()
+                        .fill(tab.tint.opacity(0.14))
+                        .frame(height: 1)
+                } else {
+                    mobileTabBar.kownEraseToAnyView()
+                }
+                if split && isSearchingSettings {
+                    settingsSearchHitStrip
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 4)
+                        .kownEraseToAnyView()
+                }
+                mobileTabContent
+                    // 状态图标停在标签栏上方。正文从标签栏下面开始，右侧空着的那一条也用上。
+                    .ignoresSafeArea(.container, edges: (!split && usesTrailingStatusColumn) ? .trailing : [])
+                    // 紧凑外屏:正文上滑折叠分组头、下拉展开(simultaneous,不抢子视图滚动)。
+                    .simultaneousGesture(compactHeaderDragGesture, including: split ? .subviews : .all)
+            }
+        }
+        .kownEraseToAnyView()
+    }
+
+    private var compactHeaderDragGesture: some Gesture {
+        DragGesture(minimumDistance: 16)
+            .onEnded { value in
+                let next = CompactHeaderPolicy.collapsedState(
+                    afterDragTranslation: value.translation.height,
+                    currentlyCollapsed: compactHeaderCollapsed
+                )
+                guard next != compactHeaderCollapsed else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    compactHeaderCollapsed = next
+                }
+            }
+    }
+
     private var mobileTabContent: some View {
         resolvedMobileTabView
+            // 稳定标识只跟页签走,不随单双栏布局变化。
+            .id(tab)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .kownEraseToAnyView()
     }
@@ -936,65 +1155,51 @@ struct SettingsView: View {
         }
     }
 
-    /// Duo 内屏展开双栏设置视图:左侧为分组目录与实时搜索,右侧为当前配置详情。
-    private var mobileSplitBody: some View {
+    /// Duo 内屏双栏的左侧:分组目录与实时搜索(右侧详情由 `mobileAdaptiveLayout` 的固定正文槽承载)。
+    private var mobileSplitSidebar: some View {
         let sidebarWidth: CGFloat = mobileContentSize.width >= 820 ? 248 : 224
-        return HStack(alignment: .top, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                workspaceHubAndModeControls
-                settingsSearchField
+        return VStack(alignment: .leading, spacing: 10) {
+            workspaceHubAndModeControls
+            settingsSearchField(slot: .splitSidebar)
 
-                if isSearchingSettings {
-                    HStack(spacing: 6) {
-                        Text("匹配 \(filteredTabs.count) 项")
-                            .font(.caption2.weight(.bold))
-                            .monospacedDigit()
-                            .foregroundStyle(tab.tint)
-                        Spacer(minLength: 0)
-                        Button("重置") {
-                            settingsSearchQuery = ""
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .buttonStyle(.plain)
+            if isSearchingSettings {
+                HStack(spacing: 6) {
+                    Text("匹配 \(filteredTabs.count) 项")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(tab.tint)
+                    Spacer(minLength: 0)
+                    Button("重置") {
+                        settingsSearchQuery = ""
                     }
-                    .padding(.horizontal, 4)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 4)
+            }
 
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if displayedTabSections.isEmpty {
-                            settingsSearchEmptyState
-                        } else {
-                            ForEach(displayedTabSections) { section in
-                                mobileSplitGroupSection(section)
-                            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if displayedTabSections.isEmpty {
+                        settingsSearchEmptyState
+                    } else {
+                        ForEach(displayedTabSections) { section in
+                            mobileSplitGroupSection(section)
                         }
-
-                        sidebarStatusCard
-                            .padding(.top, 4)
                     }
-                    .padding(.bottom, 16)
+
+                    sidebarStatusCard
+                        .padding(.top, 4)
                 }
-                .scrollIndicators(.hidden)
+                .padding(.bottom, 16)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .frame(width: sidebarWidth)
-            .background(.ultraThinMaterial)
-
-            Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(width: 1)
-
-            VStack(spacing: 0) {
-                mobileSplitDetailHeader
-                Rectangle()
-                    .fill(tab.tint.opacity(0.14))
-                    .frame(height: 1)
-                mobileTabContent
-            }
+            .scrollIndicators(.hidden)
         }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .frame(width: sidebarWidth)
+        .background(.ultraThinMaterial)
     }
 
     private func mobileSplitGroupSection(_ section: TabSection) -> some View {
@@ -1149,71 +1354,16 @@ struct SettingsView: View {
     }
 
     private var mobileTabBar: some View {
-        ScrollViewReader { proxy in
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    SettingsAppIcon()
-                        .frame(width: 28, height: 28)
-                        .shadow(color: tab.tint.opacity(0.16), radius: 10, x: 0, y: 5)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(tab.tint.opacity(0.18), lineWidth: 1)
-                        }
+        let visibility = compactHeaderVisibility
+        return ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: CompactHeaderPolicy.rowSpacing) {
+                mobileCompactTitleRow(showsSubtitle: visibility.showsSubtitle)
+                    .kownEraseToAnyView()
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(tab.label)
-                                .font(.subheadline.weight(.bold))
-                                .lineLimit(1)
-                            Text(tab.group.shortTitle)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(tab.group.tint)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(tab.group.tint.opacity(0.12), in: Capsule())
-                                .lineLimit(1)
-                        }
-                        Text(headerSubtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.86)
-                    }
-
-                    Spacer(minLength: 0)
-
-                    Button {
-                        showDirectorySheet = true
-                    } label: {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(selectedGroup.tint)
-                            .frame(width: 44, height: 44)
-                            .background(selectedGroup.tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(selectedGroup.tint.opacity(0.18), lineWidth: 1)
-                            }
-                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("展开全部设置分组目录")
-                    .accessibilityIdentifier("kown.settings.directory")
-
-                    if tab == .providers && usesTrailingStatusColumn {
-                        addProviderMenu
-                            .labelStyle(.iconOnly)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(tab.tint)
-                            .frame(width: 44, height: 44)
-                            .background(tab.tint.opacity(0.12), in: Circle())
-                            .contentShape(Circle())
-                            .accessibilityIdentifier("kown.settings.addProvider")
-                    }
+                if visibility.showsSearchField {
+                    settingsSearchField(slot: .compactHeader)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
-
-                workspaceHubAndModeControls
-                settingsSearchField
 
                 if isSearchingSettings {
                     if filteredTabs.isEmpty {
@@ -1231,31 +1381,15 @@ struct SettingsView: View {
                             .padding(.vertical, 2)
                         }
                         .padding(.horizontal, -14)
+                        settingsSearchHitStrip
                     }
                 } else {
-                    // 第一层:5 个逻辑分组芯片,先选大类再看 7-9 个子项,避免 41 个平铺胶囊无限横滑。
-                    ScrollViewReader { groupProxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(TabGroup.allCases) { group in
-                                    let count = group.tabs(from: availableTabs).count
-                                    if count > 0 {
-                                        mobileGroupChip(group, count: count)
-                                            .id(group.id)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                        }
-                        .padding(.horizontal, -14)
-                        .onChange(of: selectedGroup) { _, newGroup in
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                groupProxy.scrollTo(newGroup.id, anchor: .center)
-                            }
-                        }
+                    if visibility.showsGroupChips {
+                        mobileGroupChipRow
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
-                    // 第二层:当前分组内的设置页签胶囊。
+                    // 当前分组内的设置页签胶囊(折叠态也保留,一指切页签)。
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 7) {
                             ForEach(displayedVisibleGroupTabs) { t in
@@ -1283,6 +1417,208 @@ struct SettingsView: View {
                     proxy.scrollTo(newTab.id, anchor: .center)
                 }
             }
+            .kownEraseToAnyView()
+            .onChange(of: focusedSearchSlot) { _, slot in
+                // 失焦且没有搜索词时收起搜索框,头部回到最省空间的形态。
+                guard slot != .compactHeader, !isSearchingSettings else { return }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    compactSearchExpanded = false
+                }
+            }
+        }
+    }
+
+    /// 紧凑头部标题行:返回上一页签 / 图标、标题(轻点切换折叠)、搜索、快捷菜单、目录。
+    private func mobileCompactTitleRow(showsSubtitle: Bool) -> some View {
+        HStack(spacing: 8) {
+            if let previous = tabHistory.previous {
+                Button {
+                    goBackToPreviousTab()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(previous.tint)
+                        .frame(width: 36, height: 44)
+                        .background(previous.tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回上一页签：\(previous.label)")
+                .accessibilityIdentifier("kown.settings.historyBack")
+            } else {
+                SettingsAppIcon()
+                    .frame(width: 28, height: 28)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(tab.tint.opacity(0.18), lineWidth: 1)
+                    }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(tab.label)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(1)
+                    Text(tab.group.shortTitle)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tab.group.tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tab.group.tint.opacity(0.12), in: Capsule())
+                        .lineLimit(1)
+                }
+                if showsSubtitle {
+                    Text(headerSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.86)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    compactHeaderCollapsed.toggle()
+                }
+            }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(compactHeaderCollapsed ? "展开设置分组" : "折叠设置分组")
+
+            Spacer(minLength: 0)
+
+            if !compactHeaderVisibility.showsSearchField {
+                mobileHeaderIconButton(symbol: "magnifyingglass", tint: tab.tint) {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        compactSearchExpanded = true
+                    }
+                    focusedSearchSlot = .compactHeader
+                }
+                .accessibilityLabel("搜索设置")
+                .accessibilityIdentifier("kown.settings.searchToggle")
+            }
+
+            mobileQuickMenu
+
+            mobileHeaderIconButton(symbol: "square.grid.2x2", tint: selectedGroup.tint) {
+                showDirectorySheet = true
+            }
+            .accessibilityLabel("展开全部设置分组目录")
+            .accessibilityIdentifier("kown.settings.directory")
+
+            if tab == .providers && usesTrailingStatusColumn {
+                addProviderMenu
+                    .labelStyle(.iconOnly)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(tab.tint)
+                    .frame(width: 40, height: 44)
+                    .background(tab.tint.opacity(0.12), in: Circle())
+                    .contentShape(Circle())
+                    .accessibilityIdentifier("kown.settings.addProvider")
+            }
+        }
+    }
+
+    private func mobileHeaderIconButton(symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 40, height: 44)
+                .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 外屏把「AI 工作台中心」大卡与 Lite/Pro 分段收进一个菜单,省出约 80pt 正文高度。
+    private var mobileQuickMenu: some View {
+        Menu {
+            Button {
+                showWorkspaceHub = true
+            } label: {
+                Label("AI 工作台中心", systemImage: "square.grid.2x2.fill")
+            }
+            .accessibilityIdentifier("kown.settings.openWorkspaceHub")
+
+            Picker("界面体验", selection: experienceModeBinding) {
+                ForEach(KownExperienceMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(Color(red: 0.18, green: 0.52, blue: 0.84))
+                .frame(width: 40, height: 44)
+                .background(Color(red: 0.18, green: 0.52, blue: 0.84).opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .accessibilityLabel("AI 工作台与界面体验（当前：\(experienceMode.label)）")
+        .accessibilityIdentifier("kown.settings.quickMenu")
+    }
+
+    /// 第一层:5 个逻辑分组芯片,先选大类再看 7-9 个子项,避免 41 个平铺胶囊无限横滑。
+    private var mobileGroupChipRow: some View {
+        ScrollViewReader { groupProxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(TabGroup.allCases) { group in
+                        let count = group.tabs(from: availableTabs).count
+                        if count > 0 {
+                            mobileGroupChip(group, count: count)
+                                .id(group.id)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .padding(.horizontal, -14)
+            .onChange(of: selectedGroup) { _, newGroup in
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    groupProxy.scrollTo(newGroup.id, anchor: .center)
+                }
+            }
+        }
+    }
+
+    /// 搜索时在页签顶部展示当前页签命中的功能项标签,说明「为什么搜到这一页」。
+    @ViewBuilder
+    private var settingsSearchHitStrip: some View {
+        let hits = tab.matchedSearchTerms(query: normalizedSettingsSearchQuery)
+        if !hits.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "text.magnifyingglass")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tab.tint)
+                Text("「\(tab.pillTitle)」命中")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                ForEach(hits, id: \.self) { hit in
+                    Text(hit)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tab.tint)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tab.tint.opacity(0.12), in: Capsule())
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: CompactHeaderPolicy.searchHitRowHeight)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("kown.settings.searchHits")
+        }
+    }
+
+    private func goBackToPreviousTab() {
+        guard let previous = tabHistory.popPrevious(current: tab) else { return }
+        isNavigatingBackInHistory = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            if selectedGroup != previous.group {
+                selectedGroup = previous.group
+            }
+            tab = previous
         }
     }
 
@@ -1402,7 +1738,7 @@ struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    settingsSearchField
+                    settingsSearchField(slot: .directory)
 
                     if filteredTabSections.isEmpty {
                         settingsSearchEmptyState
@@ -1764,7 +2100,7 @@ struct SettingsView: View {
     }
     #endif
 
-    private var settingsSearchField: some View {
+    private func settingsSearchField(slot: SearchFieldSlot) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.caption.weight(.semibold))
@@ -1772,6 +2108,7 @@ struct SettingsView: View {
                 .accessibilityHidden(true)
             TextField("搜索设置(如 预算、同步、面板数…)", text: $settingsSearchQuery)
                 .textFieldStyle(.plain)
+                .focused($focusedSearchSlot, equals: slot)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -1877,7 +2214,7 @@ struct SettingsView: View {
 
             workspaceHubAndModeControls
 
-            settingsSearchField
+            settingsSearchField(slot: .desktop)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
