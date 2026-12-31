@@ -498,6 +498,116 @@ enum ComposerSupport {
     }
 }
 
+/// 软键盘 / 外接硬键盘与输入坞、模型条的协同策略（纯函数，便于单测）。
+/// 只有「真实软键盘贴底且遮挡 > 100pt」才进入键盘紧凑态；外接蓝牙键盘（仅快捷栏 ~55pt）、
+/// iPad 浮动键盘（不贴底）打字时保留完整工具栏与已开启的深度研究 / 联网等 Context Chips。
+enum DuoKeyboardDockPolicy {
+    /// 视为软键盘遮挡的最小高度。
+    static let softKeyboardMinimumOverlap: CGFloat = 100
+    /// 软键盘弹起后视口剩余可视高度低于该值时，模型条收敛为单行紧凑胶囊条。
+    static let providerBarCollapseVisibleHeight: CGFloat = 420
+    /// 判定键盘贴底的容差。
+    static let dockedTolerance: CGFloat = 2
+
+    /// 软键盘在完整视口坐标系下的底部遮挡高度；不贴底（浮动 / 已收起 / 尺寸未知）返回 0。
+    static func softKeyboardOverlap(
+        keyboardMinY: CGFloat,
+        keyboardHeight: CGFloat,
+        viewportHeight: CGFloat
+    ) -> CGFloat {
+        guard keyboardMinY.isFinite, keyboardHeight.isFinite, viewportHeight.isFinite,
+              keyboardHeight > 0, viewportHeight > 0 else { return 0 }
+        let isDocked = keyboardMinY + keyboardHeight >= viewportHeight - dockedTolerance
+        guard isDocked else { return 0 }
+        return max(0, min(viewportHeight, viewportHeight - keyboardMinY))
+    }
+
+    /// 是否真实软键盘贴底且遮挡 > 100pt。
+    static func isSoftKeyboardDockOverlapping(
+        keyboardMinY: CGFloat,
+        keyboardHeight: CGFloat,
+        viewportHeight: CGFloat
+    ) -> Bool {
+        softKeyboardOverlap(
+            keyboardMinY: keyboardMinY,
+            keyboardHeight: keyboardHeight,
+            viewportHeight: viewportHeight
+        ) > softKeyboardMinimumOverlap
+    }
+
+    /// 输入坞是否进入键盘紧凑态：必须聚焦且软键盘确实遮挡底部。
+    static func usesKeyboardCompactDock(inputFocused: Bool, softKeyboardOverlap: CGFloat) -> Bool {
+        inputFocused && softKeyboardOverlap > softKeyboardMinimumOverlap
+    }
+
+    /// 模型条是否收敛为单行紧凑胶囊条：软键盘弹起且剩余可视高度紧张（如 Duo 内屏横屏 669pt 高）。
+    static func collapsesProviderBar(softKeyboardOverlap: CGFloat, viewportHeight: CGFloat) -> Bool {
+        guard softKeyboardOverlap > softKeyboardMinimumOverlap, viewportHeight > 0 else { return false }
+        return viewportHeight - softKeyboardOverlap < providerBarCollapseVisibleHeight
+    }
+
+    /// 语音输入（听写）与实时语音对话按钮之间的防误触间距。
+    static let voiceButtonSeparation: CGFloat = 12
+}
+
+/// 监听软键盘帧变化，按 `kown.duoViewport` 完整视口坐标换算底部遮挡高度并写回绑定（macOS 为空操作）。
+struct SoftKeyboardOverlapReader: ViewModifier {
+    @Binding var overlap: CGFloat
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+
+    init(overlap: Binding<CGFloat>) {
+        self._overlap = overlap
+    }
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                update(DuoKeyboardDockPolicy.softKeyboardOverlap(
+                    keyboardMinY: keyboardFrameInViewport(note).minY,
+                    keyboardHeight: keyboardFrameInViewport(note).height,
+                    viewportHeight: viewportMetrics.size.height
+                ))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                update(0)
+            }
+        #else
+        content
+        #endif
+    }
+
+    private func update(_ next: CGFloat) {
+        if abs(next - overlap) >= 0.5 { overlap = next }
+    }
+
+    #if os(iOS)
+    private func keyboardFrameInViewport(_ notification: Notification) -> CGRect {
+        guard let screenFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return .zero
+        }
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        let windowFrame: CGRect
+        if let window = windows.first(where: \.isKeyWindow) ?? windows.first {
+            windowFrame = window.convert(screenFrame, from: window.screen.coordinateSpace)
+        } else {
+            windowFrame = screenFrame
+        }
+        let minY = viewportMetrics.keyboardMinYInFullViewport(windowKeyboardMinY: windowFrame.minY)
+        return CGRect(x: windowFrame.minX, y: minY, width: windowFrame.width, height: windowFrame.height)
+    }
+    #endif
+}
+
+extension View {
+    /// 读取软键盘在 Duo 视口底部的真实遮挡高度。
+    func readsSoftKeyboardOverlap(_ overlap: Binding<CGFloat>) -> some View {
+        modifier(SoftKeyboardOverlapReader(overlap: overlap))
+    }
+}
+
 struct InputBarView: View {
     @Bindable var viewModel: AppViewModel
     @Binding var showSystemPromptDrawer: Bool
@@ -544,6 +654,8 @@ struct InputBarView: View {
     @State private var showWorkspaceImporter = false
     /// 输入栏外框实测宽度。旋转或展开时实时更新，驱动工具行自适应收折。
     @State private var measuredShellWidth: CGFloat = 0
+    /// 软键盘在视口底部的真实遮挡高度（外接键盘 / 浮动键盘为 0）。
+    @State private var softKeyboardOverlap: CGFloat = 0
     #endif
 
     /// 语音听写(STT)。录音中把识别文本接在 dictationBase 后面写入 prompt。
@@ -682,6 +794,7 @@ struct InputBarView: View {
         } action: { width in
             measuredShellWidth = width
         }
+        .readsSoftKeyboardOverlap($softKeyboardOverlap)
         #endif
         .kownEraseToAnyView()
         .onChange(of: viewModel.focusInputRequest) { _, _ in
@@ -985,8 +1098,11 @@ struct InputBarView: View {
                                 .padding(.vertical, 2)
                         }
                         // 横滑区跟着当前工具行走，旋转后窗口变窄时一起收窄，避免把整页撑出屏幕。
-                        .frame(minWidth: 0, maxWidth: toolScrollWidth ?? .infinity, alignment: .leading)
+                        .frame(minWidth: 0, maxWidth: pinnedMoreScrollWidth ?? .infinity, alignment: .leading)
                         .clipped()
+                        // 「更多」固定在横滑区右侧，不随工具横滑滑出屏外。
+                        moreToolsMenu(knowledgeHiddenInOverflow: !iOSKnowledgeShownInline)
+                            .fixedSize()
                     }
                     sendButton
                 }
@@ -1333,7 +1449,7 @@ struct InputBarView: View {
             rowWidth: toolRowWidth,
             mode: currentDockMode
         )
-        let showKnowledgeInline = showSecondaryInline || viewModel.currentKnowledgeFolder != nil
+        let showKnowledgeInline = iOSKnowledgeShownInline
         let showPromptImproveInline = showSecondaryInline || !viewModel.promptIsBlank
         return HStack(spacing: 6) {
             // 分组 1：附件与图像识别
@@ -1366,13 +1482,24 @@ struct InputBarView: View {
                 ContextUsageBadge(viewModel: viewModel, buttonSize: toolButtonSize)
             }
 
-            // 分组 3：语音与溢出菜单
+            // 分组 3：语音输入与实时语音对话（拉开间距防误触）；「更多」固定在横滑区外右侧。
             toolButtonCluster {
                 micButton
                 voiceButton
-                moreToolsMenu(knowledgeHiddenInOverflow: !showKnowledgeInline)
+                    .padding(.leading, DuoKeyboardDockPolicy.voiceButtonSeparation)
             }
         }
+    }
+
+    /// 知识库按钮是否直接平铺在工具行（否则收进「更多」并计入角标）。
+    private var iOSKnowledgeShownInline: Bool {
+        DuoComposerDockMetrics.showsExpandedSecondaryTools(rowWidth: toolRowWidth, mode: currentDockMode)
+            || viewModel.currentKnowledgeFolder != nil
+    }
+
+    /// 横滑区宽度再扣掉固定在右侧的「更多」胶囊（约 72pt）与间距。
+    private var pinnedMoreScrollWidth: CGFloat? {
+        toolScrollWidth.map { max(0, $0 - 72 - 8) }
     }
 
     /// 键盘弹起或窄列时只保留一个紧凑入口，把次要动作收进菜单，并用激活计数徽标提示已开上下文。
@@ -2844,8 +2971,12 @@ struct InputBarView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    /// 只有真实软键盘贴底遮挡时才进入紧凑态；外接蓝牙键盘 / 浮动键盘打字时保留完整工具栏与 Context Chips。
     private var iOSKeyboardCompact: Bool {
-        inputFocused
+        DuoKeyboardDockPolicy.usesKeyboardCompactDock(
+            inputFocused: inputFocused,
+            softKeyboardOverlap: softKeyboardOverlap
+        )
     }
 
     private var hasIOSContextChips: Bool {

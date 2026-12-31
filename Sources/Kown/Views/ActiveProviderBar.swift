@@ -188,6 +188,22 @@ struct ActiveProviderBar: View {
     @State private var lastSwitchedProviderID: UUID?
     /// 60 秒粘贴 Key 快速配置向导弹窗。
     @State private var showQuickOnboarding = false
+    /// 软键盘在视口底部的真实遮挡高度（外接 / 浮动键盘为 0）。
+    @State private var softKeyboardOverlap: CGFloat = 0
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+
+    /// 软键盘弹起且剩余可视高度紧张（如 Duo 内屏横屏 669pt 高）：收敛为单行紧凑模型切换胶囊条。
+    private var collapsesForKeyboard: Bool {
+        DuoKeyboardDockPolicy.collapsesProviderBar(
+            softKeyboardOverlap: softKeyboardOverlap,
+            viewportHeight: viewportMetrics.size.height
+        )
+    }
+
+    /// 矮窗口或软键盘挤压可视高度时统一走紧凑尺寸。
+    private var isChromeCompact: Bool {
+        compactChrome || collapsesForKeyboard
+    }
 
     var body: some View {
         let mode = viewModel.currentMode
@@ -209,7 +225,7 @@ struct ActiveProviderBar: View {
                         .frame(maxWidth: ActiveProviderBarLayout.contentMaxWidth(for: dockMode) ?? .infinity)
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, outerHorizontalPadding)
-                        .padding(.top, compactChrome ? 3 : outerVerticalPadding)
+                        .padding(.top, isChromeCompact ? 3 : outerVerticalPadding)
                         .padding(.bottom, 0)
                 }
             } else {
@@ -218,7 +234,7 @@ struct ActiveProviderBar: View {
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, outerHorizontalPadding)
                     // 与下方 InputBarView 共享 MainContentView 统一底托，去掉重复矩形底纹与双横线，保持紧凑 6–8pt 呼吸间距。
-                    .padding(.top, compactChrome ? 3 : outerVerticalPadding)
+                    .padding(.top, isChromeCompact ? 3 : outerVerticalPadding)
                     .padding(.bottom, 0)
             }
         }
@@ -234,6 +250,7 @@ struct ActiveProviderBar: View {
                 viewModel.providers = latest
             }
         }
+        .readsSoftKeyboardOverlap($softKeyboardOverlap)
         .kownEraseToAnyView()
     }
 
@@ -245,7 +262,15 @@ struct ActiveProviderBar: View {
     ) -> some View {
         let cardRadius = ActiveProviderBarLayout.cardCornerRadius(for: dockMode)
         let chipsKey = chipProviders().map { "\($0.id.uuidString):\($0.model)" }.joined(separator: ",")
-        VStack(alignment: .leading, spacing: compactChrome ? 5 : 7) {
+        VStack(alignment: .leading, spacing: isChromeCompact ? 5 : 7) {
+            if collapsesForKeyboard {
+                // 软键盘挤压可视高度：去掉模式标签，只留单行模型胶囊 + 切换按钮，把垂直高度还给对比区。
+                HStack(alignment: .center, spacing: 8) {
+                    chips(mode, dockMode: dockMode)
+                    trailingAction(mode, dockMode: dockMode)
+                }
+                .accessibilityIdentifier("kown.providerBar.keyboardCompact")
+            } else {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 10) {
                     label(mode, dockMode: dockMode)
@@ -262,7 +287,8 @@ struct ActiveProviderBar: View {
                     chips(mode, dockMode: dockMode)
                 }
             }
-            if case .singleProvider(_, let sameVendorSecondModel) = readiness {
+            }
+            if !collapsesForKeyboard, case .singleProvider(_, let sameVendorSecondModel) = readiness {
                 inlineSingleProviderReadinessStrip(
                     mode: mode,
                     readiness: readiness,
@@ -274,7 +300,7 @@ struct ActiveProviderBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: chipsKey)
         .padding(.horizontal, contentHorizontalPadding)
-        .padding(.vertical, compactChrome ? 4 : contentVerticalPadding)
+        .padding(.vertical, isChromeCompact ? 4 : contentVerticalPadding)
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
@@ -313,19 +339,19 @@ struct ActiveProviderBar: View {
     private func label(_ mode: ConversationMode, dockMode: DuoDockSurfaceMode) -> some View {
         HStack(spacing: 8) {
             Image(systemName: mode.symbol)
-                .font(.system(size: compactChrome ? 11 : 13, weight: .bold))
+                .font(.system(size: isChromeCompact ? 11 : 13, weight: .bold))
                 .foregroundStyle(.white)
-                .frame(width: compactChrome ? 22 : 28, height: compactChrome ? 22 : 28)
+                .frame(width: isChromeCompact ? 22 : 28, height: isChromeCompact ? 22 : 28)
                 .background(
                     LinearGradient(
                         colors: [mode.kownTint, mode.kownSecondaryTint],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    in: RoundedRectangle(cornerRadius: compactChrome ? 7 : 9, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: isChromeCompact ? 7 : 9, style: .continuous)
                 )
                 .overlay {
-                    RoundedRectangle(cornerRadius: compactChrome ? 7 : 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: isChromeCompact ? 7 : 9, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.26), lineWidth: 1)
                 }
             VStack(alignment: .leading, spacing: 1) {
@@ -441,7 +467,7 @@ struct ActiveProviderBar: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, contentHorizontalPadding)
-        .padding(.vertical, compactChrome ? 5 : contentVerticalPadding)
+        .padding(.vertical, isChromeCompact ? 5 : contentVerticalPadding)
         .background {
             ZStack {
                 RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
@@ -473,9 +499,9 @@ struct ActiveProviderBar: View {
     private func readinessHeaderRow(icon: String, accent: Color, text: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: compactChrome ? 11 : 12, weight: .bold))
+                .font(.system(size: isChromeCompact ? 11 : 12, weight: .bold))
                 .foregroundStyle(accent)
-                .frame(width: compactChrome ? 22 : 26, height: compactChrome ? 22 : 26)
+                .frame(width: isChromeCompact ? 22 : 26, height: isChromeCompact ? 22 : 26)
                 .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             Text(text)
                 .font(.caption.weight(.semibold))
@@ -502,7 +528,7 @@ struct ActiveProviderBar: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(mode.kownTint)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, compactChrome ? 5 : 7)
+                        .padding(.vertical, isChromeCompact ? 5 : 7)
                         .background(mode.kownTint.opacity(0.12), in: Capsule())
                         .overlay(Capsule().strokeBorder(mode.kownTint.opacity(0.24), lineWidth: 1))
                         .frame(minHeight: ActiveProviderBarLayout.actionHitTargetHeight(for: dockMode))
@@ -562,7 +588,7 @@ struct ActiveProviderBar: View {
             }
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, compactChrome ? 4 : 6)
+        .padding(.vertical, isChromeCompact ? 4 : 6)
         .background(mode.kownTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -649,7 +675,7 @@ struct ActiveProviderBar: View {
             }
             .foregroundStyle(Color.white)
             .padding(.horizontal, 11)
-            .padding(.vertical, compactChrome ? 5 : 7)
+            .padding(.vertical, isChromeCompact ? 5 : 7)
             .background(
                 LinearGradient(
                     colors: [mode.kownTint, mode.kownSecondaryTint],
@@ -715,7 +741,7 @@ struct ActiveProviderBar: View {
         }
         .padding(.leading, 6)
         .padding(.trailing, 11)
-        .padding(.vertical, compactChrome ? 3 : 5)
+        .padding(.vertical, isChromeCompact ? 3 : 5)
         .background {
             Capsule(style: .continuous)
                 .fill(
@@ -756,7 +782,7 @@ struct ActiveProviderBar: View {
             }
             .foregroundStyle(Color.white)
             .padding(.horizontal, 12)
-            .padding(.vertical, compactChrome ? 5 : 7)
+            .padding(.vertical, isChromeCompact ? 5 : 7)
             .background(
                 LinearGradient(
                     colors: [mode.kownTint, mode.kownSecondaryTint],
@@ -794,8 +820,8 @@ struct ActiveProviderBar: View {
         let isHighlighted = lastSwitchedProviderID == cfg.id
         let showModelSlug = ActiveProviderBarLayout.showsModelSubtitle(for: dockMode)
         let compactSlug = ActiveProviderBarLayout.compactModelSlug(cfg.model)
-        let iconSize: CGFloat = compactChrome ? 22 : 26
-        let cornerRadius: CGFloat = compactChrome ? 7 : 9
+        let iconSize: CGFloat = isChromeCompact ? 22 : 26
+        let cornerRadius: CGFloat = isChromeCompact ? 7 : 9
 
         return HStack(spacing: 7) {
             ZStack {
@@ -808,7 +834,7 @@ struct ActiveProviderBar: View {
                         )
                     )
                 Image(systemName: cfg.kownSymbol)
-                    .font(.system(size: compactChrome ? 10 : 11, weight: .bold))
+                    .font(.system(size: isChromeCompact ? 10 : 11, weight: .bold))
                     .foregroundStyle(.white)
             }
             .frame(width: iconSize, height: iconSize)
@@ -854,7 +880,7 @@ struct ActiveProviderBar: View {
         }
         .padding(.leading, 5)
         .padding(.trailing, chipTrailingPadding)
-        .padding(.vertical, compactChrome ? 3 : chipVerticalPadding)
+        .padding(.vertical, isChromeCompact ? 3 : chipVerticalPadding)
         .background {
             ZStack {
                 Capsule(style: .continuous)
@@ -940,7 +966,7 @@ struct ActiveProviderBar: View {
                 }
                 .foregroundStyle(enabled.isEmpty ? Color.secondary : mode.kownTint)
                 .padding(.horizontal, 11)
-                .padding(.vertical, compactChrome ? 5 : 7)
+                .padding(.vertical, isChromeCompact ? 5 : 7)
                 .background(
                     (enabled.isEmpty ? Color.secondary : mode.kownTint).opacity(0.13),
                     in: Capsule()
@@ -985,7 +1011,7 @@ struct ActiveProviderBar: View {
         .foregroundStyle(tint)
         .padding(.leading, 10)
         .padding(.trailing, 7)
-        .padding(.vertical, compactChrome ? 4 : 6)
+        .padding(.vertical, isChromeCompact ? 4 : 6)
         .background(tint.opacity(0.12), in: Capsule())
         .overlay {
             Capsule().strokeBorder(tint.opacity(0.26), lineWidth: 1)

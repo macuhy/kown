@@ -319,6 +319,32 @@ struct TurnDiffAndClipWorkspace: View {
 }
 
 /// 人机协同「摘录拼装终稿（Clip & Stitch）」交互篮与润色终稿展示卡。
+/// 摘录篮「撤销上一次移除」的内存快照（不落盘）。
+struct ClipRemovalSnapshot: Equatable, Sendable {
+    let clip: ClippedSnippet
+    let index: Int
+    let turnID: UUID
+
+    /// 轻提示条自动消失时长。
+    static let undoWindowSeconds: Double = 6
+
+    /// 把快照里的摘录按原位置插回列表；已存在同 ID 时不重复插入（纯函数，便于单测）。
+    func restoring(into list: [ClippedSnippet]) -> [ClippedSnippet] {
+        guard !list.contains(where: { $0.id == clip.id }) else { return list }
+        var next = list
+        next.insert(clip, at: min(max(0, index), next.count))
+        return next
+    }
+}
+
+/// 摘录行操作按钮布局：删除按钮与上下移动按钮之间拉开间距，防单手误删。
+enum ClipRowActionLayout {
+    /// 上移 / 下移按钮之间的间距。
+    static let moveButtonSpacing: CGFloat = 4
+    /// 删除按钮与移动按钮组之间的防误触间距。
+    static let removeButtonSeparation: CGFloat = 14
+}
+
 struct ClipAndStitchBarView: View {
     @Bindable var viewModel: AppViewModel
     let turnID: UUID
@@ -327,6 +353,8 @@ struct ClipAndStitchBarView: View {
     @State private var expanded = true
     @State private var copiedDirect = false
     @State private var copiedStitched = false
+    /// 最近一次移除的摘录快照，用于「撤销」。
+    @State private var lastRemoval: ClipRemovalSnapshot?
 
     var body: some View {
         let clips = viewModel.clips(for: turnID)
@@ -334,9 +362,13 @@ struct ClipAndStitchBarView: View {
         let stitched = viewModel.stitchedDraft(for: turnID)
         let stitchError = viewModel.stitchError(for: turnID)
 
-        if !clips.isEmpty || stitched != nil || stitchError != nil {
+        if !clips.isEmpty || stitched != nil || stitchError != nil || lastRemoval != nil {
             VStack(alignment: .leading, spacing: 10) {
                 header(clipCount: clips.count)
+
+                if let lastRemoval {
+                    undoRemovalToast(lastRemoval)
+                }
 
                 if expanded {
                     if !clips.isEmpty {
@@ -376,6 +408,58 @@ struct ClipAndStitchBarView: View {
                     .strokeBorder(tint.opacity(0.28), lineWidth: 1)
             }
         }
+    }
+
+    /// 移除前先拍内存快照，随后弹出「撤销上一次移除」轻提示条，超时自动消失。
+    private func removeClipWithUndo(_ clip: ClippedSnippet, at index: Int) {
+        let snapshot = ClipRemovalSnapshot(clip: clip, index: index, turnID: turnID)
+        lastRemoval = snapshot
+        viewModel.removeClip(id: clip.id, in: turnID)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(ClipRemovalSnapshot.undoWindowSeconds))
+            if lastRemoval == snapshot {
+                withAnimation(.easeInOut(duration: 0.18)) { lastRemoval = nil }
+            }
+        }
+    }
+
+    private func undoLastRemoval() {
+        guard let snapshot = lastRemoval else { return }
+        let store = MoAAndStitchStore.shared
+        store.clipsByTurn[snapshot.turnID] = snapshot.restoring(into: store.clipsByTurn[snapshot.turnID] ?? [])
+        store.persist()
+        lastRemoval = nil
+    }
+
+    private func undoRemovalToast(_ snapshot: ClipRemovalSnapshot) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "trash")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+            Text("已移除「\(snapshot.clip.modelName)」的摘录")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 6)
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) { undoLastRemoval() }
+            } label: {
+                Label("撤销", systemImage: "arrow.uturn.backward")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: TapTarget.iconSide)
+                    .background(tint.opacity(0.12), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("撤销上一次移除")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     private func header(clipCount: Int) -> some View {
@@ -439,7 +523,7 @@ struct ClipAndStitchBarView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(spacing: 4) {
+            HStack(spacing: ClipRowActionLayout.moveButtonSpacing) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         viewModel.moveClip(in: turnID, from: index, offset: -1)
@@ -476,7 +560,7 @@ struct ClipAndStitchBarView: View {
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
-                        viewModel.removeClip(id: clip.id, in: turnID)
+                        removeClipWithUndo(clip, at: index)
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -488,6 +572,7 @@ struct ClipAndStitchBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, ClipRowActionLayout.removeButtonSeparation)
                 .accessibilityLabel("移除摘录")
             }
         }
