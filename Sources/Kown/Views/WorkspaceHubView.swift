@@ -420,6 +420,29 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// Workspace Hub 顶部 Chrome 与内嵌社媒工坊身份策略（纯值，便于单测）。
+enum WorkspaceHubChromePolicy {
+    /// 选中内嵌社媒工坊（且未在检索、未手动展开）时，把冗长横幅 / 旗舰卡 / 分类头折叠为紧凑单行工具栏。
+    static func usesCompactSocialChrome(
+        selectedTool: WorkspaceHubTool,
+        searchQuery: String,
+        userExpandedChrome: Bool
+    ) -> Bool {
+        guard selectedTool.isSocialStudioTool, !userExpandedChrome else { return false }
+        return searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 紧凑单行工具栏高度（≥ 44pt 触控热区 + 上下 4pt）。
+    static let compactSocialChromeHeight: CGFloat = 52
+
+    /// 内嵌社媒工坊的视图身份：只绑定会话与工坊类型，后台新增轮次不再重建工坊、清空用户正在编辑的 `@State` 草稿。
+    static func embeddedSocialWorkshopIdentity(slot: SocialWorkshopSlot?, conversationID: UUID?) -> String {
+        let conv = conversationID?.uuidString ?? "empty"
+        guard let slot else { return "hub-social-\(conv)" }
+        return "hub-social-slot-\(slot.rawValue)-\(conv)"
+    }
+}
+
 /// 独立一级「AI 工作台中心（Workspace Hub）」。
 /// 以四大业务分区整合全部高频生产力工作台，并自动将当前活跃会话上下文透传给会议、交付物与安全分享模块。
 struct WorkspaceHubView: View {
@@ -441,6 +464,7 @@ struct WorkspaceHubView: View {
     @State private var safeShareStatus: String?
     @State private var safeShareSanitizeEnabled: Bool = ExportSanitizer.isDefaultEnabled
     @State private var battleBlindDefault: Bool = true
+    @State private var expandsSocialHubChrome = false
     @ObservedObject private var podcastController = PodcastPlayerController.shared
 
     init(
@@ -539,9 +563,11 @@ struct WorkspaceHubView: View {
         case .podcastStudio:
             PodcastStudioSheet(controller: podcastController, viewModel: viewModel)
         case .duoInterpreter:
+            // 同传进行中禁止系统下拉手势关闭：防对面访客滑动语种条时误触把整场同传关掉，仅可经工具栏「关闭」退出。
             DuoInterpreterView(viewModel: viewModel, onClose: {
                 activeFlagshipSheet = nil
             })
+            .interactiveDismissDisabled(true)
             #if os(macOS)
             .frame(minWidth: 560, minHeight: 680)
             #endif
@@ -682,22 +708,36 @@ struct WorkspaceHubView: View {
             Divider()
 
             VStack(spacing: 0) {
+                let compactSocial = usesCompactSocialChrome
                 HStack(spacing: 12) {
                     contextBanner
-                    Button("完成") { dismiss() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(selectedSection.tint)
-                        .keyboardShortcut(.cancelAction)
-                        .accessibilityLabel("完成并关闭 AI 工作台中心")
+                    if selectedTool.isSocialStudioTool {
+                        socialChromeToggleButton(compact: compactSocial)
+                    }
+                    // 内嵌社媒工坊激活时把 Esc 让给工坊自身「完成」（返回社媒中心），避免一键关掉整个工作台。
+                    if selectedTool.isSocialStudioTool {
+                        Button("完成") { dismiss() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(selectedSection.tint)
+                            .accessibilityLabel("完成并关闭 AI 工作台中心")
+                    } else {
+                        Button("完成") { dismiss() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(selectedSection.tint)
+                            .keyboardShortcut(.cancelAction)
+                            .accessibilityLabel("完成并关闭 AI 工作台中心")
+                    }
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 12)
+                .padding(.vertical, compactSocial ? 6 : 12)
                 .background(.thinMaterial)
 
-                flagshipQuickLaunchStrip
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
-                    .background(.thinMaterial)
+                if !compactSocial {
+                    flagshipQuickLaunchStrip
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 10)
+                        .background(.thinMaterial)
+                }
 
                 Divider()
 
@@ -713,6 +753,54 @@ struct WorkspaceHubView: View {
 
     #if os(iOS)
     private var mobileLayout: some View {
+        VStack(spacing: 0) {
+            if usesCompactSocialChrome {
+                compactSocialChromeBar
+            } else {
+                mobileFullChrome
+            }
+
+            Divider()
+
+            toolContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .kownEraseToAnyView()
+    }
+
+    /// 选中内嵌社媒工坊时的紧凑单行工具栏：展开按钮 + 社媒工坊快切胶囊，释放 200pt+ 编辑空间。
+    private var compactSocialChromeBar: some View {
+        let socialTools = WorkspaceHubTool.allCases.filter(\.isSocialStudioTool)
+        return HStack(spacing: 6) {
+            socialChromeToggleButton(compact: true)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(socialTools) { tool in
+                        let active = selectedTool == tool
+                        Button {
+                            selectedTool = tool
+                        } label: {
+                            Label(tool.title, systemImage: tool.symbol)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(active ? .white : .primary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                                .background(active ? tool.section.tint : Color.platformControlBackground.opacity(0.78), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换到\(tool.title)")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: WorkspaceHubChromePolicy.compactSocialChromeHeight)
+        .background(.ultraThinMaterial)
+        .accessibilityIdentifier("kown.workspaceHub.compactSocialChrome")
+        .kownEraseToAnyView()
+    }
+
+    private var mobileFullChrome: some View {
         let trimmedQuery = toolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayedTools = trimmedQuery.isEmpty
             ? selectedSection.tools
@@ -720,6 +808,12 @@ struct WorkspaceHubView: View {
 
         return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
+                if selectedTool.isSocialStudioTool {
+                    HStack {
+                        Spacer(minLength: 0)
+                        socialChromeToggleButton(compact: false)
+                    }
+                }
                 contextBanner
                 hubSearchField
                 flagshipQuickLaunchStrip
@@ -764,6 +858,9 @@ struct WorkspaceHubView: View {
                                 Button {
                                     selectedSection = tool.section
                                     selectedTool = tool
+                                    if tool.isSocialStudioTool {
+                                        expandsSocialHubChrome = false
+                                    }
                                 } label: {
                                     Label(tool.title, systemImage: tool.symbol)
                                         .font(.caption2.weight(.semibold))
@@ -784,14 +881,36 @@ struct WorkspaceHubView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(.ultraThinMaterial)
-
-            Divider()
-
-            toolContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .kownEraseToAnyView()
     }
     #endif
+
+    private var usesCompactSocialChrome: Bool {
+        WorkspaceHubChromePolicy.usesCompactSocialChrome(
+            selectedTool: selectedTool,
+            searchQuery: toolSearchQuery,
+            userExpandedChrome: expandsSocialHubChrome
+        )
+    }
+
+    /// 社媒工坊顶部 Chrome 展开 / 折叠切换（折叠后仅保留单行工具栏）。
+    private func socialChromeToggleButton(compact: Bool) -> some View {
+        Button {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                expandsSocialHubChrome = compact
+            }
+        } label: {
+            Image(systemName: compact ? "chevron.down.circle.fill" : "chevron.up.circle.fill")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(WorkspaceHubSection.meetingAndDeliverables.tint)
+                .frame(width: iPhoneDuoChromeMetrics.minimumTouchTarget, height: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(compact ? "展开工作台导航" : "折叠工作台导航，留出编辑空间")
+        .accessibilityIdentifier("kown.workspaceHub.socialChromeToggle")
+    }
 
     private var hubSearchField: some View {
         HStack(spacing: 6) {
@@ -1037,7 +1156,7 @@ struct WorkspaceHubView: View {
                 embedded: true,
                 onDismissParent: { dismiss() }
             )
-            .id("hub-social-\(ctx.conversationID?.uuidString ?? "empty")-\(ctx.turnCount)")
+            .id(WorkspaceHubChromePolicy.embeddedSocialWorkshopIdentity(slot: nil, conversationID: ctx.conversationID))
             .kownEraseToAnyView()
         case .socialXhsCarousel:
             socialShortcutToolView(slot: .xhsCarousel, ctx: ctx)
@@ -1577,7 +1696,7 @@ struct WorkspaceHubView: View {
                     selectedTool = .socialMediaHub
                 }
             )
-            .id("hub-social-slot-\(slot.rawValue)-\(ctx.conversationID?.uuidString ?? "empty")-\(ctx.turnCount)")
+            .id(WorkspaceHubChromePolicy.embeddedSocialWorkshopIdentity(slot: slot, conversationID: ctx.conversationID))
         }
         .kownEraseToAnyView()
     }

@@ -1026,6 +1026,8 @@ private enum SocialCarouselInspectorTab: String, CaseIterable, Identifiable, Sen
 /// - 严格遵守 iOS 1MB 主线程栈安全红线：每段修饰符链 ≤ 5 层并通过 `AnyView` / `kownEraseToAnyView()` 分段擦除类型。
 struct SocialCarouselStudioView: View {
     let request: SocialCarouselStudioRequest
+    /// 内嵌于工作台 / 社媒总控台时由父容器注入：「完成」与 `Esc` 返回上一级而非系统 dismiss 关掉整个工作台。
+    let onClose: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.duoLayoutContext) private var duoContext
@@ -1047,12 +1049,16 @@ struct SocialCarouselStudioView: View {
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
     @State private var newHashtagInput = ""
+    // 外屏紧凑单列「看预览也能打字」：软键盘弹起或手动收起时预览缩为顶部迷你横条
+    @State private var isSoftKeyboardVisible = false
+    @State private var userCollapsedPreview = false
     #if os(iOS)
     @State private var shareActivityItems: SocialCarouselSharePayload?
     #endif
 
-    init(request: SocialCarouselStudioRequest) {
+    init(request: SocialCarouselStudioRequest, onClose: (() -> Void)? = nil) {
         self.request = request
+        self.onClose = onClose
         let initialTurn = request.initialTurn
         _selectedTurnID = State(initialValue: initialTurn?.id)
         let builtDeck: SocialCarouselDeck
@@ -1121,7 +1127,7 @@ struct SocialCarouselStudioView: View {
                 containerWidth = width
             }
         }
-        .kownEraseToAnyView()
+        .kownTrackSoftKeyboard(isVisible: $isSoftKeyboardVisible)
 
         let sizedContent = applyPlatformChrome(to: baseContent)
 
@@ -1218,7 +1224,8 @@ struct SocialCarouselStudioView: View {
             .fixedSize()
 
             Button {
-                dismiss()
+                captionTask?.cancel()
+                SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
             } label: {
                 Text("完成")
                     .font(.caption.weight(.semibold))
@@ -1245,26 +1252,48 @@ struct SocialCarouselStudioView: View {
 
         switch metrics.mode {
         case .outerStacked:
+            // 结构保持稳定（预览条 / 大预览均为可选分支），软键盘弹起切换时编辑区身份不变、不丢输入焦点。
+            let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
+                usesCompactLayout: true,
+                keyboardVisible: isSoftKeyboardVisible,
+                userCollapsed: userCollapsedPreview
+            )
             return AnyView(
-                ScrollView {
-                    VStack(spacing: 14) {
-                        SocialCarouselPreviewStageView(
-                            displayDeck: resolved.deck,
-                            sanitizationReport: resolved.report,
-                            currentIndex: $currentSlideIndex,
-                            compactMode: true,
-                            onAddSlide: addNewSlide,
-                            onDuplicateSlide: duplicateCurrentSlide,
-                            onDeleteSlide: deleteCurrentSlide,
-                            onMoveSlide: moveCurrentSlide
-                        )
-                        inspectorPanel(report: resolved.report)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 16)
+                VStack(spacing: 0) {
+                    if collapsed {
+                        carouselMiniPreviewStrip(deck: resolved.deck)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        Divider()
                     }
-                    .padding(.top, 10)
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            if !collapsed {
+                                SocialWorkshopCollapsePreviewButton(
+                                    tint: SocialCarouselThemePalette.palette(for: deck.theme).accent
+                                ) {
+                                    withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
+                                }
+                                SocialCarouselPreviewStageView(
+                                    displayDeck: resolved.deck,
+                                    sanitizationReport: resolved.report,
+                                    currentIndex: $currentSlideIndex,
+                                    compactMode: true,
+                                    onAddSlide: addNewSlide,
+                                    onDuplicateSlide: duplicateCurrentSlide,
+                                    onDeleteSlide: deleteCurrentSlide,
+                                    onMoveSlide: moveCurrentSlide
+                                )
+                            }
+                            inspectorPanel(report: resolved.report)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 16)
+                        }
+                        .padding(.top, collapsed ? 12 : 4)
+                    }
+                    .kownSocialScrollKeyboardDismiss()
                 }
-                .kownSocialScrollKeyboardDismiss()
+                .animation(.easeInOut(duration: 0.22), value: collapsed)
+                .kownEraseToAnyView()
             )
 
         case .innerDualPane:
@@ -1342,6 +1371,38 @@ struct SocialCarouselStudioView: View {
                 .kownEraseToAnyView()
             )
         }
+    }
+
+    /// 外屏紧凑态顶部固定的实时迷你预览横条（当前页缩略图 + 页码 + 展开大图）。
+    private func carouselMiniPreviewStrip(deck displayDeck: SocialCarouselDeck) -> AnyView {
+        let index = min(max(0, currentSlideIndex), max(0, displayDeck.slides.count - 1))
+        let canvas = displayDeck.aspectRatio.pointSize
+        let scale = SocialWorkshopPreviewStripSpec.thumbnailScale(canvasSize: canvas)
+        let thumbnail: AnyView
+        if displayDeck.slides.indices.contains(index) {
+            thumbnail = SocialCarouselSlideCanvasView(
+                slide: displayDeck.slides[index],
+                pageIndex: index,
+                totalPages: displayDeck.slides.count,
+                aspectRatio: displayDeck.aspectRatio,
+                theme: displayDeck.theme,
+                author: displayDeck.author
+            )
+            .scaleEffect(scale, anchor: .topLeading)
+            .frame(width: canvas.width * scale, height: canvas.height * scale, alignment: .topLeading)
+            .kownEraseToAnyView()
+        } else {
+            thumbnail = EmptyView().kownEraseToAnyView()
+        }
+        return SocialWorkshopMiniPreviewStrip(
+            thumbnail: thumbnail,
+            title: "实时预览 · 第 \(index + 1)/\(max(1, displayDeck.slides.count)) 页",
+            subtitle: isSoftKeyboardVisible ? "边打字边看效果，收起键盘恢复大图" : "已收起预览，点右侧按钮恢复大图",
+            tint: SocialCarouselThemePalette.palette(for: displayDeck.theme).accent
+        ) {
+            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
+        }
+        .kownEraseToAnyView()
     }
 
     // MARK: - 右侧 / 下方工坊控制面板
@@ -1857,7 +1918,7 @@ private struct SocialCarouselPreviewStageView: View {
                     .kownEraseToAnyView()
                     .shadow(color: Color.black.opacity(0.18), radius: 18, x: 0, y: 10)
                     .offset(x: dragOffsetX * 0.25)
-                    .gesture(swipeGesture)
+                    .simultaneousGesture(swipeGesture)
                     .kownEraseToAnyView()
                 }
             }
@@ -1875,9 +1936,15 @@ private struct SocialCarouselPreviewStageView: View {
     private var swipeGesture: some Gesture {
         DragGesture(minimumDistance: 20)
             .onChanged { value in
+                // 仅水平主导时跟手翻页，纵向拖动交还外层 ScrollView。
+                guard ScrollFriendlyDragPolicy.isHorizontallyDominant(value.translation) else { return }
                 dragOffsetX = value.translation.width
             }
             .onEnded { value in
+                guard ScrollFriendlyDragPolicy.isHorizontallyDominant(value.translation) else {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) { dragOffsetX = 0 }
+                    return
+                }
                 let threshold: CGFloat = 42
                 if value.translation.width < -threshold {
                     stepPage(1)

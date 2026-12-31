@@ -1,4 +1,37 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+// MARK: - 同传 / 提词期间防自动锁屏（引用计数成对管理 `isIdleTimerDisabled`）
+
+/// 多个「需保持亮屏」的场景（同传、提词滚词）按令牌成对持有：
+/// 任一持有方存在时 `UIApplication.shared.isIdleTimerDisabled = true`，最后一个释放时必定恢复 `false`，互不踩踏。
+@MainActor
+enum DuoScreenAwakeGuard {
+    static let interpreterToken = "kown.duoInterpreter"
+    static let teleprompterToken = "kown.shortVideoTeleprompter"
+
+    private(set) static var activeTokens: Set<String> = []
+
+    static var isHoldingAwake: Bool { !activeTokens.isEmpty }
+
+    static func acquire(_ token: String) {
+        activeTokens.insert(token)
+        applyIdleTimerState()
+    }
+
+    static func release(_ token: String) {
+        activeTokens.remove(token)
+        applyIdleTimerState()
+    }
+
+    private static func applyIdleTimerState() {
+        #if os(iOS)
+        UIApplication.shared.isIdleTimerDisabled = !activeTokens.isEmpty
+        #endif
+    }
+}
 
 // MARK: - 双屏面对面实时同传状态机（纯值类型，可直接单测）
 
@@ -73,6 +106,44 @@ enum DuoInterpreterSplitAxis: String, Equatable, Sendable {
     case verticalCrease
 }
 
+/// 纵向折痕（951×669 左右分屏）下的同传视角模式：
+/// 左右分屏时不再默认把窄左栏 180° 倒置让对面的人斜着看，改为用户一键切换。
+enum DuoInterpreterFacingMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    /// 两人并排坐在同一侧，两栏都正向。
+    case sideBySideUpright
+    /// 两人分坐机身左右两端外向对坐：左栏 +90°、右栏 −90°。
+    case outwardOpposed90
+    /// 对方坐在正对面：左栏 180° 倒置。
+    case faceToFace180
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .sideBySideUpright: return "并坐正向"
+        case .outwardOpposed90:  return "左右对坐 ±90°"
+        case .faceToFace180:     return "对面 180°"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .sideBySideUpright: return "person.2.fill"
+        case .outwardOpposed90:  return "arrow.left.and.right.circle"
+        case .faceToFace180:     return "rectangle.portrait.rotate"
+        }
+    }
+}
+
+/// 上下半屏（横向折痕）分配结果：上半屏对方、下半屏我方，中间为折痕带。
+struct DuoInterpreterCreaseLayout: Equatable, Sendable {
+    let partnerExtent: CGFloat
+    let creaseThickness: CGFloat
+    let selfExtent: CGFloat
+    /// 折痕中心线相对容器起点的偏移。
+    var creaseCenter: CGFloat { partnerExtent + creaseThickness / 2 }
+}
+
 /// 纯函数状态机：管理双语语种对、当前发言方、180° 倒置、折痕方向与安全避让计算。
 struct DuoInterpreterSessionState: Equatable, Sendable {
     /// 中央折痕安全槽厚度，与 `iPhoneDuoSpec.innerHingeSafeGutter` (24pt) 对齐。
@@ -87,18 +158,114 @@ struct DuoInterpreterSessionState: Equatable, Sendable {
     var activeSpeaker: InterpreterSide?
     var faceToFaceRotated: Bool
     var autoSpeakTranslation: Bool
+    /// 纵向折痕（左右分屏）下的视角模式，默认并坐正向。
+    var verticalFacingMode: DuoInterpreterFacingMode
 
     init(selfLanguage: InterpreterLanguage = .zhCN,
          partnerLanguage: InterpreterLanguage = .enUS,
          activeSpeaker: InterpreterSide? = nil,
          faceToFaceRotated: Bool = true,
-         autoSpeakTranslation: Bool = true) {
+         autoSpeakTranslation: Bool = true,
+         verticalFacingMode: DuoInterpreterFacingMode = .sideBySideUpright) {
         self.selfLanguage = selfLanguage
         self.partnerLanguage = partnerLanguage
         self.activeSpeaker = activeSpeaker
         self.faceToFaceRotated = faceToFaceRotated
         self.autoSpeakTranslation = autoSpeakTranslation
+        self.verticalFacingMode = verticalFacingMode
     }
+
+    /// 外屏 / 普通单屏无物理折痕时的轻量分隔条厚度。
+    static let flatDividerThickness: CGFloat = 1
+    /// 半屏最小可读高度（折痕中线对齐时的夹取下限）。
+    static let minimumPaneExtent: CGFloat = 150
+
+    /// 仅 7.6" 内屏展开态绘制 24pt 物理折痕禁区；外屏 / 普通单屏手机只画 1pt 分隔条，把垂直高度还给译文区。
+    static func usesPhysicalCrease(posture: DuoDisplayPosture) -> Bool {
+        posture == .innerUnfolded
+    }
+
+    static func creaseThickness(posture: DuoDisplayPosture) -> CGFloat {
+        usesPhysicalCrease(posture: posture) ? centralCreaseHeight : flatDividerThickness
+    }
+
+    /// 半屏内容间距：外屏紧凑 8pt，内屏 10pt。
+    static func paneContentSpacing(posture: DuoDisplayPosture) -> CGFloat {
+        usesPhysicalCrease(posture: posture) ? 10 : 8
+    }
+
+    /// 某一侧半屏的旋转角度：
+    /// - 横向折痕（上下分屏）：对方上半屏开启面对面时 180°，我方始终 0°；
+    /// - 纵向折痕（左右分屏）：按视角模式切换，并坐正向 0° / 左右外向对坐 ±90° / 对面 180°。
+    static func paneRotationDegrees(
+        side: InterpreterSide,
+        splitAxis: DuoInterpreterSplitAxis,
+        faceToFaceRotated: Bool,
+        verticalFacingMode: DuoInterpreterFacingMode
+    ) -> Double {
+        switch splitAxis {
+        case .horizontalCrease:
+            return side == .partnerSide && faceToFaceRotated ? 180 : 0
+        case .verticalCrease:
+            switch verticalFacingMode {
+            case .sideBySideUpright:
+                return 0
+            case .outwardOpposed90:
+                return side == .partnerSide ? 90 : -90
+            case .faceToFace180:
+                return side == .partnerSide ? 180 : 0
+            }
+        }
+    }
+
+    func paneRotationDegrees(side: InterpreterSide, splitAxis: DuoInterpreterSplitAxis) -> Double {
+        Self.paneRotationDegrees(
+            side: side,
+            splitAxis: splitAxis,
+            faceToFaceRotated: faceToFaceRotated,
+            verticalFacingMode: verticalFacingMode
+        )
+    }
+
+    /// 横向折痕上下分屏：把折痕带中心对齐窗口真实物理中线（而不是容器局部中线）。
+    /// - Parameters:
+    ///   - containerExtent: 同传视图可用高度。
+    ///   - containerOriginInWindow: 同传视图顶边在窗口 `.global` 坐标中的位置。
+    ///   - windowMidline: 物理屏幕中线在窗口坐标中的位置；未知时传 `nil`，退回容器局部中线。
+    static func creaseLayout(
+        containerExtent: CGFloat,
+        containerOriginInWindow: CGFloat,
+        windowMidline: CGFloat?,
+        creaseThickness: CGFloat,
+        minimumPaneExtent: CGFloat = minimumPaneExtent
+    ) -> DuoInterpreterCreaseLayout {
+        guard containerExtent.isFinite, containerExtent > 0 else {
+            return DuoInterpreterCreaseLayout(partnerExtent: 0, creaseThickness: 0, selfExtent: 0)
+        }
+        let thickness = min(max(0, creaseThickness.isFinite ? creaseThickness : 0), containerExtent)
+        let localMid = containerExtent / 2
+        var center = localMid
+        if let windowMidline, windowMidline.isFinite, containerOriginInWindow.isFinite {
+            let candidate = windowMidline - containerOriginInWindow
+            let lower = minimumPaneExtent + thickness / 2
+            let upper = containerExtent - minimumPaneExtent - thickness / 2
+            if lower <= upper {
+                center = min(max(candidate, lower), upper)
+            }
+        }
+        let partner = max(0, (center - thickness / 2).rounded())
+        let selfExtent = max(0, containerExtent - partner - thickness)
+        return DuoInterpreterCreaseLayout(partnerExtent: partner, creaseThickness: thickness, selfExtent: selfExtent)
+    }
+
+    /// 根据视口度量换算物理屏幕中线在窗口坐标的位置（度量缺失时返回 `nil`）。
+    static func windowMidline(viewport: DuoViewportMetrics) -> CGFloat? {
+        guard viewport.size.height.isFinite, viewport.size.height > 0 else { return nil }
+        return viewport.fullViewportGlobalOriginY + viewport.size.height / 2
+    }
+
+    /// 纵向折痕（左右分屏）时顶部引导文案。
+    static let verticalCreaseGuideText = "横转机身可进入上下对坐同传 · 当前支持并坐正向 / 左右外向对坐 ±90° / 180° 视角切换"
 
     /// 判定同传折痕方向：仅当处于 7.6" 内屏展开且横屏（`width > height`）时切换左右并排纵向折痕布局。
     static func resolveSplitAxis(
@@ -344,6 +511,7 @@ struct DuoInterpreterView: View {
 
     @StateObject private var controller: DuoInterpreterController
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
     @Environment(\.colorScheme) private var colorScheme
 
     init(viewModel: AppViewModel, onClose: (() -> Void)? = nil) {
@@ -361,37 +529,124 @@ struct DuoInterpreterView: View {
                 posture: duoContext.posture,
                 containerSize: measuredSize
             )
+            let crease = DuoInterpreterSessionState.creaseThickness(posture: duoContext.posture)
 
             Group {
                 if splitAxis == .verticalCrease {
-                    HStack(spacing: 0) {
-                        halfScreenPane(side: .partnerSide, splitAxis: splitAxis)
-                            .rotationEffect(.degrees(controller.state.partnerRotationDegrees))
-
-                        centralCreaseBar(axis: .verticalCrease)
-
-                        halfScreenPane(side: .selfSide, splitAxis: splitAxis)
-                    }
+                    verticalCreaseLayout(size: measuredSize, crease: crease)
                 } else {
+                    let layout = DuoInterpreterSessionState.creaseLayout(
+                        containerExtent: measuredSize.height,
+                        containerOriginInWindow: proxy.frame(in: .global).minY,
+                        // 仅真实物理折痕需对齐窗口中线；外屏无折痕按容器局部中线均分。
+                        windowMidline: DuoInterpreterSessionState.usesPhysicalCrease(posture: duoContext.posture)
+                            ? DuoInterpreterSessionState.windowMidline(viewport: viewportMetrics)
+                            : nil,
+                        creaseThickness: crease
+                    )
                     VStack(spacing: 0) {
-                        halfScreenPane(side: .partnerSide, splitAxis: splitAxis)
-                            .rotationEffect(.degrees(controller.state.partnerRotationDegrees))
-
-                        centralCreaseBar(axis: .horizontalCrease)
-
-                        halfScreenPane(side: .selfSide, splitAxis: splitAxis)
+                        rotatedPane(side: .partnerSide, splitAxis: splitAxis,
+                                    size: CGSize(width: measuredSize.width, height: layout.partnerExtent))
+                        centralCreaseBar(axis: .horizontalCrease, thickness: layout.creaseThickness)
+                        rotatedPane(side: .selfSide, splitAxis: splitAxis,
+                                    size: CGSize(width: measuredSize.width, height: layout.selfExtent))
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: measuredSize.width, height: measuredSize.height)
+            .kownEraseToAnyView()
         }
         .background(Color.platformWindowBackground.ignoresSafeArea())
-        .onDisappear { controller.shutdown() }
+        .onAppear { DuoScreenAwakeGuard.acquire(DuoScreenAwakeGuard.interpreterToken) }
+        .onDisappear {
+            controller.shutdown()
+            DuoScreenAwakeGuard.release(DuoScreenAwakeGuard.interpreterToken)
+        }
+        .interactiveDismissDisabled(true)
+        .kownEraseToAnyView()
     }
 
-    /// 中央 24pt 物理折痕安全视觉分隔带（纯展示、零交互按钮、不可点击）。
-    private func centralCreaseBar(axis: DuoInterpreterSplitAxis) -> some View {
+    /// 纵向折痕（951×669 左右分屏）：顶部轻巧引导 + 视角模式切换，左右两栏按模式旋转。
+    private func verticalCreaseLayout(size: CGSize, crease: CGFloat) -> AnyView {
+        let guideHeight: CGFloat = 52
+        let paneHeight = max(0, size.height - guideHeight)
+        let paneWidths = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(totalWidth: size.width, hingeGutter: crease)
+        return VStack(spacing: 0) {
+            verticalFacingGuide
+                .frame(height: guideHeight)
+            HStack(spacing: 0) {
+                rotatedPane(side: .partnerSide, splitAxis: .verticalCrease,
+                            size: CGSize(width: paneWidths.chatWidth, height: paneHeight))
+                centralCreaseBar(axis: .verticalCrease, thickness: crease)
+                rotatedPane(side: .selfSide, splitAxis: .verticalCrease,
+                            size: CGSize(width: paneWidths.workbenchWidth, height: paneHeight))
+            }
+            .frame(height: paneHeight)
+        }
+        .kownEraseToAnyView()
+    }
+
+    /// 顶部引导条：提示横转机身进入上下对坐，并提供一键视角模式切换（每项 ≥ 44pt）。
+    private var verticalFacingGuide: some View {
+        let minTouch = DuoInterpreterSessionState.minimumControlTouchTarget
+        return HStack(spacing: 8) {
+            Image(systemName: "rotate.right")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+            Text(DuoInterpreterSessionState.verticalCreaseGuideText)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                ForEach(DuoInterpreterFacingMode.allCases) { mode in
+                    let selected = controller.state.verticalFacingMode == mode
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            controller.state.verticalFacingMode = mode
+                        }
+                    } label: {
+                        Label(mode.title, systemImage: mode.symbol)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: minTouch)
+                            .background(selected ? Color.blue : Color.platformControlBackground.opacity(0.75), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("kown.duoInterpreter.facingMode.\(mode.rawValue)")
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .background(.bar)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.duoInterpreter.verticalFacingGuide")
+        .kownEraseToAnyView()
+    }
+
+    /// 按侧与折痕轴向旋转半屏：±90° 时先按交换后的宽高排版再旋转，保证旋转后正好铺满原半屏不溢出。
+    private func rotatedPane(side: InterpreterSide, splitAxis: DuoInterpreterSplitAxis, size: CGSize) -> AnyView {
+        let degrees = controller.state.paneRotationDegrees(side: side, splitAxis: splitAxis)
+        let isQuarterTurn = abs(degrees.truncatingRemainder(dividingBy: 180)) == 90
+        let layoutSize = isQuarterTurn ? CGSize(width: size.height, height: size.width) : size
+        return halfScreenPane(side: side, splitAxis: splitAxis, rotationDegrees: degrees)
+            .frame(width: max(0, layoutSize.width), height: max(0, layoutSize.height))
+            .rotationEffect(.degrees(degrees))
+            .frame(width: max(0, size.width), height: max(0, size.height))
+            .clipped()
+            .kownEraseToAnyView()
+    }
+
+    /// 中央分隔带：内屏展开为 24pt 物理折痕禁区（纯展示、零交互按钮）；外屏 / 普通单屏为 1pt 分隔条。
+    private func centralCreaseBar(axis: DuoInterpreterSplitAxis, thickness: CGFloat) -> some View {
         let isVertical = axis == .verticalCrease
+        let isPhysical = thickness > DuoInterpreterSessionState.flatDividerThickness
         let gradient = LinearGradient(
             colors: [
                 Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.025),
@@ -403,26 +658,24 @@ struct DuoInterpreterView: View {
         )
 
         return ZStack {
-            Rectangle().fill(gradient)
-            if isVertical {
+            if isPhysical {
+                Rectangle().fill(gradient)
                 Rectangle()
                     .fill(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.12))
-                    .frame(width: 1)
-                    .padding(.vertical, 18)
+                    .frame(width: isVertical ? 1 : nil, height: isVertical ? nil : 1)
+                    .padding(isVertical ? .vertical : .horizontal, 18)
             } else {
                 Rectangle()
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.12))
-                    .frame(height: 1)
-                    .padding(.horizontal, 18)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10))
             }
         }
         .frame(
-            width: isVertical ? DuoInterpreterSessionState.centralCreaseWidth : nil,
-            height: isVertical ? nil : DuoInterpreterSessionState.centralCreaseHeight
+            width: isVertical ? thickness : nil,
+            height: isVertical ? nil : thickness
         )
         .frame(
-            maxWidth: isVertical ? DuoInterpreterSessionState.centralCreaseWidth : .infinity,
-            maxHeight: isVertical ? .infinity : DuoInterpreterSessionState.centralCreaseHeight
+            maxWidth: isVertical ? thickness : .infinity,
+            maxHeight: isVertical ? .infinity : thickness
         )
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -451,6 +704,7 @@ struct DuoInterpreterView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("kown.duoInterpreter.swapLanguages")
 
+                    if splitAxis == .horizontalCrease {
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                             controller.state.faceToFaceRotated.toggle()
@@ -475,6 +729,7 @@ struct DuoInterpreterView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("kown.duoInterpreter.toggleRotation")
+                    }
 
                     Button {
                         controller.state.autoSpeakTranslation.toggle()
@@ -516,6 +771,7 @@ struct DuoInterpreterView: View {
             if let onClose {
                 Button {
                     controller.shutdown()
+                    DuoScreenAwakeGuard.release(DuoScreenAwakeGuard.interpreterToken)
                     onClose()
                 } label: {
                     Image(systemName: "xmark")
@@ -583,7 +839,7 @@ struct DuoInterpreterView: View {
         .accessibilityIdentifier("kown.duoInterpreter.partnerLanguageStrip")
     }
 
-    private func halfScreenPane(side: InterpreterSide, splitAxis: DuoInterpreterSplitAxis) -> some View {
+    private func halfScreenPane(side: InterpreterSide, splitAxis: DuoInterpreterSplitAxis, rotationDegrees: Double) -> some View {
         let langBinding = Binding<InterpreterLanguage>(
             get: { controller.state.sourceLanguage(for: side) },
             set: { newLang in
@@ -598,7 +854,10 @@ struct DuoInterpreterView: View {
         let accent: Color = side == .selfSide ? .blue : .indigo
         let display = controller.latestDisplayFor(side: side)
         let minTouch = DuoInterpreterSessionState.minimumControlTouchTarget
-        let isPartnerRotated180 = side == .partnerSide && controller.state.faceToFaceRotated
+        // 只有真正 180° 倒置时，未旋转坐标系的 `.bottom` 才会落到物理屏幕顶缘。
+        let isPartnerRotated180 = side == .partnerSide && abs(rotationDegrees) == 180
+        // 外屏无物理折痕：贴近 1pt 分隔条一侧收紧为 6pt，把垂直高度还给译文区。
+        let creaseAdjacentPadding: CGFloat = !duoContext.isInnerUnfolded ? 6 : 12
         #if os(iOS)
         let isIOS = true
         #else
@@ -613,14 +872,14 @@ struct DuoInterpreterView: View {
         let bottomPadding: CGFloat
         if side == .partnerSide {
             // 旋转 180° 时，未旋转坐标系的 `.bottom` 会落到物理屏幕顶缘（灵动岛 / Sheet 顶部拖动条），在此施加充足安全避让边距。
-            topPadding = isPartnerRotated180 ? 12 : partnerTopEdgePadding
-            bottomPadding = isPartnerRotated180 ? partnerTopEdgePadding : 12
+            topPadding = isPartnerRotated180 ? creaseAdjacentPadding : partnerTopEdgePadding
+            bottomPadding = isPartnerRotated180 ? partnerTopEdgePadding : creaseAdjacentPadding
         } else {
-            topPadding = 12
+            topPadding = creaseAdjacentPadding
             bottomPadding = 12
         }
 
-        return VStack(spacing: 10) {
+        return VStack(spacing: DuoInterpreterSessionState.paneContentSpacing(posture: duoContext.posture)) {
             if side == .selfSide {
                 selfControlToolbar(splitAxis: splitAxis)
             }

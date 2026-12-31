@@ -35,18 +35,22 @@ struct SocialThreadComposerView: View {
     /// 可选流式 LLM 润色配置（提供时解锁单楼「AI 润色瘦身」流式交互）。
     let polishConfig: ProviderConfig?
     let polishAPIKey: String
+    /// 内嵌于工作台 / 社媒总控台时由父容器注入：「完成」与 `Esc` 返回上一级而非系统 dismiss 关掉整个工作台。
+    let onClose: (() -> Void)?
 
     init(
         draft: SocialThreadDraft,
         rawSourceText: String? = nil,
         polishConfig: ProviderConfig? = nil,
-        polishAPIKey: String = ""
+        polishAPIKey: String = "",
+        onClose: (() -> Void)? = nil
     ) {
         _draft = State(initialValue: draft)
         let fallbackSource = rawSourceText ?? draft.posts.map(\.body).joined(separator: "\n\n")
         _rawSourceText = State(initialValue: fallbackSource)
         self.polishConfig = polishConfig
         self.polishAPIKey = polishAPIKey
+        self.onClose = onClose
     }
 
     init(
@@ -54,7 +58,8 @@ struct SocialThreadComposerView: View {
         title: String = "Kown 串推草稿",
         platform: SocialThreadPlatform = .x,
         polishConfig: ProviderConfig? = nil,
-        polishAPIKey: String = ""
+        polishAPIKey: String = "",
+        onClose: (() -> Void)? = nil
     ) {
         let initial = SocialThreadSplitterService.split(
             text: sourceText,
@@ -66,7 +71,8 @@ struct SocialThreadComposerView: View {
             draft: initial,
             rawSourceText: sourceText,
             polishConfig: polishConfig,
-            polishAPIKey: polishAPIKey
+            polishAPIKey: polishAPIKey,
+            onClose: onClose
         )
     }
 
@@ -74,7 +80,8 @@ struct SocialThreadComposerView: View {
         turn: Turn,
         platform: SocialThreadPlatform = .x,
         polishConfig: ProviderConfig? = nil,
-        polishAPIKey: String = ""
+        polishAPIKey: String = "",
+        onClose: (() -> Void)? = nil
     ) {
         let initial = SocialThreadSplitterService.buildMultiModelDebateThread(
             from: turn,
@@ -84,7 +91,8 @@ struct SocialThreadComposerView: View {
             draft: initial,
             rawSourceText: turn.prompt,
             polishConfig: polishConfig,
-            polishAPIKey: polishAPIKey
+            polishAPIKey: polishAPIKey,
+            onClose: onClose
         )
     }
 
@@ -212,7 +220,8 @@ struct SocialThreadComposerView: View {
             .fixedSize()
 
             Button {
-                dismiss()
+                activePolishTask?.cancel()
+                SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
             } label: {
                 Text("完成")
                     .font(.caption.weight(.semibold))

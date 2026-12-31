@@ -1426,13 +1426,16 @@ struct InteractiveChartArtifactView: View {
                             hoveredPoint = nil
                         }
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
+                    // 轻点直接定位准星；拖拽需 ≥ 10pt 且水平位移主导才接管，
+                    // 以 `.simultaneousGesture` 挂载不吞外层纵向 ScrollView 滚动与 Sheet 下拉关闭。
+                    .onTapGesture { location in
+                        updateCrosshair(at: location, proxy: proxy, geometry: geo)
+                    }
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: ScrollFriendlyDragPolicy.minimumDistance)
                             .onChanged { value in
+                                guard ScrollFriendlyDragPolicy.isHorizontallyDominant(value.translation) else { return }
                                 updateCrosshair(at: value.location, proxy: proxy, geometry: geo)
-                            }
-                            .onEnded { _ in
-                                // 触控松手后短暂保留读数，再次轻点空白或切换类型可清除
                             }
                     )
             }
@@ -1531,5 +1534,19 @@ struct InteractiveChartArtifactView: View {
                 exportNotice = nil
             }
         }
+    }
+}
+
+// MARK: - 防吞滚动的拖拽手势判定（纯值，可单测）
+
+/// 图表准星 / 拉帘滑块等横向拖拽交互的统一判定：
+/// 最小拖拽距离 10pt + 水平位移主导（`abs(dx) > abs(dy)`）才视为横向操作，
+/// 纵向拖动完整让给外层 `ScrollView` 与 Sheet 下拉手势。
+enum ScrollFriendlyDragPolicy {
+    static let minimumDistance: CGFloat = 10
+
+    static func isHorizontallyDominant(_ translation: CGSize) -> Bool {
+        guard translation.width.isFinite, translation.height.isFinite else { return false }
+        return abs(translation.width) > abs(translation.height)
     }
 }

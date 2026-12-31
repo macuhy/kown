@@ -1078,6 +1078,8 @@ struct SocialQuoteAndAudiogramView: View {
     private let initialExtraction: SocialQuoteExtractionResult
     private let sourceAudioURL: URL?
     private let sourceTimedLines: [PodcastTimedLine]
+    /// 内嵌于工作台 / 社媒总控台时由父容器注入：「完成」与 `Esc` 返回上一级而非系统 dismiss 关掉整个工作台。
+    private let onClose: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.duoLayoutContext) private var duoLayout
@@ -1111,6 +1113,9 @@ struct SocialQuoteAndAudiogramView: View {
 
     // 预览舞台自适应与反馈
     @State private var previewStageWidth: CGFloat = 400
+    // 外屏紧凑单列「看预览也能打字」：软键盘弹起或手动收起时预览缩为顶部迷你横条
+    @State private var isSoftKeyboardVisible = false
+    @State private var userCollapsedPreview = false
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
 
@@ -1124,8 +1129,10 @@ struct SocialQuoteAndAudiogramView: View {
         extraction: SocialQuoteExtractionResult,
         audioURL: URL? = nil,
         timedLines: [PodcastTimedLine] = [],
-        initialTab: SocialQuoteStudioTab = .quotePoster
+        initialTab: SocialQuoteStudioTab = .quotePoster,
+        onClose: (() -> Void)? = nil
     ) {
+        self.onClose = onClose
         self.initialExtraction = extraction
         self.sourceAudioURL = audioURL
         self.sourceTimedLines = timedLines
@@ -1164,17 +1171,17 @@ struct SocialQuoteAndAudiogramView: View {
         )
     }
 
-    init(turn: Turn, mode: ConversationMode, conversationTitle: String = "") {
+    init(turn: Turn, mode: ConversationMode, conversationTitle: String = "", onClose: (() -> Void)? = nil) {
         let extraction = SocialQuoteExtractor.extract(from: turn, mode: mode, conversationTitle: conversationTitle)
-        self.init(extraction: extraction)
+        self.init(extraction: extraction, onClose: onClose)
     }
 
-    init(conversation: Conversation) {
+    init(conversation: Conversation, onClose: (() -> Void)? = nil) {
         let extraction = SocialQuoteExtractor.extract(from: conversation)
-        self.init(extraction: extraction)
+        self.init(extraction: extraction, onClose: onClose)
     }
 
-    init(episode: PodcastEpisode, initialTab: SocialQuoteStudioTab = .audiogramVideo) {
+    init(episode: PodcastEpisode, initialTab: SocialQuoteStudioTab = .audiogramVideo, onClose: (() -> Void)? = nil) {
         let extraction = SocialQuoteExtractor.extract(from: episode)
         let audioURL = PodcastStudioService.audioURL(for: episode)
         let existingURL = FileManager.default.fileExists(atPath: audioURL.path) ? audioURL : nil
@@ -1182,13 +1189,14 @@ struct SocialQuoteAndAudiogramView: View {
             extraction: extraction,
             audioURL: existingURL,
             timedLines: episode.timedLines,
-            initialTab: initialTab
+            initialTab: initialTab,
+            onClose: onClose
         )
     }
 
-    init(text: String, speaker: String = "Kown AI", contextTitle: String = "深度金句") {
+    init(text: String, speaker: String = "Kown AI", contextTitle: String = "深度金句", onClose: (() -> Void)? = nil) {
         let extraction = SocialQuoteExtractor.extract(from: text, speaker: speaker, contextTitle: contextTitle)
-        self.init(extraction: extraction)
+        self.init(extraction: extraction, onClose: onClose)
     }
 
     // MARK: - 衍生计算属性
@@ -1280,7 +1288,7 @@ struct SocialQuoteAndAudiogramView: View {
             Divider()
             studioFooterBar
         }
-        .kownEraseToAnyView()
+        .kownTrackSoftKeyboard(isVisible: $isSoftKeyboardVisible)
 
         #if os(macOS)
         return base
@@ -1317,7 +1325,7 @@ struct SocialQuoteAndAudiogramView: View {
             }
             Button {
                 exportTask?.cancel()
-                dismiss()
+                SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
             } label: {
                 Text("完成")
                     .font(.caption.weight(.semibold))
@@ -1437,22 +1445,66 @@ struct SocialQuoteAndAudiogramView: View {
         return scroll.frame(maxWidth: .infinity, maxHeight: .infinity).kownEraseToAnyView()
     }
 
+    /// 外屏紧凑单列：预览条 / 大预览均为可选分支，键盘弹起切换时调参区身份稳定、不丢输入焦点。
     private var compactSingleColumnWorkbench: AnyView {
-        ScrollView {
-            VStack(spacing: 14) {
-                studioTabPicker
-                    .padding(.horizontal, 14)
-                    .padding(.top, 10)
-                    .kownEraseToAnyView()
-                previewStageCard
-                inspectorControlsContent
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 16)
-                    .kownEraseToAnyView()
+        let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
+            usesCompactLayout: true,
+            keyboardVisible: isSoftKeyboardVisible,
+            userCollapsed: userCollapsedPreview
+        )
+        return VStack(spacing: 0) {
+            if collapsed {
+                quoteMiniPreviewStrip
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider()
             }
-            .kownEraseToAnyView()
+            ScrollView {
+                VStack(spacing: 14) {
+                    studioTabPicker
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                        .kownEraseToAnyView()
+                    if !collapsed {
+                        SocialWorkshopCollapsePreviewButton(tint: Color(red: 0.90, green: 0.44, blue: 0.24)) {
+                            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
+                        }
+                        previewStageCard
+                    }
+                    inspectorControlsContent
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 16)
+                        .kownEraseToAnyView()
+                }
+                .kownEraseToAnyView()
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .background(Color.platformWindowBackground)
         }
-        .background(Color.platformWindowBackground)
+        .animation(.easeInOut(duration: 0.22), value: collapsed)
+        .kownEraseToAnyView()
+    }
+
+    /// 外屏紧凑态顶部固定的金句画报实时迷你预览横条。
+    private var quoteMiniPreviewStrip: AnyView {
+        let payload = currentPosterPayload
+        let canvas = payload.aspectRatio.canvasPointSize
+        let scale = SocialWorkshopPreviewStripSpec.thumbnailScale(canvasSize: canvas)
+        let thumbnail = SocialQuotePosterCanvasView(
+            payload: payload,
+            animationPhase: 0,
+            liveWaveformSamples: nil
+        )
+        .scaleEffect(scale, anchor: .topLeading)
+        .frame(width: canvas.width * scale, height: canvas.height * scale, alignment: .topLeading)
+        .kownEraseToAnyView()
+        return SocialWorkshopMiniPreviewStrip(
+            thumbnail: thumbnail,
+            title: "实时预览 · \(selectedStyle.displayName)",
+            subtitle: isSoftKeyboardVisible ? "边打字边看效果，收起键盘恢复大图" : "已收起预览，点右侧按钮恢复大图",
+            tint: Color(red: 0.90, green: 0.44, blue: 0.24)
+        ) {
+            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
+        }
         .kownEraseToAnyView()
     }
 

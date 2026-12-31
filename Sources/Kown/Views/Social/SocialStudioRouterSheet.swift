@@ -319,9 +319,156 @@ struct SocialStudioContextSnapshot: Sendable {
     }
 }
 
+// MARK: - 工坊「完成 / 关闭」统一路由与外屏迷你预览条规范
+
+/// 社媒工坊右上角「完成 / 关闭」与 `Esc` 的统一关闭路由：
+/// 内嵌在 `WorkspaceHubView` 或 `SocialStudioRouterSheet` 同一容器内时必须回调上一级（返回总控台 / 社媒中心），
+/// 只有独立 Sheet 呈现（未注入 `onClose`）时才走系统 `dismiss()`，杜绝点「完成」把整张工作台关掉丢草稿。
+enum SocialWorkshopCloseRoute: String, Equatable, Sendable {
+    /// 回调父容器（`selectedTool = .socialMediaHub` / 返回总控台）。
+    case parentCallback
+    /// 无父容器回调，独立 Sheet 自身 `dismiss()`。
+    case systemDismiss
+}
+
+enum SocialWorkshopCloseRouting {
+    static func resolve(hasParentCallback: Bool) -> SocialWorkshopCloseRoute {
+        hasParentCallback ? .parentCallback : .systemDismiss
+    }
+
+    /// `if let onClose { onClose() } else { dismiss() }` 的统一实现。
+    @MainActor
+    static func close(onClose: (() -> Void)?, dismiss: DismissAction) {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+}
+
+/// 外屏紧凑单列工坊「看预览也能打字」规范：软键盘弹起或用户点「收起预览」时，
+/// 大预览画布平滑缩为顶部固定的 `110–130pt` 实时迷你预览横条，收起键盘后恢复大图。
+enum SocialWorkshopPreviewStripSpec {
+    /// 迷你预览横条高度（含内边距）。
+    static let collapsedStripHeight: CGFloat = 120
+    /// 迷你预览横条允许的高度区间。
+    static let collapsedStripHeightRange: ClosedRange<CGFloat> = 110...130
+    /// 迷你横条内画布缩略图的最大高度（横条高度扣除上下 10pt 内边距）。
+    static var thumbnailMaxHeight: CGFloat { collapsedStripHeight - 20 }
+
+    /// 仅紧凑单列布局才启用迷你横条；键盘弹起或用户手动收起时折叠。
+    static func isCollapsed(usesCompactLayout: Bool, keyboardVisible: Bool, userCollapsed: Bool) -> Bool {
+        guard usesCompactLayout else { return false }
+        return keyboardVisible || userCollapsed
+    }
+
+    /// 迷你横条缩略图等比缩放倍率（不放大，宽高双向约束）。
+    static func thumbnailScale(canvasSize: CGSize, maxHeight: CGFloat = thumbnailMaxHeight, maxWidth: CGFloat = 160) -> CGFloat {
+        guard canvasSize.width > 0, canvasSize.height > 0,
+              maxHeight.isFinite, maxWidth.isFinite, maxHeight > 0, maxWidth > 0 else { return 0 }
+        return min(1, maxHeight / canvasSize.height, maxWidth / canvasSize.width)
+    }
+}
+
+extension View {
+    /// 订阅 iOS 软键盘显隐（macOS 为空操作），单层类型擦除不增加栈深。
+    func kownTrackSoftKeyboard(isVisible: Binding<Bool>) -> AnyView {
+        #if os(iOS)
+        return self
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                if !isVisible.wrappedValue { isVisible.wrappedValue = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                if isVisible.wrappedValue { isVisible.wrappedValue = false }
+            }
+            .kownEraseToAnyView()
+        #else
+        return self.kownEraseToAnyView()
+        #endif
+    }
+}
+
+/// 顶部固定的实时迷你预览横条（外屏紧凑态软键盘弹起 / 手动收起预览时显示）。
+struct SocialWorkshopMiniPreviewStrip: View {
+    let thumbnail: AnyView
+    let title: String
+    let subtitle: String
+    let tint: Color
+    var onExpand: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            thumbnail
+                .frame(maxHeight: SocialWorkshopPreviewStripSpec.thumbnailMaxHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .allowsHitTesting(false)
+                .kownEraseToAnyView()
+
+            VStack(alignment: .leading, spacing: 3) {
+                Label(title, systemImage: "eye.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                SocialStudioSheetChromeSpec.dismissKeyboard()
+                onExpand()
+            } label: {
+                Label("展开大图", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption.weight(.semibold))
+                    .labelStyle(.iconOnly)
+                    .frame(width: iPhoneDuoChromeMetrics.minimumTouchTarget, height: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                    .background(tint.opacity(0.12), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("展开大图预览")
+            .kownEraseToAnyView()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(height: SocialWorkshopPreviewStripSpec.collapsedStripHeight)
+        .background(.bar)
+        .accessibilityIdentifier("kown.socialWorkshop.miniPreviewStrip")
+        .kownEraseToAnyView()
+    }
+}
+
+/// 紧凑单列预览区上方的「收起预览」轻量开关。
+struct SocialWorkshopCollapsePreviewButton: View {
+    let tint: Color
+    var onCollapse: () -> Void
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 0)
+            Button(action: onCollapse) {
+                Label("收起预览", systemImage: "rectangle.compress.vertical")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("收起预览，留出编辑空间")
+        }
+        .padding(.horizontal, 12)
+        .kownEraseToAnyView()
+    }
+}
+
 // MARK: - 单一枚举驱动的 9 大社媒工坊路由项
 
-/// 严守单一 `.sheet(item:)` 浅栈铁律：9 大专项工坊统一收敛到这一个 `Identifiable` 路由项。
+/// 9 大专项工坊统一收敛到这一个 `Identifiable` 路由项（同一 Sheet 容器内单层直接切换，不再嵌套子 `.sheet`）。
 struct SocialStudioWorkshopSheetItem: Identifiable, Sendable {
     let id = UUID()
     let slot: SocialWorkshopSlot
@@ -333,11 +480,19 @@ struct SocialStudioWorkshopSheetItem: Identifiable, Sendable {
     }
 }
 
+/// 社媒总控台容器内的当前路由（纯值，便于单测首帧直达）。
+enum SocialStudioRouterRoute: Equatable, Sendable {
+    case hub
+    case workshop(SocialWorkshopSlot)
+}
+
 // MARK: - SocialStudioRouterSheet：打通 SocialMediaHubView 与全部 9 大工坊
 
 /// 社媒创作总控台路由外壳：
 /// - 承接当前活跃会话 / 指定 `Turn` 的上下文并注入 `SocialMediaHubView` 与全部 9 大专项社媒工坊；
-/// - 严守 iOS 1MB 主线程栈红线：仅挂载 **1 个** `.sheet(item: $activeWorkshop)`，各层均以 `.kownEraseToAnyView()` 截断泛型树。
+/// - 「总控台 → 子工坊」在同一 Sheet 容器内单层视图切换（顶栏「返回总控台」+「切换工坊」菜单），
+///   传入 `initialWorkshop` 时首帧直接渲染目标工坊：0 闪屏、0 双重上滑动画、0 嵌套 `.sheet`；
+/// - 严守 iOS 1MB 主线程栈红线：各分支均以 `.kownEraseToAnyView()` 截断泛型树。
 struct SocialStudioRouterSheet: View {
     @Bindable var viewModel: AppViewModel
     let request: SocialStudioTurnRequest?
@@ -347,7 +502,31 @@ struct SocialStudioRouterSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var activeWorkshop: SocialStudioWorkshopSheetItem?
-    @State private var didApplyInitialWorkshop = false
+
+    /// 工坊切换不再走嵌套子 Sheet（防 3 层 Sheet 叠栈闪屏）。
+    static let presentsWorkshopsInNestedSheet = false
+
+    init(
+        viewModel: AppViewModel,
+        request: SocialStudioTurnRequest?,
+        store: SocialPublishDraftStore = .shared,
+        embedded: Bool = false,
+        onDismissParent: (() -> Void)? = nil
+    ) {
+        self.viewModel = viewModel
+        self.request = request
+        self.store = store
+        self.embedded = embedded
+        self.onDismissParent = onDismissParent
+        // 首帧即直达目标工坊，不再 `onAppear` 后二次弹出子 Sheet。
+        _activeWorkshop = State(initialValue: request?.initialWorkshop.map { SocialStudioWorkshopSheetItem(slot: $0) })
+    }
+
+    /// 首帧路由：带 `initialWorkshop` 直达工坊，否则展示总控台。
+    static func initialRoute(for request: SocialStudioTurnRequest?) -> SocialStudioRouterRoute {
+        if let slot = request?.initialWorkshop { return .workshop(slot) }
+        return .hub
+    }
 
     private var context: SocialStudioContextSnapshot {
         SocialStudioContextSnapshot.build(from: viewModel, request: request)
@@ -355,47 +534,115 @@ struct SocialStudioRouterSheet: View {
 
     var body: some View {
         let ctx = context
-        return hubContent(ctx: ctx)
-            .kownEraseToAnyView()
-            .onAppear {
-                if !didApplyInitialWorkshop, let initial = request?.initialWorkshop {
-                    didApplyInitialWorkshop = true
-                    activeWorkshop = SocialStudioWorkshopSheetItem(slot: initial)
+        return routedContent(ctx: ctx)
+            .animation(.easeInOut(duration: 0.22), value: activeWorkshop?.id)
+            #if os(macOS)
+            .onExitCommand {
+                if activeWorkshop != nil {
+                    activeWorkshop = nil
+                } else if !embedded {
+                    dismiss()
                 }
             }
-            .sheet(item: $activeWorkshop) { item in
-                SocialStudioWorkshopContainer(
-                    slot: item.slot,
-                    context: resolvedContext(for: item, base: ctx),
-                    onLaunchInCouncil: { prompt in
-                        launchTopicInCouncil(prompt)
-                    },
-                    onDismiss: {
-                        activeWorkshop = nil
-                    }
-                )
-                #if os(macOS)
+            #endif
+            .kownEraseToAnyView()
+    }
+
+    private func routedContent(ctx: SocialStudioContextSnapshot) -> AnyView {
+        guard let item = activeWorkshop else {
+            return hubContent(ctx: ctx)
+        }
+        let container = VStack(spacing: 0) {
+            workshopSwitcherBar(current: item.slot)
+            Divider()
+            SocialStudioWorkshopContainer(
+                slot: item.slot,
+                context: resolvedContext(for: item, base: ctx),
+                onLaunchInCouncil: { prompt in
+                    launchTopicInCouncil(prompt)
+                },
+                onDismiss: {
+                    activeWorkshop = nil
+                }
+            )
+            .id(item.id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownEraseToAnyView()
+        }
+        .transition(.opacity)
+        .kownEraseToAnyView()
+        #if os(macOS)
+        if !embedded {
+            return container
                 .frame(
                     minWidth: SocialStudioSheetChromeSpec.macWorkshopMinSize.width,
                     idealWidth: SocialStudioSheetChromeSpec.macWorkshopIdealSize.width,
                     minHeight: SocialStudioSheetChromeSpec.macWorkshopMinSize.height,
                     idealHeight: SocialStudioSheetChromeSpec.macWorkshopIdealSize.height
                 )
-                #else
-                .presentationDetents([.large])
-                .presentationSizing(.page)
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationContentInteraction(.scrolls)
-                #endif
                 .kownEraseToAnyView()
+        }
+        #endif
+        return container
+    }
+
+    /// 工坊顶栏：「返回总控台」+「切换工坊」快捷菜单，工坊间一键互切。
+    private func workshopSwitcherBar(current: SocialWorkshopSlot) -> AnyView {
+        let minTouch = iPhoneDuoChromeMetrics.minimumTouchTarget
+        return HStack(spacing: 8) {
+            Button {
+                activeWorkshop = nil
+            } label: {
+                Label("返回总控台", systemImage: "chevron.left")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(minHeight: minTouch)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("kown.socialRouter.backToHub")
+
+            Spacer(minLength: 6)
+
+            Menu {
+                ForEach(SocialWorkshopSlot.allCases) { slot in
+                    Button {
+                        guard slot != current else { return }
+                        activeWorkshop = SocialStudioWorkshopSheetItem(slot: slot)
+                    } label: {
+                        if slot == current {
+                            Label(slot.title, systemImage: "checkmark")
+                        } else {
+                            Label(slot.title, systemImage: slot.symbol)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: current.symbol)
+                        .font(.caption.weight(.bold))
+                    Text("切换工坊 · \(current.shortTitle)")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(current.tint)
+                .padding(.horizontal, 10)
+                .frame(minHeight: minTouch)
+                .contentShape(Capsule())
             }
             #if os(macOS)
-            .onExitCommand {
-                if !embedded { dismiss() }
-            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            #else
+            .buttonStyle(.plain)
             #endif
-            .kownEraseToAnyView()
+            .accessibilityIdentifier("kown.socialRouter.switchWorkshop")
+        }
+        .padding(.horizontal, 12)
+        .background(Color.platformControlBackground.opacity(0.45))
+        .kownEraseToAnyView()
     }
 
     private func hubContent(ctx: SocialStudioContextSnapshot) -> AnyView {
@@ -535,7 +782,7 @@ struct SocialStudioWorkshopContainer: View {
                 availableProviders: context.providers
             )
         }
-        return SocialCarouselStudioView(request: request)
+        return SocialCarouselStudioView(request: request, onClose: onDismiss)
     }
 
     private var threadComposerView: some View {
@@ -545,7 +792,8 @@ struct SocialStudioWorkshopContainer: View {
                 turn: turn,
                 platform: .x,
                 polishConfig: creds.config,
-                polishAPIKey: creds.apiKey
+                polishAPIKey: creds.apiKey,
+                onClose: onDismiss
             )
         }
         return SocialThreadComposerView(
@@ -553,7 +801,8 @@ struct SocialStudioWorkshopContainer: View {
             title: context.sourceTitle,
             platform: .x,
             polishConfig: creds.config,
-            polishAPIKey: creds.apiKey
+            polishAPIKey: creds.apiKey,
+            onClose: onDismiss
         )
     }
 
@@ -562,12 +811,14 @@ struct SocialStudioWorkshopContainer: View {
             return WeChatPublishingStudioView(
                 turn: turn,
                 mode: context.mode,
-                articleTitle: context.sourceTitle
+                articleTitle: context.sourceTitle,
+                onClose: onDismiss
             )
         }
         return WeChatPublishingStudioView(
             initialMarkdown: context.sourceText,
-            articleTitle: context.sourceTitle
+            articleTitle: context.sourceTitle,
+            onClose: onDismiss
         )
     }
 
@@ -609,7 +860,8 @@ struct SocialStudioWorkshopContainer: View {
                 mode: context.mode,
                 turns: turns,
                 initialTurnID: initialID
-            )
+            ),
+            onClose: onDismiss
         )
     }
 
@@ -636,15 +888,17 @@ struct SocialStudioWorkshopContainer: View {
             return SocialQuoteAndAudiogramView(
                 turn: turn,
                 mode: context.mode,
-                conversationTitle: context.sourceTitle
+                conversationTitle: context.sourceTitle,
+                onClose: onDismiss
             )
         }
         if let conv = context.conversation, !conv.turns.isEmpty {
-            return SocialQuoteAndAudiogramView(conversation: conv)
+            return SocialQuoteAndAudiogramView(conversation: conv, onClose: onDismiss)
         }
         return SocialQuoteAndAudiogramView(
             text: context.sourceText,
-            contextTitle: context.sourceTitle
+            contextTitle: context.sourceTitle,
+            onClose: onDismiss
         )
     }
 

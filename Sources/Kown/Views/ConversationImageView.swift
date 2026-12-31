@@ -528,9 +528,14 @@ struct BeforeAfterImageCompareSheet: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
+                // 轻点直接定位分割线；水平主导拖拽（≥ 10pt）才拉帘，纵向下拉仍可关闭 Sheet。
+                .onTapGesture { location in
+                    splitRatio = min(max(location.x / width, 0.05), 0.95)
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: ScrollFriendlyDragPolicy.minimumDistance)
                         .onChanged { value in
+                            guard ScrollFriendlyDragPolicy.isHorizontallyDominant(value.translation) else { return }
                             splitRatio = min(max(value.location.x / width, 0.05), 0.95)
                         }
                 )
