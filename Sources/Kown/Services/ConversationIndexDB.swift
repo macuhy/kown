@@ -121,8 +121,32 @@ final class ConversationIndexDB: @unchecked Sendable {
     /// - 新文件或 `mtime` 变化的文件才解码 JSON 并更新索引;
     /// - 磁盘已删除的会话从索引移除;
     /// - 兼容 iCloud 冲突副本(`<id> 2.json`),同 id 保留 `updatedAt` 最新的一份。
+    /// 增量同步每段事务最多写入的会话数。首次建索引 / iCloud 一次拉下几百个会话时,
+    /// 分段提交并在段间释放锁,主线程搜索 / 分页查询最多只等一段(≈50 条)的写入。
+    static let syncBatchSize = 50
+
+    /// 最近一次 `syncDirectory` 实际提交的事务段数(单测 / 诊断用)。
+    var lastSyncTransactionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastSyncTransactionCountStorage
+    }
+    private var lastSyncTransactionCountStorage = 0
+
+    /// 把待写入 / 待删除列表按 `batchSize` 切段(纯函数,单测覆盖)。
+    nonisolated static func syncBatchRanges(count: Int, batchSize: Int) -> [Range<Int>] {
+        guard count > 0 else { return [] }
+        let size = max(1, batchSize)
+        return stride(from: 0, to: count, by: size).map { $0..<min($0 + size, count) }
+    }
+
     @discardableResult
     func syncDirectory(_ dir: URL) -> SyncStats {
+        syncDirectory(dir, batchSize: Self.syncBatchSize)
+    }
+
+    @discardableResult
+    func syncDirectory(_ dir: URL, batchSize: Int) -> SyncStats {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: dir,
@@ -176,23 +200,47 @@ final class ConversationIndexDB: @unchecked Sendable {
 
         let staleIDs = existingMtimes.keys.filter { !seenIDs.contains($0) }
 
+        // 写入与删除统一成操作列表,按 batchSize 分段:每段一个事务,段间放锁并短暂让出 CPU,
+        // 避免几百个会话一次性长事务独占互斥锁(主线程搜索栏同步查询会被卡住数秒)。
+        enum SyncOp {
+            case upsert(Conversation, Date)
+            case delete(String)
+        }
+        let ops: [SyncOp] = decodedByID.values
+            .sorted { $0.conv.updatedAt > $1.conv.updatedAt }   // 最近会话先入索引,搜索最先可用
+            .map { SyncOp.upsert($0.conv, $0.mtime) }
+            + staleIDs.sorted().map { SyncOp.delete($0) }
+
         lock.lock()
-        defer { lock.unlock() }
-        guard ensureOpenLocked() else {
+        let opened = ensureOpenLocked()
+        lock.unlock()
+        guard opened else {
             return SyncStats(scanned: jsonFiles.count, indexed: 0, removed: 0, totalCount: 0)
         }
 
-        if !decodedByID.isEmpty || !staleIDs.isEmpty {
+        let ranges = Self.syncBatchRanges(count: ops.count, batchSize: batchSize)
+        for (index, range) in ranges.enumerated() {
+            lock.lock()
             execLocked("BEGIN IMMEDIATE;")
-            for (_, entry) in decodedByID {
-                upsertLocked(conversation: entry.conv, fileMtime: entry.mtime)
-            }
-            for idStr in staleIDs {
-                deleteLocked(idString: idStr)
+            for op in ops[range] {
+                switch op {
+                case let .upsert(conv, mtime):
+                    upsertLocked(conversation: conv, fileMtime: mtime)
+                case let .delete(idStr):
+                    deleteLocked(idString: idStr)
+                }
             }
             execLocked("COMMIT;")
+            lock.unlock()
+            if index < ranges.count - 1 {
+                // 段间让出:给等锁的查询线程一个抢到锁的窗口。
+                usleep(2_000)
+            }
         }
 
+        lock.lock()
+        defer { lock.unlock() }
+        lastSyncTransactionCountStorage = ranges.count
         let total = countLocked(includeDeleted: false)
         return SyncStats(
             scanned: jsonFiles.count,
