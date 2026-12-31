@@ -8,7 +8,8 @@ import XCTest
 /// 会生成百层嵌套的 `ModifiedContent<ModifiedContent<...>>` 泛型类型，在 `__swift_instantiateConcreteTypeFromMangledNameV2`
 /// 叠加 `AttributeGraph` 遍历时触发 `EXC_BAD_ACCESS (SIGSEGV)` 栈保护页击穿。
 ///
-/// 本测试扫描 `Sources/Kown/Views/` 下所有 `.swift` 文件，确保：
+/// 本测试扫描 `Sources/Kown/Views/` 下所有 `.swift` 文件，并扩展覆盖 `Sources/Kown/KownApp.swift`、
+/// `Sources/KownWatch`、`Sources/KownShare`、`ios/Widgets`、`ios/Keyboard`，确保：
 /// 1) 所有次级高复杂度对话模式与工作台弹窗视图均保持极浅修饰符链（≤ 6 层，连续弹窗/导入器 ≤ 2 个）；
 /// 2) 全仓任何视图文件均不得再引入超长未擦除修饰符链或批量堆叠 `.sheet` / `.alert` / `.fileImporter` 的回归。
 final class SwiftUIStackDepthGuardTests: XCTestCase {
@@ -140,17 +141,27 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
                 flushChain(at: depth)
             }
 
-            let hasErasure = source.contains("AnyView(")
-                || source.contains("eraseView(")
-                || source.contains(".eraseToAnyView(")
-                || source.contains(".kownEraseToAnyView(")
-                || source.contains(".anyView(")
+            // 在去注释后的代码上判定:注释里写着 `AnyView(` 不能冒充真正的类型擦除边界。
+            let code = stripAllComments(from: source)
+            let hasErasure = code.contains("AnyView(")
+                || code.contains("eraseView(")
+                || code.contains(".eraseToAnyView(")
+                || code.contains(".kownEraseToAnyView(")
+                || code.contains(".anyView(")
 
             return FileScanReport(
                 relativePath: relativePath,
                 chains: finishedChains,
                 hasTypeErasureBoundary: hasErasure
             )
+        }
+
+        /// 逐行去掉 `//` 与 `/* */` 注释(字符串字面量内的保留),返回纯代码文本。
+        static func stripAllComments(from source: String) -> String {
+            var inBlockComment = false
+            return source.components(separatedBy: .newlines)
+                .map { stripComments(from: $0, inBlockComment: &inBlockComment) }
+                .joined(separator: "\n")
         }
 
         private static func stripComments(from line: String, inBlockComment: inout Bool) -> String {
@@ -287,6 +298,13 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // repo root
             .appendingPathComponent("Sources/Kown/Views", isDirectory: true)
+    }
+
+    private static var repoRootURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // KownTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
     }
 
     private static func allSwiftFiles(under root: URL) throws -> [URL] {
@@ -464,6 +482,98 @@ final class SwiftUIStackDepthGuardTests: XCTestCase {
             violations.isEmpty,
             "SwiftUI 栈深回归扫描失败（Sources/Kown/Views）：\n" + violations.joined(separator: "\n")
         )
+    }
+
+    // MARK: - 2.5. App 入口 / Watch / Share / Widgets / Keyboard 扩展 target 护栏
+
+    /// 扩展扫描目标与各自的精确上限。
+    /// - `KownApp.swift`、`ios/Widgets`(含灵动岛 `DeepTaskLiveActivity`)在本次改动白名单内,已按需补类型擦除;
+    /// - Watch / Share / Keyboard 当前链长都在安全范围内,上限按现状卡死,防止未来劣化。
+    struct ExtendedScanTarget {
+        let path: String
+        let isDirectory: Bool
+        let maxChainLength: Int
+        let maxPresentationStack: Int
+    }
+
+    /// 上限按 0.39.1 实测值(KownApp 8、Watch 6、Share 0、Widgets 5、Keyboard 5)留 2 层余量卡死。
+    static let extendedScanTargets: [ExtendedScanTarget] = [
+        ExtendedScanTarget(path: "Sources/Kown/KownApp.swift", isDirectory: false, maxChainLength: 10, maxPresentationStack: 2),
+        ExtendedScanTarget(path: "Sources/KownWatch", isDirectory: true, maxChainLength: 8, maxPresentationStack: 1),
+        ExtendedScanTarget(path: "Sources/KownShare", isDirectory: true, maxChainLength: 4, maxPresentationStack: 1),
+        ExtendedScanTarget(path: "ios/Widgets", isDirectory: true, maxChainLength: 8, maxPresentationStack: 1),
+        ExtendedScanTarget(path: "ios/Keyboard", isDirectory: true, maxChainLength: 8, maxPresentationStack: 1)
+    ]
+
+    func testAppEntryAndExtensionTargetsGuardAgainstStackOverflowRegressions() throws {
+        let root = Self.repoRootURL
+        var violations: [String] = []
+        var scannedFiles = 0
+        var measurements: [String] = []
+
+        for target in Self.extendedScanTargets {
+            let targetURL = root.appendingPathComponent(target.path, isDirectory: target.isDirectory)
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: targetURL.path),
+                "扩展栈深护栏目标不存在：\(target.path)"
+            )
+            let files = target.isDirectory ? try Self.allSwiftFiles(under: targetURL) : [targetURL]
+            XCTAssertFalse(files.isEmpty, "扩展栈深护栏目标下没有 Swift 文件：\(target.path)")
+
+            for fileURL in files {
+                scannedFiles += 1
+                let relPath = Self.relativeViewPath(for: fileURL, root: root)
+                let source = try String(contentsOf: fileURL, encoding: .utf8)
+                let report = SwiftUIModifierChainScanner.scan(source: source, relativePath: relPath)
+                let longest = report.maxChain?.count ?? 0
+                let presentation = report.maxPresentationChain?.presentationModifiers.count ?? 0
+                measurements.append("\(relPath): chain=\(longest) presentation=\(presentation)")
+
+                if let chain = report.maxChain, chain.count > target.maxChainLength {
+                    violations.append(
+                        "[\(relPath):L\(chain.startLine)-L\(chain.endLine)] 未擦除修饰符链达 \(chain.count) 层（\(target.path) 上限 ≤ \(target.maxChainLength)）：\(chain.summary)"
+                    )
+                }
+                if let chain = report.maxPresentationChain,
+                   chain.presentationModifiers.count > target.maxPresentationStack {
+                    let mods = chain.presentationModifiers.map { "\($0.name)@L\($0.line)" }.joined(separator: ", ")
+                    violations.append(
+                        "[\(relPath):L\(chain.startLine)-L\(chain.endLine)] 连续堆叠 \(chain.presentationModifiers.count) 个弹窗修饰符（上限 ≤ \(target.maxPresentationStack)）：\(mods)"
+                    )
+                }
+            }
+        }
+
+        XCTAssertGreaterThanOrEqual(scannedFiles, 15, "扩展栈深护栏扫描文件过少：\(scannedFiles)")
+        XCTAssertTrue(
+            violations.isEmpty,
+            "App 入口 / 扩展 target 栈深回归扫描失败：\n" + violations.joined(separator: "\n")
+                + "\n当前实测：\n" + measurements.joined(separator: "\n")
+        )
+    }
+
+    func testTypeErasureDetectionIgnoresCommentedOutAnyView() {
+        let commentedOnly = """
+        struct FakeErasedView: View {
+            // 以前这里用过 AnyView(content),现在删掉了
+            /* .kownEraseToAnyView() 也只是注释 */
+            var body: some View {
+                Text("Hi").padding()
+            }
+        }
+        """
+        let fakeReport = SwiftUIModifierChainScanner.scan(source: commentedOnly, relativePath: "FakeErasedView.swift")
+        XCTAssertFalse(fakeReport.hasTypeErasureBoundary, "注释里的 AnyView( 不能算作类型擦除边界")
+
+        let realErasure = """
+        struct RealErasedView: View {
+            var body: some View {
+                AnyView(Text("Hi").padding()) // 真正的擦除
+            }
+        }
+        """
+        let realReport = SwiftUIModifierChainScanner.scan(source: realErasure, relativePath: "RealErasedView.swift")
+        XCTAssertTrue(realReport.hasTypeErasureBoundary)
     }
 
     // MARK: - 3. Scanner Unit Verification
