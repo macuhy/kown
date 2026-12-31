@@ -20,6 +20,10 @@ enum InlineGlancePalette {
     static let inkSecondary = Color(red: 74.0 / 255.0, green: 88.0 / 255.0, blue: 114.0 / 255.0)
     /// 理由正文墨水
     static let inkRationale = Color(red: 28.0 / 255.0, green: 43.0 / 255.0, blue: 71.0 / 255.0)
+    /// 开放题 / 代码题「方案速览」中性顶栏：清爽深蓝石板色 `#2E4A6B`（替代刺眼琥珀分歧横幅）。
+    static let overviewSlate = Color(red: 46.0 / 255.0, green: 74.0 / 255.0, blue: 107.0 / 255.0)
+    /// 中性顶栏上的浅色墨水。
+    static let overviewInk = Color(red: 244.0 / 255.0, green: 247.0 / 255.0, blue: 251.0 / 255.0)
 }
 
 // MARK: - 数据模型
@@ -77,6 +81,12 @@ struct InlineGlanceData: Equatable, Hashable, Sendable {
     var failedPanelCount: Int = 0
     /// 本轮已包含的高阶综合/裁判徽标文案（如 `"含主席综合"` / `"含裁判结论"` / `"含总结汇总"`）。
     var synthesisBadgeLabel: String? = nil
+    /// 无是非立场的开放题 / 代码题 / 创作题：全部回答均为 `.neutral`，改用深蓝石板色「方案速览」顶栏，不再误报琥珀分歧。
+    var isNeutralOverview: Bool = false
+    /// 有明确立场的回答之外，未直接表态（`.neutral`）的模型数。
+    var neutralCount: Int = 0
+    /// 纯代码 / 纯长文创作题：速览卡信息量有限，默认优雅回退为全文并排对比（仍可手动收起为速览卡）。
+    var prefersFullCompare: Bool = false
 
     /// 异常槽位提示文案（如 `"1 家未返回"`），全部成功返回时为 `nil`。
     var failedPanelNotice: String? {
@@ -90,7 +100,16 @@ struct InlineGlanceData: Equatable, Hashable, Sendable {
     /// - 全票一致 → `4 个一致说不能`
     func headline(anonymous: Bool) -> String {
         guard !cells.isEmpty else { return "" }
+        if isNeutralOverview {
+            if cells.allSatisfy({ $0.verdictWord == InlineGlanceBuilder.codeVerdictWord }) {
+                return "\(cells.count) 份代码方案速览"
+            }
+            return "\(cells.count) 个模型方案速览"
+        }
         if !hasDisagreement {
+            if neutralCount > 0, majorityCount > 0 {
+                return "\(majorityCount) 个说\(majorityVerdictWord)，\(neutralCount) 个未明确表态"
+            }
             return "\(cells.count) 个一致说\(majorityVerdictWord)"
         }
         if cells.count == 2, majorityCount == 1, let first = cells.first, let second = cells.last {
@@ -153,6 +172,96 @@ enum InlineGlanceTogglePolicy {
         let current = overrides[turnID] ?? defaultGlanceMode
         overrides[turnID] = !current
     }
+
+    /// 解析某一轮在没有手动覆写时的默认展示态：
+    /// - 本会话内刚从直播落盘的新轮次保持全文展开，避免用户正读到一半时整屏正文突然坍缩成速览卡；
+    /// - 纯代码 / 纯长文创作题默认回退全文对比；
+    /// - 其余历史冷加载轮次沿用全局「一眼看结论」偏好。
+    nonisolated static func resolvedDefaultGlanceMode(
+        defaultGlanceMode: Bool,
+        isFreshlyCompleted: Bool,
+        prefersFullCompare: Bool
+    ) -> Bool {
+        defaultGlanceMode && !isFreshlyCompleted && !prefersFullCompare
+    }
+
+    /// 末轮 ID 变化时判断是否为「本会话刚刚从直播完成落盘」的新轮次。
+    /// 只有观察到过直播态（`observedLiveTurn`）且末轮 ID 真正变化时才返回新 ID；切换会话或冷加载返回 `nil`。
+    nonisolated static func freshlyCompletedTurnID(
+        previousLastTurnID: UUID?,
+        newLastTurnID: UUID?,
+        observedLiveTurn: Bool
+    ) -> UUID? {
+        guard observedLiveTurn, let newLastTurnID, newLastTurnID != previousLastTurnID else { return nil }
+        return newLastTurnID
+    }
+}
+
+/// 「一眼看结论」展开/收起覆写与「刚完成轮次」的进程内会话记忆：
+/// Compare / Council 视图因切换会话或模式被重建时，仍保留用户手动展开/收起的选择，
+/// 且刚落盘的新轮次在回到该会话时继续保持全文展开。仅存内存，不落盘。
+final class InlineGlanceSessionMemory: @unchecked Sendable {
+    static let shared = InlineGlanceSessionMemory()
+
+    private let lock = NSLock()
+    private var overrides: [UUID: Bool]
+    private var freshTurnIDs: Set<UUID>
+
+    init(overrides: [UUID: Bool] = [:], freshTurnIDs: Set<UUID> = []) {
+        self.overrides = overrides
+        self.freshTurnIDs = freshTurnIDs
+    }
+
+    func overridesSnapshot() -> [UUID: Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return overrides
+    }
+
+    func mergeOverrides(_ incoming: [UUID: Bool]) {
+        guard !incoming.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        overrides.merge(incoming) { _, new in new }
+    }
+
+    func freshTurnIDsSnapshot() -> Set<UUID> {
+        lock.lock(); defer { lock.unlock() }
+        return freshTurnIDs
+    }
+
+    func markFresh(_ turnID: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        freshTurnIDs.insert(turnID)
+    }
+}
+
+/// 题干意图：决定开放题 / 代码题 / 创作题在速览卡中的中性结论标签与是否回退全文对比。
+enum InlineGlancePromptIntent: String, Equatable, Sendable {
+    case code
+    case creative
+    case translate
+    case rewrite
+    case analysis
+    case general
+
+    /// 写代码 / 写诗创作 / 翻译 / 润色属于纯生成指令。
+    var isGeneration: Bool {
+        switch self {
+        case .code, .creative, .translate, .rewrite: return true
+        case .analysis, .general: return false
+        }
+    }
+
+    /// 无高置信核心短语时的精炼标签。
+    var fallbackHeadline: String {
+        switch self {
+        case .code: return "代码实现"
+        case .creative: return "完整作品"
+        case .translate: return "完整译文"
+        case .rewrite: return "改写版本"
+        case .analysis: return "详细分析"
+        case .general: return "完整方案"
+        }
+    }
 }
 
 // MARK: - 本地零延迟结论提炼引擎
@@ -196,6 +305,10 @@ enum InlineGlanceBuilder {
         let synthesisBadgeLabel = resolveSynthesisBadge(turn: turn, maxPanels: maxPanels)
 
         let promptFrame = detectPromptPolarityPair(prompt: turn.prompt)
+        let intent = classifyPromptIntent(turn.prompt)
+        let isDecisionPrompt = promptFrame != nil || promptHasDecisionCue(turn.prompt)
+        // 纯生成指令（写代码 / 写诗 / 翻译 / 润色）且无是非/对比选型词：回答中出现的「不」「可以」多为正文内容而非立场。
+        let isPureGenerationPrompt = intent.isGeneration && !isDecisionPrompt
         let shortNames = buildShortNames(for: validPairs.map(\.config))
 
         var rawCells: [RawCell] = []
@@ -204,25 +317,37 @@ enum InlineGlanceBuilder {
         for (idx, pair) in validPairs.enumerated() {
             let cleaned = stripMarkdown(pair.response)
             let pureCode = detectPureCodeResponse(raw: pair.response, cleaned: cleaned)
+            let isCodeHeavy = !isDecisionPrompt
+                && fencedCodeCharacterRatio(in: pair.response) >= codeHeavyFenceRatio
             let polarity: InlineGlancePolarity
             let verdictWord: String
             let rationale: String
-            if pureCode.isPureCode {
+            if pureCode.isPureCode || isCodeHeavy {
                 polarity = .neutral
-                verdictWord = "代码方案"
-                if let lang = pureCode.language {
+                verdictWord = codeVerdictWord
+                let language = pureCode.language ?? extractFirstCodeFenceLanguage(from: pair.response)
+                if let lang = language {
                     rationale = "已提供 \(lang) 代码实现，点击查看完整源码。"
                 } else {
                     rationale = "已提供代码实现，点击查看完整源码。"
                 }
+            } else if isPureGenerationPrompt {
+                let body = stripPleasantryOpeners(cleaned)
+                polarity = .neutral
+                verdictWord = extractNeutralHeadline(from: body, intent: intent)
+                rationale = extractRationale(from: body.isEmpty ? cleaned : body, verdictWord: verdictWord)
             } else {
-                polarity = detectPolarity(in: cleaned)
+                // 开放题（无是非句式）里的「好的 / 当然 / Sure」只是客套开场，不能当成肯定立场。
+                let polarityInput = isDecisionPrompt ? cleaned : stripPleasantryOpeners(cleaned)
+                let analysisText = polarityInput.isEmpty ? cleaned : polarityInput
+                polarity = detectPolarity(in: analysisText)
                 verdictWord = resolveVerdictWord(
                     polarity: polarity,
-                    cleanedText: cleaned,
-                    promptFrame: promptFrame
+                    cleanedText: analysisText,
+                    promptFrame: promptFrame,
+                    intent: intent
                 )
-                rationale = extractRationale(from: cleaned, verdictWord: verdictWord)
+                rationale = extractRationale(from: analysisText, verdictWord: verdictWord)
             }
             let stanceKey: String
             switch polarity {
@@ -245,28 +370,11 @@ enum InlineGlanceBuilder {
             )
         }
 
-        // 按 stanceKey 分组计算多数派与少数异议派。
-        var groupIndices: [String: [Int]] = [:]
-        var stanceOrder: [String] = []
-        for (idx, cell) in rawCells.enumerated() {
-            if groupIndices[cell.stanceKey] == nil {
-                stanceOrder.append(cell.stanceKey)
-            }
-            groupIndices[cell.stanceKey, default: []].append(idx)
-        }
-
-        let hasDisagreement = groupIndices.count >= 2
-        let sortedStances = stanceOrder.sorted { lhs, rhs in
-            let lc = groupIndices[lhs]?.count ?? 0
-            let rc = groupIndices[rhs]?.count ?? 0
-            if lc != rc { return lc > rc }
-            let li = groupIndices[lhs]?.first ?? Int.max
-            let ri = groupIndices[rhs]?.first ?? Int.max
-            return li < ri
-        }
-
-        let majorityStance = sortedStances.first ?? rawCells[0].stanceKey
-        let majorityIndices = Set(groupIndices[majorityStance] ?? [])
+        // 只有明确立场组（肯定 / 否定 / 谨慎条件）之间才计算分歧；纯 `.neutral` 回答不参与多数/少数派对立。
+        let stance = resolveStanceGroups(rawCells.map(\.polarity))
+        let hasDisagreement = stance.hasDisagreement
+        let isNeutralOverview = stance.isNeutralOverview
+        let majorityIndices = stance.majorityIndices
 
         // 统一同一极性分组内的巨字结论词，避免 3 个否定分别显示「不能」「不行」「不建议」削弱一眼扫读感。
         let majorityVerdictWord = dominantVerdictWord(
@@ -278,7 +386,7 @@ enum InlineGlanceBuilder {
         cells.reserveCapacity(rawCells.count)
 
         for (idx, raw) in rawCells.enumerated() {
-            let isMinority = hasDisagreement && !majorityIndices.contains(idx)
+            let isMinority = stance.minorityIndices.contains(idx)
             let unifiedWord: String
             if !isMinority, raw.polarity != .neutral {
                 unifiedWord = majorityVerdictWord
@@ -304,12 +412,20 @@ enum InlineGlanceBuilder {
         }
 
         let minorityCells = cells.filter(\.isMinority)
-        let divergenceTopic = resolveDivergenceTopic(
-            turn: turn,
-            cells: cells,
-            rawCells: rawCells,
-            hasDisagreement: hasDisagreement
-        )
+        let divergenceTopic: String
+        if isNeutralOverview {
+            divergenceTopic = resolveOverviewTopic(turn: turn)
+        } else if !hasDisagreement, stance.neutralIndices.count > 0, turn.consensusAnalysis == nil {
+            divergenceTopic = "\(stance.neutralIndices.count) 个模型未直接表态 · 点看对比"
+        } else {
+            divergenceTopic = resolveDivergenceTopic(
+                turn: turn,
+                cells: cells,
+                rawCells: rawCells,
+                hasDisagreement: hasDisagreement
+            )
+        }
+        let allCode = cells.allSatisfy { $0.verdictWord == codeVerdictWord }
 
         return InlineGlanceData(
             turnID: turn.id,
@@ -321,8 +437,75 @@ enum InlineGlanceBuilder {
             minorityCells: minorityCells,
             divergenceTopic: divergenceTopic,
             failedPanelCount: failedPanelCount,
-            synthesisBadgeLabel: synthesisBadgeLabel
+            synthesisBadgeLabel: synthesisBadgeLabel,
+            isNeutralOverview: isNeutralOverview,
+            neutralCount: isNeutralOverview ? 0 : stance.neutralIndices.count,
+            prefersFullCompare: isNeutralOverview && (allCode || isPureGenerationPrompt)
         )
+    }
+
+    // MARK: - 立场分组（中性不计入分歧）
+
+    /// 立场分组结果：多数派 / 少数异议派 / 未表态（中性）三类下标。
+    struct StanceGroups: Equatable, Sendable {
+        let majorityIndices: Set<Int>
+        let minorityIndices: Set<Int>
+        let neutralIndices: Set<Int>
+        let hasDisagreement: Bool
+        let isNeutralOverview: Bool
+    }
+
+    /// 仅在明确立场组（肯定 / 否定 / 谨慎条件）出现 `>= 2` 种对立立场时判定分歧；
+    /// 纯 `.neutral` 回答既不算多数派也不算少数派，绝不触发琥珀色「观点不同」警告。
+    nonisolated static func resolveStanceGroups(_ polarities: [InlineGlancePolarity]) -> StanceGroups {
+        var order: [InlineGlancePolarity] = []
+        var groups: [InlineGlancePolarity: [Int]] = [:]
+        var neutral: Set<Int> = []
+        for (idx, polarity) in polarities.enumerated() {
+            guard polarity != .neutral else {
+                neutral.insert(idx)
+                continue
+            }
+            if groups[polarity] == nil { order.append(polarity) }
+            groups[polarity, default: []].append(idx)
+        }
+        guard !order.isEmpty else {
+            return StanceGroups(
+                majorityIndices: Set(polarities.indices),
+                minorityIndices: [],
+                neutralIndices: neutral,
+                hasDisagreement: false,
+                isNeutralOverview: true
+            )
+        }
+        // 人数多者为多数派；平票时最先出现的立场为多数派，其余明确立场为少数异议派。
+        let majority = order.enumerated().max { lhs, rhs in
+            let lc = groups[lhs.element]?.count ?? 0
+            let rc = groups[rhs.element]?.count ?? 0
+            if lc != rc { return lc < rc }
+            return lhs.offset > rhs.offset
+        }?.element ?? order[0]
+        let majorityIndices = Set(groups[majority] ?? [])
+        var minority: Set<Int> = []
+        for polarity in order where polarity != majority {
+            minority.formUnion(groups[polarity] ?? [])
+        }
+        return StanceGroups(
+            majorityIndices: majorityIndices,
+            minorityIndices: minority,
+            neutralIndices: neutral,
+            hasDisagreement: order.count >= 2,
+            isNeutralOverview: false
+        )
+    }
+
+    private nonisolated static func resolveOverviewTopic(turn: Turn) -> String {
+        if let agree = turn.consensusAnalysis?.agreements.first?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !agree.isEmpty {
+            return formatTopic(prefix: "共识", body: agree)
+        }
+        return "多模型方案速览 · 点看对比"
     }
 
     private nonisolated static func resolveSynthesisBadge(turn: Turn, maxPanels: Int?) -> String? {
@@ -717,7 +900,8 @@ enum InlineGlanceBuilder {
     private nonisolated static func resolveVerdictWord(
         polarity: InlineGlancePolarity,
         cleanedText: String,
-        promptFrame: PolarityPair?
+        promptFrame: PolarityPair?,
+        intent: InlineGlancePromptIntent = .general
     ) -> String {
         switch polarity {
         case .affirmative:
@@ -749,7 +933,7 @@ enum InlineGlanceBuilder {
             return isMostlyASCII(lead) ? "Depends" : "看情况"
 
         case .neutral:
-            return extractNeutralHeadline(from: cleanedText)
+            return extractNeutralHeadline(from: cleanedText, intent: intent)
         }
     }
 
@@ -773,12 +957,22 @@ enum InlineGlanceBuilder {
             .max { a, b in (counts[a] ?? 0) < (counts[b] ?? 0) } ?? first.verdictWord
     }
 
-    /// 非是非题（开放选型/对比）提取 2–4 字短结论词。
-    private nonisolated static func extractNeutralHeadline(from cleanedText: String) -> String {
-        let clause = firstClause(of: leadingAnalysisWindow(from: cleanedText))
+    /// 非是非题（开放选型/对比/生成）提取短结论词：
+    /// 1. 先剥离「好的，」「当然，」「以下是」「Sure,」「Here is」等客套开场白，根治「好的这是」「以下是一」式 4 字硬截断；
+    /// 2. 再去掉「推荐使用」「一个/一首」等引导词与量词，在自然词界（的 / 与 / 和 / 空格 / 标点）收尾；
+    /// 3. 仍无高置信核心短语时，按题干意图回退为精炼标签（如「代码实现」「完整方案」「详细分析」）。
+    nonisolated static func extractNeutralHeadline(
+        from cleanedText: String,
+        intent: InlineGlancePromptIntent = .general
+    ) -> String {
+        let window = stripPleasantryOpeners(leadingAnalysisWindow(from: cleanedText))
+        var clause = firstClause(of: window)
+        if let colon = clause.firstIndex(where: { $0 == "：" || $0 == ":" }), clause.distance(from: clause.startIndex, to: colon) >= 2 {
+            clause = String(clause[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let prefixes = [
-            "首选", "推荐选择", "建议选择", "推荐使用", "建议使用", "建议用", "推荐用",
-            "推荐", "建议", "选择", "倾向", "更推荐", "优先选", "优先", "结论是", "答案是"
+            "首选", "推荐选择", "建议选择", "推荐使用", "建议使用", "建议用", "推荐用", "更推荐", "优先选",
+            "推荐", "建议", "选择", "倾向", "优先", "结论是", "答案是", "我会选", "我选"
         ]
         var body = clause
         for prefix in prefixes where body.hasPrefix(prefix) {
@@ -789,27 +983,182 @@ enum InlineGlanceBuilder {
             }
         }
         body = body.trimmingCharacters(in: CharacterSet(charactersIn: "：:，,。！!？?「」“”\"' "))
-        guard !body.isEmpty else { return "见详情" }
+        guard !body.isEmpty else { return intent.fallbackHeadline }
 
         // 英文短词跳过虚词并保留首个完整核心词（最多 12 字符），避免 4 字符腰斩成乱码。
         if isMostlyASCII(body) {
             let fillerWords: Set<String> = [
-                "the", "a", "an", "this", "that", "it", "we", "i",
-                "use", "choose", "pick", "prefer", "try", "consider",
-                "recommend", "recommendation", "verdict", "answer", "conclusion"
+                "the", "a", "an", "this", "that", "it", "we", "i", "here", "here's", "is", "are", "below",
+                "following", "of", "for", "your", "you", "my", "our", "simple", "quick", "basic",
+                "use", "choose", "pick", "prefer", "try", "consider", "go", "with",
+                "recommend", "recommendation", "verdict", "answer", "conclusion",
+                "sure", "certainly", "okay", "ok", "absolutely", "course"
             ]
             let words = body
                 .split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ":" || $0 == ";" })
                 .map { String($0).trimmingCharacters(in: .punctuationCharacters) }
                 .filter { !$0.isEmpty }
-            if let chosen = words.first(where: { !fillerWords.contains($0.lowercased()) }) ?? words.first {
+            if let chosen = words.first(where: { !fillerWords.contains($0.lowercased()) }) {
                 if chosen.count <= 12 { return chosen }
                 return String(chosen.prefix(11)) + "…"
             }
+            return intent.fallbackHeadline
         }
-        // 中文控制在 2–4 字内，保证巨字宫格视觉冲击力。
-        if body.count <= 4 { return body }
-        return String(body.prefix(4))
+
+        // 中文：循环去掉「为您 / 给你」等对象前缀、「一个 / 一首 / 一份」等量词与「关于 / 有关」介词。
+        for _ in 0..<3 {
+            guard let lead = neutralHeadlineLeadFillers.first(where: { body.hasPrefix($0) }) else { break }
+            let rest = String(body.dropFirst(lead.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rest.isEmpty else { break }
+            body = rest
+        }
+        guard !body.isEmpty, !isLowConfidenceHeadline(body) else { return intent.fallbackHeadline }
+        if body.count <= neutralHeadlineMaxLength { return body }
+
+        // 「详细的对比分析」「防抖函数的完整实现」：优先取最后一个「的」之后的 2–6 字核心名词短语。
+        if let lastDe = body.lastIndex(of: "的") {
+            let tail = String(body[body.index(after: lastDe)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if tail.count >= 2, tail.count <= neutralHeadlineMaxLength, !isLowConfidenceHeadline(tail) {
+                return tail
+            }
+        }
+
+        // 在自然词界收尾：优先截在「的 / 与 / 和 / 及 / 、 / 空格」等边界之前，且保留 2–6 字完整短语。
+        let chars = Array(body)
+        let boundaries: Set<Character> = ["的", "与", "和", "及", "、", " ", "（", "(", "—", "-", "："]
+        var cut: Int?
+        for i in stride(from: min(chars.count - 1, neutralHeadlineMaxLength), through: 2, by: -1) where boundaries.contains(chars[i]) {
+            cut = i
+            break
+        }
+        if let cut {
+            let phrase = String(chars[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if phrase.count >= 2, !isLowConfidenceHeadline(phrase) { return phrase }
+        }
+        // 「X 方案 / X 架构 / X 模式」等以名词后缀结尾的短语，截到后缀为止。
+        for suffix in neutralHeadlineNounSuffixes {
+            if let range = body.range(of: suffix) {
+                let phrase = String(body[..<range.upperBound])
+                if phrase.count >= 2, phrase.count <= neutralHeadlineMaxLength { return phrase }
+            }
+        }
+        return intent.fallbackHeadline
+    }
+
+    /// 中性巨字结论词最长字数（中文）。
+    nonisolated static let neutralHeadlineMaxLength = 6
+    /// 代码类回答的巨字结论词。
+    nonisolated static let codeVerdictWord = "代码方案"
+    /// 围栏代码块字符占比达到该阈值即视为代码型回答（即使夹带少量说明文字）。
+    nonisolated static let codeHeavyFenceRatio: Double = 0.38
+
+    private nonisolated static let neutralHeadlineLeadFillers: [String] = [
+        "为您整理的", "为你整理的", "为您", "为你", "给您", "给你", "帮您", "帮你",
+        "一个", "一份", "一首", "一段", "一篇", "一套", "一种", "一些", "几个", "几种", "几点", "一下",
+        "关于", "有关", "针对"
+    ]
+    private nonisolated static let neutralHeadlineNounSuffixes: [String] = [
+        "方案", "架构", "模式", "方法", "思路", "实现", "框架", "工具", "策略", "版本"
+    ]
+
+    /// 常见客套开场白（中英文），会被循环剥离直到露出核心内容。
+    nonisolated static let pleasantryOpeners: [String] = [
+        "好的", "好嘞", "好呀", "好", "当然可以", "当然", "没问题", "可以的", "收到", "明白",
+        "以下是", "以下为", "下面给出", "下面是", "下面为", "下面", "这是", "这里是", "这边是",
+        "为您", "为你", "给您", "给你", "我来", "我将", "让我们", "让我",
+        "sure", "certainly", "of course", "absolutely", "okay", "ok", "great question",
+        "here is", "here's", "here are", "below is", "below are", "the following is"
+    ]
+
+    /// 循环剥离客套开场白与其后的分隔标点（如「好的，以下是为您整理的…」→「整理的…」）。
+    nonisolated static func stripPleasantryOpeners(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let separators = CharacterSet(charactersIn: "，,。.!！:：;；~～ \n—-")
+        var changed = true
+        var guardCount = 0
+        while changed, guardCount < 8 {
+            changed = false
+            guardCount += 1
+            let lower = s.lowercased()
+            for opener in pleasantryOpeners where lower.hasPrefix(opener) {
+                let rest = s.dropFirst(opener.count)
+                // 英文开场白必须在词界结束，避免把「Okapi」「Sureness」误剥。
+                if opener.first?.isASCII == true, let next = rest.first, next.isLetter { continue }
+                // 单字「好」只在后面紧跟分隔符时视为客套（避免「好用的…」被误剥）。
+                if opener == "好", let next = rest.first, !"，,！!。 ".contains(next) { continue }
+                let trimmed = String(rest).trimmingCharacters(in: separators)
+                s = trimmed
+                changed = true
+                break
+            }
+        }
+        return s
+    }
+
+    /// 低置信短语：以代词/指示词/虚词开头或本身就是虚词，显示精炼标签更友好。
+    private nonisolated static func isLowConfidenceHeadline(_ phrase: String) -> Bool {
+        let lowStarts = ["这", "那", "以下", "下面", "如下", "我", "您", "你", "根据", "对于", "首先", "其实"]
+        if lowStarts.contains(where: { phrase.hasPrefix($0) }) { return true }
+        let fillers: Set<String> = ["的", "了", "是", "有", "如下", "以下", "内容", "回答"]
+        return fillers.contains(phrase)
+    }
+
+    // MARK: - 题干意图识别
+
+    /// 题干中的是非 / 对比选型线索：出现任一即视为需要表态的决策题，不按纯生成指令处理。
+    nonisolated static func promptHasDecisionCue(_ prompt: String) -> Bool {
+        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = p.lowercased()
+        let cues = [
+            "吗", "能不能", "是不是", "要不要", "该不该", "可不可以", "行不行", "值不值", "好不好", "会不会",
+            "还是", "哪个", "哪种", "哪一个", "哪家", "对比", "比较", "选型", "区别", "优劣", "利弊",
+            "推荐", "建议", "应该", "靠谱", "安全吗", "值得"
+        ]
+        if cues.contains(where: { p.contains($0) }) { return true }
+        let englishCues = ["should ", "which ", " vs", "versus", "better", "compare", "worth", "is it ", "can i ", "pros and cons"]
+        if englishCues.contains(where: { lower.contains($0) }) { return true }
+        return false
+    }
+
+    /// 按题干识别生成类意图（写代码 / 写诗创作 / 翻译 / 润色改写 / 分析解释）。
+    nonisolated static func classifyPromptIntent(_ prompt: String) -> InlineGlancePromptIntent {
+        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = p.lowercased()
+        func has(_ tokens: [String]) -> Bool { tokens.contains { p.contains($0) || lower.contains($0) } }
+
+        if has(["翻译", "译成", "译为", "翻成", "translate", "translation"]) { return .translate }
+        if has(["润色", "改写", "重写", "精简", "扩写", "缩写", "校对", "polish", "rewrite", "proofread", "paraphrase"]) {
+            return .rewrite
+        }
+        if has(["写诗", "写一首", "作诗", "一首诗", "诗歌", "散文", "小说", "故事", "文案", "写一篇", "作文", "歌词", "对联", "poem", "story", "essay", "lyrics", "slogan"]) {
+            return .creative
+        }
+        let codeNouns = ["代码", "函数", "脚本", "算法", "正则", "sql", "类型定义", "组件",
+                         "code", "function", "script", "regex", "snippet", "class", "program"]
+        let codeVerbs = ["写", "实现", "编写", "生成", "给出", "implement", "write", "generate", "create", "build"]
+        if has(codeNouns) && has(codeVerbs) { return .code }
+        if has(["分析", "解释", "为什么", "原理", "介绍", "总结", "梳理", "怎么", "如何", "explain", "analyze", "analyse", "why", "how "]) {
+            return .analysis
+        }
+        return .general
+    }
+
+    /// 围栏代码块（```…```，含未闭合尾部）字符数占原始回答总字符数的比例。
+    nonisolated static func fencedCodeCharacterRatio(in raw: String) -> Double {
+        let total = raw.trimmingCharacters(in: .whitespacesAndNewlines).count
+        guard total > 0, raw.contains("```") else { return 0 }
+        var codeChars = 0
+        var inFence = false
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inFence.toggle()
+                codeChars += trimmed.count
+                continue
+            }
+            if inFence { codeChars += line.count }
+        }
+        return min(1, Double(codeChars) / Double(total))
     }
 
     // MARK: - 一句话理由提炼
@@ -1221,6 +1570,19 @@ enum InlineGlanceLayout {
         return 2
     }
 
+    /// 折痕对齐时宫格单列的最小可读宽度（巨字结论 + 3 行理由）。
+    nonisolated static let hingeAlignedCellMinWidth: CGFloat = 130
+
+    /// 是否启用物理折痕对齐：iOS 真机内屏展开态启用；macOS 仅在 7.6" 内屏模拟预览中启用，避免普通桌面窗口出现无意义的偏心中缝。
+    nonisolated static func appliesHingeAlignment(isInnerUnfolded: Bool, isSimulatedPreview: Bool) -> Bool {
+        guard isInnerUnfolded else { return false }
+        #if os(iOS)
+        return true
+        #else
+        return isSimulatedPreview
+        #endif
+    }
+
     /// 速览卡操作按钮的等效点击热区：iOS 严格 ≥ 44pt，macOS 保持紧凑视觉尺寸。
     nonisolated static func actionMinimumHitSize(isIOS: Bool, desktopSize: CGFloat) -> CGFloat {
         isIOS ? 44 : desktopSize
@@ -1246,6 +1608,11 @@ struct InlineGlanceCardView: View {
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// 视口度量与 Duo 形态：用于把 2×2 宫格中缝对齐到 951×669 书本展开态的物理折痕。
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+    @Environment(\.duoLayoutContext) private var duoContext
+    /// 2×2 宫格在 `kown.duoViewport` 命名坐标空间中的实测外框。
+    @State private var gridFrameInViewport: CGRect = .zero
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -1272,10 +1639,38 @@ struct InlineGlanceCardView: View {
 
     private var gridColumns: [GridItem] {
         let colSpacing: CGFloat = isCompact ? 9 : 11
+        if gridColumnCount == 2, let aligned = hingeAlignedGridColumns(baseSpacing: colSpacing) {
+            return aligned
+        }
         return Array(
             repeating: GridItem(.flexible(), spacing: colSpacing, alignment: .top),
             count: gridColumnCount
         )
+    }
+
+    /// 书本展开态（951×669）下让宫格 24pt 中缝骑在物理折痕上；两列都放不下最小可读宽度时返回 nil 维持均分。
+    private func hingeAlignedGridColumns(baseSpacing: CGFloat) -> [GridItem]? {
+        guard InlineGlanceLayout.appliesHingeAlignment(
+            isInnerUnfolded: duoContext.isInnerUnfolded,
+            isSimulatedPreview: duoContext.isSimulatedPreview
+        ) else { return nil }
+        let full = viewportMetrics.fullViewportRect(from: gridFrameInViewport)
+        let plan = AdaptivePanelGrid<EmptyView>.hingeLayoutPlan(
+            base: .init(
+                columnCount: 2,
+                columnSpacing: baseSpacing,
+                rowSpacing: baseSpacing,
+                estimatedColumnWidth: max(0, (full.width - baseSpacing) / 2),
+                usesDualColumnCreaseGutter: false
+            ),
+            gridWidth: full.width,
+            gridMinXInViewport: full.minX,
+            viewportSize: viewportMetrics.size,
+            isInnerUnfolded: true,
+            allowsPortraitSingleColumn: false,
+            minimumReadableColumnWidth: InlineGlanceLayout.hingeAlignedCellMinWidth
+        )
+        return AdaptivePanelGrid<EmptyView>.hingeAlignedGridItems(for: plan, alignment: .top)
     }
 
     private var dockHitTarget: CGFloat {
@@ -1410,22 +1805,32 @@ struct InlineGlanceCardView: View {
         .padding(.vertical, isCompact ? 11 : 13)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(InlineGlancePalette.bannerAmber)
+                .fill(bannerFill)
         )
+        .accessibilityIdentifier(data.isNeutralOverview ? "kown.glance.overviewBanner" : "kown.glance.amberBanner")
+    }
+
+    /// 顶栏底色：有立场分歧/共识时沿用琥珀金；开放题 / 代码题无立场时改用清爽深蓝石板色，避免误报分歧。
+    private var bannerFill: Color {
+        data.isNeutralOverview ? InlineGlancePalette.overviewSlate : InlineGlancePalette.bannerAmber
+    }
+
+    private var bannerInk: Color {
+        data.isNeutralOverview ? InlineGlancePalette.overviewInk : InlineGlancePalette.inkPrimary
     }
 
     private var bannerHeadlineBlock: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(data.headline(anonymous: useAnonymousNames))
                 .font(.system(size: isCompact ? 15.5 : 17.5, weight: .heavy, design: .rounded))
-                .foregroundStyle(InlineGlancePalette.inkPrimary)
+                .foregroundStyle(bannerInk)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("kown.glance.headline")
 
             Text(data.divergenceTopic)
                 .font(.system(size: isCompact ? 13 : 14.5, weight: .bold, design: .rounded))
-                .foregroundStyle(InlineGlancePalette.inkPrimary.opacity(0.86))
+                .foregroundStyle(bannerInk.opacity(0.86))
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1439,19 +1844,19 @@ struct InlineGlanceCardView: View {
                             systemImage: synthesisLabel.contains("裁判") ? "scale.3d" : "crown.fill"
                         )
                         .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(InlineGlancePalette.inkPrimary)
+                        .foregroundStyle(bannerInk)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(InlineGlancePalette.inkPrimary.opacity(0.11), in: Capsule())
+                        .background(bannerInk.opacity(0.11), in: Capsule())
                         .accessibilityIdentifier("kown.glance.synthesisBadge")
                     }
                     if let failedNotice = data.failedPanelNotice {
                         Label(failedNotice, systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(InlineGlancePalette.inkPrimary)
+                            .foregroundStyle(bannerInk)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(InlineGlancePalette.inkPrimary.opacity(0.14), in: Capsule())
+                            .background(bannerInk.opacity(0.14), in: Capsule())
                             .accessibilityIdentifier("kown.glance.failedNotice")
                     }
                 }
@@ -1470,10 +1875,10 @@ struct InlineGlanceCardView: View {
             } label: {
                 Text(useAnonymousNames ? "A/B" : "模型")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(InlineGlancePalette.inkPrimary.opacity(0.88))
+                    .foregroundStyle(bannerInk.opacity(0.88))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(InlineGlancePalette.inkPrimary.opacity(0.12), in: Capsule())
+                    .background(bannerInk.opacity(0.12), in: Capsule())
                     .frame(minWidth: TapTarget.chipHeight ?? 32, minHeight: TapTarget.chipHeight ?? 28)
                     .contentShape(Rectangle())
             }
@@ -1486,8 +1891,8 @@ struct InlineGlanceCardView: View {
             } label: {
                 Text("看对比")
                     .font(.system(size: isCompact ? 14 : 15, weight: .bold, design: .rounded))
-                    .underline(true, color: InlineGlancePalette.inkPrimary)
-                    .foregroundStyle(InlineGlancePalette.inkPrimary)
+                    .underline(true, color: bannerInk)
+                    .foregroundStyle(bannerInk)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 6)
                     .frame(minWidth: TapTarget.chipHeight ?? 44, minHeight: TapTarget.chipHeight ?? 32)
@@ -1513,6 +1918,15 @@ struct InlineGlanceCardView: View {
                 .buttonStyle(InlineGlanceCellButtonStyle())
                 .accessibilityLabel("\(cell.displayLabel(anonymous: useAnonymousNames))，结论：\(cell.verdictWord)，\(cell.rationale)")
                 .accessibilityHint("点击展开完整多模型对比回答")
+            }
+        }
+        // 在 kown.duoViewport 命名坐标空间量宫格外框，换算物理折痕在宫格本地坐标中的位置。
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName))
+        } action: { frame in
+            guard frame.width.isFinite, frame.width > 0 else { return }
+            if abs(frame.width - gridFrameInViewport.width) > 1 || abs(frame.minX - gridFrameInViewport.minX) > 0.5 {
+                gridFrameInViewport = frame
             }
         }
     }

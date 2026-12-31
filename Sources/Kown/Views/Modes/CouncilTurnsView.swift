@@ -31,8 +31,12 @@ struct CouncilTurnsView: View {
     @AppStorage(InlineGlanceTogglePolicy.defaultGlanceStorageKey) private var defaultGlanceMode: Bool = true
     /// 速览卡视角：模型短名 vs 匿名 `AI A/B/C/D`。
     @AppStorage(InlineGlanceTogglePolicy.anonymousNamesStorageKey) private var glanceAnonymousNames: Bool = false
-    /// 单轮手动展开/收起覆写态（true = 速览卡，false = 展开看对比全文）。
-    @State private var glanceOverrides: [UUID: Bool] = [:]
+    /// 单轮手动展开/收起覆写态（true = 速览卡，false = 展开看对比全文）。按进程内会话记忆恢复，视图重建后不丢失。
+    @State private var glanceOverrides: [UUID: Bool] = InlineGlanceSessionMemory.shared.overridesSnapshot()
+    /// 本会话内刚从直播落盘的新轮次：默认保持全文展开，避免正读到一半时整屏正文突然坍缩成速览卡。
+    @State private var freshTurnIDs: Set<UUID> = InlineGlanceSessionMemory.shared.freshTurnIDsSnapshot()
+    /// 是否观察到过本会话的直播轮次（用于区分「直播完成落盘」与「冷加载 / 切换会话」）。
+    @State private var observedLiveTurn = false
     /// iPhone compact 宽度下 panel 改成垂直堆叠;iPad / Mac 仍并排
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
@@ -71,6 +75,27 @@ struct CouncilTurnsView: View {
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
+        .kownEraseToAnyView()
+        .onAppear {
+            if livePrompt != nil { observedLiveTurn = true }
+        }
+        .onChange(of: livePrompt != nil) { _, isLive in
+            if isLive { observedLiveTurn = true }
+        }
+        .onChange(of: conversation.turns.last?.id) { previousID, newID in
+            if let fresh = InlineGlanceTogglePolicy.freshlyCompletedTurnID(
+                previousLastTurnID: previousID,
+                newLastTurnID: newID,
+                observedLiveTurn: observedLiveTurn
+            ) {
+                freshTurnIDs.insert(fresh)
+                InlineGlanceSessionMemory.shared.markFresh(fresh)
+            }
+            if livePrompt == nil { observedLiveTurn = false }
+        }
+        .onChange(of: glanceOverrides) { _, latest in
+            InlineGlanceSessionMemory.shared.mergeOverrides(latest)
+        }
     }
 
     private func historicalTurn(_ turn: Turn) -> some View {
@@ -79,7 +104,11 @@ struct CouncilTurnsView: View {
         let showsGlance = !isCollapsed && InlineGlanceTogglePolicy.showsGlancePreview(
             for: turn.id,
             eligible: glanceData != nil,
-            defaultGlanceMode: defaultGlanceMode,
+            defaultGlanceMode: InlineGlanceTogglePolicy.resolvedDefaultGlanceMode(
+                defaultGlanceMode: defaultGlanceMode,
+                isFreshlyCompleted: freshTurnIDs.contains(turn.id),
+                prefersFullCompare: glanceData?.prefersFullCompare ?? false
+            ),
             overrides: glanceOverrides
         )
         let summaryTag: String? = turn.chairConfig != nil
@@ -129,7 +158,8 @@ struct CouncilTurnsView: View {
                     if let glanceData {
                         TurnGlanceCollapseBar(
                             summary: glanceData.compactBannerSummary(anonymous: glanceAnonymousNames),
-                            hasDisagreement: glanceData.hasDisagreement
+                            hasDisagreement: glanceData.hasDisagreement,
+                            isNeutralOverview: glanceData.isNeutralOverview
                         ) {
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
                                 InlineGlanceTogglePolicy.collapseToGlance(turnID: turn.id, in: &glanceOverrides)
@@ -187,6 +217,19 @@ struct CouncilTurnsView: View {
                     }
                 }
                 ClipAndStitchBarView(viewModel: viewModel, turnID: turn.id, tint: councilTint)
+            }
+            // 读完长文后在正文底部就近「收起为速览卡」，无需回滚到轮次顶部。
+            if let glanceData {
+                TurnGlanceCollapseBar(
+                    summary: glanceData.compactBannerSummary(anonymous: glanceAnonymousNames),
+                    hasDisagreement: glanceData.hasDisagreement,
+                    isNeutralOverview: glanceData.isNeutralOverview,
+                    placement: .bottom
+                ) {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                        InlineGlanceTogglePolicy.collapseToGlance(turnID: turn.id, in: &glanceOverrides)
+                    }
+                }
             }
             eraseView(
                 VStack(alignment: .leading, spacing: 12) {

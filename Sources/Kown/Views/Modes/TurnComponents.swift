@@ -81,6 +81,54 @@ enum AnswerFooterLayout {
     nonisolated static func socialButtonTitle(for density: Density) -> String {
         density == .dualColumnNarrow ? "社媒" : "转社媒"
     }
+
+    /// 双列窄卡把低频动作收进「更多」菜单的单卡列宽阈值。
+    nonisolated static let overflowMenuPanelMaxWidth: CGFloat = 360
+
+    /// Duo 双列窄卡（`dualColumnNarrow` 或列宽 < 360pt）时，底栏一级只保留复制 / 收藏 / 重答，
+    /// 其余动作收进一颗 ≥44pt 的 `ellipsis.circle`「更多」菜单，把 3 行底栏压回 1 行。
+    nonisolated static func usesOverflowMenu(density: Density, panelColumnWidth: CGFloat) -> Bool {
+        if density == .dualColumnNarrow { return true }
+        return panelColumnWidth > 0 && panelColumnWidth < overflowMenuPanelMaxWidth
+    }
+
+    /// 一级常驻动作。
+    nonisolated static func primaryActions(usesOverflowMenu: Bool) -> [AnswerFooterAction] {
+        usesOverflowMenu ? [.copy, .favorite, .regenerate] : AnswerFooterAction.allCases
+    }
+
+    /// 收进「更多」菜单的二级动作（非窄卡为空）。
+    nonisolated static func overflowActions(usesOverflowMenu: Bool) -> [AnswerFooterAction] {
+        usesOverflowMenu ? [.social, .image, .safeShare, .deliverable, .speech, .podcast, .quote, .save] : []
+    }
+}
+
+/// 回答卡底栏动作枚举（用于窄卡一级/二级收纳策略与单测）。
+enum AnswerFooterAction: String, CaseIterable, Sendable {
+    case copy
+    case favorite
+    case regenerate
+    case social
+    case image
+    case safeShare
+    case deliverable
+    case speech
+    case podcast
+    case quote
+    case save
+}
+
+/// 长回答折叠的统一策略：直播列（ResponseColumnView）与落盘历史卡（HistoricalResponseCard）共用同一阈值与折叠高度，
+/// 消除流式刚结束落盘瞬间从「1400 字折叠态」突然弹开、再按另一阈值重新折叠的跳动。
+enum LongAnswerFoldPolicy {
+    /// 超过该字符数（`String.count`）的已完成回答默认折叠。
+    nonisolated static let collapseThreshold = 3_200
+    /// 折叠态正文最大可视高度。
+    nonisolated static let collapsedMaxHeight: CGFloat = 360
+
+    nonisolated static func isLong(charCount: Int) -> Bool {
+        charCount > collapseThreshold
+    }
 }
 
 /// 底部操作胶囊按钮的轻量弹簧微交互反馈（触控按压缩放 + 透明度响应）。
@@ -373,7 +421,20 @@ struct AnswerFooterBar: View {
         let hSpacing = AnswerFooterLayout.horizontalSpacing(for: density)
         let vSpacing = AnswerFooterLayout.verticalSpacing(for: density)
         Group {
-            if AnswerFooterLayout.separatesSourcesRow(for: density) {
+            if AnswerFooterLayout.usesOverflowMenu(density: density, panelColumnWidth: panelColumnWidth) {
+                VStack(alignment: .leading, spacing: vSpacing) {
+                    if !sources.isEmpty {
+                        HStack(spacing: hSpacing) {
+                            FooterSourcesChipSlot(sources: sources, density: density)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    HStack(spacing: hSpacing) {
+                        narrowFooterActions
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else if AnswerFooterLayout.separatesSourcesRow(for: density) {
                 VStack(alignment: .leading, spacing: vSpacing) {
                     if !sources.isEmpty {
                         HStack(spacing: hSpacing) {
@@ -481,6 +542,87 @@ struct AnswerFooterBar: View {
         )
     }
 
+    /// 窄卡一级动作：复制、收藏、重答 + 「更多」二级菜单。
+    @ViewBuilder
+    private var narrowFooterActions: some View {
+        Button {
+            Platform.copyText(text)
+            recordCopySignal()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.4))
+                withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+            }
+        } label: {
+            FooterActionChip(
+                title: copied ? "已复制" : "复制",
+                systemImage: copied ? "checkmark" : "doc.on.doc",
+                tint: copied ? .green : .secondary,
+                isActive: copied,
+                density: density
+            )
+        }
+        .buttonStyle(FooterChipButtonStyle())
+        FooterFavoriteLeafButton(
+            text: text,
+            providerName: providerName,
+            model: model,
+            density: density
+        ) { adding in
+            recordFavoriteSignal(addingToFavorites: adding)
+        }
+        if let onRegenerate, !regenerateProviders.isEmpty {
+            Menu {
+                ForEach(regenerateProviders) { p in
+                    Button("\(p.displayName) · \(p.model)") {
+                        recordRegenerateSignal()
+                        onRegenerate(p.id)
+                    }
+                }
+            } label: {
+                FooterActionChip(
+                    title: AnswerFooterLayout.regenerateTitle(for: density),
+                    systemImage: "arrow.triangle.2.circlepath",
+                    tint: .secondary,
+                    density: density
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        if !text.isEmpty {
+            FooterOverflowMenu(
+                text: text,
+                tint: tint,
+                density: density,
+                onCopyImage: {
+                    let ok = AnswerImageExporter.copyToClipboard(providerName: providerName, model: model, text: text)
+                    if ok { recordCopySignal() }
+                    return ok
+                },
+                onOpenDeliverable: {
+                    recordDeliverableSignal()
+                    showDeliverableStudio = true
+                },
+                onOpenSocial: {
+                    if let onOpenSocialStudio {
+                        onOpenSocialStudio()
+                    } else {
+                        openSocialStudio(
+                            SocialStudioTurnRequest(
+                                sourceTitle: deliverableTitle ?? promptContext ?? "\(providerName) 回答",
+                                sourceText: text
+                            )
+                        )
+                    }
+                },
+                onSaved: { recordDeliverableSignal() },
+                onSafeShareCopied: { recordCopySignal() }
+            )
+        }
+    }
+
     @ViewBuilder
     private var footerActions: some View {
         if let onRegenerate, !regenerateProviders.isEmpty {
@@ -566,34 +708,13 @@ struct AnswerFooterBar: View {
                 recordDeliverableSignal()
                 showDeliverableStudio = true
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "shippingbox.and.arrow.backward")
-                        .font(.caption.weight(.black))
-                    Text("交付")
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(tint)
-                .padding(.horizontal, AnswerFooterLayout.chipHorizontalPadding(for: density) + 1)
-                .padding(.vertical, 6)
-                .frame(
-                    minWidth: AnswerFooterLayout.chipMinimumWidth(for: density),
-                    minHeight: TapTarget.chipHeight
+                FooterActionChip(
+                    title: "交付",
+                    systemImage: "shippingbox.and.arrow.backward",
+                    tint: tint,
+                    isActive: true,
+                    density: density
                 )
-                .background(
-                    LinearGradient(
-                        colors: [tint.opacity(0.16), tint.opacity(0.07)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: Capsule(style: .continuous)
-                )
-                .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(tint.opacity(0.22), lineWidth: 1)
-                }
-                .contentShape(Capsule())
-                .fixedSize()
             }
             .buttonStyle(FooterChipButtonStyle())
             .accessibilityLabel("整理为交付物")
@@ -622,6 +743,171 @@ struct AnswerFooterBar: View {
             .accessibilityLabel("转社媒创作")
             .help("一键转小红书轮播、公众号排版、X 串推或短视频提词")
         }
+    }
+}
+
+/// 「更多」二级菜单弹出的 sheet 类型。
+enum FooterOverflowSheet: String, Identifiable, Sendable {
+    case podcast
+    case quote
+
+    var id: String { rawValue }
+}
+
+/// Duo 双列窄卡底栏的「更多」二级菜单：把转社媒、生成图片、安全分享、交付物、朗读 / 播客、引用、保存
+/// 整齐收纳进一颗 ≥44pt 热区的 `ellipsis.circle` 胶囊，一级底栏只保留复制 / 收藏 / 重答。
+struct FooterOverflowMenu: View {
+    let text: String
+    let tint: Color
+    let density: AnswerFooterLayout.Density
+    let onCopyImage: () -> Bool
+    let onOpenDeliverable: () -> Void
+    let onOpenSocial: () -> Void
+    let onSaved: () -> Void
+    let onSafeShareCopied: () -> Void
+
+    @ObservedObject private var speech = SpeechService.shared
+    @State private var activeSheet: FooterOverflowSheet?
+    @State private var status: String?
+    @State private var showAlert = false
+    @State private var imageFlash = false
+
+    init(
+        text: String,
+        tint: Color,
+        density: AnswerFooterLayout.Density,
+        onCopyImage: @escaping () -> Bool,
+        onOpenDeliverable: @escaping () -> Void,
+        onOpenSocial: @escaping () -> Void,
+        onSaved: @escaping () -> Void,
+        onSafeShareCopied: @escaping () -> Void
+    ) {
+        self.text = text
+        self.tint = tint
+        self.density = density
+        self.onCopyImage = onCopyImage
+        self.onOpenDeliverable = onOpenDeliverable
+        self.onOpenSocial = onOpenSocial
+        self.onSaved = onSaved
+        self.onSafeShareCopied = onSafeShareCopied
+    }
+
+    var body: some View {
+        let reading = speech.speakingText == text
+        Menu {
+            Section {
+                Button { onOpenSocial() } label: { Label("转社媒创作", systemImage: "sparkles.rectangle.stack") }
+                Button { copyImage() } label: { Label("生成图片并复制", systemImage: "photo") }
+                Button { safeShareCopy() } label: { Label("安全分享（脱敏复制）", systemImage: "shield.checkered") }
+                Button { onOpenDeliverable() } label: { Label("整理为交付物", systemImage: "shippingbox.and.arrow.backward") }
+            }
+            Section {
+                Button {
+                    speech.toggle(text)
+                } label: {
+                    Label(reading ? "停止朗读" : "朗读", systemImage: reading ? "stop.fill" : "speaker.wave.2")
+                }
+                Button { activeSheet = .podcast } label: { Label("打开播客简报台", systemImage: "headphones") }
+            }
+            Section {
+                Button { activeSheet = .quote } label: { Label("引用片段…", systemImage: "text.quote") }
+                Button { QuoteReplyCenter.shared.quote(text, action: .ask) } label: {
+                    Label("引用整条回答", systemImage: "quote.opening")
+                }
+            }
+            Section("保存") {
+                Button { saveReminder() } label: { Label("存为提醒", systemImage: "checklist") }
+                Button { saveNote() } label: { Label("存为备忘", systemImage: "note.text") }
+            }
+        } label: {
+            FooterActionChip(
+                title: "更多",
+                systemImage: imageFlash ? "checkmark" : "ellipsis.circle",
+                tint: imageFlash ? .green : (reading ? tint : .secondary),
+                isActive: imageFlash || reading,
+                density: density,
+                compactIconOnly: true
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("更多操作：转社媒、生成图片、安全分享、交付物、朗读、引用、保存")
+        .alert("设备与安全分享", isPresented: $showAlert) {
+            Button("好") {}
+        } message: {
+            Text(status ?? "")
+        }
+        .kownEraseToAnyView()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .podcast:
+                PodcastStudioSheet(controller: PodcastPlayerController.shared)
+            case .quote:
+                QuoteReplySheet(fullText: text)
+            }
+        }
+    }
+
+    private func copyImage() {
+        guard onCopyImage() else {
+            report("图片生成失败，请稍后重试。")
+            return
+        }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { imageFlash = true }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.4))
+            withAnimation(.easeInOut(duration: 0.2)) { imageFlash = false }
+        }
+    }
+
+    private func deviceTitle() -> String {
+        let firstLine = text.split(separator: "\n").first.map(String.init) ?? text
+        return String(firstLine.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+    }
+
+    private func saveReminder() {
+        #if canImport(EventKit)
+        Task {
+            do {
+                _ = try await EventKitService.shared.createReminder(title: deviceTitle(), notes: text, due: nil)
+                await MainActor.run {
+                    onSaved()
+                    report("已存入「提醒事项」。")
+                }
+            } catch {
+                await MainActor.run {
+                    report(error.localizedDescription)
+                }
+            }
+        }
+        #else
+        report("当前平台不支持提醒事项。")
+        #endif
+    }
+
+    private func saveNote() {
+        Task { @MainActor in
+            do {
+                let r = try NotesService.createNote(title: deviceTitle(), body: text)
+                onSaved()
+                report(r.pastedFallback ? "已复制内容并打开备忘录,请粘贴保存。" : "已存入「备忘录」。")
+            } catch {
+                report(error.localizedDescription)
+            }
+        }
+    }
+
+    private func safeShareCopy() {
+        let result = AnswerImplicitFeedback.safeShareCopyText(text, options: ExportSanitizer.defaultOptions)
+        Platform.copyText(result.text)
+        onSafeShareCopied()
+        report("已脱敏复制到剪贴板 · \(result.report.summaryText)")
+    }
+
+    @MainActor private func report(_ msg: String) {
+        status = msg
+        showAlert = true
     }
 }
 
@@ -761,8 +1047,17 @@ enum TurnFold {
 /// 展开为完整「看对比」多模型长文视图后，固定展示在轮次顶部的紧凑返回条：
 /// 左侧保留一句速览结论摘要，右侧提供一键「收起为一眼看结论」胶囊，支持随时丝滑切回 2×2 速览卡。
 struct TurnGlanceCollapseBar: View {
+    /// 收起条位置：顶部完整摘要条，或正文底部的轻巧胶囊条（读完长文后无需回滚到顶部即可收起）。
+    enum Placement: Equatable, Sendable {
+        case top
+        case bottom
+    }
+
     let summary: String
     let hasDisagreement: Bool
+    /// 开放题 / 代码题无立场速览：改用深蓝石板色，不再以琥珀色提示分歧。
+    var isNeutralOverview: Bool = false
+    var placement: Placement = .top
     var onCollapseToGlance: () -> Void
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -780,36 +1075,53 @@ struct TurnGlanceCollapseBar: View {
         #endif
     }
 
+    /// 收起条主色：有立场时琥珀金，开放题 / 代码题方案速览时深蓝石板色。
+    private var barTint: Color {
+        isNeutralOverview ? InlineGlancePalette.overviewSlate : InlineGlancePalette.bannerAmber
+    }
+
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                summaryBadge
-                Spacer(minLength: 8)
+        if placement == .bottom {
+            HStack {
+                Spacer(minLength: 0)
                 collapsePill
+                Spacer(minLength: 0)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                summaryBadge
-                collapsePill
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("kown.glance.collapseBar.bottom")
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    summaryBadge
+                    Spacer(minLength: 8)
+                    collapsePill
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    summaryBadge
+                    collapsePill
+                }
             }
-        }
-        .padding(.horizontal, isCompact ? 11 : 13)
-        .padding(.vertical, isCompact ? 8 : 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(InlineGlancePalette.bannerAmber.opacity(0.14))
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(InlineGlancePalette.bannerAmber.opacity(0.38), lineWidth: 1)
+            .padding(.horizontal, isCompact ? 11 : 13)
+            .padding(.vertical, isCompact ? 8 : 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(barTint.opacity(0.14))
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(barTint.opacity(0.38), lineWidth: 1)
+            }
         }
     }
 
     private var summaryBadge: some View {
         HStack(spacing: 7) {
-            Image(systemName: hasDisagreement ? "bolt.horizontal.circle.fill" : "checkmark.seal.fill")
+            Image(systemName: isNeutralOverview
+                  ? "square.grid.2x2.fill"
+                  : (hasDisagreement ? "bolt.horizontal.circle.fill" : "checkmark.seal.fill"))
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(KownSemanticContrast.amberForeground(for: colorScheme))
+                .foregroundStyle(isNeutralOverview ? Color.accentColor : KownSemanticContrast.amberForeground(for: colorScheme))
             Text(summary)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.primary)
@@ -824,23 +1136,23 @@ struct TurnGlanceCollapseBar: View {
             onCollapseToGlance()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "rectangle.grid.2x2.fill")
+                Image(systemName: placement == .bottom ? "chevron.up.circle.fill" : "rectangle.grid.2x2.fill")
                     .font(.system(size: 10, weight: .bold))
-                Text("收起为一眼看结论")
+                Text(placement == .bottom ? "收起为速览卡" : "收起为一眼看结论")
                     .font(.caption.weight(.bold))
                     .lineLimit(1)
             }
-            .foregroundStyle(InlineGlancePalette.inkPrimary)
+            .foregroundStyle(isNeutralOverview ? InlineGlancePalette.overviewInk : InlineGlancePalette.inkPrimary)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
             .frame(minHeight: TapTarget.chipHeight ?? 28)
-            .background(InlineGlancePalette.bannerAmber, in: Capsule(style: .continuous))
+            .background(barTint.opacity(placement == .bottom ? 0.92 : 1), in: Capsule(style: .continuous))
             .contentShape(Capsule())
             .fixedSize()
         }
         .buttonStyle(FooterChipButtonStyle())
-        .accessibilityLabel("收起为一眼看结论")
-        .accessibilityIdentifier("kown.glance.collapseToGlance")
+        .accessibilityLabel(placement == .bottom ? "收起为速览卡" : "收起为一眼看结论")
+        .accessibilityIdentifier(placement == .bottom ? "kown.glance.collapseToGlance.bottom" : "kown.glance.collapseToGlance")
     }
 }
 
@@ -1191,8 +1503,13 @@ struct HistoricalResponseCard: View {
     }
 
     private var cardCorner: CGFloat { isNarrowCard ? 18 : 20 }
-    /// 超过此长度的回答默认折叠(底部渐隐 + 展开全部),防超长回答撑爆布局。
-    private static let collapseThreshold = 4000
+    /// 超过此长度的回答默认折叠(底部渐隐 + 展开全部),防超长回答撑爆布局。与直播列共用 `LongAnswerFoldPolicy`。
+    private static let collapseThreshold = LongAnswerFoldPolicy.collapseThreshold
+
+    /// Duo 双列窄卡：底栏一级只留复制 / 收藏 / 重答，其余收进「更多」。
+    private var usesOverflowMenu: Bool {
+        AnswerFooterLayout.usesOverflowMenu(density: footerDensity, panelColumnWidth: panelColumnWidth)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1213,13 +1530,15 @@ struct HistoricalResponseCard: View {
                 }
                 .padding(isNarrowCard ? 12 : 16)
                 .background(bodyBackground)
+                // 双列同行等高时把多出的高度放在正文与底栏之间，底栏始终贴底。
+                Spacer(minLength: 0)
                 softDivider
                 footer
                     .padding(.horizontal, isNarrowCard ? 11 : 16)
                     .padding(.vertical, isNarrowCard ? 9 : 10)
             }
         }
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: bodyCollapsed ? nil : .infinity, alignment: .topLeading)
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
@@ -1415,13 +1734,13 @@ struct HistoricalResponseCard: View {
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            let displayCount = text.utf16.count
+            let displayCount = text.count
             let isLong = displayCount > Self.collapseThreshold
             VStack(alignment: .leading, spacing: 8) {
                 MarkdownText(text: citationLinkified(text, sources: sources, knowledgeSources: knowledgeSources))
                     .knowledgeCitationHost(knowledgeSources)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(maxHeight: (isLong && !expanded) ? 360 : nil, alignment: .top)
+                    .frame(maxHeight: (isLong && !expanded) ? LongAnswerFoldPolicy.collapsedMaxHeight : nil, alignment: .top)
                     .clipped()
                     .overlay(alignment: .bottom) {
                         if isLong && !expanded {
@@ -1461,7 +1780,33 @@ struct HistoricalResponseCard: View {
         let hSpacing = AnswerFooterLayout.horizontalSpacing(for: footerDensity)
         let vSpacing = AnswerFooterLayout.verticalSpacing(for: footerDensity)
         return Group {
-            if AnswerFooterLayout.separatesSourcesRow(for: footerDensity) {
+            if usesOverflowMenu {
+                // Duo 内屏双列窄卡：一级只留 3 颗高频动作 + 「更多」，放得下时与元信息同排 1 行，否则元信息与动作各占 1 行。
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: hSpacing) {
+                        footerMetrics
+                        if !sources.isEmpty {
+                            FooterSourcesChipSlot(sources: sources, density: footerDensity)
+                        }
+                        Spacer(minLength: 6)
+                        narrowPrimaryActions
+                    }
+                    VStack(alignment: .leading, spacing: vSpacing) {
+                        if hasFooterMetricsOrSources {
+                            WrappingHStack(horizontalSpacing: hSpacing, verticalSpacing: 5) {
+                                footerMetrics
+                                if !sources.isEmpty {
+                                    FooterSourcesChipSlot(sources: sources, density: footerDensity)
+                                }
+                            }
+                        }
+                        HStack(spacing: hSpacing) {
+                            narrowPrimaryActions
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            } else if AnswerFooterLayout.separatesSourcesRow(for: footerDensity) {
                 // Duo 内屏双列窄卡（~270–360pt）：元信息+引用来源与操作按钮分两层排布，视觉整洁不串行。
                 VStack(alignment: .leading, spacing: vSpacing) {
                     if hasFooterMetricsOrSources {
@@ -1500,6 +1845,92 @@ struct HistoricalResponseCard: View {
         if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
             TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
         }
+    }
+
+    /// 窄卡一级动作：复制、收藏、重答 + 「更多」二级菜单（转社媒 / 生成图片 / 安全分享 / 交付物 / 朗读播客 / 引用 / 保存）。
+    @ViewBuilder
+    private var narrowPrimaryActions: some View {
+        copyAnswerButton
+        if !text.isEmpty {
+            FooterFavoriteLeafButton(
+                text: text,
+                providerName: config.displayName,
+                model: config.model,
+                density: footerDensity,
+                compactIconOnly: compactFooter
+            ) { adding in
+                if adding { recordCardImplicit(.favoriteAnswer) }
+            }
+        }
+        regenerateMenu
+        if !text.isEmpty {
+            FooterOverflowMenu(
+                text: text,
+                tint: accentColor,
+                density: footerDensity,
+                onCopyImage: {
+                    let ok = AnswerImageExporter.copyToClipboard(providerName: config.displayName, model: config.model, text: text)
+                    if ok { recordCardImplicit(.copyAnswer) }
+                    return ok
+                },
+                onOpenDeliverable: {
+                    recordCardImplicit(.createDeliverable)
+                    showDeliverableStudio = true
+                },
+                onOpenSocial: {
+                    openSocialStudio(
+                        SocialStudioTurnRequest(
+                            sourceTitle: "\(config.displayName) 观点精华",
+                            sourceText: text
+                        )
+                    )
+                },
+                onSaved: { recordCardImplicit(.createDeliverable) },
+                onSafeShareCopied: { recordCardImplicit(.copyAnswer) }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var regenerateMenu: some View {
+        if let onRegenerate, !regenerateProviders.isEmpty {
+            Menu {
+                ForEach(regenerateProviders) { p in
+                    Button("\(p.displayName) · \(p.model)") {
+                        recordCardImplicit(.retryWithOtherModel)
+                        onRegenerate(p.id)
+                    }
+                }
+            } label: {
+                chipLabel(
+                    AnswerFooterLayout.regenerateTitle(for: footerDensity),
+                    systemImage: "arrow.triangle.2.circlepath",
+                    tint: .secondary
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+    }
+
+    private var copyAnswerButton: some View {
+        Button {
+            Platform.copyText(text)
+            recordCardImplicit(.copyAnswer)
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { copied = true }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.4))
+                withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+            }
+        } label: {
+            chipLabel(copied ? "已复制" : "复制",
+                      systemImage: copied ? "checkmark" : "doc.on.doc",
+                      tint: copied ? .green : .secondary,
+                      isActive: copied)
+        }
+        .buttonStyle(FooterChipButtonStyle())
+        .disabled(text.isEmpty)
     }
 
     @ViewBuilder
@@ -1591,34 +2022,8 @@ struct HistoricalResponseCard: View {
                 recordCardImplicit(.createDeliverable)
                 showDeliverableStudio = true
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "shippingbox.and.arrow.backward")
-                        .font(.caption.weight(.black))
-                    Text("交付")
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(accentColor)
-                .padding(.horizontal, AnswerFooterLayout.chipHorizontalPadding(for: footerDensity) + 1)
-                .padding(.vertical, 6)
-                .frame(
-                    minWidth: AnswerFooterLayout.chipMinimumWidth(for: footerDensity),
-                    minHeight: TapTarget.chipHeight
-                )
-                .background(
-                    LinearGradient(
-                        colors: [accentColor.opacity(0.16), accentColor.opacity(0.07)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: Capsule(style: .continuous)
-                )
-                .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(accentColor.opacity(0.22), lineWidth: 1)
-                }
-                .contentShape(Capsule())
-                .fixedSize()
+                // 与其余底栏胶囊统一走 FooterActionChip，受 compactIconOnly 控制，不再写死带文字。
+                chipLabel("交付", systemImage: "shippingbox.and.arrow.backward", tint: accentColor, isActive: true)
             }
             .buttonStyle(FooterChipButtonStyle())
             .accessibilityLabel("整理为交付物")
@@ -2927,6 +3332,12 @@ struct AdaptivePanelGrid<Content: View>: View {
     @State private var measuredWidth: CGFloat = 0
     /// 父级注入的聊天列实测宽度：用于首帧 `measuredWidth == 0` 时的零跳变宽度预估。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    /// RootView / DuoPreviewStage 注入的视口度量（`kown.duoViewport` 命名坐标空间）。
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+    /// iPhone Duo 形态上下文：仅 7.6" 内屏展开态启用物理折痕感知排布。
+    @Environment(\.duoLayoutContext) private var duoContext
+    /// 网格在 `kown.duoViewport` 命名坐标空间中的实测外框（用于换算物理折痕的本地位置）。
+    @State private var gridFrameInViewport: CGRect = .zero
 
     init(
         minColumnWidth: CGFloat = 540,
@@ -3107,7 +3518,7 @@ struct AdaptivePanelGrid<Content: View>: View {
         )
     }
 
-    /// flexible 均分填满整宽;minimum 给下限,双列时使用中央折痕呼吸间距。
+    /// flexible 均分填满整宽;minimum 给下限,双列时使用中央折痕呼吸间距（保留给外部兼容调用）。
     private func columns(for metrics: GridMetrics) -> [GridItem] {
         Array(
             repeating: GridItem(
@@ -3119,26 +3530,353 @@ struct AdaptivePanelGrid<Content: View>: View {
         )
     }
 
+    /// 当前视图实际采用的折痕感知排布计划。
+    private var resolvedHingePlan: HingeLayoutPlan {
+        let base = resolvedGridMetrics
+        guard InlineGlanceLayout.appliesHingeAlignment(
+            isInnerUnfolded: duoContext.isInnerUnfolded,
+            isSimulatedPreview: duoContext.isSimulatedPreview
+        ) else {
+            return .standard(base)
+        }
+        let full = viewportMetrics.fullViewportRect(from: gridFrameInViewport)
+        let gridWidth = full.width > 0 ? full.width : Self.effectiveWidth(measuredWidth: measuredWidth, chatColumnWidth: chatColumnWidth)
+        return Self.hingeLayoutPlan(
+            base: base,
+            gridWidth: gridWidth,
+            gridMinXInViewport: full.width > 0 ? full.minX : .nan,
+            viewportSize: viewportMetrics.size,
+            isInnerUnfolded: true,
+            panelsPerRow: panelsPerRow
+        )
+    }
+
     var body: some View {
-        let metrics = resolvedGridMetrics
-        LazyVGrid(
-            columns: columns(for: metrics),
-            alignment: .leading,
-            spacing: metrics.rowSpacing
+        let plan = resolvedHingePlan
+        PanelGridRowLayout(
+            columnCount: plan.columnCount,
+            columnWidths: plan.columnWidths,
+            columnSpacing: plan.columnSpacing,
+            rowSpacing: plan.rowSpacing,
+            equalizesRowHeights: plan.columnCount >= 2
         ) {
             content
         }
-        .environment(\.panelColumnWidth, metrics.estimatedColumnWidth)
+        .environment(\.panelColumnWidth, plan.estimatedColumnWidth)
+        .padding(.leading, plan.leadingInset)
+        .padding(.trailing, plan.trailingInset)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        // 与 RootView 测量窗口宽度同一做法：直接读当前视图尺寸，折叠和旋转后也会更新；
-        // 仅在宽度变化超过 1pt 时才写入状态，避免亚像素波动触发无效回流。
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            guard newWidth.isFinite, newWidth > 0 else { return }
-            if abs(measuredWidth - newWidth) > 1 {
-                measuredWidth = newWidth
+        // 与 RootView 测量窗口宽度同一做法：直接读当前视图在 kown.duoViewport 命名坐标空间的外框，折叠和旋转后也会更新；
+        // 宽度变化超过 1pt 或水平位置变化超过 0.5pt 才写入状态，避免亚像素波动触发无效回流。
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named(iPhoneDuoSpec.viewportCoordinateSpaceName))
+        } action: { frame in
+            guard frame.width.isFinite, frame.width > 0 else { return }
+            if abs(measuredWidth - frame.width) > 1 {
+                measuredWidth = frame.width
             }
+            if abs(gridFrameInViewport.width - frame.width) > 1 || abs(gridFrameInViewport.minX - frame.minX) > 0.5 {
+                gridFrameInViewport = frame
+            }
+        }
+    }
+}
+
+// MARK: - 物理折痕感知排布
+
+/// `AdaptivePanelGrid` / 速览 2×2 宫格在 iPhone Duo 7.6" 内屏上的折痕感知排布计划。
+struct HingeLayoutPlan: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        /// 沿用既有按宽度均分的列数与间距。
+        case standard
+        /// 669×951 旋转竖屏：物理折痕为水平线，不再切成 2×270pt 窄列，改为单列满宽。
+        case portraitFoldSingleColumn
+        /// 951×669 书本展开：两列精确列宽，使 24pt 中缝骑在物理折痕上。
+        case hingeAlignedColumns
+        /// 折痕贴近网格左/右边缘：补安全内边距让卡片边框离开折痕区。
+        case hingeSafeInsets
+        /// 侧栏展开后折痕穿过卡片且无法双列对齐：保留均分列宽（不额外挤压正文）。
+        case hingeCrossesCard
+    }
+
+    let kind: Kind
+    let columnCount: Int
+    /// 精确列宽（空 = 按可用宽度均分）。
+    let columnWidths: [CGFloat]
+    let columnSpacing: CGFloat
+    let rowSpacing: CGFloat
+    let leadingInset: CGFloat
+    let trailingInset: CGFloat
+    let estimatedColumnWidth: CGFloat
+    /// 物理折痕中线在网格本地坐标中的 X（未知时为 nil）。
+    let localHingeMidX: CGFloat?
+
+    init(
+        kind: Kind,
+        columnCount: Int,
+        columnWidths: [CGFloat],
+        columnSpacing: CGFloat,
+        rowSpacing: CGFloat,
+        leadingInset: CGFloat,
+        trailingInset: CGFloat,
+        estimatedColumnWidth: CGFloat,
+        localHingeMidX: CGFloat?
+    ) {
+        self.kind = kind
+        self.columnCount = columnCount
+        self.columnWidths = columnWidths
+        self.columnSpacing = columnSpacing
+        self.rowSpacing = rowSpacing
+        self.leadingInset = leadingInset
+        self.trailingInset = trailingInset
+        self.estimatedColumnWidth = estimatedColumnWidth
+        self.localHingeMidX = localHingeMidX
+    }
+
+    static func standard<Content: View>(_ base: AdaptivePanelGrid<Content>.GridMetrics, localHingeMidX: CGFloat? = nil, kind: Kind = .standard) -> HingeLayoutPlan {
+        HingeLayoutPlan(
+            kind: kind,
+            columnCount: max(1, base.columnCount),
+            columnWidths: [],
+            columnSpacing: base.columnSpacing,
+            rowSpacing: base.rowSpacing,
+            leadingInset: 0,
+            trailingInset: 0,
+            estimatedColumnWidth: base.estimatedColumnWidth,
+            localHingeMidX: localHingeMidX
+        )
+    }
+}
+
+extension AdaptivePanelGrid {
+    /// 物理折痕安全区半宽（`[hingeMidX - 12, hingeMidX + 12]`，与 `iPhoneDuoSpec.innerHingeSafeGutter` 对齐）。
+    nonisolated static var hingeSafeHalfWidth: CGFloat { iPhoneDuoSpec.innerHingeSafeGutter / 2 }
+    /// 折痕对齐双列时每列的最小可读宽度。
+    nonisolated static var hingeMinimumReadableColumnWidth: CGFloat { 250 }
+    /// 竖屏旋转态单列退化只适用于总宽 < 900pt 的 Duo 内屏（不影响 iPad 等更宽竖屏）。
+    nonisolated static var portraitFoldMaxViewportWidth: CGFloat { 900 }
+    /// 折痕距网格边缘不足该距离时补安全内边距。
+    nonisolated static var hingeEdgeProximity: CGFloat { 24 }
+
+    /// 计算物理折痕感知排布（纯函数，便于单测）：
+    /// - 视口 `height >= width` 且宽 < 900pt（669×951 旋转态，折痕为水平线）：自动档双列退化为单列满宽；
+    /// - 视口 `width > height`（951×669 书本展开态，折痕为 `hingeMidX = width * 0.5`）：换算 `localHingeMidX = hingeMidX - gridMinX`，
+    ///   两列都满足最小可读宽度时输出精确列宽 `[localHingeMidX - 12, gridWidth - (localHingeMidX + 12)]` + 24pt 中缝；
+    /// - 折痕贴近网格左右边缘时补安全内边距；折痕穿过卡片且无法对齐时保留均分列宽。
+    nonisolated static func hingeLayoutPlan(
+        base: GridMetrics,
+        gridWidth: CGFloat,
+        gridMinXInViewport: CGFloat,
+        viewportSize: CGSize,
+        isInnerUnfolded: Bool,
+        panelsPerRow: Int = 0,
+        allowsPortraitSingleColumn: Bool = true,
+        minimumReadableColumnWidth: CGFloat = hingeMinimumReadableColumnWidth
+    ) -> HingeLayoutPlan {
+        let standard = HingeLayoutPlan.standard(base)
+        guard isInnerUnfolded,
+              gridWidth.isFinite, gridWidth > 0,
+              viewportSize.width.isFinite, viewportSize.height.isFinite,
+              viewportSize.width > 0, viewportSize.height > 0 else {
+            return standard
+        }
+
+        // 1. 669×951 旋转竖屏：折痕横向，左右窄列只剩无效竖缝。
+        if viewportSize.height >= viewportSize.width {
+            guard allowsPortraitSingleColumn,
+                  viewportSize.width < portraitFoldMaxViewportWidth,
+                  base.columnCount == 2,
+                  panelsPerRow == 0 else {
+                return standard
+            }
+            return HingeLayoutPlan(
+                kind: .portraitFoldSingleColumn,
+                columnCount: 1,
+                columnWidths: [],
+                columnSpacing: base.rowSpacing,
+                rowSpacing: base.rowSpacing,
+                leadingInset: 0,
+                trailingInset: 0,
+                estimatedColumnWidth: gridWidth,
+                localHingeMidX: nil
+            )
+        }
+
+        // 2. 951×669 书本展开：物理折痕为视口水平中线。
+        guard gridMinXInViewport.isFinite else { return standard }
+        let half = hingeSafeHalfWidth
+        let hingeMidX = viewportSize.width * 0.5
+        let local = hingeMidX - gridMinXInViewport
+
+        if base.columnCount == 2 {
+            let leftCol = (local - half).rounded(.down)
+            let rightCol = (gridWidth - (local + half)).rounded(.down)
+            if leftCol >= minimumReadableColumnWidth, rightCol >= minimumReadableColumnWidth {
+                return HingeLayoutPlan(
+                    kind: .hingeAlignedColumns,
+                    columnCount: 2,
+                    columnWidths: [leftCol, rightCol],
+                    columnSpacing: half * 2,
+                    rowSpacing: base.rowSpacing,
+                    leadingInset: 0,
+                    trailingInset: 0,
+                    estimatedColumnWidth: min(leftCol, rightCol),
+                    localHingeMidX: local
+                )
+            }
+        }
+
+        // 3. 折痕贴近网格左右边缘：补安全内边距，让卡片描边离开折痕安全区。
+        let proximity = hingeEdgeProximity
+        var leading: CGFloat = 0
+        var trailing: CGFloat = 0
+        if local > -half, local <= proximity {
+            leading = min(proximity + half, max(0, local + half))
+        }
+        if local >= gridWidth - proximity, local < gridWidth + half {
+            trailing = min(proximity + half, max(0, gridWidth - (local - half)))
+        }
+        if leading > 0 || trailing > 0 {
+            let cols = max(1, base.columnCount)
+            let usable = max(0, gridWidth - leading - trailing - CGFloat(cols - 1) * base.columnSpacing)
+            return HingeLayoutPlan(
+                kind: .hingeSafeInsets,
+                columnCount: cols,
+                columnWidths: [],
+                columnSpacing: base.columnSpacing,
+                rowSpacing: base.rowSpacing,
+                leadingInset: leading,
+                trailingInset: trailing,
+                estimatedColumnWidth: usable / CGFloat(cols),
+                localHingeMidX: local
+            )
+        }
+
+        if local > proximity, local < gridWidth - proximity {
+            return HingeLayoutPlan.standard(base, localHingeMidX: local, kind: .hingeCrossesCard)
+        }
+        return HingeLayoutPlan.standard(base, localHingeMidX: local)
+    }
+
+    /// 折痕对齐双列计划对应的精确 `GridItem`：`[.fixed(leftCol) spacing 24, .fixed(rightCol) spacing 0]`；其余计划返回 nil。
+    nonisolated static func hingeAlignedGridItems(for plan: HingeLayoutPlan, alignment: Alignment = .top) -> [GridItem]? {
+        guard plan.kind == .hingeAlignedColumns, plan.columnWidths.count == 2 else { return nil }
+        return [
+            GridItem(.fixed(plan.columnWidths[0]), spacing: plan.columnSpacing, alignment: alignment),
+            GridItem(.fixed(plan.columnWidths[1]), spacing: 0, alignment: alignment)
+        ]
+    }
+}
+
+/// 多模型面板行布局：按列宽（精确或均分）逐行排布，并把同一行内短卡的提议高度撑齐到行内最高卡，
+/// 让声明了 `maxHeight: .infinity` 的回答卡背景框自动等高、底栏贴底，消除双列短卡下方大面积悬空断裂感。
+struct PanelGridRowLayout: Layout {
+    let columnCount: Int
+    let columnWidths: [CGFloat]
+    let columnSpacing: CGFloat
+    let rowSpacing: CGFloat
+    let equalizesRowHeights: Bool
+
+    init(
+        columnCount: Int,
+        columnWidths: [CGFloat] = [],
+        columnSpacing: CGFloat,
+        rowSpacing: CGFloat,
+        equalizesRowHeights: Bool = true
+    ) {
+        self.columnCount = max(1, columnCount)
+        self.columnWidths = columnWidths
+        self.columnSpacing = max(0, columnSpacing)
+        self.rowSpacing = max(0, rowSpacing)
+        self.equalizesRowHeights = equalizesRowHeights
+    }
+
+    /// 解析每列实际宽度：精确列宽能放进可用宽度时直接采用，否则按可用宽度均分（纯函数，便于单测）。
+    static func resolvedColumnWidths(
+        totalWidth: CGFloat,
+        columnCount: Int,
+        columnWidths: [CGFloat],
+        columnSpacing: CGFloat
+    ) -> [CGFloat] {
+        let cols = max(1, columnCount)
+        let gutters = CGFloat(cols - 1) * columnSpacing
+        if columnWidths.count == cols {
+            let required = columnWidths.reduce(0, +) + gutters
+            if !totalWidth.isFinite || required <= totalWidth + 1 {
+                return columnWidths
+            }
+        }
+        let fallback = AdaptivePanelGrid<EmptyView>.panelMinimumWidth
+        guard totalWidth.isFinite, totalWidth > 0 else {
+            return Array(repeating: fallback, count: cols)
+        }
+        let each = max(0, (totalWidth - gutters) / CGFloat(cols))
+        return Array(repeating: each, count: cols)
+    }
+
+    private func rowHeights(widths: [CGFloat], subviews: Subviews) -> [CGFloat] {
+        var heights: [CGFloat] = []
+        var index = 0
+        while index < subviews.count {
+            var rowHeight: CGFloat = 0
+            for column in 0..<columnCount where index + column < subviews.count {
+                let size = subviews[index + column].sizeThatFits(ProposedViewSize(width: widths[column], height: nil))
+                rowHeight = max(rowHeight, size.height.isFinite ? size.height : 0)
+            }
+            heights.append(rowHeight)
+            index += columnCount
+        }
+        return heights
+    }
+
+    // 不缓存行高：子卡展开/收起长文时高度会变化，缓存可能导致等高行使用过期高度。
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let widths = Self.resolvedColumnWidths(
+            totalWidth: proposal.width ?? .infinity,
+            columnCount: columnCount,
+            columnWidths: columnWidths,
+            columnSpacing: columnSpacing
+        )
+        let heights = rowHeights(widths: widths, subviews: subviews)
+        let totalHeight = heights.reduce(0, +) + CGFloat(max(0, heights.count - 1)) * rowSpacing
+        let contentWidth = widths.reduce(0, +) + CGFloat(max(0, columnCount - 1)) * columnSpacing
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = proposed
+        } else {
+            width = contentWidth
+        }
+        return CGSize(width: width, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let widths = Self.resolvedColumnWidths(
+            totalWidth: bounds.width,
+            columnCount: columnCount,
+            columnWidths: columnWidths,
+            columnSpacing: columnSpacing
+        )
+        let heights = rowHeights(widths: widths, subviews: subviews)
+        var y = bounds.minY
+        var index = 0
+        var row = 0
+        while index < subviews.count {
+            var x = bounds.minX
+            let rowHeight = row < heights.count ? heights[row] : 0
+            for column in 0..<columnCount where index + column < subviews.count {
+                subviews[index + column].place(
+                    at: CGPoint(x: x, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(
+                        width: widths[column],
+                        height: equalizesRowHeights ? rowHeight : nil
+                    )
+                )
+                x += widths[column] + columnSpacing
+            }
+            y += rowHeight + rowSpacing
+            index += columnCount
+            row += 1
         }
     }
 }
