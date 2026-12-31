@@ -323,6 +323,10 @@ final class SocialQuoteAndAudiogramTests: XCTestCase {
     // MARK: - 7. 端到端真 1080p MP4 动态声波合成（静音演示轨 + 文件头与轨道有效性校验）
 
     func testEndToEnd1080pMP4SynthesisSilentDemoTrackValidatesHeaderAndTracks() async throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+            "GitHub Actions 无头虚拟化 VM 无硬件 VideoToolbox 编码器"
+        )
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let mp4URL = tempDir.appendingPathComponent("audiogram-1080p-silent.mp4")
@@ -376,6 +380,10 @@ final class SocialQuoteAndAudiogramTests: XCTestCase {
     // MARK: - 8. 端到端真本地音频轨 + 同步字幕合成 1080×1080 MP4
 
     func testEndToEndMP4SynthesisWithRealLocalAudioAndSyncedSubtitles() async throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+            "GitHub Actions 无头虚拟化 VM 无硬件 VideoToolbox 编码器"
+        )
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
