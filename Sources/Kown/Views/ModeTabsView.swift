@@ -58,6 +58,40 @@ enum DuoModeTabPagination {
         )
     }
 
+    /// 单按钮翻页的下一个起点：按「页」（`capacity` 个图标）步进；已在末页时循环回到 0（Council）。
+    /// 修复旧版逐格步进在末页退一格后 `canGoForward` 立刻又变回 `true`、永远回不到首页的死循环。
+    static func nextPageStart(currentStart: Int, capacity: Int, totalCount: Int) -> Int {
+        guard totalCount > 0, capacity > 0, capacity < totalCount else { return 0 }
+        let maxStart = max(0, totalCount - capacity)
+        let clamped = min(max(currentStart, 0), maxStart)
+        if clamped >= maxStart { return 0 }
+        return min(clamped + capacity, maxStart)
+    }
+
+    /// 向前翻一页的起点（拖动手势右滑）：按页回退，到首页停住。
+    static func previousPageStart(currentStart: Int, capacity: Int, totalCount: Int) -> Int {
+        guard totalCount > 0, capacity > 0, capacity < totalCount else { return 0 }
+        let maxStart = max(0, totalCount - capacity)
+        let clamped = min(max(currentStart, 0), maxStart)
+        return max(0, clamped - capacity)
+    }
+
+    /// 单按钮翻页控件是否处于「回到首页」状态（已在末页，再点循环回 Council）。
+    static func pagingButtonWrapsToStart(startIndex: Int, capacity: Int, totalCount: Int) -> Bool {
+        guard totalCount > 0, capacity > 0, capacity < totalCount else { return false }
+        return min(max(startIndex, 0), totalCount - capacity) >= totalCount - capacity
+    }
+
+    /// 窄列可见容量 ≤ 3 时，翻页按钮附带「展开全部模式」菜单（长按 / 次要操作），一步直达任意模式。
+    static func offersAllModesMenu(capacity: Int, totalCount: Int) -> Bool {
+        capacity > 0 && capacity < totalCount && capacity <= 3
+    }
+
+    /// 局部坐标下的拖动翻页方向判定：只看水平位移是否主导（不再依赖视口坐标的起点 x）。
+    static func localDragPageDelta(translation: CGSize) -> Int {
+        dragPageDelta(startX: .greatestFiniteMagnitude, translation: translation, leadingEdgeExclusion: 0)
+    }
+
     /// 判定模式栏拖拽手势的翻页方向（`+1` 下一页、`-1` 上一页、`0` 忽略）。
     /// - 避开左侧 20pt 系统边缘返回热区，防止与 iOS 边缘右滑返回冲突；
     /// - 要求水平位移主导（`abs(dx) > max(24, abs(dy) * 1.6)`），防止纵向滚动页面时误翻页。
@@ -137,6 +171,7 @@ struct ModeTabsView: View {
                 availableWidth = width
             }
         }
+        .kownEraseToAnyView()
         .background {
             ZStack {
                 // 竖排用圆角矩形，横排继续用胶囊，两端才不会把第一个和最后一个模式裁成半圆。
@@ -150,6 +185,7 @@ struct ModeTabsView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: viewModel.currentMode)
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showsLabels)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: iconStartIndex)
+        .kownEraseToAnyView()
         .onAppear {
             syncIconWindowToActiveMode()
         }
@@ -171,6 +207,7 @@ struct ModeTabsView: View {
         } message: {
             Text("当前会话已有问答记录，切到 \(pendingMode?.localizedDisplayName ?? "") 模式会新建一个会话。")
         }
+        .kownEraseToAnyView()
     }
 
     private func tabs(showLabels: Bool) -> some View {
@@ -246,17 +283,93 @@ struct ModeTabsView: View {
             totalCount: total
         )
         let tint = viewModel.currentMode.kownTint
+        let wrapsToStart = DuoModeTabPagination.pagingButtonWrapsToStart(
+            startIndex: iconStartIndex,
+            capacity: iconCapacity,
+            totalCount: total
+        )
         return HStack(spacing: 4) {
             ForEach(modes, id: \.self) { mode in
                 tab(for: mode, showLabel: false)
             }
             if canPage {
-                // 还有模式没露出来时给出方向与分页进度提示，拖动或点一下都能顺滑换页。
-                Button {
-                    pageIcons(forward: indicator.canGoForward)
-                } label: {
+                pagingControl(indicator: indicator, wrapsToStart: wrapsToStart, tint: tint)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .gesture(
+            // 局部坐标 + 水平主导判定：纵向滚动对话时不误翻页，也不受视口原点偏移影响。
+            DragGesture(minimumDistance: 16, coordinateSpace: .local).onEnded { value in
+                guard canPage else { return }
+                let delta = DuoModeTabPagination.localDragPageDelta(translation: value.translation)
+                if delta > 0 {
+                    pageIcons(forward: true) // pragma: allowlist secret
+                } else if delta < 0 {
+                    pageIcons(forward: false)
+                }
+            }
+        )
+        .onChange(of: iconCapacity) { _, _ in
+            // 旋转或侧栏开合后格子变宽或变窄，自动确保当前模式仍在可见窗口内。
+            syncIconWindowToActiveMode()
+        }
+    }
+
+    /// 单按钮翻页控件：点一下按页前进，末页再点循环回 Council；容量 ≤ 3 时长按展开全部模式菜单。
+    @ViewBuilder
+    private func pagingControl(
+        indicator: DuoModeTabPagination.IndicatorState,
+        wrapsToStart: Bool,
+        tint: Color
+    ) -> some View {
+        let total = ConversationMode.allCases.count
+        if DuoModeTabPagination.offersAllModesMenu(capacity: iconCapacity, totalCount: total) {
+            Menu {
+                Section("全部 \(total) 种模式") {
+                    ForEach(ConversationMode.allCases, id: \.self) { mode in
+                        Button {
+                            handleTap(mode)
+                        } label: {
+                            if viewModel.currentMode == mode {
+                                Label(mode.localizedDisplayName, systemImage: "checkmark")
+                            } else {
+                                Label(mode.localizedDisplayName, systemImage: mode.symbol)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                pagingLabel(indicator: indicator, wrapsToStart: wrapsToStart, tint: tint)
+            } primaryAction: {
+                pageIcons(forward: true) // pragma: allowlist secret
+            }
+            .menuIndicatorHiddenIfAvailable()
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(wrapsToStart ? "回到首页模式" : "更多模式")
+            .accessibilityHint("长按展开全部模式")
+            .accessibilityValue("第 \(indicator.pageIndex + 1) 页，共 \(indicator.pageCount) 页")
+        } else {
+            Button {
+                pageIcons(forward: true) // pragma: allowlist secret
+            } label: {
+                pagingLabel(indicator: indicator, wrapsToStart: wrapsToStart, tint: tint)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(wrapsToStart ? "回到首页模式" : "更多模式")
+            .accessibilityValue("第 \(indicator.pageIndex + 1) 页，共 \(indicator.pageCount) 页")
+        }
+    }
+
+    private func pagingLabel(
+        indicator: DuoModeTabPagination.IndicatorState,
+        wrapsToStart: Bool,
+        tint: Color
+    ) -> some View {
                     VStack(spacing: 3) {
-                        Image(systemName: indicator.canGoForward ? "chevron.right" : "chevron.left")
+                        Image(systemName: wrapsToStart ? "chevron.left.2" : "chevron.right")
                             .font(.system(size: 11, weight: .black))
                             .foregroundStyle(tint)
                         if indicator.pageCount > 1 {
@@ -276,47 +389,17 @@ struct ModeTabsView: View {
                         Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 0.8)
                     }
                     .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .accessibilityLabel(indicator.canGoForward ? "更多模式" : "前面的模式")
-                .accessibilityValue("第 \(indicator.pageIndex + 1) 页，共 \(indicator.pageCount) 页")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(
-                minimumDistance: 16,
-                coordinateSpace: .named(iPhoneDuoSpec.viewportCoordinateSpaceName)
-            ).onEnded { value in
-                guard canPage else { return }
-                let delta = DuoModeTabPagination.dragPageDelta(
-                    startX: value.startLocation.x,
-                    translation: value.translation
-                )
-                if delta > 0 {
-                    pageIcons(forward: true) // pragma: allowlist secret
-                } else if delta < 0 {
-                    pageIcons(forward: false)
-                }
-            }
-        )
-        .onChange(of: iconCapacity) { _, _ in
-            // 旋转或侧栏开合后格子变宽或变窄，自动确保当前模式仍在可见窗口内。
-            syncIconWindowToActiveMode()
-        }
     }
 
-    /// 图标窗口向前或向后翻一页。到头就停住。
+    /// 图标窗口按页翻动：前进到末页后再点循环回首页（Council）；后退到首页停住。
     private func pageIcons(forward: Bool) {
-        let maxStart = max(0, ConversationMode.allCases.count - iconCapacity)
+        let total = ConversationMode.allCases.count
+        let next = forward
+            ? DuoModeTabPagination.nextPageStart(currentStart: iconStartIndex, capacity: iconCapacity, totalCount: total)
+            : DuoModeTabPagination.previousPageStart(currentStart: iconStartIndex, capacity: iconCapacity, totalCount: total)
+        guard next != iconStartIndex else { return }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-            if forward {
-                iconStartIndex = min(iconStartIndex + 1, maxStart)
-            } else {
-                iconStartIndex = max(iconStartIndex - 1, 0)
-            }
+            iconStartIndex = next
         }
     }
 
@@ -441,4 +524,16 @@ struct ModeTabsView: View {
         }
     }
 
+}
+
+private extension View {
+    /// 翻页菜单隐藏系统下拉箭头，保持与普通翻页按钮一致的外观。
+    @ViewBuilder
+    func menuIndicatorHiddenIfAvailable() -> some View {
+        #if os(macOS)
+        self.menuStyle(.borderlessButton).menuIndicator(.hidden)
+        #else
+        self.menuIndicator(.hidden)
+        #endif
+    }
 }

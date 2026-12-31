@@ -98,12 +98,21 @@ enum AdaptiveLayoutPolicy {
     /// 是否启用 iPhone Duo 内屏「折痕双栏 Studio」（左对话列 + 中央折痕槽 + 右侧工作台列）。
     /// - 仅在 `.innerUnfolded` 内屏展开态且可用宽度 ≥ 640pt 时启用；
     /// - 外屏 `.outerCompact` 继续收纳为顶栏胶囊/整页 sheet，桌面宽屏 `.desktopWide` 继续走系统 `.inspector`。
+    /// - 传入 `availableHeight`（> 0）时额外校验折痕走向：在 iPhone Duo 内屏尺寸范围（宽 < 1100pt）内，
+    ///   仅横向展开（宽 > 高，竖直折痕）才并排 50/50；669×951 旋转态的折痕是水平的，左右切成两条 ~322pt 窄栏
+    ///   会让竖槽与水平物理折痕正交，此时退回 Sheet / 顶栏胶囊。
+    /// - 不传高度（默认 nil）时保持旧版仅按宽度判定的行为，兼容既有调用方。
     static func usesDuoSplitWorkbench(
         posture: DuoDisplayPosture,
-        availableWidth: CGFloat
+        availableWidth: CGFloat,
+        availableHeight: CGFloat? = nil
     ) -> Bool {
         guard posture == .innerUnfolded else { return false }
         guard availableWidth.isFinite, availableWidth >= duoSplitWorkbenchMinimumWidth else { return false }
+        if let availableHeight, availableHeight.isFinite, availableHeight > 0,
+           availableWidth < artifactInspectorMinimumWidth {
+            return availableWidth > availableHeight
+        }
         return true
     }
 
@@ -557,6 +566,23 @@ enum EmptyStateLayout {
     /// Duo 内屏横屏约 669、外屏约 678，都落在这条线下面；内屏竖屏约 951 则继续用原来的顺序。
     static let shortWindowMaximumHeight: CGFloat = 760
 
+    /// 空会话页「Store 预览舞台」入口的呈现样式。
+    enum StorePreviewStageEntryStyle: Equatable, Sendable {
+        /// 高窗口：介绍卡内完整入口按钮。
+        case card
+        /// 矮窗口（Duo 内屏横屏 / 外屏竖屏）：介绍卡内单行精巧胶囊。
+        case capsule
+        /// 极矮窗口（外屏横屏）：标题行尾部 44pt 图标按钮。
+        case icon
+    }
+
+    /// 按滚动区高度选择预览舞台入口样式，任何高度都保留入口，Duo 内外屏不再永远看不到。
+    static func storePreviewStageEntryStyle(availableHeight: CGFloat) -> StorePreviewStageEntryStyle {
+        if usesDenseShortWindow(availableHeight: availableHeight) { return .icon }
+        if usesShortWindowOrder(availableHeight: availableHeight) { return .capsule }
+        return .card
+    }
+
     /// 高度已测到且小于 760 时，改用矮窗口顺序。
     /// 高度为 0 表示首帧还没测到，继续用原来的高窗口顺序，避免先闪一下重排。
     static func usesShortWindowOrder(availableHeight: CGFloat) -> Bool {
@@ -720,4 +746,44 @@ enum EmptyStateLayout {
     static func usesNarrowStructuredEditorColumn(columnWidth: CGFloat) -> Bool {
         columnWidth > 0 && columnWidth < structuredEditorNarrowColumnMaximumWidth
     }
+}
+
+/// 对话列宽的离散档位：开关侧栏 / 工作台、旋转或折展时只在跨档位后才触发阅读锚点恢复，
+/// 折展动画期间的逐帧亚像素宽度变化不会反复触发滚动。
+enum ChatColumnWidthBucket: Int, Comparable, Sendable {
+    /// 尚未测到宽度。
+    case unmeasured
+    /// < 420pt：外屏单列 / 分栏窄列。
+    case narrow
+    /// 420 ..< 600pt：内屏工作台半栏 / 侧栏展开后的对话列。
+    case regular
+    /// 600 ..< 900pt：内屏满宽 / 普通桌面窗口。
+    case wide
+    /// ≥ 900pt：宽屏画布。
+    case extraWide
+
+    init(width: CGFloat) {
+        guard width.isFinite, width > 0 else {
+            self = .unmeasured
+            return
+        }
+        switch width {
+        case ..<420: self = .narrow
+        case ..<600: self = .regular
+        case ..<900: self = .wide
+        default: self = .extraWide
+        }
+    }
+
+    static func < (lhs: ChatColumnWidthBucket, rhs: ChatColumnWidthBucket) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    /// 档位跃迁是否需要恢复阅读锚点：首次测量（从 unmeasured 出发）不恢复，其余跨档位都恢复。
+    static func shouldRestoreReadingAnchor(from old: ChatColumnWidthBucket, to new: ChatColumnWidthBucket) -> Bool {
+        old != new && old != .unmeasured && new != .unmeasured
+    }
+
+    /// 阅读锚点恢复的去抖时长（等折展 / 侧栏动画落定后再滚）。
+    static let anchorRestoreDebounce: TimeInterval = 0.22
 }

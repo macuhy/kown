@@ -30,6 +30,8 @@ struct MainContentView: View {
     @State private var scrollTarget: UUID?
     /// 跨折展阅读锚点：绑定到对话 ScrollView 的顶边可见轮次 ID，保证外屏单列 ⇄ 内屏双列切换不跳偏。
     @State private var scrolledTurnID: UUID?
+    /// 列宽跨档位后的锚点恢复去抖令牌：动画期间多次跨档只执行最后一次滚动。
+    @State private var widthAnchorRestoreToken: Int = 0
     @FocusState private var findFocused: Bool
     /// 内置 iPhone Duo 形态预览模式（供顶栏和更多操作菜单快速切换）。
     @AppStorage(DuoPreviewMode.storageKey) private var duoPreviewModeRaw: String = DuoPreviewMode.auto.rawValue
@@ -158,10 +160,11 @@ struct MainContentView: View {
                         .zIndex(2)
                         .kownEraseToAnyView()
                 }
-                foldEscalationBanner.kownEraseToAnyView()
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
+                    // 升舱横幅改为顶部浮层：出现 / 消失不再把正文上下推 ~120pt，杜绝误触。
+                    .overlay(alignment: .top) { foldEscalationBanner.kownEraseToAnyView() }
                     .environment(\.chatColumnWidth, chatColumnWidth)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.width
@@ -267,9 +270,10 @@ struct MainContentView: View {
                         .zIndex(2)
                         .kownEraseToAnyView()
                 }
-                foldEscalationBanner.kownEraseToAnyView()
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // 升舱横幅改为顶部浮层：出现 / 消失不再把正文上下推，杜绝误触。
+                    .overlay(alignment: .top) { foldEscalationBanner.kownEraseToAnyView() }
                     // 用对话列实际宽度决定回答是否堆叠；补齐 >= 0.5pt 容差避免亚像素抖动。
                     .environment(\.chatColumnWidth, chatColumnWidth)
                     .onGeometryChange(for: CGFloat.self) { proxy in
@@ -352,6 +356,7 @@ struct MainContentView: View {
             ShareSheet(activityItems: [payload.url])
         }
         #endif
+        .kownEraseToAnyView()
         .sheet(item: $editRequest) { req in
             EditTurnSheet(viewModel: viewModel, turnID: req.id, initialText: req.text)
                 #if os(iOS)
@@ -441,10 +446,16 @@ struct MainContentView: View {
                 duoWorkbench.clearEscalationBanner()
             }
         }
-        .kownConversationHandoff(
-            conversation: viewModel.selectedConversation,
-            draftPrompt: viewModel.prompt
-        )
+        // 草稿接力广播下沉到独立叶子视图：每次按键只重算这个无 UI 叶子，不再重算整棵对话页。
+        .background { HandoffDraftBroadcasterView(viewModel: viewModel) }
+        // 左栏对话里的 `kown-pdf://open?page=N` 引用链接：一键展开 / 恢复 PDF 工作台并跳到第 N 页。
+        .environment(\.openURL, OpenURLAction { url in
+            guard DuoPDFQuoteLink.parse(url) != nil else { return .systemAction }
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                _ = duoWorkbench.handlePDFQuoteLink(url, on: viewModel)
+            }
+            return .handled
+        })
         .kownEraseToAnyView()
     }
 
@@ -474,11 +485,19 @@ struct MainContentView: View {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                         duoWorkbench.dismissEscalation(turnID: candidate.turnID)
                     }
+                },
+                onInteractionChanged: { interacting in
+                    if interacting {
+                        duoWorkbench.pauseAutoDismiss()
+                    } else {
+                        duoWorkbench.resumeAutoDismiss()
+                    }
                 }
             )
             .padding(.horizontal, duoContext.contentHorizontalInset)
             .padding(.top, 6)
             .transition(.move(edge: .top).combined(with: .opacity))
+            .zIndex(3)
         }
     }
 
@@ -1585,7 +1604,7 @@ struct MainContentView: View {
                         }
                     }
                     .scrollTargetLayout()
-                    Color.clear.frame(height: 12).id("bottom")
+                    Color.clear.frame(height: 12).id(Self.conversationBottomAnchorID)
                 }
                 .scrollPosition(id: $scrolledTurnID, anchor: .top)
                 // 外屏单列 ⇄ 内屏双列切换时锚定既有阅读轮次，避免文本重排导致位置大幅跳偏。
@@ -1595,10 +1614,23 @@ struct MainContentView: View {
                         proxy.scrollTo(anchorID, anchor: .top)
                     }
                 }
+                // 开关侧栏 / 工作台或旋转导致列宽跨档位时，去抖后平滑回到当前阅读轮次。
+                .onChange(of: ChatColumnWidthBucket(width: chatColumnWidth)) { oldBucket, newBucket in
+                    guard ChatColumnWidthBucket.shouldRestoreReadingAnchor(from: oldBucket, to: newBucket),
+                          let anchorID = scrolledTurnID else { return }
+                    widthAnchorRestoreToken &+= 1
+                    let token = widthAnchorRestoreToken
+                    DispatchQueue.main.asyncAfter(deadline: .now() + ChatColumnWidthBucket.anchorRestoreDebounce) {
+                        guard token == widthAnchorRestoreToken else { return }
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(anchorID, anchor: .top)
+                        }
+                    }
+                }
                 // 滚动用明确的短动画:默认 withAnimation(0.35s easeInOut)会把整个可见子树
                 // 拉进隐式动画事务,流式输出时切回会话会明显卡顿。
                 .onChange(of: viewModel.liveTurnPrompt) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom) }
                 }
                 .kownEraseToAnyView()
                 .onChange(of: scrollTarget) { _, target in
@@ -1622,7 +1654,7 @@ struct MainContentView: View {
                     if shouldOfferJumpToBottom(conversation: conv, hasLive: hasLive) {
                         jumpToBottomButton {
                             withAnimation(.easeInOut(duration: 0.22)) {
-                                proxy.scrollTo("bottom", anchor: .bottom)
+                                proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom)
                             }
                         }
                         .padding(.trailing, 18)
@@ -1950,7 +1982,10 @@ struct MainContentView: View {
                 .accessibilityLabel(viewModel.showArtifactPanel ? "关闭双栏工作台" : "打开双栏工作台")
                 .accessibilityIdentifier("kown.splitWorkbenchToggle")
 
-                DuoPreviewSwitcherMenu(tint: modeTint, compactIconOnly: true)
+                // 形态预览只在 DEBUG / 模拟器显示，Release 真机隐藏，避免误触锁死在模拟视口。
+                if DuoPreviewMode.isSwitcherAvailable {
+                    DuoPreviewSwitcherMenu(tint: modeTint, compactIconOnly: true)
+                }
             }
         }
         .padding(.horizontal, phoneContentInset)
@@ -2487,6 +2522,47 @@ struct MainContentView: View {
 }
 
 /// 编辑/重发请求 — 携带目标轮 id 与初始文本,Identifiable 以驱动 .sheet(item:)。
+extension MainContentView {
+    /// 外层对话列表底部锚点（全局唯一，避免与子视图内部的 "bottom" 锚点冲突导致滚错位置）。
+    static let conversationBottomAnchorID = "kown.conversation.bottom"
+}
+
+/// 会话接力草稿广播叶子视图（无 UI）：只有它读取 `viewModel.prompt`，
+/// 按键后 600ms 防抖再更新广播载荷，`MainContentView.body` 不再因每次按键整棵重算。
+struct HandoffDraftBroadcasterView: View {
+    let viewModel: AppViewModel
+    @State private var debouncedPrompt: String?
+
+    /// 草稿防抖时长。
+    static let debounceNanoseconds: UInt64 = 600_000_000
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self._debouncedPrompt = State(initialValue: nil)
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: viewModel.prompt) {
+                let latest = viewModel.prompt
+                if debouncedPrompt != nil {
+                    try? await Task.sleep(nanoseconds: Self.debounceNanoseconds)
+                    guard !Task.isCancelled else { return }
+                }
+                if debouncedPrompt != latest {
+                    debouncedPrompt = latest
+                }
+            }
+            .kownConversationHandoff(
+                conversation: viewModel.selectedConversation,
+                draftPrompt: debouncedPrompt
+            )
+            .kownEraseToAnyView()
+    }
+}
+
 struct EditTurnRequest: Identifiable {
     let id: UUID
     let text: String

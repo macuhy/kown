@@ -27,6 +27,44 @@ enum iPhoneDuoSpec {
     static let viewportCoordinateSpaceName = "kown.duoViewport"
 }
 
+/// iPhone Duo 7.6" 内屏物理折痕的走向。
+/// - `.vertical`：书本式横向展开（如 951×669），折痕竖直穿过视口中线，左右两半各自成栏；
+/// - `.horizontal`：内屏旋转 90°（如 669×951），折痕水平穿过视口中线，上下两半各自成区。
+enum DuoHingeAxis: String, Codable, Equatable, Sendable {
+    case vertical
+    case horizontal
+}
+
+/// 窗口级统一折痕几何真源：所有需要避让折痕的视图都从这里取轴向与矩形，不再各自估算。
+enum DuoHingeGeometry {
+    /// 仅内屏展开态存在物理折痕；宽 > 高为竖直折痕，高 ≥ 宽为水平折痕。外屏 / 普通手机 / 桌面返回 nil。
+    static func axis(posture: DuoDisplayPosture, containerSize: CGSize) -> DuoHingeAxis? {
+        guard posture == .innerUnfolded else { return nil }
+        let width = containerSize.width
+        let height = containerSize.height
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        return width > height ? .vertical : .horizontal
+    }
+
+    /// 折痕安全槽在视口坐标系（以视口左上角为原点）中的矩形；无物理折痕时为 nil。
+    static func rect(
+        posture: DuoDisplayPosture,
+        containerSize: CGSize,
+        hingeGutter: CGFloat = iPhoneDuoSpec.innerHingeSafeGutter
+    ) -> CGRect? {
+        guard let axis = axis(posture: posture, containerSize: containerSize) else { return nil }
+        let gutter = hingeGutter.isFinite ? max(0, hingeGutter) : 0
+        let width = containerSize.width
+        let height = containerSize.height
+        switch axis {
+        case .vertical:
+            return CGRect(x: width * 0.5 - gutter * 0.5, y: 0, width: gutter, height: height)
+        case .horizontal:
+            return CGRect(x: 0, y: height * 0.5 - gutter * 0.5, width: width, height: gutter)
+        }
+    }
+}
+
 /// 由 DuoPreviewStage / RootView 注入的视口实时度量，供 MainContentView 在命名坐标空间 `kown.duoViewport` 内做几何换算。
 struct DuoViewportMetrics: Equatable, Sendable {
     /// 完整视口尺寸（`.auto` 含安全区；模拟预览态为模拟设备框实际尺寸）。
@@ -37,6 +75,14 @@ struct DuoViewportMetrics: Equatable, Sendable {
     let safeAreaTrailing: CGFloat
     /// 命名坐标空间 `kown.duoViewport` 原点相对窗口 `.global` 的垂直偏移（用于键盘坐标换算）。
     let globalOriginY: CGFloat
+    /// 物理折痕安全槽在完整视口坐标系中的矩形（仅内屏展开态非 nil）。带默认值，既有构造调用无需改动。
+    var hingeRectInViewport: CGRect? = nil
+
+    /// 折痕走向：由 `hingeRectInViewport` 的长边方向推出（竖长条 = 竖直折痕）。
+    var hingeAxis: DuoHingeAxis? {
+        guard let rect = hingeRectInViewport else { return nil }
+        return rect.height >= rect.width ? .vertical : .horizontal
+    }
 
     static let zero = DuoViewportMetrics(
         size: .zero,
@@ -146,6 +192,37 @@ enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// 形态预览切换菜单是否对用户可见：仅 DEBUG 构建或模拟器显示，Release 真机隐藏，避免误触锁死在模拟视口。
+    static var isSwitcherAvailable: Bool {
+        #if DEBUG || targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// 当前进程是否运行在真机（非模拟器）上。
+    static var isRunningOnPhysicalDevice: Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return true
+        #endif
+    }
+
+    /// 真机检测到真实 `horizontalSizeClass` 折展跃迁（compact ⇄ regular）时，自动把模拟态重置回 `.auto`，
+    /// 防止用户在外屏误开「内屏 7.6"」预览后物理展开 / 折叠却被锁死在模拟视口里。
+    static func resolvedAfterRealSizeClassChange(
+        current: DuoPreviewMode,
+        oldHorizontal: UserInterfaceSizeClass?,
+        newHorizontal: UserInterfaceSizeClass?,
+        isPhysicalDevice: Bool
+    ) -> DuoPreviewMode {
+        guard current != .auto, isPhysicalDevice else { return current }
+        guard let oldHorizontal, let newHorizontal, oldHorizontal != newHorizontal else { return current }
+        return .auto
+    }
+
     /// 预览模式目标逻辑视口尺寸（auto 返回 nil 表示铺满真实容器）。
     var simulatedViewportSize: CGSize? {
         switch self {
@@ -188,6 +265,19 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
 
     /// 是否显示中央折痕安全间距（内屏展开态启用 24pt 折痕安全槽）。
     var showsHingeGutter: Bool { posture == .innerUnfolded }
+
+    /// 物理折痕走向：内屏横向展开（宽 > 高）为 `.vertical`，旋转 90°（高 ≥ 宽）为 `.horizontal`，其余形态 nil。
+    var hingeAxis: DuoHingeAxis? {
+        DuoHingeGeometry.axis(posture: posture, containerSize: containerSize)
+    }
+
+    /// 物理折痕安全槽在视口坐标系中的矩形（宽/高 = `hingeGutter`），无折痕时 nil。
+    var hingeRect: CGRect? {
+        DuoHingeGeometry.rect(posture: posture, containerSize: containerSize, hingeGutter: hingeGutter)
+    }
+
+    /// 折痕是否竖直穿过视口（此时左右并排的两栏应以折痕为界，不得有栏位横跨中线）。
+    var hasVerticalHinge: Bool { hingeAxis == .vertical }
 
     /// 中央铰链折痕区安全间距（单位 pt）。
     /// - 内屏展开态：24 pt，保证左右两栏模型卡片与中央折痕保持舒适间距。
@@ -234,6 +324,16 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
         AdaptiveLayoutPolicy.usesDuoSplitWorkbench(
             posture: posture,
             availableWidth: containerSize.width
+        )
+    }
+
+    /// 结合物理折痕走向的折痕双栏 Studio 判定：仅横向展开（竖直折痕）时并排 50/50，
+    /// 669×951 旋转态（水平折痕）退回 Sheet / 顶栏胶囊。RootView 壳层以此为准。
+    var supportsHingeAlignedDuoSplitWorkbench: Bool {
+        AdaptiveLayoutPolicy.usesDuoSplitWorkbench(
+            posture: posture,
+            availableWidth: containerSize.width,
+            availableHeight: containerSize.height
         )
     }
 
@@ -562,8 +662,12 @@ struct DuoFoldContinuityTransition: Equatable, Sendable {
         }
 
         if movingToSplit {
-            let nextWorkbenchVisible = wasWorkbenchActive || wasWorkbenchCollapsedToPill
+            let hadWorkbench = wasWorkbenchActive || wasWorkbenchCollapsedToPill
             let rememberedSidebar = wasShowingConversationsSheet ? true : rememberedInnerSidebarVisible
+            // 用户在外屏正打开会话列表抽屉时展开：说明此刻关注的是会话，优先承接为内嵌侧栏，
+            // 旧工作台保持顶栏胶囊待恢复，不再把刚承接的侧栏顶掉。
+            let sidebarTakesPriority = wasShowingConversationsSheet && hadWorkbench
+            let nextWorkbenchVisible = hadWorkbench && !sidebarTakesPriority
             // 内屏工作台处于激活/待恢复状态时自动收起左侧会话侧栏，把左右两半留给对话与画布/PDF。
             let nextSidebarVisible = nextWorkbenchVisible ? false : rememberedSidebar
             return DuoFoldContinuityTransition(
@@ -571,7 +675,7 @@ struct DuoFoldContinuityTransition: Equatable, Sendable {
                 showInlineSidebar: nextSidebarVisible,
                 rememberedInnerSidebarVisible: rememberedSidebar,
                 showWorkbench: nextWorkbenchVisible,
-                collapsedWorkbenchToPill: false,
+                collapsedWorkbenchToPill: sidebarTakesPriority,
                 didUnfoldFromOuterCompact: didUnfold
             )
         } else {
@@ -600,6 +704,38 @@ struct DuoFoldContinuityTransition: Equatable, Sendable {
         rememberedInnerSidebarVisible: Bool
     ) -> Bool {
         isWorkbenchActive ? false : rememberedInnerSidebarVisible
+    }
+
+    /// `columnVisibility` 变化时是否应把它记为用户的内屏侧栏偏好。
+    /// 程序编排（折展事务 / 工作台联动）写入的目标值不算用户偏好，避免把 `rememberedInnerSidebarVisible` 误覆盖。
+    static func shouldRecordSidebarPreference(
+        nextSidebarVisible: Bool,
+        programmaticTargetVisible: Bool?,
+        usesSplitNavigation: Bool,
+        isWorkbenchActive: Bool,
+        isFoldTransitionPending: Bool
+    ) -> Bool {
+        guard usesSplitNavigation, !isWorkbenchActive, !isFoldTransitionPending else { return false }
+        if let programmaticTargetVisible, programmaticTargetVisible == nextSidebarVisible { return false }
+        return true
+    }
+
+    /// 内屏分栏侧栏与对话列的宽度分配。
+    /// - 竖直折痕（951×669 书本展开）：侧栏恰好占满折痕左半，分隔线即折痕安全槽，对话列完整落在右半，
+    ///   任何卡片与文字都不会横跨物理折痕；
+    /// - 其余情况沿用黄金比例侧栏宽度与 1pt 细分隔线。
+    static func hingeAwareSidebarLayout(
+        availableWidth: CGFloat,
+        hingeAxis: DuoHingeAxis?,
+        hingeGutter: CGFloat
+    ) -> (sidebarWidth: CGFloat, dividerWidth: CGFloat) {
+        let fallback = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: availableWidth)
+        guard hingeAxis == .vertical, availableWidth.isFinite, availableWidth > 0 else {
+            return (fallback, 1)
+        }
+        let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(totalWidth: availableWidth, hingeGutter: hingeGutter)
+        guard panes.chatWidth > 0 else { return (fallback, 1) }
+        return (panes.chatWidth, max(1, availableWidth - panes.chatWidth - panes.workbenchWidth))
     }
 
     /// 判定当前是否应以 Sheet 形态展示 Artifacts 工作台。
@@ -682,7 +818,12 @@ struct DuoPreviewStage<Content: View>: View {
                 safeAreaLeading: 0,
                 safeAreaBottom: 0,
                 safeAreaTrailing: 0,
-                globalOriginY: viewportGlobalOriginY
+                globalOriginY: viewportGlobalOriginY,
+                hingeRectInViewport: DuoHingeGeometry.rect(
+                    posture: context.posture,
+                    containerSize: fitted,
+                    hingeGutter: context.hingeGutter
+                )
             )
         }
         let fullW = hostSize.width > 0
@@ -691,13 +832,19 @@ struct DuoPreviewStage<Content: View>: View {
         let fullH = hostSize.height > 0
             ? hostSize.height + hostSafeTop + hostSafeBottom
             : context.containerSize.height
+        let fullSize = CGSize(width: fullW, height: fullH)
         return DuoViewportMetrics(
-            size: CGSize(width: fullW, height: fullH),
+            size: fullSize,
             safeAreaTop: hostSafeTop,
             safeAreaLeading: hostSafeLeading,
             safeAreaBottom: hostSafeBottom,
             safeAreaTrailing: hostSafeTrailing,
-            globalOriginY: viewportGlobalOriginY
+            globalOriginY: viewportGlobalOriginY,
+            hingeRectInViewport: DuoHingeGeometry.rect(
+                posture: context.posture,
+                containerSize: fullSize,
+                hingeGutter: context.hingeGutter
+            )
         )
     }
 
@@ -727,7 +874,7 @@ struct DuoPreviewStage<Content: View>: View {
                             }
                         }
                         .kownEraseToAnyView()
-                    if isSimulated && context.isInnerUnfolded {
+                    if isSimulated && context.hingeAxis == .vertical {
                         LinearGradient(
                             colors: [
                                 Color.clear,
@@ -836,7 +983,9 @@ struct DuoPreviewStage<Content: View>: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Color.primary.opacity(0.08), in: Capsule())
-                    .contentShape(Capsule())
+                    // 视觉胶囊保持小巧，热区扩到 HIG 44pt，避免模拟态下点不中「退出预览」。
+                    .frame(minWidth: iPhoneDuoChromeMetrics.minimumTouchTarget, minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("退出 iPhone Duo 形态预览")

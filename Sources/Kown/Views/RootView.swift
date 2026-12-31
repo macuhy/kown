@@ -15,6 +15,10 @@ struct RootView: View {
     @State private var lastSettledFoldState: DuoFoldShellState?
     /// Duo 折痕双栏 Studio 工作台与外屏展开一键升舱协调器。
     @State private var duoWorkbench = DuoWorkbenchCoordinator.shared
+    /// 内外屏所有 SidebarView 共享的搜索词 / 标签 / 折叠文件夹 / 回收站视图状态，折展或开关工作台重建侧栏时不丢失。
+    @State private var sidebarFilterState = SidebarFilterState()
+    /// 程序编排（折展事务 / 工作台联动）写入 columnVisibility 的目标侧栏可见性；对应的 onChange 不记为用户偏好。
+    @State private var programmaticSidebarTarget: Bool?
     // [MeetingNotes] 录音/会议转写工具 sheet 开关。
     @State private var showMeetingNotes = false
     // [VoiceJournal] 语音随手记 sheet 开关(跨平台)。
@@ -158,12 +162,36 @@ struct RootView: View {
         #endif
     }
 
-    /// 是否处于 iPhone Duo 7.6" 内屏「折痕双栏 Studio」条件（内屏展开态且可用宽 ≥ 640pt）。
+    /// 用于判定折痕走向的有效窗口高度（与 `duoWorkbenchEffectiveWidth` 同源）。
+    private var duoWorkbenchEffectiveHeight: CGFloat {
+        #if os(iOS)
+        let measured = duoPreviewMode == .auto
+            ? availableWindowHeight
+            : (duoPreviewMode.simulatedViewportSize?.height ?? availableWindowHeight)
+        return measured > 0 ? measured : duoLayoutContext.containerSize.height
+        #else
+        return duoLayoutContext.containerSize.height
+        #endif
+    }
+
+    /// 是否处于 iPhone Duo 7.6" 内屏「折痕双栏 Studio」条件：内屏展开态、可用宽 ≥ 640pt，
+    /// 且（Duo 内屏尺寸范围内）为横向展开的竖直折痕。669×951 旋转态退回 Sheet / 顶栏胶囊。
     private var usesDuoSplitWorkbench: Bool {
         AdaptiveLayoutPolicy.usesDuoSplitWorkbench(
             posture: duoLayoutContext.posture,
-            availableWidth: duoWorkbenchEffectiveWidth
+            availableWidth: duoWorkbenchEffectiveWidth,
+            availableHeight: duoWorkbenchEffectiveHeight
         )
+    }
+
+    /// 程序编排侧栏显隐：记下目标值，让 columnVisibility 的 onChange 不把它误记为用户偏好。
+    private func applyProgrammaticSidebarVisibility(_ visible: Bool, animation: Animation) {
+        let target: NavigationSplitViewVisibility = visible ? .all : .detailOnly
+        guard columnVisibility != target else { return }
+        programmaticSidebarTarget = visible
+        withAnimation(animation) {
+            columnVisibility = target
+        }
     }
 
     /// Duo 折痕双栏 Studio 当前是否处于展开激活状态。
@@ -285,12 +313,10 @@ struct RootView: View {
                 isWorkbenchActive: isActive,
                 rememberedInnerSidebarVisible: rememberedInnerSidebarVisible
             )
-            let targetVisibility: NavigationSplitViewVisibility = targetVisible ? .all : .detailOnly
-            if columnVisibility != targetVisibility {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                    columnVisibility = targetVisibility
-                }
-            }
+            applyProgrammaticSidebarVisibility(
+                targetVisible,
+                animation: .spring(response: 0.28, dampingFraction: 0.86)
+            )
         }
         // 单一权威折展事务：合并 usesSplitNavigation 与 duoLayoutContext.posture 监听，彻底消除多路竞态与闪弹 Sheet。
         .onChange(of: currentFoldState) { oldState, newState in
@@ -324,9 +350,30 @@ struct RootView: View {
             refreshSplitLandscapeLeadingBalance()
         }
         .onChange(of: columnVisibility) { _, next in
-            // 仅在非工作台激活、非折展瞬态下的分栏手动切换才更新用户记忆偏好。
-            guard usesSplitNavigation, !duoWorkbenchActive, !isFoldTransitionPending else { return }
-            rememberedInnerSidebarVisible = (next != .detailOnly)
+            // 仅在非工作台激活、非折展瞬态、且不是程序编排写入的分栏切换才更新用户记忆偏好。
+            let nextVisible = next != .detailOnly
+            let programmaticTarget = programmaticSidebarTarget
+            programmaticSidebarTarget = nil
+            guard DuoFoldContinuityTransition.shouldRecordSidebarPreference(
+                nextSidebarVisible: nextVisible,
+                programmaticTargetVisible: programmaticTarget,
+                usesSplitNavigation: usesSplitNavigation,
+                isWorkbenchActive: duoWorkbenchActive,
+                isFoldTransitionPending: isFoldTransitionPending
+            ) else { return }
+            rememberedInnerSidebarVisible = nextVisible
+        }
+        // 真机物理折展（horizontalSizeClass 跃迁）时自动退出模拟形态预览，避免被锁死在模拟视口。
+        .onChange(of: horizontalSizeClass) { oldClass, newClass in
+            let next = DuoPreviewMode.resolvedAfterRealSizeClassChange(
+                current: duoPreviewMode,
+                oldHorizontal: oldClass,
+                newHorizontal: newClass,
+                isPhysicalDevice: DuoPreviewMode.isRunningOnPhysicalDevice
+            )
+            if next != duoPreviewMode {
+                duoPreviewModeRaw = next.rawValue
+            }
         }
         #endif
         // 设备码授权:从输入栏发起(设置已关)时用这个全局 sheet 展示验证码。
@@ -345,9 +392,13 @@ struct RootView: View {
 
     private var desktopBody: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            SidebarView(viewModel: viewModel, onOpenSettings: {
-                showSettings = true // pragma: allowlist secret
-            })
+            SidebarView(
+                viewModel: viewModel,
+                onOpenSettings: {
+                    showSettings = true // pragma: allowlist secret
+                },
+                sharedFilterState: sidebarFilterState
+            )
         } detail: {
             desktopDetailArea
                 #if os(macOS)
@@ -398,6 +449,7 @@ struct RootView: View {
                 .frame(width: 960, height: 660)
                 #endif
         }
+        .kownEraseToAnyView()
         .sheet(isPresented: $viewModel.showCommandPalette) {
             CommandPaletteView(viewModel: viewModel)
         }
@@ -416,6 +468,7 @@ struct RootView: View {
             screenCopilotSheet
         }
         #endif
+        .kownEraseToAnyView()
         // [生成式 UI] AI 现做交互工具面板(macOS sheet,与 Artifacts inspector 互不抢位)。
         .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
             GenerativeToolPanel(viewModel: viewModel)
@@ -517,7 +570,10 @@ struct RootView: View {
         } else {
             // 从 5.4" 外屏物理展开到 7.6" 内屏：
             // 1. 若折叠前收纳了工作台胶囊且姿态已落定为非外屏，立即恢复双栏 Studio 与上次页码；
-            if duoWorkbench.isCollapsedToPill && newState.posture != .outerCompact {
+            //    外屏正开着会话抽屉时侧栏优先，工作台继续留在顶栏胶囊里待用户恢复。
+            if transition.collapsedWorkbenchToPill, viewModel.showArtifactPanel {
+                duoWorkbench.collapseToOuterPill(on: viewModel)
+            } else if transition.showWorkbench, duoWorkbench.isCollapsedToPill, newState.posture != .outerCompact {
                 duoWorkbench.restoreFromOuterPill(on: viewModel)
             }
             // 2. 评估是否滑出「外屏速查一键升舱」胶囊横幅（Direct 模式 + 最近一轮已完成或刚提问）。
@@ -526,12 +582,10 @@ struct RootView: View {
             }
         }
 
-        let nextVisibility: NavigationSplitViewVisibility = transition.showInlineSidebar ? .all : .detailOnly
-        if columnVisibility != nextVisibility {
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                columnVisibility = nextVisibility
-            }
-        }
+        applyProgrammaticSidebarVisibility(
+            transition.showInlineSidebar,
+            animation: .spring(response: 0.30, dampingFraction: 0.86)
+        )
         #if os(iOS)
         refreshSplitLandscapeLeadingBalance()
         #endif
@@ -596,7 +650,13 @@ struct RootView: View {
     /// 对话页始终是同一个视图。折叠、展开和旋转时，编辑到一半的文字、已经打开的弹窗和滚动位置都会留下。
     private var iOSSharedBody: some View {
         let effectiveWidth = duoWorkbenchEffectiveWidth
-        let sidebarWidth = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: effectiveWidth)
+        // 内屏横向展开（竖直折痕）时侧栏恰好占满折痕左半、分隔线落在折痕安全槽上，对话列不再被挤到横跨折痕。
+        let sidebarLayout = DuoFoldContinuityTransition.hingeAwareSidebarLayout(
+            availableWidth: effectiveWidth,
+            hingeAxis: usesSplitNavigation ? duoLayoutContext.hingeAxis : nil,
+            hingeGutter: duoLayoutContext.hingeGutter
+        )
+        let sidebarWidth = sidebarLayout.sidebarWidth
         let showSidebar = usesSplitNavigation && manualSidebarVisible && !duoWorkbenchActive
         let paneWidths = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
             totalWidth: effectiveWidth,
@@ -610,7 +670,8 @@ struct RootView: View {
                         onOpenSettings: {
                             showSettings = true // pragma: allowlist secret
                         },
-                        onPresentSheet: { presentSidebarSheet($0) }
+                        onPresentSheet: { presentSidebarSheet($0) },
+                        sharedFilterState: sidebarFilterState
                     )
                     .kownEraseToAnyView()
                     // 侧栏自己画顶栏。空导航栏会把「会话库」往下推，搜索框就对不上模式栏。
@@ -622,10 +683,14 @@ struct RootView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("kown.sidebar")
                 .transition(.move(edge: .leading).combined(with: .opacity))
-                Rectangle()
-                    .fill(Color.primary.opacity(0.08))
-                    .frame(width: 1)
-                    .ignoresSafeArea()
+                if sidebarLayout.dividerWidth > 1 {
+                    DuoHingeGutterDivider(width: sidebarLayout.dividerWidth)
+                } else {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 1)
+                        .ignoresSafeArea()
+                }
             }
             NavigationStack {
                 MainContentView(
@@ -642,7 +707,8 @@ struct RootView: View {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                             if columnVisibility == .detailOnly || duoWorkbenchActive {
                                 if duoWorkbenchActive {
-                                    duoWorkbench.closeWorkbench(on: viewModel)
+                                    // 收纳为顶栏胶囊而非销毁工作台：保留 Tab / PDF 页码，随时一键恢复。
+                                    duoWorkbench.collapseToOuterPill(on: viewModel)
                                 }
                                 rememberedInnerSidebarVisible = true // pragma: allowlist secret
                                 columnVisibility = .all
@@ -680,6 +746,8 @@ struct RootView: View {
                 .kownEraseToAnyView()
                 .frame(width: paneWidths.workbenchWidth > 0 ? paneWidths.workbenchWidth : nil)
                 .frame(maxWidth: paneWidths.workbenchWidth > 0 ? nil : .infinity)
+                // 左栏打字弹键盘时右栏 PDF / 画布保持原高，不被键盘安全区压扁。
+                .ignoresSafeArea(.keyboard)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
@@ -763,7 +831,8 @@ struct RootView: View {
                         showConversations = false
                     },
                     onClose: { showConversations = false },
-                    onPresentSheet: { presentSidebarSheet($0) }
+                    onPresentSheet: { presentSidebarSheet($0) },
+                    sharedFilterState: sidebarFilterState
                 )
                 // 拖动条占住弹窗最上面一小段，顶栏从它下面开始。
                 .padding(.top, 10)
@@ -793,7 +862,13 @@ struct RootView: View {
             DuoWorkbenchHostView(
                 viewModel: viewModel,
                 coordinator: duoWorkbench,
-                onClose: { duoWorkbench.closeWorkbench(on: viewModel) }
+                onClose: { duoWorkbench.closeWorkbench(on: viewModel) },
+                // 引用 PDF 后自动收为顶栏胶囊，让用户立刻看到输入框里的引用，追问完再一键恢复原页。
+                onQuoteInserted: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        duoWorkbench.collapseToOuterPill(on: viewModel)
+                    }
+                }
             )
             .presentationDetents([.large])
             .presentationSizing(.page)
@@ -801,6 +876,7 @@ struct RootView: View {
             .presentationCornerRadius(28)
             .presentationContentInteraction(.scrolls)
         }
+        .kownEraseToAnyView()
         .sheet(isPresented: $showSettings) {
             SettingsView(viewModel: viewModel)
                 .presentationDetents([.large])
@@ -830,6 +906,7 @@ struct RootView: View {
                 .presentationCornerRadius(28)
                 .presentationContentInteraction(.scrolls)
         }
+        .kownEraseToAnyView()
         // [MeetingNotes] 录音/会议转写工具(iOS)。
         .sheet(isPresented: $showMeetingNotes) {
             MeetingNotesView(viewModel: viewModel)
@@ -868,7 +945,8 @@ struct RootView: View {
                 onOpenSettings: {
                     showSettings = true // pragma: allowlist secret
                 },
-                onPresentSheet: { presentSidebarSheet($0) }
+                onPresentSheet: { presentSidebarSheet($0) },
+                sharedFilterState: sidebarFilterState
             )
             .kownEraseToAnyView()
             // 侧栏自己画顶栏。系统导航栏会把「会话库」往下推，横屏时标题和搜索框都对不齐。

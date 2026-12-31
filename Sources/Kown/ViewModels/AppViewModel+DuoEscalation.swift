@@ -122,15 +122,24 @@ enum DuoFoldEscalationPlanner {
     }
 
     /// 组装「将当前页 / 选中文本引用到输入框追问」的引用文案。
+    /// 引用头保留原可读文案，并追加 `kown-pdf://open?page=<N>` 跳页链接：
+    /// 左栏对话里点一下即可让右栏 PDF 工作台跳回第 N 页（折叠态 / 胶囊态自动展开恢复）。
     static func formatPDFQuoteForPrompt(
         documentTitle: String,
         page: Int,
         selectedText: String?,
-        pageExcerpt: String?
+        pageExcerpt: String?,
+        includesJumpLink: Bool = true
     ) -> String {
         let safePage = max(1, page)
         let title = documentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = title.isEmpty ? "PDF 文档" : title
+        let jumpSuffix: String
+        if includesJumpLink, let link = DuoPDFQuoteLink.url(page: safePage, documentTitle: title.isEmpty ? nil : title) {
+            jumpSuffix = " [↗ 跳到第 \(safePage) 页](\(link.absoluteString))"
+        } else {
+            jumpSuffix = ""
+        }
 
         let trimmedSelection = (selectedText ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -142,7 +151,7 @@ enum DuoFoldEscalationPlanner {
                 .split(separator: "\n", omittingEmptySubsequences: false)
                 .map { "> \($0)" }
                 .joined(separator: "\n")
-            return "> [\(displayTitle) · 第 \(safePage) 页选中内容]\n\(quotedLines)\n\n请结合这段内容进一步分析："
+            return "> [\(displayTitle) · 第 \(safePage) 页选中内容]\(jumpSuffix)\n\(quotedLines)\n\n请结合这段内容进一步分析："
         }
 
         let trimmedExcerpt = (pageExcerpt ?? "")
@@ -155,10 +164,25 @@ enum DuoFoldEscalationPlanner {
                 .split(separator: "\n", omittingEmptySubsequences: false)
                 .map { "> \($0)" }
                 .joined(separator: "\n")
-            return "> [\(displayTitle) · 第 \(safePage) 页摘录]\n\(quotedLines)\n\n请针对第 \(safePage) 页内容解释："
+            return "> [\(displayTitle) · 第 \(safePage) 页摘录]\(jumpSuffix)\n\(quotedLines)\n\n请针对第 \(safePage) 页内容解释："
         }
 
-        return "关于《\(displayTitle)》第 \(safePage) 页，请进一步说明："
+        return "关于《\(displayTitle)》第 \(safePage) 页\(jumpSuffix)，请进一步说明："
+    }
+
+    /// 升舱横幅时效窗口：只对最近 15 分钟内活跃的轮次提示。
+    static let escalationFreshnessWindow: TimeInterval = 15 * 60
+
+    /// 轮次是否仍在升舱时效窗口内（取轮次时间与会话更新时间的较晚者）。窗口 ≤ 0 表示不限时效。
+    static func isFreshForEscalation(
+        turnTimestamp: Date,
+        conversationUpdatedAt: Date?,
+        now: Date,
+        freshnessWindow: TimeInterval
+    ) -> Bool {
+        guard freshnessWindow > 0 else { return true }
+        let lastActive = max(turnTimestamp, conversationUpdatedAt ?? turnTimestamp)
+        return now.timeIntervalSince(lastActive) <= freshnessWindow
     }
 
     /// 从最近一轮 Direct 回答中解析首模型配置。
@@ -214,11 +238,20 @@ enum DuoFoldEscalationPlanner {
         isRunning: Bool,
         runningConvID: UUID?,
         dismissedTurnIDs: Set<UUID>,
-        hasAPIKey: ((ProviderConfig) -> Bool)? = nil
+        hasAPIKey: ((ProviderConfig) -> Bool)? = nil,
+        now: Date = Date(),
+        freshnessWindow: TimeInterval = DuoFoldEscalationPlanner.escalationFreshnessWindow
     ) -> DuoFoldEscalationCandidate? {
         guard let conv = conversation, conv.mode == .direct else { return nil }
         guard let latestTurn = conv.turns.last else { return nil }
         guard !dismissedTurnIDs.contains(latestTurn.id) else { return nil }
+        // 只对最近活跃（默认 15 分钟内生成 / 更新）的轮次提示升舱，翻出几天前的旧会话展开时不再打扰。
+        guard isFreshForEscalation(
+            turnTimestamp: latestTurn.timestamp,
+            conversationUpdatedAt: conv.updatedAt,
+            now: now,
+            freshnessWindow: freshnessWindow
+        ) else { return nil }
 
         let trimmedPrompt = latestTurn.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { return nil }
@@ -396,10 +429,74 @@ enum DuoFoldEscalationPlanner {
 
 /// 统一承载 iPhone Duo 折痕双栏 Studio 工作台状态（Canvas / PDF 页码记忆 / 折叠胶囊恢复）
 /// 与外屏展开一键升舱横幅状态，避免修改 `AppViewModel.swift`。
+/// `kown-pdf://open?page=<N>[&doc=<标题>]` 左对话 → 右 PDF 反向跳页链接协议。
+enum DuoPDFQuoteLink {
+    static let scheme = "kown-pdf"
+    static let host = "open"
+
+    /// 解析结果：1-based 页码与可选文档标题。
+    struct Target: Equatable, Sendable {
+        let page: Int
+        let documentTitle: String?
+    }
+
+    /// 生成跳页链接；页码 < 1 时钳到 1。
+    static func url(page: Int, documentTitle: String? = nil) -> URL? {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        var items = [URLQueryItem(name: "page", value: String(max(1, page)))]
+        if let documentTitle, !documentTitle.isEmpty {
+            items.append(URLQueryItem(name: "doc", value: documentTitle))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    /// 解析跳页链接；非 `kown-pdf://open` 或页码非法时返回 nil。
+    static func parse(_ url: URL) -> Target? {
+        guard url.scheme?.lowercased() == scheme,
+              url.host?.lowercased() == host,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let items = components.queryItems ?? []
+        guard let rawPage = items.first(where: { $0.name == "page" })?.value,
+              let page = Int(rawPage.trimmingCharacters(in: .whitespaces)), page >= 1 else { return nil }
+        let doc = items.first(where: { $0.name == "doc" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Target(page: page, documentTitle: (doc?.isEmpty ?? true) ? nil : doc)
+    }
+}
+
+/// 已忽略 / 已自动收起的升舱轮次 ID 持久化（仅保留最近 50 条，按插入先后淘汰）。
+enum DuoEscalationDismissalStore {
+    static let storageKey = "kown.duo.dismissedEscalationTurnIDs.v1"
+    static let maximumCount = 50
+
+    /// 把新 ID 追加到有序列表尾部（去重后移到最新），超出上限时丢弃最旧的。
+    static func appending(_ id: UUID, to ordered: [UUID], limit: Int = maximumCount) -> [UUID] {
+        var next = ordered.filter { $0 != id }
+        next.append(id)
+        let cap = max(1, limit)
+        if next.count > cap {
+            next.removeFirst(next.count - cap)
+        }
+        return next
+    }
+
+    static func load(from defaults: UserDefaults) -> [UUID] {
+        let raw = defaults.stringArray(forKey: storageKey) ?? []
+        return Array(raw.compactMap(UUID.init(uuidString:)).suffix(maximumCount))
+    }
+
+    static func save(_ ordered: [UUID], to defaults: UserDefaults) {
+        defaults.set(ordered.suffix(maximumCount).map(\.uuidString), forKey: storageKey)
+    }
+}
+
 @Observable
 @MainActor
 final class DuoWorkbenchCoordinator {
-    static let shared = DuoWorkbenchCoordinator()
+    static let shared = DuoWorkbenchCoordinator(persistence: .standard)
 
     /// 工作台自动轻收默认时长（秒）。
     static let defaultEscalationAutoDismissSeconds: TimeInterval = 8.0
@@ -448,6 +545,14 @@ final class DuoWorkbenchCoordinator {
         }
     }
     var dismissedEscalationTurnIDs: Set<UUID> = []
+    /// 已忽略轮次的插入顺序（用于最近 50 条淘汰与持久化）。
+    @ObservationIgnored private var dismissedEscalationOrder: [UUID] = []
+    /// 忽略记录的持久化目标；nil 表示仅内存（单测与临时实例）。
+    @ObservationIgnored private let persistence: UserDefaults?
+    /// 横幅被触摸 / 聚焦时暂停的自动倒计时剩余秒数（nil = 未暂停）。
+    private(set) var pausedAutoDismissRemaining: TimeInterval? = nil
+    /// 当前自动倒计时的截止时间。
+    @ObservationIgnored private var autoDismissDeadline: Date?
 
     @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
 
@@ -461,7 +566,28 @@ final class DuoWorkbenchCoordinator {
         autoDismissTask != nil && !(autoDismissTask?.isCancelled ?? true)
     }
 
-    init() {}
+    init() {
+        self.persistence = nil
+    }
+
+    /// 带持久化的构造：从 `UserDefaults` 恢复最近 50 条已忽略升舱轮次。
+    init(persistence: UserDefaults?) {
+        self.persistence = persistence
+        if let persistence {
+            let restored = DuoEscalationDismissalStore.load(from: persistence)
+            dismissedEscalationOrder = restored
+            dismissedEscalationTurnIDs = Set(restored)
+        }
+    }
+
+    /// 记一条已忽略 / 已自动收起的升舱轮次（去重、最近 50 条淘汰并持久化）。
+    func recordDismissedEscalation(turnID: UUID) {
+        dismissedEscalationOrder = DuoEscalationDismissalStore.appending(turnID, to: dismissedEscalationOrder)
+        dismissedEscalationTurnIDs = Set(dismissedEscalationOrder)
+        if let persistence {
+            DuoEscalationDismissalStore.save(dismissedEscalationOrder, to: persistence)
+        }
+    }
 
     // MARK: - 工作台动作
 
@@ -617,6 +743,49 @@ final class DuoWorkbenchCoordinator {
     func cancelAutoDismiss() {
         autoDismissTask?.cancel()
         autoDismissTask = nil
+        autoDismissDeadline = nil
+        pausedAutoDismissRemaining = nil
+    }
+
+    /// 横幅被触摸 / 获得焦点时暂停自动倒计时，记下剩余时长。
+    func pauseAutoDismiss(now: Date = Date()) {
+        guard let deadline = autoDismissDeadline, autoDismissTask != nil else { return }
+        let remaining = max(0.5, deadline.timeIntervalSince(now))
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        autoDismissDeadline = nil
+        pausedAutoDismissRemaining = remaining
+    }
+
+    /// 触摸结束 / 失去焦点后按剩余时长恢复自动倒计时。
+    func resumeAutoDismiss() {
+        guard let remaining = pausedAutoDismissRemaining else { return }
+        pausedAutoDismissRemaining = nil
+        guard let candidate = escalationCandidate else { return }
+        scheduleAutoDismiss(for: candidate, after: remaining)
+    }
+
+    private func scheduleAutoDismiss(for candidate: DuoFoldEscalationCandidate, after seconds: TimeInterval) {
+        guard seconds > 0, shouldAllowEscalationAutoDismiss else { return }
+        let targetID = candidate.id
+        let turnID = candidate.turnID
+        autoDismissDeadline = Date().addingTimeInterval(seconds)
+        autoDismissTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(seconds * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.autoDismissDeadline = nil
+            guard self.shouldAllowEscalationAutoDismiss else {
+                self.autoDismissTask = nil
+                return
+            }
+            if self.escalationCandidate?.id == targetID {
+                self.escalationCandidate = nil
+                // 自动收起同样记入忽略列表：同一轮次再折展不会反复弹出。
+                self.recordDismissedEscalation(turnID: turnID)
+            }
+            self.autoDismissTask = nil
+        }
     }
 
     func presentFoldEscalation(
@@ -628,27 +797,13 @@ final class DuoWorkbenchCoordinator {
         escalationCandidate = candidate
         pendingEscalationConversationID = nil
 
-        guard seconds > 0, shouldAllowEscalationAutoDismiss else { return }
-        let targetID = candidate.id
-        autoDismissTask = Task { @MainActor [weak self] in
-            let nanos = UInt64(seconds * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: nanos)
-            guard !Task.isCancelled, let self else { return }
-            guard self.shouldAllowEscalationAutoDismiss else {
-                self.autoDismissTask = nil
-                return
-            }
-            if self.escalationCandidate?.id == targetID {
-                self.escalationCandidate = nil
-            }
-            self.autoDismissTask = nil
-        }
+        scheduleAutoDismiss(for: candidate, after: seconds)
     }
 
     func dismissEscalation(turnID: UUID? = nil) {
         cancelAutoDismiss()
         if let id = turnID ?? escalationCandidate?.turnID {
-            dismissedEscalationTurnIDs.insert(id)
+            recordDismissedEscalation(turnID: id)
         }
         escalationCandidate = nil
         escalationError = nil
@@ -659,6 +814,41 @@ final class DuoWorkbenchCoordinator {
         cancelAutoDismiss()
         escalationCandidate = nil
         escalationError = nil
+    }
+
+    // MARK: - 左对话 → 右 PDF 反向跳页
+
+    /// 按链接里的文档标题挑选目标 PDF：先精确匹配当前 / 最近 / 折叠前 / 输入栏附件，找不到时回退到当前或折叠前文档。
+    func resolvePDFTarget(
+        documentTitle: String?,
+        attachedTargets: [DuoPDFDocumentTarget] = []
+    ) -> DuoPDFDocumentTarget? {
+        var pool: [DuoPDFDocumentTarget] = []
+        if let activePDF { pool.append(activePDF) }
+        if let rememberedPDFBeforeFold { pool.append(rememberedPDFBeforeFold) }
+        pool.append(contentsOf: recentPDFs)
+        pool.append(contentsOf: attachedTargets)
+        if let documentTitle, !documentTitle.isEmpty,
+           let matched = pool.first(where: { $0.title == documentTitle }) {
+            return matched
+        }
+        return activePDF ?? rememberedPDFBeforeFold ?? recentPDFs.first ?? attachedTargets.last
+    }
+
+    /// 处理 `kown-pdf://open?page=N`：展开 / 恢复 PDF 工作台并跳到第 N 页。返回是否已处理。
+    @discardableResult
+    func handlePDFQuoteLink(_ url: URL, on viewModel: AppViewModel) -> Bool {
+        guard let link = DuoPDFQuoteLink.parse(url) else { return false }
+        guard let target = resolvePDFTarget(
+            documentTitle: link.documentTitle,
+            attachedTargets: viewModel.attachedPDFTargets()
+        ) else {
+            // 没有可用文档时仍打开 PDF 工作台，让用户选择文件。
+            openPDFWorkbench(on: viewModel)
+            return true
+        }
+        openPDF(target, page: link.page, on: viewModel)
+        return true
     }
 }
 

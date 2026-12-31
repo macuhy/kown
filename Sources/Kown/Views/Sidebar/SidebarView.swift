@@ -1,5 +1,42 @@
 import SwiftUI
 
+/// 侧栏的筛选与浏览状态（搜索词 / 标签过滤 / 折叠文件夹 / 回收站视图）。
+/// 由 RootView 持有并注入内外屏所有 SidebarView，折叠 ⇄ 展开或开关工作台重建侧栏时不丢失。
+@Observable
+@MainActor
+final class SidebarFilterState {
+    var searchText: String = ""
+    var selectedTag: String?
+    var collapsedFolders: Set<UUID> = []
+    var isViewingTrash: Bool = false
+
+    init(
+        searchText: String = "",
+        selectedTag: String? = nil,
+        collapsedFolders: Set<UUID> = [],
+        isViewingTrash: Bool = false
+    ) {
+        self.searchText = searchText
+        self.selectedTag = selectedTag
+        self.collapsedFolders = collapsedFolders
+        self.isViewingTrash = isViewingTrash
+    }
+
+    /// 是否处于搜索态（去掉首尾空白后非空）。
+    var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 切换某个文件夹的折叠态。
+    func toggleFolderCollapsed(_ id: UUID) {
+        if collapsedFolders.contains(id) {
+            collapsedFolders.remove(id)
+        } else {
+            collapsedFolders.insert(id)
+        }
+    }
+}
+
 struct SidebarView: View {
     @Bindable var viewModel: AppViewModel
     let onOpenSettings: () -> Void
@@ -8,25 +45,21 @@ struct SidebarView: View {
     var onClose: (() -> Void)? = nil
     /// 由外层弹出侧栏里的工具页。侧栏会随折叠重建，弹窗挂在侧栏上会跟着消失。没传时侧栏自己弹出。
     var onPresentSheet: ((SidebarSheet) -> Void)? = nil
+    /// 外层共享的筛选状态。没传时侧栏用自己的局部状态（老调用方行为不变）。
+    var sharedFilterState: SidebarFilterState? = nil
     @State private var renamingID: UUID?
     @State private var renameDraft: String = ""
     /// 正在编辑会话系统提示的会话(nil = 未打开)。包一层以满足 `.sheet(item:)` 的 Identifiable。
     @State private var promptEditTarget: IdentifiedID?
-    /// 标签过滤(nil = 全部)。
-    @State private var selectedTag: String?
     /// 正在编辑标签的会话 + 草稿(逗号分隔)。
     @State private var tagEditTarget: IdentifiedID?
     @State private var tagDraft: String = ""
     /// 跨会话全文搜索:内存倒排索引,随侧栏生命周期存在,不落盘(重启重建)。
     @State private var searchIndex = ConversationSearchIndex()
-    /// 搜索框输入
-    @State private var searchText: String = ""
-    /// 是否在看回收站。
-    @State private var isViewingTrash = false
+    /// 未注入共享状态时的局部筛选状态。
+    @State private var localFilterState = SidebarFilterState()
     /// 清空回收站确认。
     @State private var confirmEmptyTrash = false
-    /// 折叠的文件夹。
-    @State private var collapsedFolders: Set<UUID> = []
     @State private var showNewFolder = false
     @State private var newFolderName = ""
     @State private var folderRenameTarget: IdentifiedID?
@@ -43,6 +76,57 @@ struct SidebarView: View {
     @State private var botsSectionCollapsed = false
     /// [小程序表单启动器] 当前打开表单的助手（nil = 未打开）。
     @State private var formLaunchBot: Persona? = nil
+
+    init(
+        viewModel: AppViewModel,
+        onOpenSettings: @escaping () -> Void,
+        onSelectConversation: @escaping () -> Void = {},
+        onClose: (() -> Void)? = nil,
+        onPresentSheet: ((SidebarSheet) -> Void)? = nil,
+        sharedFilterState: SidebarFilterState? = nil
+    ) {
+        self.viewModel = viewModel
+        self.onOpenSettings = onOpenSettings
+        self.onSelectConversation = onSelectConversation
+        self.onClose = onClose
+        self.onPresentSheet = onPresentSheet
+        self.sharedFilterState = sharedFilterState
+    }
+
+    /// 当前生效的筛选状态：优先外层共享，其次局部。
+    private var filters: SidebarFilterState {
+        sharedFilterState ?? localFilterState
+    }
+
+    /// 搜索框输入
+    private var searchText: String {
+        get { filters.searchText }
+        nonmutating set { filters.searchText = newValue }
+    }
+
+    /// 标签过滤(nil = 全部)。
+    private var selectedTag: String? {
+        get { filters.selectedTag }
+        nonmutating set { filters.selectedTag = newValue }
+    }
+
+    /// 是否在看回收站。
+    private var isViewingTrash: Bool {
+        get { filters.isViewingTrash }
+        nonmutating set { filters.isViewingTrash = newValue }
+    }
+
+    /// 折叠的文件夹。
+    private var collapsedFolders: Set<UUID> {
+        filters.collapsedFolders
+    }
+
+    private var searchTextBinding: Binding<String> {
+        Binding(
+            get: { filters.searchText },
+            set: { filters.searchText = $0 }
+        )
+    }
 
     private var pinnedBots: [Persona] {
         viewModel.personaStore.personas.filter(\.pinnedToSidebar)
@@ -174,12 +258,17 @@ struct SidebarView: View {
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { frame in
-            sheetFrame = frame
+            // 补齐 >= 0.5pt 容差，折展动画期间不再每帧亚像素写回触发整列重算。
+            if SidebarGeometryTolerance.rectChanged(sheetFrame, frame) {
+                sheetFrame = frame
+            }
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.safeAreaInsets.trailing
         } action: { inset in
-            sheetTrailingSafeArea = inset
+            if abs(sheetTrailingSafeArea - inset) >= SidebarGeometryTolerance.epsilon {
+                sheetTrailingSafeArea = inset
+            }
         }
         #endif
         .frame(minWidth: sidebarMinWidth)
@@ -187,6 +276,15 @@ struct SidebarView: View {
         .kownEraseToAnyView()
         // 懒重建:索引只在搜索时用到,所以仅在开始搜索(空→非空)那一刻建一次,
         // 而不是每次会话数组变动都全量重扫 + 对整个大数组做相等性比较(都 O(全部文本))。
+        // 折展重建侧栏时共享搜索词仍在，但新实例的内存索引是空的：出现时补建一次索引并恢复命中。
+        .onAppear {
+            if isSearching {
+                Task {
+                    await searchIndex.rebuild(viewModel.conversations)
+                    refreshSearchHits()
+                }
+            }
+        }
         .onChange(of: searchText) { old, new in
             // 仅「空→非空」那一刻才重建索引(后台跑),建好后再算命中;其余按键直接用现成索引算命中。
             if old.isEmpty && !new.isEmpty {
@@ -201,6 +299,7 @@ struct SidebarView: View {
         .sheet(item: $promptEditTarget) { target in
             ConversationPromptSheet(viewModel: viewModel, conversationID: target.id)
         }
+        .kownEraseToAnyView()
         .sheet(item: $projectSettingsTarget) { target in
             ProjectSettingsSheet(viewModel: viewModel, folderID: target.id)
         }
@@ -214,6 +313,7 @@ struct SidebarView: View {
         .sheet(isPresented: $showWorkspaceHub) {
             WorkspaceHubView(viewModel: viewModel, onOpenSettings: onOpenSettings)
         }
+        .kownEraseToAnyView()
         .sheet(item: $formLaunchBot) { bot in
             MiniAppFormLauncherView(
                 persona: bot,
@@ -242,6 +342,7 @@ struct SidebarView: View {
         } message: {
             Text("多个标签用逗号分隔")
         }
+        .kownEraseToAnyView()
         .alert("新建文件夹", isPresented: $showNewFolder) {
             TextField("文件夹名称", text: $newFolderName)
             Button("创建") { viewModel.createFolder(name: newFolderName) }
@@ -258,6 +359,7 @@ struct SidebarView: View {
             }
             Button("取消", role: .cancel) { folderRenameTarget = nil }
         }
+        .kownEraseToAnyView()
         .confirmationDialog("清空回收站?将永久删除 \(viewModel.trashedConversations.count) 个会话,不可恢复。",
                             isPresented: $confirmEmptyTrash) {
             Button("清空回收站", role: .destructive) { viewModel.emptyTrash() }
@@ -392,7 +494,7 @@ struct SidebarView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.secondary)
-            TextField("搜索会话内容", text: $searchText)
+            TextField("搜索会话内容", text: searchTextBinding)
                 .textFieldStyle(.plain)
                 .font(.callout)
                 #if os(iOS)
@@ -1330,7 +1432,7 @@ struct SidebarView: View {
             HStack(spacing: 4) {
                 Button {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
-                        if collapsed { collapsedFolders.remove(folder.id) } else { collapsedFolders.insert(folder.id) }
+                        filters.toggleFolderCollapsed(folder.id)
                     }
                 } label: {
                     // 项目空间:用项目自己的图标与标识色;未配置时回退 folder.fill + 模式色。
@@ -1652,4 +1754,19 @@ enum SidebarSheet: Identifiable, Hashable {
 /// 把裸 `UUID` 包成 `Identifiable`,供 `.sheet(item:)` 使用(会话系统提示编辑等)。
 struct IdentifiedID: Identifiable, Hashable {
     let id: UUID
+}
+
+/// 侧栏几何写回容差（与 RootView / MainContentView 的 >= 0.5pt 约定一致）。
+enum SidebarGeometryTolerance {
+    static let epsilon: CGFloat = 0.5
+
+    static func rectChanged(_ old: CGRect, _ new: CGRect) -> Bool {
+        guard new.origin.x.isFinite, new.origin.y.isFinite, new.size.width.isFinite, new.size.height.isFinite else {
+            return false
+        }
+        return abs(old.minX - new.minX) >= epsilon
+            || abs(old.minY - new.minY) >= epsilon
+            || abs(old.width - new.width) >= epsilon
+            || abs(old.height - new.height) >= epsilon
+    }
 }
