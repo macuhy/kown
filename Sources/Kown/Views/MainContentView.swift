@@ -883,10 +883,12 @@ struct MainContentView: View {
         AnswerImageExporter.copyTurnToClipboard(turn: turn, mode: conv.mode)
     }
 
-    /// 复制整会话为一张长图到剪贴板。
+    /// 复制整会话为一张长图到剪贴板：附图在后台降采样解码，长会话导出期间界面不卡顿。
     private func shareSessionImage() {
         guard let conv = viewModel.selectedConversation else { return }
-        AnswerImageExporter.copySessionToClipboard(conversation: conv)
+        Task { @MainActor in
+            await AnswerImageExporter.copySessionToClipboardAsync(conversation: conv)
+        }
     }
 
     // MARK: - 整会话导出
