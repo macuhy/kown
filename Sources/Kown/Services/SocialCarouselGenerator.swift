@@ -757,9 +757,19 @@ enum SocialCarouselGenerator {
         // 将各模型映射为 SocialCarouselAIPoint
         let aiPoints: [SocialCarouselAIPoint] = glance.cards.enumerated().map { idx, card in
             let fallbackEntry = idx < entries.count ? entries[idx] : nil
-            let detailSentence = !card.rationale.isEmpty
-                ? card.rationale
-                : firstMeaningfulSentence(fallbackEntry?.cleanedText ?? "")
+            let cleanRationale = cleanInlineText(card.rationale)
+            let detailSentence: String
+            if !cleanRationale.isEmpty && !SocialTextSanitizer.isAIPreambleOrPlaceholder(cleanRationale) {
+                detailSentence = cleanRationale
+            } else {
+                let fallbackText = fallbackEntry?.cleanedText ?? ""
+                let fallbackBlocks = parseMarkdownBlocks(fallbackText)
+                let bestQuote = extractHighlightQuote(
+                    from: fallbackBlocks.allSentences + fallbackBlocks.bullets,
+                    fallback: firstMeaningfulSentence(fallbackText)
+                )
+                detailSentence = bestQuote.isEmpty ? cleanRationale : bestQuote
+            }
             let badge: String
             if card.hasError {
                 badge = "响应异常"
@@ -1416,10 +1426,12 @@ enum SocialCarouselGenerator {
         // 3. 剩余正文段落按 ≤110 字语义切片补齐中间卡片
         let remaining = maxCount - slides.count
         if remaining > 0 {
-            let sourceParagraphs = skipFirstParagraph && parsed.paragraphs.count > 1
+            let sourceParagraphs = (skipFirstParagraph && parsed.paragraphs.count > 1
                 ? Array(parsed.paragraphs.dropFirst())
-                : parsed.paragraphs
-            let bodyChunks = sourceParagraphs.flatMap {
+                : parsed.paragraphs)
+                .filter { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }
+            let effectiveParagraphs = sourceParagraphs.isEmpty ? parsed.paragraphs : sourceParagraphs
+            let bodyChunks = effectiveParagraphs.flatMap {
                 splitTextBySentenceBudget($0, maxChars: maxBodyCharsPerSlide)
             }
             for (idx, chunk) in bodyChunks.prefix(remaining).enumerated() {
@@ -1634,6 +1646,7 @@ enum SocialCarouselGenerator {
         title: String
     ) -> [String] {
         let sentencePool = parsed.allSentences
+            .filter { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }
             .map { clampText($0, maxChars: 34) }
             .filter { $0.count >= 6 }
         if sentencePool.count >= 2 {
@@ -1651,7 +1664,10 @@ enum SocialCarouselGenerator {
         parsed: ParsedMarkdown,
         isMultiModel: Bool
     ) -> SocialCarouselSlide {
-        let closingLine = parsed.allSentences.last.map { clampText($0, maxChars: 34) }
+        let closingLine = parsed.allSentences
+            .last(where: { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) })
+            .map { clampText($0, maxChars: 34) }
+            ?? parsed.allSentences.last.map { clampText($0, maxChars: 34) }
             ?? "好结论经得起交叉验证，好方法值得反复复盘。"
         let body = isMultiModel
             ? "以上结论由多家 AI 独立推演并交叉核对整理，希望能帮你节省决策时间。"
@@ -1878,7 +1894,11 @@ enum SocialCarouselGenerator {
     }
 
     private static func firstMeaningfulSentence(_ text: String) -> String {
-        splitIntoSentences(text).first ?? text
+        let sentences = splitIntoSentences(text)
+        if let substantive = sentences.first(where: { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }) {
+            return substantive
+        }
+        return sentences.first ?? text
     }
 
     private static func clampText(_ text: String, maxChars: Int) -> String {

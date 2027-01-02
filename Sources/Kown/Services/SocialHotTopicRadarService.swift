@@ -684,7 +684,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         [
             SocialTopicBrief(
                 title: "「\(keyword)」爆火背后：真刚需还是下一轮焦虑税？",
-                summary: "围绕「\(keyword)」的讨论迅速两极化：支持者认为它正在重构行业效率底盘，质疑者则指出多数普通人买单后 7 天即吃灰，真正的分水岭在于高频场景闭环。",
+                summary: "围绕「\(keyword)」的讨论迅速两极化：支持者认为它正在重构行业效率底盘，质疑者则指出多数普通人买单后 7 天即吃灰，真正的分水岭在于高频刚需复用。",
                 track: track,
                 customKeyword: keyword,
                 controversyIndex: 88,
