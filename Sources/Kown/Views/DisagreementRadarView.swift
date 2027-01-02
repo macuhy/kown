@@ -26,12 +26,21 @@ struct DisagreementRadarView: View {
 
     @Environment(\.disagreementFollowUpHandler) private var envFollowUpHandler
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var showAgreements = false
     @State private var copiedPointIndex: Int? = nil
     @State private var prefilledPointIndex: Int? = nil
 
     private var tint: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
     private var agreeColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
+
+    /// 7.6" 书本展开态：≥ 2 个分歧点时接入 2 列折痕对齐网格，避免卡片跨越物理折痕。
+    static func usesTwoColumnRadarGrid(
+        duoContext: iPhoneDuoLayoutContext,
+        pointCount: Int
+    ) -> Bool {
+        duoContext.hasVerticalHinge && pointCount >= 2
+    }
 
     /// 结构化分歧点(本视图的核心);空数组时整体不渲染主体。
     private var points: [ConsensusDisagreement] {
@@ -48,6 +57,18 @@ struct DisagreementRadarView: View {
                     .font(.caption)
                     .foregroundStyle(agreeColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            } else if Self.usesTwoColumnRadarGrid(duoContext: duoContext, pointCount: points.count) {
+                AdaptivePanelGrid(
+                    minColumnWidth: 340,
+                    dualColumnThreshold: 560,
+                    spacing: 12,
+                    count: points.count
+                ) {
+                    ForEach(Array(points.enumerated()), id: \.offset) { idx, point in
+                        pointCard(index: idx + 1, point: point)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+                }
             } else {
                 ForEach(Array(points.enumerated()), id: \.offset) { idx, point in
                     pointCard(index: idx + 1, point: point)

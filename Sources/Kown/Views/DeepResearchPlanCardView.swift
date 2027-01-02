@@ -85,6 +85,8 @@ struct DeepResearchPlanCardView: View {
                     } label: {
                         Image(systemName: sub.enabled ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(sub.enabled ? tint : .secondary)
+                            .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(sub.enabled ? "禁用此子问题" : "启用此子问题")
@@ -99,8 +101,11 @@ struct DeepResearchPlanCardView: View {
                     } label: {
                         Image(systemName: "minus.circle.fill")
                             .foregroundStyle(.red.opacity(0.8))
+                            .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .padding(.leading, 4)
                     .disabled(plan.subQuestions.count <= 1)
                     .accessibilityLabel("删除子问题")
                 }

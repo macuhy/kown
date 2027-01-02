@@ -17,7 +17,7 @@ enum SyntaxHighlighter {
         var result = AttributedString()
         var last = 0
         regex.enumerateMatches(in: code, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
-            guard let match else { return }
+            guard let match, match.range.length > 0 else { return }
             // 未匹配的间隙保持默认色
             if match.range.location > last {
                 result.append(AttributedString(ns.substring(with: NSRange(location: last, length: match.range.location - last))))
@@ -34,12 +34,16 @@ enum SyntaxHighlighter {
         return result
     }
 
+    static func compiledPattern(forLanguage language: String?) -> String? {
+        LangSpec.forLanguage(language).regex?.pattern
+    }
+
     private static func color(for match: NSTextCheckingResult, spec: LangSpec) -> Color {
-        // 命中的组决定颜色:1=comment 2=string 3=number 4=keyword
-        if match.range(at: 1).location != NSNotFound { return Palette.comment }
-        if match.range(at: 2).location != NSNotFound { return Palette.string }
-        if match.range(at: 3).location != NSNotFound { return Palette.number }
-        if match.range(at: 4).location != NSNotFound { return Palette.keyword }
+        // 命中的组决定颜色:1=comment 2=string 3=number 4=keyword(可选，无关键字时不生成空组)
+        if match.numberOfRanges > 1, match.range(at: 1).location != NSNotFound { return Palette.comment }
+        if match.numberOfRanges > 2, match.range(at: 2).location != NSNotFound { return Palette.string }
+        if match.numberOfRanges > 3, match.range(at: 3).location != NSNotFound { return Palette.number }
+        if match.numberOfRanges > 4, match.range(at: 4).location != NSNotFound { return Palette.keyword }
         return Palette.plain
     }
 
@@ -53,7 +57,10 @@ enum SyntaxHighlighter {
 }
 
 /// 一门语言的高亮规格 —— 行注释前缀 + 关键字集,编译成一个组合正则(组顺序固定)。
+@MainActor
 private struct LangSpec {
+    private static var specCache: [String: LangSpec] = [:]
+
     let lineComments: [String]   // 如 ["//"] / ["#"]
     let keywords: [String]
     let regex: NSRegularExpression?
@@ -64,7 +71,7 @@ private struct LangSpec {
         self.regex = LangSpec.compile(lineComments: lineComments, keywords: keywords)
     }
 
-    /// 组合正则:组1 注释 | 组2 字符串 | 组3 数字 | 组4 关键字。
+    /// 组合正则:组1 注释 | 组2 字符串 | 组3 数字 | 组4 关键字(仅 keywords 非空时生成，杜绝空组 `()` 引发 O(N²) 零宽匹配)。
     /// 注释 / 字符串靠前 → 它们整体被吃掉,内部的"关键字 / 数字"不会被二次着色。
     private static func compile(lineComments: [String], keywords: [String]) -> NSRegularExpression? {
         var alts: [String] = []
@@ -78,10 +85,8 @@ private struct LangSpec {
         alts.append("(\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'|`(?:\\\\.|[^`\\\\])*`)")
         // 3) 数字
         alts.append("(\\b\\d[\\d_]*(?:\\.\\d+)?\\b)")
-        // 4) 关键字(可空)
-        if keywords.isEmpty {
-            alts.append("()")
-        } else {
+        // 4) 关键字(仅非空时追加，绝不追加空捕获组 "()")
+        if !keywords.isEmpty {
             let kw = keywords.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
             alts.append("(\\b(?:\(kw))\\b)")
         }
@@ -91,6 +96,18 @@ private struct LangSpec {
 
     static func forLanguage(_ raw: String?) -> LangSpec {
         let lang = (raw ?? "").lowercased().trimmingCharacters(in: .whitespaces)
+        if let cached = specCache[lang] {
+            return cached
+        }
+        let spec = buildSpec(forNormalizedLanguage: lang)
+        if specCache.count >= 64 {
+            specCache.removeAll(keepingCapacity: true)
+        }
+        specCache[lang] = spec
+        return spec
+    }
+
+    private static func buildSpec(forNormalizedLanguage lang: String) -> LangSpec {
         switch lang {
         case "swift":
             return LangSpec(lineComments: ["//"], keywords: [

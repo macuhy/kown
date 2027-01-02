@@ -137,31 +137,33 @@ struct PersonaPickerControl: View {
 
     private var importKownBotSheet: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("粘贴脱敏 .kownbot JSON 内容，一键导入为本地小程序助手：")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $importJSONText)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 200)
-                    .padding(8)
-                    .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                    }
-                if let importError {
-                    Label(importError, systemImage: "exclamationmark.triangle.fill")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("粘贴脱敏 .kownbot JSON 内容，一键导入为本地小程序助手：")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $importJSONText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(minHeight: 110, maxHeight: 220)
+                        .padding(8)
+                        .background(Color.platformTextBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        }
+                    if let importError {
+                        Label(importError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
-                Spacer(minLength: 0)
+                .padding(16)
             }
-            .padding(18)
-            .navigationTitle("导入 .kownbot 助手包")
             #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
             .navigationBarTitleDisplayMode(.inline)
             #endif
+            .navigationTitle("导入 .kownbot 助手包")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { showImportSheet = false }
@@ -184,6 +186,10 @@ struct PersonaPickerControl: View {
             .frame(minWidth: 460, minHeight: 340)
             #endif
         }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #endif
     }
 
     @ViewBuilder
@@ -226,9 +232,11 @@ struct PersonaPickerControl: View {
 
 #if os(iOS)
 /// iOS「更多」菜单里的 Persona 选择分节(与技能绑定菜单同级)。
+/// 由宿主（如 `InputBarView`）通过 `onLaunchForm` 承接小程序表单 Sheet，避免挂载在 `Menu` 节点上随菜单关闭丢失。
 struct PersonaMenuSection: View {
     @Bindable var viewModel: AppViewModel
-    @State private var formLaunchTarget: Persona? = nil
+    var onLaunchForm: ((Persona) -> Void)? = nil
+    @State private var fallbackFormLaunchTarget: Persona? = nil
 
     var body: some View {
         let active = viewModel.currentPersona
@@ -236,7 +244,11 @@ struct PersonaMenuSection: View {
             if let active {
                 if active.hasMiniAppForm {
                     Button {
-                        formLaunchTarget = active
+                        if let onLaunchForm {
+                            onLaunchForm(active)
+                        } else {
+                            fallbackFormLaunchTarget = active
+                        }
                     } label: {
                         Label("填写「\(active.name)」小程序表单…", systemImage: "list.bullet.rectangle.portrait")
                     }
@@ -277,7 +289,7 @@ struct PersonaMenuSection: View {
             Label(active == nil ? "Persona：未启用" : "Persona：\(active?.name ?? "")",
                   systemImage: "theatermasks")
         }
-        .sheet(item: $formLaunchTarget) { bot in
+        .sheet(item: $fallbackFormLaunchTarget) { bot in
             MiniAppFormLauncherView(
                 persona: bot,
                 onLaunchPrompt: { assembled in

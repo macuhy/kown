@@ -107,27 +107,95 @@ struct QuoteReplySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedText = ""
 
+    /// 按段落切出快选胶囊（外屏单手免精准拖选，一键选中整段即可引用）。
+    static func quickParagraphs(from text: String, maxCount: Int = 8) -> [String] {
+        guard maxCount > 0 else { return [] }
+        let blocks = text
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if blocks.count >= 2 {
+            return Array(blocks.prefix(maxCount))
+        }
+        let lines = text
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return Array(lines.prefix(maxCount))
+    }
+
     /// 当前选中片段(去首尾空白)。为空时三个动作不可用。
     private var snippet: String {
         selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var paragraphs: [String] {
+        Self.quickParagraphs(from: fullText)
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 8)
             divider
+            if paragraphs.count >= 2 {
+                quickParagraphStrip
+                divider
+            }
             SelectableTextView(text: fullText, selectedText: $selectedText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            divider
-            footer
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
         }
-        #if os(macOS)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                divider
+                footer
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            }
+            .background(.regularMaterial)
+        }
+        #if os(iOS)
+        .reclaimsStatusColumn()
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #else
         .frame(minWidth: 520, idealWidth: 620, minHeight: 420, idealHeight: 540)
         #endif
+    }
+
+    private var quickParagraphStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Text("快选段落")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(paragraphs.enumerated()), id: \.offset) { idx, para in
+                    let isSelected = snippet == para
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selectedText = isSelected ? "" : para
+                        }
+                    } label: {
+                        Text("第 \(idx + 1) 段 · \(String(para.prefix(16)))\(para.count > 16 ? "…" : "")")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(minHeight: TapTarget.chipHeight)
+                            .background(
+                                isSelected ? Color.accentColor : Color.secondary.opacity(0.10),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+        }
     }
 
     private var header: some View {
@@ -141,6 +209,8 @@ struct QuoteReplySheet: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 18))
                     .foregroundStyle(.secondary)
+                    .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭")
@@ -151,7 +221,7 @@ struct QuoteReplySheet: View {
         VStack(alignment: .leading, spacing: 10) {
             // 选区状态提示:没选时引导,选中后预览片段开头。
             if snippet.isEmpty {
-                Label("在上方选中要引用的文字,再选择一个动作", systemImage: "hand.draw")
+                Label("点选上方段落或拖动划词,再选择一个动作", systemImage: "hand.draw")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -186,11 +256,13 @@ struct QuoteReplySheet: View {
                 .lineLimit(1)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background(Color.accentColor.opacity(snippet.isEmpty ? 0.06 : 0.13), in: Capsule())
                 .overlay {
                     Capsule().strokeBorder(Color.accentColor.opacity(snippet.isEmpty ? 0.10 : 0.30), lineWidth: 1)
                 }
                 .foregroundStyle(snippet.isEmpty ? Color.secondary : Color.accentColor)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .disabled(snippet.isEmpty)

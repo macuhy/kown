@@ -40,12 +40,23 @@ enum ActiveProviderBarLayout {
         mode == .innerExpanded || mode == .desktop
     }
 
-    /// 快捷切换按钮与配置引导按钮的等效点击高度。
+    /// 快捷切换按钮与配置引导按钮的等效点击高度（iOS 全形态含矮横屏严格保证 ≥ 44pt HIG 热区）。
     static func actionHitTargetHeight(for mode: DuoDockSurfaceMode) -> CGFloat {
         switch mode {
-        case .outerShortLandscape: return 36
-        case .outerCompact, .innerExpanded: return DuoComposerDockMetrics.minimumIOSTapTarget
-        case .desktop: return 30
+        case .outerShortLandscape, .outerCompact, .innerExpanded:
+            return DuoComposerDockMetrics.minimumIOSTapTarget
+        case .desktop:
+            return 30
+        }
+    }
+
+    /// 快捷切换按钮的视觉胶囊高度（矮横屏保持 30pt 轻盈，外层热区维持 44pt）。
+    static func actionVisualCapsuleHeight(for mode: DuoDockSurfaceMode) -> CGFloat {
+        switch mode {
+        case .outerShortLandscape: return 30
+        case .outerCompact: return 34
+        case .innerExpanded: return 36
+        case .desktop: return 28
         }
     }
 

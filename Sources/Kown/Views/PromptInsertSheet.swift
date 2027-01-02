@@ -10,6 +10,15 @@ struct PromptInsertSheet: View {
     @State private var library = PromptLibraryStore()
     @State private var filling: PromptTemplate?
     @State private var values: [String: String] = [:]
+    @State private var query = ""
+
+    private var filteredTemplates: [PromptTemplate] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return library.templates }
+        return library.templates.filter {
+            $0.title.localizedCaseInsensitiveContains(q) || $0.body.localizedCaseInsensitiveContains(q)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -30,9 +39,20 @@ struct PromptInsertSheet: View {
                         if filling == nil { dismiss() } else { filling = nil }
                     }
                 }
+                if let template = filling {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("插入") {
+                            onInsert(library.render(template, values: values))
+                            dismiss()
+                        }
+                    }
+                }
             }
         }
-        #if os(macOS)
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #else
         .frame(minWidth: 520, minHeight: 440)
         #endif
     }
@@ -43,7 +63,7 @@ struct PromptInsertSheet: View {
             ContentUnavailableView("提示词库为空", systemImage: "text.badge.plus",
                                    description: Text("到 设置 ▸ 提示词库 里添加常用 Prompt"))
         } else {
-            List(library.templates) { t in
+            List(filteredTemplates) { t in
                 Button {
                     if t.variableNames.isEmpty {
                         onInsert(t.body)
@@ -61,11 +81,15 @@ struct PromptInsertSheet: View {
                                 .font(.caption2).foregroundStyle(.tertiary)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
+            .searchable(text: $query, prompt: "搜索提示词模板")
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
         }
     }
 
@@ -91,9 +115,13 @@ struct PromptInsertSheet: View {
                     dismiss()
                 } label: {
                     Label("插入到输入框", systemImage: "text.insert")
+                        .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight, alignment: .leading)
                 }
             }
         }
         .formStyle(.grouped)
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
+        #endif
     }
 }

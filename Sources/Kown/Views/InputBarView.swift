@@ -26,6 +26,33 @@ enum DuoComposerDockMetrics {
     /// 内屏 / 宽屏下的舒适输入最大宽度（7.6" 内屏分栏列约 570–630pt 全宽贴合，超宽屏居中不拉伸过长）。
     static let innerExpandedMaxWidth: CGFloat = 760
 
+    /// 7.6" 书本展开且工具行横跨物理折痕时，启用「折痕分翼双拇指工具栏」（左翼输入/上下文 + 24pt 折痕留白槽 + 右翼润色/语音/更多/发送）。
+    static func usesSplitThumbToolBar(
+        duoContext: iPhoneDuoLayoutContext,
+        usesCompactToolRow: Bool,
+        measuredShellWidth: CGFloat
+    ) -> Bool {
+        guard duoContext.hasVerticalHinge, !usesCompactToolRow else { return false }
+        return measuredShellWidth <= 0 || measuredShellWidth >= 600
+    }
+
+    /// 5.4" 外屏竖屏软键盘紧凑态：将听写键迁入键盘工具栏，释放 ~51pt 给主输入区并消除与发送键贴身误触。
+    static func movesMicToKeyboardToolbar(
+        isKeyboardCompact: Bool,
+        mode: DuoDockSurfaceMode
+    ) -> Bool {
+        isKeyboardCompact && mode == .outerCompact
+    }
+
+    /// 几何宽度更新容差（默认 ≥ 0.5pt），防止折展动画期间亚像素抖动触发无效重排。
+    static func shouldUpdateMeasuredWidth(
+        previous: CGFloat,
+        next: CGFloat,
+        tolerance: CGFloat = 0.5
+    ) -> Bool {
+        next.isFinite && next > 0 && abs(previous - next) >= tolerance
+    }
+
     /// 按平台、紧凑手机壳和矮横屏标志确定当前输入坞形态。
     static func surfaceMode(
         isIOS: Bool,
@@ -656,6 +683,8 @@ struct InputBarView: View {
     @State private var measuredShellWidth: CGFloat = 0
     /// 软键盘在视口底部的真实遮挡高度（外接键盘 / 浮动键盘为 0）。
     @State private var softKeyboardOverlap: CGFloat = 0
+    /// 提升自 `PersonaMenuSection` 的小程序表单目标，避免挂在 `Menu` 内部随菜单关闭闪失。
+    @State private var personaFormLaunchTarget: Persona? = nil
     #endif
 
     /// 语音听写(STT)。录音中把识别文本接在 dictationBase 后面写入 prompt。
@@ -788,11 +817,13 @@ struct InputBarView: View {
         .padding(.horizontal, shellHorizontalPadding)
         .padding(.vertical, shellVerticalPadding)
         #if os(iOS)
-        // 外框接受窗口给的宽度，实时记录外框宽度，旋转或折叠时工具行立即跟着收窄。
+        // 外框接受窗口给的宽度，实时记录外框宽度，增加 ≥ 0.5pt 容差避免折展动画亚像素抖动重排。
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            measuredShellWidth = width
+            if DuoComposerDockMetrics.shouldUpdateMeasuredWidth(previous: measuredShellWidth, next: width) {
+                measuredShellWidth = width
+            }
         }
         .readsSoftKeyboardOverlap($softKeyboardOverlap)
         #endif
@@ -913,6 +944,20 @@ struct InputBarView: View {
         #endif
         .kownEraseToAnyView()
         #if os(iOS)
+        .sheet(item: $personaFormLaunchTarget) { bot in
+            MiniAppFormLauncherView(
+                persona: bot,
+                onLaunchPrompt: { assembled in
+                    viewModel.setSelectedPersona(bot.id)
+                    viewModel.prompt = assembled
+                },
+                onSendDirectly: { assembled in
+                    viewModel.setSelectedPersona(bot.id)
+                    viewModel.prompt = assembled
+                    viewModel.send()
+                }
+            )
+        }
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in
             guard let item else { return }
@@ -1067,6 +1112,15 @@ struct InputBarView: View {
         // 若让它在 VStack/HStack 两个分支间跳转,聚焦瞬间 SwiftUI 会销毁并重建 TextField →
         // 新字段无焦点 → inputFocused 被打回 false → 布局又切回去 → 重入死循环(点击输入框即卡死)。
         // 这里只增删 promptField 周围的工具条,字段本体位置不变。
+        let moveMicToKeyboardBar = DuoComposerDockMetrics.movesMicToKeyboardToolbar(
+            isKeyboardCompact: iOSKeyboardCompact,
+            mode: currentDockMode
+        )
+        let usesSplitThumbBar = DuoComposerDockMetrics.usesSplitThumbToolBar(
+            duoContext: duoContext,
+            usesCompactToolRow: usesCompactToolRow,
+            measuredShellWidth: measuredShellWidth
+        )
         VStack(spacing: 6) {
             HStack(alignment: .bottom, spacing: 7) {
                 if iOSKeyboardCompact {
@@ -1075,36 +1129,42 @@ struct InputBarView: View {
                 promptField
                     .layoutPriority(1)
                 if iOSKeyboardCompact {
-                    micButton
+                    if !moveMicToKeyboardBar {
+                        micButton
+                    }
                     sendButton
                 }
             }
             if !iOSKeyboardCompact {
                 // 窄对话列放不下整排工具时，收成精简拇指组并直接平铺在悬浮坞内（去掉冗余多层白胶囊框），
                 // 保证左侧工具按钮与右侧发送按钮严格中线对齐。
-                HStack(alignment: .center, spacing: 8) {
-                    if usesCompactToolRow {
-                        HStack(spacing: 4) {
-                            iOSCompactToolsMenu
-                            if viewModel.canEnableWebSearch {
-                                webSearchToggle
+                if usesSplitThumbBar {
+                    iOSSplitThumbToolBar
+                } else {
+                    HStack(alignment: .center, spacing: 8) {
+                        if usesCompactToolRow {
+                            HStack(spacing: 4) {
+                                iOSCompactToolsMenu
+                                if viewModel.canEnableWebSearch {
+                                    webSearchToggle
+                                }
+                                micButton
                             }
-                            micButton
+                            Spacer(minLength: 0)
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                toolButtons
+                                    .padding(.vertical, 2)
+                            }
+                            // 横滑区跟着当前工具行走，旋转后窗口变窄时一起收窄，避免把整页撑出屏幕。
+                            .frame(minWidth: 0, maxWidth: pinnedMoreScrollWidth ?? .infinity, alignment: .leading)
+                            .clipped()
+                            // 「更多」固定在横滑区右侧，不随工具横滑滑出屏外。
+                            moreToolsMenu(knowledgeHiddenInOverflow: !iOSKnowledgeShownInline)
+                                .fixedSize()
                         }
-                        Spacer(minLength: 0)
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            toolButtons
-                                .padding(.vertical, 2)
-                        }
-                        // 横滑区跟着当前工具行走，旋转后窗口变窄时一起收窄，避免把整页撑出屏幕。
-                        .frame(minWidth: 0, maxWidth: pinnedMoreScrollWidth ?? .infinity, alignment: .leading)
-                        .clipped()
-                        // 「更多」固定在横滑区右侧，不随工具横滑滑出屏外。
-                        moreToolsMenu(knowledgeHiddenInOverflow: !iOSKnowledgeShownInline)
-                            .fixedSize()
+                        sendButton
                     }
-                    sendButton
                 }
             }
         }
@@ -1228,8 +1288,18 @@ struct InputBarView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+
+                    if hasIOSContextChips && iOSKeyboardCompact {
+                        iOSKeyboardCompactContextPill
+                    }
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
+                if DuoComposerDockMetrics.movesMicToKeyboardToolbar(
+                    isKeyboardCompact: iOSKeyboardCompact,
+                    mode: currentDockMode
+                ) {
+                    micButton
+                }
                 Button {
                     inputFocused = false
                     dismissPromptKeyboard()
@@ -1491,6 +1561,127 @@ struct InputBarView: View {
         }
     }
 
+    /// 7.6" 书本展开「折痕分翼双拇指工具栏」：
+    /// 左翼（左手拇指区）：相册 / 文件 / OCR / 联网 / 工作区 / 知识库 / 辩论轮数 / 用量；
+    /// 中央：`iPhoneDuoSpec.innerHingeSafeGutter`（24pt）物理折痕留白槽，零按钮压线；
+    /// 右翼（右手拇指区）：润色 / 听写 / 实时语音 / 更多 / 发送。
+    private var iOSSplitThumbToolBar: some View {
+        let showSecondaryInline = DuoComposerDockMetrics.showsExpandedSecondaryTools(
+            rowWidth: toolRowWidth,
+            mode: currentDockMode
+        )
+        let showKnowledgeInline = iOSKnowledgeShownInline
+        let showPromptImproveInline = showSecondaryInline || !viewModel.promptIsBlank
+        return HStack(alignment: .center, spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    toolButtonCluster {
+                        iconButton("photo", help: "从相册添加图片") { showPhotoPicker = true } // pragma: allowlist secret
+                        iconButton("doc.badge.plus", help: "添加文件") { showFileImporter = true } // pragma: allowlist secret
+                            .accessibilityIdentifier("kown.attachFile")
+                        iconButton(ocrRunning ? "hourglass" : "doc.viewfinder",
+                                   help: ocrRunning ? "正在识别文字" : "扫描图片文字 OCR") {
+                            showOCRPicker = true // pragma: allowlist secret
+                        }
+                        .disabled(ocrRunning)
+                    }
+                    toolButtonCluster {
+                        if viewModel.canEnableWebSearch {
+                            webSearchToggle
+                        }
+                        workspaceButton
+                        if showKnowledgeInline {
+                            knowledgeButton
+                        }
+                        if viewModel.currentMode == .debate {
+                            debateRoundsPicker
+                        }
+                        ContextUsageBadge(viewModel: viewModel, buttonSize: toolButtonSize)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .clipped()
+
+            Spacer(minLength: iPhoneDuoSpec.innerHingeSafeGutter)
+
+            HStack(alignment: .center, spacing: 6) {
+                toolButtonCluster {
+                    if showPromptImproveInline {
+                        promptImproveButton
+                    }
+                    micButton
+                    voiceButton
+                        .padding(.leading, DuoKeyboardDockPolicy.voiceButtonSeparation)
+                }
+                moreToolsMenu(knowledgeHiddenInOverflow: !iOSKnowledgeShownInline)
+                    .fixedSize()
+                sendButton
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    /// 5.4" 外屏软键盘态精简上下文状态胶囊：保留已激活工具的可见反馈与一键关闭能力，不占滚动区垂直高度。
+    private var iOSKeyboardCompactContextPill: some View {
+        let activeLabels = activeIOSContextLabels
+        let summary = activeLabels.count <= 1
+            ? (activeLabels.first ?? "上下文")
+            : "\(activeLabels[0]) +\(activeLabels.count - 1)"
+        return Menu {
+            if viewModel.deepResearchEnabledForNextSend && viewModel.currentMode == .direct && viewModel.canEnableWebSearch {
+                Button("关闭深度研究", role: .destructive) { viewModel.deepResearchEnabledForNextSend = false }
+            }
+            if viewModel.deepAgentEnabledForNextSend && viewModel.currentMode == .direct {
+                Button("关闭深入模式", role: .destructive) { viewModel.deepAgentEnabledForNextSend = false }
+            }
+            if viewModel.mcpEnabledForNextSend {
+                Button("关闭 MCP", role: .destructive) { viewModel.mcpEnabledForNextSend = false }
+            }
+            if viewModel.deviceToolsEnabledForNextSend {
+                Button("关闭设备工具", role: .destructive) { viewModel.deviceToolsEnabledForNextSend = false }
+            }
+            if let skill = viewModel.currentBoundSkill {
+                Button("取消技能：\(skill.name)", role: .destructive) { viewModel.setSelectedSkill(nil) }
+            }
+            if let persona = viewModel.currentPersona {
+                Button("取消 Persona：\(persona.name)", role: .destructive) { viewModel.setSelectedPersona(nil) }
+            }
+            if viewModel.currentGitHubRepo != nil {
+                Button("取消 GitHub 仓库", role: .destructive) { viewModel.clearGitHubRepo() }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Circle().fill(viewModel.currentMode.kownTint).frame(width: 5, height: 5)
+                Text(summary)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(viewModel.currentMode.kownTint)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(viewModel.currentMode.kownTint.opacity(0.12), in: Capsule())
+        }
+        .accessibilityLabel("已激活上下文：\(activeLabels.joined(separator: "、"))")
+    }
+
+    private var activeIOSContextLabels: [String] {
+        var labels: [String] = []
+        if viewModel.deepResearchEnabledForNextSend && viewModel.currentMode == .direct && viewModel.canEnableWebSearch {
+            labels.append("深度研究")
+        }
+        if viewModel.deepAgentEnabledForNextSend && viewModel.currentMode == .direct {
+            labels.append("深入模式")
+        }
+        if viewModel.mcpEnabledForNextSend { labels.append("MCP") }
+        if viewModel.deviceToolsEnabledForNextSend { labels.append("设备工具") }
+        if let skill = viewModel.currentBoundSkill { labels.append(skill.name) }
+        if let persona = viewModel.currentPersona { labels.append(persona.name) }
+        if let repo = viewModel.currentGitHubRepo { labels.append(repoShortName(repo)) }
+        return labels
+    }
+
     /// 知识库按钮是否直接平铺在工具行（否则收进「更多」并计入角标）。
     private var iOSKnowledgeShownInline: Bool {
         DuoComposerDockMetrics.showsExpandedSecondaryTools(rowWidth: toolRowWidth, mode: currentDockMode)
@@ -1727,7 +1918,9 @@ struct InputBarView: View {
         }
         #endif
         iOSSkillBindingMenu
-        PersonaMenuSection(viewModel: viewModel)
+        PersonaMenuSection(viewModel: viewModel, onLaunchForm: { bot in
+            personaFormLaunchTarget = bot
+        })
         iOSGitHubMenu
         if !viewModel.canEnableWebSearch {
             Label("网页搜索未配置", systemImage: "globe.badge.exclamationmark")
@@ -2033,10 +2226,14 @@ struct InputBarView: View {
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 10)
-            // 矮窗口把语言胶囊收矮一点，第二条示例提问才不会被输入坞切掉。
+            // 矮窗口把视觉胶囊收紧凑，外层补齐 iOS 44pt 触控热区避免误触。
             .padding(.vertical, compactChrome ? 3 : 5)
             .background(tint.opacity(0.10), in: Capsule())
             .overlay(Capsule().strokeBorder(tint.opacity(0.24), lineWidth: 1))
+            #if os(iOS)
+            .frame(minHeight: DuoComposerDockMetrics.minimumIOSTapTarget)
+            .contentShape(Rectangle())
+            #endif
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)

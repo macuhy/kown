@@ -73,11 +73,17 @@ struct SourcesStrip: View {
 struct SourcesChip: View {
     let sources: [SourceRef]
     @State private var showPopover = false
+    @Environment(\.duoLayoutContext) private var duoContext
     private var tint: Color { Color(red: 0.26, green: 0.52, blue: 0.96) }
+
+    /// 5.4" 外屏紧凑态改用 `.sheet` 承载来源列表，避免外屏横屏 popover 被压扁裁切。
+    static func usesSheetPresentation(duoContext: iPhoneDuoLayoutContext) -> Bool {
+        duoContext.isOuterCompact
+    }
 
     var body: some View {
         if !sources.isEmpty {
-            Button {
+            let chipButton = Button {
                 showPopover = true
             } label: {
                 HStack(spacing: 4) {
@@ -96,17 +102,43 @@ struct SourcesChip: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("查看 \(sources.count) 条引用来源")
-            .popover(isPresented: $showPopover) {
-                sourceList
-                    .frame(idealWidth: 340)
-                    #if os(iOS)
-                    .presentationCompactAdaptation(.popover)
-                    #endif
+
+            #if os(iOS)
+            if Self.usesSheetPresentation(duoContext: duoContext) {
+                chipButton
+                    .sheet(isPresented: $showPopover) {
+                        NavigationStack {
+                            sourceList(maxWidth: .infinity, maxHeight: nil)
+                                .navigationTitle("引用来源 (\(sources.count))")
+                                .navigationBarTitleDisplayMode(.inline)
+                                .toolbar {
+                                    ToolbarItem(placement: .cancellationAction) {
+                                        Button("关闭") { showPopover = false }
+                                    }
+                                }
+                        }
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                    }
+            } else {
+                chipButton
+                    .popover(isPresented: $showPopover) {
+                        sourceList(maxWidth: 340, maxHeight: 360)
+                            .frame(idealWidth: 340)
+                            .presentationCompactAdaptation(.popover)
+                    }
             }
+            #else
+            chipButton
+                .popover(isPresented: $showPopover) {
+                    sourceList(maxWidth: 340, maxHeight: 360)
+                        .frame(idealWidth: 340)
+                }
+            #endif
         }
     }
 
-    private var sourceList: some View {
+    private func sourceList(maxWidth: CGFloat, maxHeight: CGFloat?) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Text("引用来源(\(sources.count))")
@@ -117,9 +149,9 @@ struct SourcesChip: View {
                 }
             }
             .padding(14)
-            .frame(maxWidth: 340, alignment: .leading)
+            .frame(maxWidth: maxWidth, alignment: .leading)
         }
-        .frame(maxHeight: 360)
+        .frame(maxHeight: maxHeight)
     }
 }
 

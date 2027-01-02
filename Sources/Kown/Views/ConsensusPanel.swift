@@ -7,10 +7,28 @@ struct ConsensusPanel: View {
 
     @State private var collapsed = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
 
     private var tint: Color { Color(red: 0.45, green: 0.4, blue: 0.85) }
     private var agreeColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
     private var disagreeColor: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
+
+    /// 7.6" 书本展开态：同时存在共识与分歧时采用「左页共识 + 24pt 折痕槽 + 右页分歧」双栏。
+    static func usesHingeTwoColumnLayout(
+        duoContext: iPhoneDuoLayoutContext,
+        hasAgreements: Bool,
+        hasDisagreements: Bool,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard duoContext.hasVerticalHinge, hasAgreements, hasDisagreements else { return false }
+        return availableWidth <= 0 || availableWidth >= 600
+    }
+
+    private var hasAgreements: Bool { !analysis.agreements.isEmpty }
+    private var hasDisagreements: Bool {
+        !(analysis.disagreementPoints?.isEmpty ?? true) || !analysis.disagreements.isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -20,19 +38,32 @@ struct ConsensusPanel: View {
                 if let score = analysis.agreementScore {
                     agreementBadge(score)
                 }
-                if !analysis.agreements.isEmpty {
-                    section(title: "共識", systemImage: "checkmark.seal.fill",
-                            color: agreeColor, items: analysis.agreements)
+                if Self.usesHingeTwoColumnLayout(
+                    duoContext: duoContext,
+                    hasAgreements: hasAgreements,
+                    hasDisagreements: hasDisagreements,
+                    availableWidth: chatColumnWidth
+                ) {
+                    PanelGridRowLayout(
+                        columnCount: 2,
+                        columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                        rowSpacing: 12,
+                        equalizesRowHeights: false
+                    ) {
+                        section(title: "共識", systemImage: "checkmark.seal.fill",
+                                color: agreeColor, items: analysis.agreements)
+                        disagreementsColumn
+                    }
+                } else {
+                    if hasAgreements {
+                        section(title: "共識", systemImage: "checkmark.seal.fill",
+                                color: agreeColor, items: analysis.agreements)
+                    }
+                    if hasDisagreements {
+                        disagreementsColumn
+                    }
                 }
-                // 结构化分歧点(各模型立场卡片)优先;否则退回纯文本分歧列表。
-                if let points = analysis.disagreementPoints, !points.isEmpty {
-                    disagreementPointsSection(points)
-                } else if !analysis.disagreements.isEmpty {
-                    section(title: "分歧", systemImage: "arrow.triangle.branch",
-                            color: disagreeColor, items: analysis.disagreements)
-                }
-                if analysis.agreements.isEmpty && analysis.disagreements.isEmpty
-                    && (analysis.disagreementPoints?.isEmpty ?? true) {
+                if !hasAgreements && !hasDisagreements {
                     Text("未发现明显的共識或分歧。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -52,6 +83,17 @@ struct ConsensusPanel: View {
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private var disagreementsColumn: some View {
+        // 结构化分歧点(各模型立场卡片)优先;否则退回纯文本分歧列表。
+        if let points = analysis.disagreementPoints, !points.isEmpty {
+            disagreementPointsSection(points)
+        } else if !analysis.disagreements.isEmpty {
+            section(title: "分歧", systemImage: "arrow.triangle.branch",
+                    color: disagreeColor, items: analysis.disagreements)
         }
     }
 
