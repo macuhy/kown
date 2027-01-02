@@ -30,6 +30,8 @@ struct RootView: View {
     #if os(macOS)
     // [ScreenCopilot] 实时屏幕副驾 sheet 开关(macOS 专属)。
     @State private var showScreenCopilot = false
+    /// 深链 `kown://workspace` 在 macOS 端打开 AI 工作台中心的顶层 sheet 开关。
+    @State private var showWorkspaceHub = false
     #endif
     #if os(iOS)
     /// 从侧栏打开的工具页。放在最外层，折叠和展开时不会跟着侧栏一起消失。
@@ -201,6 +203,29 @@ struct RootView: View {
     /// 是否处于 iPhone Duo 7.6" 内屏工作台分屏条件（含 951×669 左右分屏与 669×951 笔记本上下分屏）。
     private var usesDuoSplitWorkbench: Bool {
         duoWorkbenchSplitLayout.isActive
+    }
+
+    /// 生成式交互工具弹窗绑定：7.6" 内屏分屏态下不弹全屏 `.sheet`，改为自动路由到双栏 Studio `.tool` 标签页。
+    private var generativeToolSheetPresented: Binding<Bool> {
+        Binding(
+            get: {
+                viewModel.showGenerativeToolPanel
+                    && !DuoRootIntegrationPolicy.shouldRouteGenerativeToolToWorkbench(splitLayout: duoWorkbenchSplitLayout)
+            },
+            set: { viewModel.showGenerativeToolPanel = $0 }
+        )
+    }
+
+    private struct OverlayNavigationSignal: Equatable {
+        let dismissRequest: Int
+        let openWorkspaceHubRequest: Int
+    }
+
+    private var overlayNavigationSignal: OverlayNavigationSignal {
+        OverlayNavigationSignal(
+            dismissRequest: viewModel.dismissAllOverlaysRequest,
+            openWorkspaceHubRequest: viewModel.openWorkspaceHubRequest
+        )
     }
 
     /// 程序编排侧栏显隐：记下目标值，让 columnVisibility 的 onChange 不把它误记为用户偏好。
@@ -416,6 +441,19 @@ struct RootView: View {
             }
         }
         .kownEraseToAnyView()
+        // 深链全局弹窗清场与工作台直达（合并单监听，保证先关遮挡层再开目标页）+ 生成式工具自动切入 Duo Studio `.tool` 标签页。
+        .onChange(of: overlayNavigationSignal) { oldSignal, newSignal in
+            handleOverlayNavigationChange(from: oldSignal, to: newSignal)
+        }
+        .onChange(of: viewModel.showGenerativeToolPanel) { _, isPresented in
+            if isPresented {
+                routeGenerativeToolToWorkbenchIfNeeded()
+            }
+        }
+        .onChange(of: duoWorkbenchSplitLayout) { _, _ in
+            routeGenerativeToolToWorkbenchIfNeeded()
+        }
+        .kownEraseToAnyView()
     }
 
     private var desktopBody: some View {
@@ -497,14 +535,26 @@ struct RootView: View {
         }
         #endif
         .kownEraseToAnyView()
-        // [生成式 UI] AI 现做交互工具面板(macOS sheet,与 Artifacts inspector 互不抢位)。
-        .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
+        // [生成式 UI] AI 现做交互工具面板(macOS sheet,与 Artifacts inspector 互不抢位；内屏分屏预览时自动进 Studio `.tool`)。
+        .sheet(isPresented: generativeToolSheetPresented) {
             GenerativeToolPanel(viewModel: viewModel)
                 #if os(macOS)
                 .frame(width: 540, height: 640)
                 #endif
         }
         .kownEraseToAnyView()
+        #if os(macOS)
+        .sheet(isPresented: $showWorkspaceHub) {
+            WorkspaceHubView(
+                viewModel: viewModel,
+                onOpenSettings: {
+                    showSettings = true // pragma: allowlist secret
+                }
+            )
+            .frame(minWidth: 760, minHeight: 620)
+        }
+        .kownEraseToAnyView()
+        #endif
     }
 
     // MARK: - Duo 折展姿态与双栏工作台编排
@@ -620,6 +670,96 @@ struct RootView: View {
         #if os(iOS)
         refreshSplitLandscapeLeadingBalance()
         #endif
+    }
+
+    /// 深链 / Handoff 到达时统一收起遮挡主对话的模态层，并按需衔接打开工作台中心。
+    private func handleOverlayNavigationChange(
+        from oldSignal: OverlayNavigationSignal,
+        to newSignal: OverlayNavigationSignal
+    ) {
+        let shouldDismiss = oldSignal.dismissRequest != newSignal.dismissRequest
+        let shouldOpenWorkspaceHub = oldSignal.openWorkspaceHubRequest != newSignal.openWorkspaceHubRequest
+        guard shouldDismiss || shouldOpenWorkspaceHub else { return }
+
+        #if os(iOS)
+        let hadBlockingSheet = showSettings
+            || showConversations
+            || sidebarSheet != nil
+            || showMeetingNotes
+            || showVoiceJournal
+            || emptyStateModalRoute != nil
+            || viewModel.showCommandPalette
+            || viewModel.showGenerativeToolPanel
+            || (DuoRootIntegrationPolicy.shouldDismissArtifactPanelOnOverlayClear(splitLayout: duoWorkbenchSplitLayout)
+                && viewModel.showArtifactPanel)
+        #else
+        let hadBlockingSheet = showSettings
+            || showWorkspaceHub
+            || showMeetingNotes
+            || showVoiceJournal
+            || showScreenCopilot
+            || viewModel.showCommandPalette
+            || viewModel.showGenerativeToolPanel
+            || (DuoRootIntegrationPolicy.shouldDismissArtifactPanelOnOverlayClear(splitLayout: duoWorkbenchSplitLayout)
+                && viewModel.showArtifactPanel)
+        #endif
+
+        if shouldDismiss {
+            showSettings = false
+            showConversations = false
+            showMeetingNotes = false
+            showVoiceJournal = false
+            #if os(iOS)
+            sidebarSheet = nil
+            reopensConversations = false
+            emptyStateModalRoute = nil
+            #else
+            showScreenCopilot = false
+            showWorkspaceHub = false
+            #endif
+            DuoRootIntegrationPolicy.clearViewModelOverlays(
+                viewModel: viewModel,
+                coordinator: duoWorkbench,
+                splitLayout: duoWorkbenchSplitLayout
+            )
+        }
+
+        if shouldOpenWorkspaceHub {
+            #if os(iOS)
+            if hadBlockingSheet {
+                SheetTransitionCoordinator.dismissThenRun(
+                    dismiss: {},
+                    followUp: { presentSidebarSheet(.workspaceHub) }
+                )
+            } else {
+                presentSidebarSheet(.workspaceHub)
+            }
+            #else
+            if hadBlockingSheet {
+                SheetTransitionCoordinator.dismissThenRun(
+                    dismiss: {},
+                    followUp: { showWorkspaceHub = true } // pragma: allowlist secret
+                )
+            } else {
+                showWorkspaceHub = true // pragma: allowlist secret
+            }
+            #endif
+        }
+    }
+
+    /// 7.6" 内屏分屏态（书本左右或笔记本上下）触发生成式交互工具时，自动切入双栏 Studio `.tool` 标签页，不弹全屏 sheet。
+    private func routeGenerativeToolToWorkbenchIfNeeded() {
+        guard viewModel.showGenerativeToolPanel,
+              DuoRootIntegrationPolicy.shouldRouteGenerativeToolToWorkbench(splitLayout: duoWorkbenchSplitLayout) else {
+            return
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            _ = DuoRootIntegrationPolicy.applyGenerativeToolRoute(
+                splitLayout: duoWorkbenchSplitLayout,
+                viewModel: viewModel,
+                coordinator: duoWorkbench
+            )
+        }
     }
 
     // [VoiceJournal] 语音随手记 sheet 内容(两端共用主体,平台各自包装)。
@@ -798,6 +938,7 @@ struct RootView: View {
                     DuoWorkbenchHostView(
                         viewModel: viewModel,
                         coordinator: duoWorkbench,
+                        isClamshellTopPane: isClamshell,
                         onClose: {
                             withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                 duoWorkbench.closeWorkbench(on: viewModel)
@@ -813,8 +954,15 @@ struct RootView: View {
                         maxWidth: isSideBySide && paneExtents.secondaryExtent > 0 ? nil : .infinity,
                         maxHeight: isClamshell && paneExtents.primaryExtent > 0 ? nil : .infinity
                     )
-                    // 对话区弹软键盘时工作台（右半屏或上半屏）保持原尺寸，不被键盘安全区压扁。
-                    .ignoresSafeArea(.keyboard)
+                    // 左栏打字时右栏保持原尺寸不被键盘压扁；右栏工作台输入框聚焦时动态让出键盘安全区抬升可见；
+                    // 669×951 笔记本上半屏位于折痕上方，持续忽略底部键盘安全区保持稳定。
+                    .ignoresSafeArea(
+                        .keyboard,
+                        edges: DuoRootIntegrationPolicy.workbenchKeyboardIgnoredEdges(
+                            splitLayout: activeSplitLayout,
+                            hasFocusedInputInWorkbench: duoWorkbench.hasFocusedInputInWorkbench
+                        )
+                    )
                     .transition(.move(edge: isClamshell ? .top : .trailing).combined(with: .opacity))
                 }
             }
@@ -1006,9 +1154,8 @@ struct RootView: View {
                 .presentationContentInteraction(.scrolls)
         }
         .kownEraseToAnyView()
-        // [生成式 UI] AI 现做交互工具面板(iOS sheet)。
-        // [生成式 UI] 宽窗口仍用 sheet，避免和 Artifacts inspector 抢同一列。
-        .sheet(isPresented: $viewModel.showGenerativeToolPanel) {
+        // [生成式 UI] AI 现做交互工具面板(iOS 外屏 / 宽窗口 sheet；7.6" 内屏分屏时自动路由至 Duo Studio `.tool` 标签页)。
+        .sheet(isPresented: generativeToolSheetPresented) {
             GenerativeToolPanel(viewModel: viewModel)
                 .presentationDetents([.large])
                 .presentationSizing(.page)
@@ -1424,6 +1571,71 @@ struct RootView: View {
 
     private var iOSModeTint: Color { viewModel.currentMode.kownTint }
     #endif
+}
+
+/// 跨路集成策略真源（纯函数，双端共用、全单测覆盖）：
+/// 统一编排深链弹窗清场、7.6" 内屏生成式交互工具 `.tool` 工作台路由与焦点感知键盘安全区避让。
+enum DuoRootIntegrationPolicy {
+    /// 仅在 7.6" 内屏左右分屏或笔记本上下分屏态下，把生成式交互工具接入双栏 Studio 的 `.tool` 标签页。
+    static func shouldRouteGenerativeToolToWorkbench(splitLayout: DuoWorkbenchSplitLayout) -> Bool {
+        splitLayout.isActive
+    }
+
+    /// 当 `viewModel.showGenerativeToolPanel == true` 且处于内屏分屏工作台形态时，
+    /// 切换协调器到 `.tool` 标签页、展开工作台并关闭全屏 sheet 标志。
+    @MainActor
+    @discardableResult
+    static func applyGenerativeToolRoute(
+        splitLayout: DuoWorkbenchSplitLayout,
+        viewModel: AppViewModel,
+        coordinator: DuoWorkbenchCoordinator
+    ) -> Bool {
+        guard viewModel.showGenerativeToolPanel,
+              shouldRouteGenerativeToolToWorkbench(splitLayout: splitLayout) else {
+            return false
+        }
+        coordinator.openToolWorkbench(on: viewModel)
+        viewModel.showGenerativeToolPanel = false
+        return true
+    }
+
+    /// 工作台面板在软键盘弹起时应忽略的安全区边缘：
+    /// - `.sideBySide`：仅在工作台内无聚焦输入框时忽略键盘安全区，确保左栏打字右栏纹丝不动、右栏编辑时自动抬升；
+    /// - `.clamshellTopBottom`：工作台位于水平折痕上半屏，始终忽略底部键盘安全区保持稳定；
+    /// - `.none`：不忽略。
+    static func workbenchKeyboardIgnoredEdges(
+        splitLayout: DuoWorkbenchSplitLayout,
+        hasFocusedInputInWorkbench: Bool
+    ) -> Edge.Set {
+        switch splitLayout {
+        case .sideBySide:
+            return hasFocusedInputInWorkbench ? [] : .all
+        case .clamshellTopBottom:
+            return .all
+        case .none:
+            return []
+        }
+    }
+
+    /// 外屏 / 非分屏态下深链清场需一并关闭 `showArtifactPanel`（避免全屏 sheet 盖死目标会话）；
+    /// 内屏双栏分屏态保留工作台可见，不影响左栏对话浏览。
+    static func shouldDismissArtifactPanelOnOverlayClear(splitLayout: DuoWorkbenchSplitLayout) -> Bool {
+        !splitLayout.isActive
+    }
+
+    /// 深链 / Handoff 触发全局清场时同步收敛 `AppViewModel` 与工作台协调器上的模态开关。
+    @MainActor
+    static func clearViewModelOverlays(
+        viewModel: AppViewModel,
+        coordinator: DuoWorkbenchCoordinator,
+        splitLayout: DuoWorkbenchSplitLayout
+    ) {
+        viewModel.showCommandPalette = false
+        viewModel.showGenerativeToolPanel = false
+        if shouldDismissArtifactPanelOnOverlayClear(splitLayout: splitLayout), viewModel.showArtifactPanel {
+            coordinator.closeWorkbench(on: viewModel)
+        }
+    }
 }
 
 #if os(iOS)

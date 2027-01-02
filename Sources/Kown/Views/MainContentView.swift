@@ -486,6 +486,17 @@ struct MainContentView: View {
                 duoWorkbench.clearEscalationBanner()
             }
         }
+        .onChange(of: viewModel.dismissAllOverlaysRequest) { _, _ in
+            showBatch = false
+            editRequest = nil
+            glancePosterRequest = nil
+            socialStudioRequest = nil
+            localEmptyStateModalRoute = nil
+            #if os(iOS)
+            showSessionActionsSheet = false
+            #endif
+        }
+        .kownEraseToAnyView()
         // 草稿接力广播下沉到独立叶子视图：每次按键只重算这个无 UI 叶子，不再重算整棵对话页。
         .background { HandoffDraftBroadcasterView(viewModel: viewModel) }
         // 左栏对话里的 `kown-pdf://open?page=N` 引用链接：一键展开 / 恢复 PDF 工作台并跳到第 N 页。
@@ -1730,6 +1741,15 @@ struct MainContentView: View {
                         viewModel.pendingScrollTurnID = nil
                     }
                 }
+                // 深链打开运行中或最新会话时平滑滚动至底部会话锚点。
+                .onChange(of: viewModel.pendingScrollToBottomRequest) { _, _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom)
+                        }
+                    }
+                }
+                .kownEraseToAnyView()
                 #if os(iOS)
                 .scrollDismissesKeyboard(.interactively)
                 .contentMargins(.bottom, 18, for: .scrollContent)
@@ -2684,6 +2704,17 @@ struct EditTurnRequest: Identifiable {
     let text: String
 }
 
+/// 主输入坞上方全局悬浮紧凑播客条显隐策略（双端共用、全单测覆盖）。
+enum DuoPodcastDockPolicy {
+    static func shouldDisplayCompactFloatingBar(
+        hasEpisode: Bool,
+        isGenerating: Bool,
+        collapsesChrome: Bool
+    ) -> Bool {
+        (hasEpisode || isGenerating) && !collapsesChrome
+    }
+}
+
 #if os(iOS)
 /// iOS 导出分享用的载荷 — 包一个临时文件 URL,Identifiable 以驱动 .sheet(item:)。
 private struct ShareSheetPayload: Identifiable {
@@ -2710,7 +2741,8 @@ private struct ShareSheet: UIViewControllerRepresentable {
 }
 
 /// 独立观察 `PodcastPlayerController.shared` 的轻量叶子槽：
-/// 仅在存在当前播客单集且未因键盘折叠顶栏时渲染 `PodcastPlayerBarView()`，
+/// 在存在当前播客单集或生成中且未因键盘折叠顶栏时渲染 `compactFloating: true` 单行悬浮播客条，
+/// 点击主体展开播客文稿/工作室弹窗，关闭按钮直接调用 `dismissPlayer()`；
 /// 避免播客进度高频更新触发整棵 `MainContentView.body` 重绘。
 private struct MainPodcastPlayerDockSlot: View {
     @ObservedObject var controller: PodcastPlayerController = .shared
@@ -2718,10 +2750,18 @@ private struct MainPodcastPlayerDockSlot: View {
     let horizontalInset: CGFloat
 
     var body: some View {
-        if controller.currentEpisode != nil && !collapsesChrome {
-            PodcastPlayerBarView()
-                .padding(.horizontal, horizontalInset)
-                .padding(.bottom, 6)
+        if DuoPodcastDockPolicy.shouldDisplayCompactFloatingBar(
+            hasEpisode: controller.currentEpisode != nil,
+            isGenerating: controller.isGenerating,
+            collapsesChrome: collapsesChrome
+        ) {
+            PodcastPlayerBarView(
+                controller: controller,
+                compactFloating: true,
+                onDismiss: { controller.dismissPlayer() }
+            )
+            .padding(.horizontal, horizontalInset)
+            .padding(.bottom, 6)
         }
     }
 }

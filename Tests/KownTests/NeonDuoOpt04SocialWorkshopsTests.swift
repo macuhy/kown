@@ -271,6 +271,7 @@ final class NeonDuoOpt04SocialWorkshopsTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testPosterGlanceFittedPreviewScaleFactorCapsAtOnePointZero() {
         // 宽舞台下不向上拉伸（过去 1.35x 会导致海报边缘发虚）
         let oversizedScale = PosterGlanceFittedPreview.resolvedScaleFactor(
