@@ -1,32 +1,92 @@
 import SwiftUI
 import WebKit
 
-// MARK: - 跨平台 WKWebView 封装
+// MARK: - 跨平台 WKWebView 封装（支持 Mermaid 3.2MB 壳页面单次加载 + JS 增量更新）
 
-/// 渲染一段完整 HTML 文档的 WebView。Coordinator 记住上次加载的 html,避免相同内容重复 reload 闪烁。
+/// 渲染一段完整 HTML 文档或增量 Mermaid 图表的 WebView。
+/// - 普通 HTML/SVG：Coordinator 记住上次加载的 html，避免相同内容重复 reload 闪烁；
+/// - Mermaid：仅首次加载一次含离线 `mermaid.min.js` 的壳页面，后续流式/编辑更新仅调用
+///   `evaluateJavaScript(window.__kownRenderMermaid(...))`，消除每 300ms 拼接 3.2MB 字符串与白闪。
 #if os(macOS)
 struct ArtifactWebView: NSViewRepresentable {
     let html: String
+    var mermaidSource: String? = nil
+    var isDark: Bool = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
         return web
     }
 
     func updateNSView(_ web: WKWebView, context: Context) {
-        guard context.coordinator.lastHTML != html else { return }
-        context.coordinator.lastHTML = html
-        web.loadHTMLString(html, baseURL: nil)
+        context.coordinator.apply(html: html, mermaidSource: mermaidSource, isDark: isDark, to: web)
     }
 
-    final class Coordinator { var lastHTML: String? }
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastHTML: String?
+        var loadedMermaidShell = false
+        var isMermaidShellReady = false
+        var lastMermaidSource: String?
+        var lastMermaidDark: Bool?
+        var pendingMermaidUpdate: (source: String, dark: Bool)?
+
+        func apply(html: String, mermaidSource: String?, isDark: Bool, to web: WKWebView) {
+            if let src = mermaidSource, let shell = ArtifactHTMLBuilder.mermaidShellDocument(dark: isDark) {
+                if !loadedMermaidShell {
+                    loadedMermaidShell = true
+                    isMermaidShellReady = false
+                    lastHTML = nil
+                    lastMermaidSource = src
+                    lastMermaidDark = isDark
+                    pendingMermaidUpdate = (src, isDark)
+                    web.loadHTMLString(shell, baseURL: nil)
+                    return
+                }
+                guard lastMermaidSource != src || lastMermaidDark != isDark else { return }
+                lastMermaidSource = src
+                lastMermaidDark = isDark
+                if isMermaidShellReady {
+                    let script = ArtifactHTMLBuilder.mermaidIncrementalUpdateScript(source: src, dark: isDark)
+                    web.evaluateJavaScript(script, completionHandler: nil)
+                } else {
+                    pendingMermaidUpdate = (src, isDark)
+                }
+                return
+            }
+
+            loadedMermaidShell = false
+            isMermaidShellReady = false
+            pendingMermaidUpdate = nil
+            lastMermaidSource = nil
+            lastMermaidDark = nil
+            guard lastHTML != html else { return }
+            lastHTML = html
+            web.loadHTMLString(html, baseURL: nil)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard loadedMermaidShell else { return }
+            isMermaidShellReady = true
+            if let pending = pendingMermaidUpdate {
+                pendingMermaidUpdate = nil
+                let script = ArtifactHTMLBuilder.mermaidIncrementalUpdateScript(
+                    source: pending.source,
+                    dark: pending.dark
+                )
+                webView.evaluateJavaScript(script, completionHandler: nil)
+            }
+        }
+    }
 }
 #else
 struct ArtifactWebView: UIViewRepresentable {
     let html: String
+    var mermaidSource: String? = nil
+    var isDark: Bool = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -35,16 +95,69 @@ struct ArtifactWebView: UIViewRepresentable {
         web.isOpaque = false
         web.backgroundColor = .clear
         web.scrollView.backgroundColor = .clear
+        web.navigationDelegate = context.coordinator
         return web
     }
 
     func updateUIView(_ web: WKWebView, context: Context) {
-        guard context.coordinator.lastHTML != html else { return }
-        context.coordinator.lastHTML = html
-        web.loadHTMLString(html, baseURL: nil)
+        context.coordinator.apply(html: html, mermaidSource: mermaidSource, isDark: isDark, to: web)
     }
 
-    final class Coordinator { var lastHTML: String? }
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastHTML: String?
+        var loadedMermaidShell = false
+        var isMermaidShellReady = false
+        var lastMermaidSource: String?
+        var lastMermaidDark: Bool?
+        var pendingMermaidUpdate: (source: String, dark: Bool)?
+
+        func apply(html: String, mermaidSource: String?, isDark: Bool, to web: WKWebView) {
+            if let src = mermaidSource, let shell = ArtifactHTMLBuilder.mermaidShellDocument(dark: isDark) {
+                if !loadedMermaidShell {
+                    loadedMermaidShell = true
+                    isMermaidShellReady = false
+                    lastHTML = nil
+                    lastMermaidSource = src
+                    lastMermaidDark = isDark
+                    pendingMermaidUpdate = (src, isDark)
+                    web.loadHTMLString(shell, baseURL: nil)
+                    return
+                }
+                guard lastMermaidSource != src || lastMermaidDark != isDark else { return }
+                lastMermaidSource = src
+                lastMermaidDark = isDark
+                if isMermaidShellReady {
+                    let script = ArtifactHTMLBuilder.mermaidIncrementalUpdateScript(source: src, dark: isDark)
+                    web.evaluateJavaScript(script, completionHandler: nil)
+                } else {
+                    pendingMermaidUpdate = (src, isDark)
+                }
+                return
+            }
+
+            loadedMermaidShell = false
+            isMermaidShellReady = false
+            pendingMermaidUpdate = nil
+            lastMermaidSource = nil
+            lastMermaidDark = nil
+            guard lastHTML != html else { return }
+            lastHTML = html
+            web.loadHTMLString(html, baseURL: nil)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard loadedMermaidShell else { return }
+            isMermaidShellReady = true
+            if let pending = pendingMermaidUpdate {
+                pendingMermaidUpdate = nil
+                let script = ArtifactHTMLBuilder.mermaidIncrementalUpdateScript(
+                    source: pending.source,
+                    dark: pending.dark
+                )
+                webView.evaluateJavaScript(script, completionHandler: nil)
+            }
+        }
+    }
 }
 #endif
 
@@ -99,11 +212,98 @@ enum ArtifactHTMLBuilder {
     private static func svgDocument(_ src: String, dark: Bool) -> String {
         """
         <!doctype html><html><head><meta charset="utf-8">
-        <style>html,body{margin:0;height:100%;background:\(bodyBG(dark));
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+        <style>html,body{margin:0;min-height:100%;background:\(bodyBG(dark));
         display:flex;align-items:center;justify-content:center;}
         svg{max-width:100%;max-height:100vh;height:auto;}</style></head>
         <body>\(src)</body></html>
         """
+    }
+
+    /// 供 `ArtifactWebView` 复用的 Mermaid 静态壳页面：仅内联一次 3.2MB `mermaid.min.js`，
+    /// 暴露 `window.__kownRenderMermaid(src, theme)` 接收轻量 JS 增量更新，消除流式重复拼接与白闪。
+    static func mermaidShellDocument(dark: Bool) -> String? {
+        guard let js = mermaidJS else { return nil }
+        return mermaidShellDocument(scriptBody: js, dark: dark)
+    }
+
+    /// 可注入脚本体的壳页面生成器（供单元测试无需磁盘加载 3.2MB 脚本即可验证协议）。
+    static func mermaidShellDocument(scriptBody: String, dark: Bool) -> String {
+        """
+        <!doctype html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+        <style>html,body{margin:0;padding:12px;background:\(bodyBG(dark));color:\(fg(dark));
+        font-family:-apple-system,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:calc(100vh - 24px);}
+        #mermaid-root{max-width:100%;width:100%;display:flex;justify-content:center;}
+        #mermaid-root svg{max-width:100%;height:auto;}</style>
+        <script>\(scriptBody)</script></head>
+        <body>
+        <div id="mermaid-root"></div>
+        <script>
+        (function() {
+            var renderSeq = 0;
+            window.__kownRenderMermaid = function(src, theme) {
+                var root = document.getElementById("mermaid-root");
+                if (!root) return;
+                var isDark = theme === "dark";
+                document.documentElement.style.background = isDark ? "#1c1c1e" : "#ffffff";
+                document.body.style.background = isDark ? "#1c1c1e" : "#ffffff";
+                document.body.style.color = isDark ? "#e5e5e7" : "#1c1c1e";
+                if (typeof mermaid === "undefined") {
+                    root.textContent = src || "";
+                    return;
+                }
+                renderSeq += 1;
+                var mySeq = renderSeq;
+                var id = "kown_mmd_" + mySeq;
+                try {
+                    mermaid.initialize({ startOnLoad: false, theme: theme || "default", securityLevel: "strict" });
+                    var result = mermaid.render(id, src || "");
+                    if (result && typeof result.then === "function") {
+                        result.then(function(res) {
+                            if (mySeq !== renderSeq) return;
+                            root.innerHTML = (res && res.svg) ? res.svg : String(res || "");
+                            if (res && typeof res.bindFunctions === "function") { res.bindFunctions(root); }
+                        }).catch(function(err) {
+                            if (mySeq !== renderSeq) return;
+                            var pre = document.createElement("pre");
+                            pre.textContent = "等待完整语法或渲染失败: " + err;
+                            root.innerHTML = "";
+                            root.appendChild(pre);
+                        });
+                    } else if (typeof result === "string") {
+                        root.innerHTML = result;
+                    }
+                } catch (e) {
+                    var pre = document.createElement("pre");
+                    pre.textContent = "等待完整语法或渲染失败: " + e;
+                    root.innerHTML = "";
+                    root.appendChild(pre);
+                }
+            };
+        })();
+        </script>
+        </body></html>
+        """
+    }
+
+    /// 生成增量刷新 Mermaid 图表的轻量 JS 调用脚本（仅编码图表源码与主题名，通常几十至几百字节）。
+    static func mermaidIncrementalUpdateScript(source: String, dark: Bool) -> String {
+        let theme = dark ? "dark" : "default"
+        let encodedSource: String
+        if let data = try? JSONSerialization.data(withJSONObject: [source], options: []),
+           let arrayStr = String(data: data, encoding: .utf8),
+           arrayStr.count >= 2 {
+            encodedSource = String(arrayStr.dropFirst().dropLast())
+        } else {
+            let escaped = source
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\r", with: "\\r")
+            encodedSource = "\"\(escaped)\""
+        }
+        return "window.__kownRenderMermaid && window.__kownRenderMermaid(\(encodedSource), \"\(theme)\");"
     }
 
     private static func mermaidDocument(_ src: String, dark: Bool) -> String {
@@ -114,7 +314,7 @@ enum ArtifactHTMLBuilder {
         // 源码放进 <div class="mermaid"> 文本节点,避免被当 HTML 解析;mermaid 读 textContent。
         return """
         <!doctype html><html><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
         <style>html,body{margin:0;padding:12px;background:\(bodyBG(dark));
         display:flex;align-items:center;justify-content:center;}
         .mermaid{max-width:100%;}</style>
@@ -136,9 +336,105 @@ enum ArtifactHTMLBuilder {
     }
 }
 
+extension ArtifactSourceCandidate {
+    /// 扫描当前流式 `liveStates`、最近一轮 `chairSummary`、`synthesizedConclusion` 与全部 `orderedPanelConfigs` 回答，
+    /// 彻底解决多模型议会/对比下 Model 1 无代码块、Model 2 或主席综合有代码块时右侧空态问题。
+    @MainActor
+    static func candidates(from viewModel: AppViewModel) -> [ArtifactSourceCandidate] {
+        var result: [ArtifactSourceCandidate] = []
+        var seenLiveIDs = Set<UUID>()
+
+        // 1. 流式 liveStates（按面板顺序优先，再兜底其余活跃流式模型）
+        let sendPanel = viewModel.providersForCurrentSend().panel
+        for cfg in sendPanel {
+            if let state = viewModel.liveStates[cfg.id], !state.text.isEmpty {
+                seenLiveIDs.insert(cfg.id)
+                result.append(ArtifactSourceCandidate(
+                    id: "live:\(cfg.id.uuidString)",
+                    label: cfg.displayName,
+                    text: state.text,
+                    isLive: true,
+                    providerID: cfg.id,
+                    turnID: nil
+                ))
+            }
+        }
+        let extraLiveKeys = viewModel.liveStates.keys
+            .filter { !seenLiveIDs.contains($0) }
+            .sorted { $0.uuidString < $1.uuidString }
+        for providerID in extraLiveKeys {
+            if let state = viewModel.liveStates[providerID], !state.text.isEmpty {
+                let name = viewModel.providers.first(where: { $0.id == providerID })?.displayName ?? "模型"
+                result.append(ArtifactSourceCandidate(
+                    id: "live:\(providerID.uuidString)",
+                    label: name,
+                    text: state.text,
+                    isLive: true,
+                    providerID: providerID,
+                    turnID: nil
+                ))
+            }
+        }
+
+        // 2. 若当前未在流式或流式为空，扫描最近一轮的 chairSummary / synthesizedConclusion / 全量面板模型
+        if result.isEmpty, let turn = viewModel.selectedConversation?.turns.last {
+            if let chair = turn.chairSummary, !chair.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result.append(ArtifactSourceCandidate(
+                    id: "turn:\(turn.id.uuidString):chair",
+                    label: "主席综合",
+                    text: chair,
+                    isLive: false,
+                    providerID: nil,
+                    turnID: turn.id
+                ))
+            }
+            if let synth = turn.synthesizedConclusion?.text,
+               !synth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result.append(ArtifactSourceCandidate(
+                    id: "turn:\(turn.id.uuidString):synthesis",
+                    label: "综合结论",
+                    text: synth,
+                    isLive: false,
+                    providerID: nil,
+                    turnID: turn.id
+                ))
+            }
+            var seenPanelIDs = Set<String>()
+            for cfg in turn.orderedPanelConfigs {
+                let key = cfg.id.uuidString
+                seenPanelIDs.insert(key)
+                if let text = turn.responses[key], !text.isEmpty {
+                    result.append(ArtifactSourceCandidate(
+                        id: "turn:\(turn.id.uuidString):panel:\(key)",
+                        label: cfg.displayName,
+                        text: text,
+                        isLive: false,
+                        providerID: cfg.id,
+                        turnID: turn.id
+                    ))
+                }
+            }
+            for key in turn.responses.keys.sorted() where !seenPanelIDs.contains(key) {
+                if let text = turn.responses[key], !text.isEmpty {
+                    result.append(ArtifactSourceCandidate(
+                        id: "turn:\(turn.id.uuidString):extra:\(key)",
+                        label: "模型回复",
+                        text: text,
+                        isLive: false,
+                        providerID: UUID(uuidString: key),
+                        turnID: turn.id
+                    ))
+                }
+            }
+        }
+
+        return result
+    }
+}
+
 // MARK: - 预览面板(Canvas)
 
-/// Artifacts Canvas 面板:从当前(流式 / 最近一轮)回答里抽 artifact,
+/// Artifacts Canvas 面板:从当前(流式 / 最近一轮)全模型回答里抽 artifact,
 /// 预览 / 源码两种模式 — 源码可编辑(0.5s 防抖实时重渲染),底部可「让 AI 修改」,
 /// 每次保存 / AI 修改生成一个版本(v1 原始),版本按会话持久化(`ArtifactVersionStore`)。
 /// 节流(0.30s)重抽,避免在每次流式 flush(~20Hz)上重 parse + 重建 HTML。
@@ -146,9 +442,19 @@ struct ArtifactPreviewPanel: View {
     @Bindable var viewModel: AppViewModel
     /// 嵌入 `DuoWorkbenchHostView` 时隐藏重复外层标题与关闭按钮，并放宽最小列宽适配 Duo 内屏半屏。
     var embeddedInWorkbench: Bool = false
+    /// 可选传入的工作台协调器，用于实时同步输入框焦点给外层动态开关 `.ignoresSafeArea(.keyboard)`。
+    var coordinator: DuoWorkbenchCoordinator? = nil
+    /// 笔记本上半屏紧凑模式（收紧头栏内边距释放垂直画布高度）。
+    var isCompactClamshell: Bool = false
     /// 可选自定义关闭回调（默认关闭 `viewModel.showArtifactPanel`）。
     var onClose: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
+
+    private enum EditorFocusField: Hashable {
+        case sourceEditor
+        case aiInstruction
+        case aiFocus
+    }
 
     private enum ViewMode: String, CaseIterable {
         case preview, code
@@ -158,8 +464,9 @@ struct ArtifactPreviewPanel: View {
     private struct SourceToken: Equatable {
         let conversationID: UUID?
         let turnID: UUID?
-        let providerID: UUID?
-        let charCount: Int
+        let selectedSourceID: String?
+        let totalCharCount: Int
+        let sourceCount: Int
         let isRunning: Bool
     }
 
@@ -225,10 +532,14 @@ struct ArtifactPreviewPanel: View {
         }
     }
 
+    @State private var sourceCandidates: [ArtifactSourceCandidate] = []
+    @State private var selectedSourceID: String?
     @State private var items: [CanvasItem] = []
     @State private var selectedItemID: CanvasItemID?
     @State private var renderedHTML: String = ""
+    @State private var activeMermaidSource: String?
     @State private var lastSourceHash: Int = 0
+    @FocusState private var focusedField: EditorFocusField?
 
     // Canvas 化:编辑 / 版本 / AI 修改状态
     @State private var viewMode: ViewMode = .preview
@@ -250,10 +561,10 @@ struct ArtifactPreviewPanel: View {
     private static let refreshInterval: TimeInterval = 0.30
 
     var body: some View {
-        VStack(spacing: 0) {
+        let stage1 = VStack(spacing: 0) {
             if !embeddedInWorkbench {
                 header
-            } else if !items.isEmpty {
+            } else if !items.isEmpty || artifactBearingSources.count > 1 {
                 embeddedBlockHeader
             }
             if !items.isEmpty {
@@ -267,9 +578,13 @@ struct ArtifactPreviewPanel: View {
             } else if let dataBlock = currentDataBlock {
                 nativeDataPreview(for: dataBlock)
             } else {
-                ArtifactWebView(html: renderedHTML)
-                    .id(webViewKey)
-                    .background(Color.platformControlBackground)
+                ArtifactWebView(
+                    html: renderedHTML,
+                    mermaidSource: activeMermaidSource,
+                    isDark: colorScheme == .dark
+                )
+                .id(webViewKey)
+                .background(Color.platformControlBackground)
             }
             if currentBlock != nil {
                 Divider()
@@ -280,65 +595,127 @@ struct ArtifactPreviewPanel: View {
         .onAppear { refresh(force: true) }
         .onChange(of: sourceToken) { _, _ in scheduleRefresh(force: false) }
         .onChange(of: viewModel.isRunning) { _, _ in scheduleRefresh(force: true) }
-        .onChange(of: viewModel.selectedConversationID) { _, _ in scheduleRefresh(force: true) }
-        .onDisappear {
-            refreshTask?.cancel()
-            renderDebounce?.cancel()
-        }
-        .sheet(item: $publishPayload) { payload in
-            ArtifactPublishSheet(payload: payload)
-        }
+        .kownEraseToAnyView()
+
+        stage1
+            .onChange(of: viewModel.selectedConversationID) { _, _ in
+                selectedSourceID = nil
+                scheduleRefresh(force: true)
+            }
+            .onChange(of: colorScheme) { _, _ in rebuildHTML() }
+            .onChange(of: focusedField) { _, next in
+                coordinator?.setWorkbenchInputFocused(next != nil, source: "artifactPreview")
+            }
+            .onDisappear {
+                refreshTask?.cancel()
+                renderDebounce?.cancel()
+                coordinator?.setWorkbenchInputFocused(false, source: "artifactPreview")
+            }
+            .sheet(item: $publishPayload) { payload in
+                ArtifactPublishSheet(payload: payload)
+            }
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "rectangle.righthalf.inset.filled")
-                .foregroundStyle(ConversationMode.direct.kownTint)
-            Text("Canvas")
-                .font(.headline)
-            Spacer()
-            if items.count > 1 {
-                Picker("", selection: Binding(
-                    get: { selectedItemID ?? items.last?.id ?? .web(0) },
-                    set: { selectedItemID = $0; syncArtifactState(); rebuildHTML() }
-                )) {
-                    ForEach(items) { item in
-                        Text("\(item.displayName) #\(item.ordinal + 1)").tag(item.id)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.righthalf.inset.filled")
+                    .foregroundStyle(ConversationMode.direct.kownTint)
+                Text("Canvas")
+                    .font(.headline)
+                Spacer()
+                if items.count > 1 {
+                    Picker("", selection: Binding(
+                        get: { selectedItemID ?? items.last?.id ?? .web(0) },
+                        set: { selectedItemID = $0; syncArtifactState(); rebuildHTML() }
+                    )) {
+                        ForEach(items) { item in
+                            Text("\(item.displayName) #\(item.ordinal + 1)").tag(item.id)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                } else if let only = items.first {
+                    Text(only.displayName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
-                .pickerStyle(.menu)
-                .fixedSize()
-            } else if let only = items.first {
-                Text(only.displayName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            Button {
-                if let onClose {
-                    onClose()
-                } else {
-                    viewModel.showArtifactPanel = false
+                Button {
+                    if let onClose {
+                        onClose()
+                    } else {
+                        viewModel.showArtifactPanel = false
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(
+                            minWidth: iPhoneDuoChromeMetrics.headerButtonSide,
+                            minHeight: iPhoneDuoChromeMetrics.headerButtonSide
+                        )
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
-                    .frame(
-                        minWidth: iPhoneDuoChromeMetrics.headerButtonSide,
-                        minHeight: iPhoneDuoChromeMetrics.headerButtonSide
-                    )
-                    .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭 Canvas 预览")
+                .help("关闭预览")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭 Canvas 预览")
-            .help("关闭预览")
+            if artifactBearingSources.count > 1 {
+                sourceSwitcherStrip
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    /// 嵌入 `DuoWorkbenchHostView` 时只保留紧凑的 artifact 切换条，避免与工作台顶栏重复。
+    private var artifactBearingSources: [ArtifactSourceCandidate] {
+        sourceCandidates.filter(\.hasArtifacts)
+    }
+
+    @ViewBuilder
+    private var sourceSwitcherStrip: some View {
+        let sources = artifactBearingSources
+        if sources.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(sources) { candidate in
+                        let isSelected = candidate.id == selectedSourceID
+                        Button {
+                            selectedSourceID = candidate.id
+                            refresh(force: true)
+                        } label: {
+                            Text(candidate.pillLabel)
+                                .font(.caption2.weight(.bold))
+                                .lineLimit(1)
+                                .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.8))
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: isCompactClamshell ? 30 : 34)
+                                .background(
+                                    isSelected ? ConversationMode.direct.kownTint : Color.platformControlBackground.opacity(0.75),
+                                    in: Capsule()
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("kown.canvasSource.\(candidate.id)")
+                    }
+                }
+            }
+        } else if let active = sourceCandidates.first(where: { $0.id == selectedSourceID }),
+                  sourceCandidates.count > 1 {
+            Text(active.label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.platformControlBackground.opacity(0.7), in: Capsule())
+                .lineLimit(1)
+        }
+    }
+
+    /// 嵌入 `DuoWorkbenchHostView` 时只保留紧凑的多模型来源胶囊与 artifact 切换条，避免与工作台顶栏重复。
     private var embeddedBlockHeader: some View {
         HStack(spacing: 8) {
+            sourceSwitcherStrip
             if items.count > 1 {
                 Picker("", selection: Binding(
                     get: { selectedItemID ?? items.last?.id ?? .web(0) },
@@ -354,12 +731,13 @@ struct ArtifactPreviewPanel: View {
                 Label(only.displayName, systemImage: only.symbol)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 12)
+        .padding(.top, isCompactClamshell ? 4 : 8)
+        .padding(.bottom, isCompactClamshell ? 2 : 4)
     }
 
     /// 第二行工具栏:预览/源码切换 + 版本历史 + 手动保存。
@@ -413,8 +791,8 @@ struct ArtifactPreviewPanel: View {
                 .help("发布到 GitHub Pages…")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 12)
+        .padding(.bottom, isCompactClamshell ? 4 : 8)
     }
 
     /// 组装发布 sheet 的输入:当前展示的源码 → 自包含 HTML(浅色,公开页面),
@@ -483,6 +861,8 @@ struct ArtifactPreviewPanel: View {
         #if os(iOS)
         .textInputAutocapitalization(.never)
         #endif
+        .focused($focusedField, equals: .sourceEditor)
+        .kownSocialTextEditorKeyboardAccessory()
         .scrollContentBackground(.hidden)
         .padding(.horizontal, 8)
         .background(Color.platformTextBackground)
@@ -502,7 +882,8 @@ struct ArtifactPreviewPanel: View {
     // MARK: - 让 AI 修改
 
     private var aiReviseBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let buttonSide = iPhoneDuoChromeMetrics.headerButtonSide
+        return VStack(alignment: .leading, spacing: 6) {
             if let err = reviseError {
                 Text(err)
                     .font(.caption2)
@@ -514,6 +895,7 @@ struct ArtifactPreviewPanel: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.caption, design: .monospaced))
                     .lineLimit(1...3)
+                    .focused($focusedField, equals: .aiFocus)
             }
             HStack(spacing: 8) {
                 Button {
@@ -522,18 +904,23 @@ struct ArtifactPreviewPanel: View {
                 } label: {
                     Image(systemName: showFocusField ? "text.badge.minus" : "text.badge.plus")
                         .foregroundStyle(showFocusField ? ConversationMode.direct.kownTint : Color.secondary)
+                        .frame(minWidth: buttonSide, minHeight: buttonSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(showFocusField ? "隐藏重点片段输入框" : "附上要重点修改的源码片段")
                 .help("附上要重点修改的源码片段")
 
                 TextField("让 AI 修改这个 artifact…", text: $aiInstruction, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...3)
+                    .focused($focusedField, equals: .aiInstruction)
                     .onSubmit { sendAIRevision() }
 
                 if isRevising {
                     ProgressView()
                         .controlSize(.small)
+                        .frame(width: buttonSide, height: buttonSide)
                 } else {
                     Button {
                         sendAIRevision()
@@ -544,15 +931,18 @@ struct ArtifactPreviewPanel: View {
                                 aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !canEdit
                                     ? Color.secondary : ConversationMode.direct.kownTint
                             )
+                            .frame(minWidth: buttonSide, minHeight: buttonSide)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(aiInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !canEdit)
+                    .accessibilityLabel("发送修改要求")
                     .help("发送修改要求(结果作为新版本,不进对话)")
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, isCompactClamshell ? 4 : 8)
     }
 
     @ViewBuilder
@@ -659,55 +1049,84 @@ struct ArtifactPreviewPanel: View {
         effectiveVersion?.source ?? currentItem?.source
     }
 
-    /// WebView 身份键:换会话 / 换 artifact / 换版本 / 流式结束(isClosed 翻转)/ 新一轮回答时,
-    /// 强制重建底层 WKWebView,避免**复用同一个 web view 在 reload 后渲染空白**
-    /// (用户反馈的「渲染一次之后就不渲染了」——抽取正常、面板非空,但 WebView 是白的)。
-    /// 流式增长 / 草稿防抖重渲染期间键保持不变,内容靠 `updateNSView` 增量 reload,不闪。
+    /// WebView 身份键:换会话 / 换来源 / 换 artifact / 换版本 / 新一轮回答时重建底层 WKWebView；
+    /// Mermaid 在流式闭合前后保持同一键以复用 3.2MB JS 壳页面，消除白闪。
     private var webViewKey: String {
         let convID = viewModel.selectedConversationID?.uuidString ?? "-"
         let turnCount = viewModel.selectedConversation?.turns.count ?? 0
+        let srcID = selectedSourceID ?? "-"
         let sel = currentItem.map { String($0.versionBlockID) } ?? "-1"
-        let closed = currentItem?.isClosed ?? false
+        let isMermaid = currentBlock?.kind == .mermaid
+        let closedPart = isMermaid ? "mmd" : String(currentItem?.isClosed ?? false)
         let ver = selectedVersionID?.uuidString ?? "latest\(versions.count)"
-        return "\(convID)|\(turnCount)|\(sel)|\(closed)|\(ver)"
+        return "\(convID)|\(turnCount)|\(srcID)|\(sel)|\(closedPart)|\(ver)"
     }
 
-    /// 取要预览的源文本:优先正在流式的首个 panel 回答,否则最近一轮的首份回答。
-    private var sourceText: String {
-        if let cfg = viewModel.providersForCurrentSend().panel.first,
-           let s = viewModel.liveStates[cfg.id], !s.text.isEmpty {
-            return s.text
-        }
-        if let conv = viewModel.selectedConversation, let turn = conv.turns.last,
-           let cfg = turn.orderedPanelConfigs.first {
-            return turn.responses[cfg.id.uuidString] ?? ""
-        }
-        return ""
-    }
-
-    /// `onChange` 用轻量 token 触发,避免每次 live flush 都让 SwiftUI 对整段回答做 String 等值比较。
+    /// `onChange` 用轻量 token 触发，覆盖全部流式模型及最近一轮所有模型/主席综合回复的字数变化。
     private var sourceToken: SourceToken {
         let convID = viewModel.selectedConversationID
-        if let cfg = viewModel.providersForCurrentSend().panel.first,
-           let state = viewModel.liveStates[cfg.id], !state.text.isEmpty {
-            return SourceToken(conversationID: convID, turnID: nil, providerID: cfg.id,
-                               charCount: state.charCount, isRunning: viewModel.isRunning)
+        if !viewModel.liveStates.isEmpty {
+            var total = 0
+            var count = 0
+            for state in viewModel.liveStates.values where !state.text.isEmpty {
+                total += state.charCount
+                count += 1
+            }
+            if count > 0 {
+                return SourceToken(
+                    conversationID: convID,
+                    turnID: nil,
+                    selectedSourceID: selectedSourceID,
+                    totalCharCount: total,
+                    sourceCount: count,
+                    isRunning: viewModel.isRunning
+                )
+            }
         }
-        if let turn = viewModel.selectedConversation?.turns.last,
-           let cfg = turn.orderedPanelConfigs.first {
-            let text = turn.responses[cfg.id.uuidString] ?? ""
-            return SourceToken(conversationID: convID, turnID: turn.id, providerID: cfg.id,
-                               charCount: text.utf16.count, isRunning: viewModel.isRunning)
+        if let turn = viewModel.selectedConversation?.turns.last {
+            var total = (turn.chairSummary?.utf16.count ?? 0) + (turn.synthesizedConclusion?.text.utf16.count ?? 0)
+            var count = (turn.chairSummary?.isEmpty == false ? 1 : 0) + (turn.synthesizedConclusion?.text.isEmpty == false ? 1 : 0)
+            for value in turn.responses.values where !value.isEmpty {
+                total += value.utf16.count
+                count += 1
+            }
+            return SourceToken(
+                conversationID: convID,
+                turnID: turn.id,
+                selectedSourceID: selectedSourceID,
+                totalCharCount: total,
+                sourceCount: count,
+                isRunning: viewModel.isRunning
+            )
         }
-        return SourceToken(conversationID: convID, turnID: nil, providerID: nil,
-                           charCount: 0, isRunning: viewModel.isRunning)
+        return SourceToken(
+            conversationID: convID,
+            turnID: nil,
+            selectedSourceID: selectedSourceID,
+            totalCharCount: 0,
+            sourceCount: 0,
+            isRunning: viewModel.isRunning
+        )
     }
 
     private func refresh(force: Bool) {
         lastRefreshAt = Date()
-        let text = sourceText
-        let hash = text.hashValue
-        guard force || hash != lastSourceHash else {
+        let candidates = ArtifactSourceCandidate.candidates(from: viewModel)
+        let resolvedID = ArtifactSourceCandidate.resolveSelectedID(
+            from: candidates,
+            preferredID: selectedSourceID
+        )
+        let candidatesChanged = (candidates != sourceCandidates) || (resolvedID != selectedSourceID)
+        if candidatesChanged {
+            sourceCandidates = candidates
+            selectedSourceID = resolvedID
+        }
+        let text = candidates.first(where: { $0.id == resolvedID })?.text ?? ""
+        var hasher = Hasher()
+        hasher.combine(resolvedID ?? "")
+        hasher.combine(text)
+        let hash = hasher.finalize()
+        guard force || candidatesChanged || hash != lastSourceHash else {
             // 文本没变,但可编辑性可能翻转(流式刚结束:liveStates → turn.responses 文本相同,
             // 而 isRunning 已变 false)→ 轻量同步持久化键,否则面板会一直停在「不可编辑」。
             if persistenceKey != activeKey {
@@ -801,9 +1220,16 @@ struct ArtifactPreviewPanel: View {
     private func rebuildHTML() {
         guard let block = currentBlock else {
             renderedHTML = ""
+            activeMermaidSource = nil
             return
         }
         let src = draftDirty ? draft : (baseSource ?? block.source)
+        if block.kind == .mermaid, ArtifactHTMLBuilder.mermaidJS != nil {
+            activeMermaidSource = src
+            renderedHTML = ""
+            return
+        }
+        activeMermaidSource = nil
         let effective = ArtifactBlock(id: block.id, kind: block.kind, source: src, isClosed: block.isClosed)
         renderedHTML = ArtifactHTMLBuilder.document(for: effective, dark: colorScheme == .dark)
     }

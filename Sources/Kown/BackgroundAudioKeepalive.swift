@@ -39,9 +39,25 @@ final class BackgroundAudioKeepalive {
         ended && shouldResumeOption && keepaliveWanted
     }
 
+    /// 播客正在播放时天然持有 `.playback` 后台音频会话，静音保活绝不抢占/覆盖其 `AVAudioSession` 分类。
+    nonisolated static func shouldAcquireKeepaliveSession(isPodcastPlaying: Bool) -> Bool {
+        !isPodcastPlaying
+    }
+
+    /// SSE 结束停止保活时：若双人播客仍在播放，绝不调用 `setActive(false)` 掐断播客共享音频会话。
+    nonisolated static func shouldDeactivateSharedSessionOnStop(
+        wasKeepaliveActive: Bool,
+        isPodcastPlaying: Bool
+    ) -> Bool {
+        wasKeepaliveActive && !isPodcastPlaying
+    }
+
     func start() {
         #if os(iOS)
         guard player == nil else { return }
+        guard Self.shouldAcquireKeepaliveSession(isPodcastPlaying: PodcastPlayerController.shared.isPlaying) else {
+            return
+        }
         installInterruptionObserverIfNeeded()
         do {
             let session = AVAudioSession.sharedInstance()
@@ -69,6 +85,10 @@ final class BackgroundAudioKeepalive {
         player = nil
         guard wasActive else { return }
         sessionActivatedBySelf = false
+        guard Self.shouldDeactivateSharedSessionOnStop(
+            wasKeepaliveActive: wasActive,
+            isPodcastPlaying: PodcastPlayerController.shared.isPlaying
+        ) else { return }
         // 带 .notifyOthersOnDeactivation:被 mixWithOthers 压低音量的音乐/播客能及时恢复。
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         #endif
@@ -95,6 +115,7 @@ final class BackgroundAudioKeepalive {
     }
 
     private func handleInterruption(ended: Bool, shouldResume: Bool) {
+        guard !PodcastPlayerController.shared.isPlaying else { return }
         guard Self.shouldResumeAfterInterruption(
             ended: ended,
             shouldResumeOption: shouldResume,

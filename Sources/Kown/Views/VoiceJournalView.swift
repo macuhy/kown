@@ -8,8 +8,11 @@ import SwiftUI
 /// CPU / 并发:转写走 `SpeechRecognizer`(其自身在后台线程回调、主线程发布);
 /// 打标 + 入库走 `AppViewModel.saveVoiceJournal`(后台流式 + actor 预索引),不阻塞 UI。
 struct VoiceJournalView: View {
+    private static let awakeToken = "kown.voiceDictation.voiceJournal"
+
     @Bindable var viewModel: AppViewModel
     @StateObject private var recognizer = SpeechRecognizer.shared
+    @Environment(\.duoLayoutContext) private var duoContext
 
     @State private var transcript = ""
     @State private var recordingBase = ""
@@ -20,13 +23,14 @@ struct VoiceJournalView: View {
     private let tint = Color(red: 0.30, green: 0.50, blue: 0.90)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let base = VStack(alignment: .leading, spacing: 14) {
             header
             recordCard
             transcriptCard
             if let result = lastResult { savedCard(result) }
             recentCard
         }
+        .background(Color.platformWindowBackground.ignoresSafeArea())
         .alert("出错了", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -36,6 +40,27 @@ struct VoiceJournalView: View {
         .onChange(of: recognizer.lastError) { _, new in
             if let new, !new.isEmpty { errorMessage = new }
         }
+        .onChange(of: recognizer.isRecording) { _, recording in
+            if recording {
+                DuoScreenAwakeGuard.acquire(Self.awakeToken)
+            } else {
+                DuoScreenAwakeGuard.release(Self.awakeToken)
+            }
+        }
+        .onDisappear {
+            DuoScreenAwakeGuard.release(Self.awakeToken)
+        }
+        .kownEraseToAnyView()
+
+        #if os(iOS)
+        if duoContext.isOuterCompact {
+            base.reclaimsStatusColumn()
+        } else {
+            base
+        }
+        #else
+        base
+        #endif
     }
 
     // MARK: - 头部
@@ -114,6 +139,7 @@ struct VoiceJournalView: View {
                 .font(.callout)
                 .frame(minHeight: 120, maxHeight: 220)
                 .padding(6)
+                .kownSocialTextEditorKeyboardAccessory()
                 .background(Color.platformControlBackground.opacity(0.5),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             #endif

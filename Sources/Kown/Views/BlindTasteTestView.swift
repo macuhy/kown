@@ -119,6 +119,24 @@ final class BlindTasteRunner {
     }
 }
 
+/// 个人口味盲测双栏布局策略（纯函数，可直接单测）。
+enum BlindTasteLayoutPolicy {
+    /// 951×669 竖直折痕展开态使用 24pt 折痕双栏；669×951 竖屏与 466×678 外屏强制单列；桌面宽屏 ≥ 720pt 并排。
+    static func usesSideBySide(duoContext: iPhoneDuoLayoutContext, availableWidth: CGFloat) -> Bool {
+        if duoContext.isInnerUnfolded {
+            return duoContext.hasVerticalHinge
+        }
+        if duoContext.isOuterCompact {
+            return false
+        }
+        return availableWidth >= 720
+    }
+
+    static func columnSpacing(duoContext: iPhoneDuoLayoutContext) -> CGFloat {
+        duoContext.hasVerticalHinge ? duoContext.hingeGutter : 12
+    }
+}
+
 /// 个人口味盲测:同一问题两个匿名模型出答案,用户亲自选更好的那个 → 累积成个人偏好画像。
 /// Direct「用我的偏好」路由(`PreferenceRouter`)就吃这份画像。自包含:输入 + 双栏匿名答案 +
 /// 裁决 + 身份揭示 + 偏好榜全在本文件。可作设置页(routing tab)或 sheet 入口。
@@ -128,6 +146,8 @@ struct BlindTasteTestView: View {
     @State private var runner = BlindTasteRunner()
     @State private var input: String = ""
     @State private var profile = PreferenceProfileStore.shared
+    @Environment(\.duoLayoutContext) private var duoContext
+    @State private var containerWidth: CGFloat = 0
 
     private let tint = Color(red: 0.46, green: 0.40, blue: 0.90)
     private let aColor = Color(red: 0.24, green: 0.56, blue: 0.90)
@@ -139,7 +159,7 @@ struct BlindTasteTestView: View {
     }
 
     var body: some View {
-        ScrollView {
+        let content = ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroCard
                 inputCard
@@ -149,11 +169,30 @@ struct BlindTasteTestView: View {
                 profileCard
             }
             .padding(contentPadding)
-            .frame(maxWidth: 900, alignment: .topLeading)
+            .frame(maxWidth: duoContext.isInnerUnfolded ? .infinity : 900, alignment: .top)
+            .frame(maxWidth: .infinity)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(containerWidth - newWidth) >= 1 {
+                containerWidth = newWidth
+            }
         }
         #if os(iOS)
         .background(Color.platformWindowBackground.ignoresSafeArea())
         .scrollIndicators(.hidden)
+        #endif
+        .kownEraseToAnyView()
+
+        #if os(iOS)
+        if duoContext.isOuterCompact {
+            content.reclaimsStatusColumn()
+        } else {
+            content
+        }
+        #else
+        content
         #endif
     }
 
@@ -206,6 +245,7 @@ struct BlindTasteTestView: View {
                 .font(.body)
                 .frame(minHeight: 80, maxHeight: 160)
                 .padding(8)
+                .kownSocialTextEditorKeyboardAccessory()
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
@@ -252,13 +292,19 @@ struct BlindTasteTestView: View {
     @ViewBuilder
     private var arena: some View {
         if let sa = runner.sideA, let sb = runner.sideB {
+            let sideBySide = BlindTasteLayoutPolicy.usesSideBySide(
+                duoContext: duoContext,
+                availableWidth: containerWidth
+            )
+            let colSpacing = BlindTasteLayoutPolicy.columnSpacing(duoContext: duoContext)
             VStack(alignment: .leading, spacing: 12) {
-                // 双栏匿名答案(宽屏并排,窄屏堆叠)。
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 12) {
+                // 951×669 竖直折痕严格以 24pt 折痕槽双栏；669×951 与 466×678 强制单列纵向堆叠。
+                if sideBySide {
+                    HStack(alignment: .top, spacing: colSpacing) {
                         answerColumn(side: sa, label: "模型 A", color: aColor)
                         answerColumn(side: sb, label: "模型 B", color: bColor)
                     }
+                } else {
                     VStack(spacing: 12) {
                         answerColumn(side: sa, label: "模型 A", color: aColor)
                         answerColumn(side: sb, label: "模型 B", color: bColor)

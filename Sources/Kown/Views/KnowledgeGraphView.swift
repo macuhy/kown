@@ -8,12 +8,17 @@ import SwiftUI
 struct KnowledgeGraphView: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
 
     @State private var graph: KnowledgeGraph = KnowledgeGraph(nodes: [], edges: [])
     @State private var positions: [String: CGPoint] = [:]
     @State private var loading = true
     @State private var selectedNodeID: String?
     @State private var threshold: Double = Double(KnowledgeGraphService.defaultThreshold)
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var baseZoomScale: CGFloat = 1.0
+    @State private var showThresholdPopover = false
+    @State private var copiedNodeToast: String?
 
     /// 是否打开知识库(点知识节点时)。
     @State private var openKnowledge = false
@@ -21,9 +26,23 @@ struct KnowledgeGraphView: View {
     /// 图谱可见区域的大小。折叠、旋转或拉伸窗口后重新排一次节点。
     @State private var viewportSize: CGSize = .zero
 
+    private static let minZoom: CGFloat = 0.5
+    private static let maxZoom: CGFloat = 2.4
+
     /// 画布大小。节点少时正好铺满可见区域，节点多时再放大并允许滚动。
     private var canvasSize: CGSize {
         KnowledgeGraphLayout.canvasSize(viewport: viewportSize, nodeCount: graph.nodes.count)
+    }
+
+    /// 结合当前相似度阈值过滤后的边集合（支持 iOS/macOS 即时减噪）。
+    private var visibleEdges: [GraphEdge] {
+        let minWeight = Float(threshold)
+        return graph.edges.filter { $0.weight >= minWeight }
+    }
+
+    private var selectedNode: GraphNode? {
+        guard let id = selectedNodeID else { return nil }
+        return graph.nodes.first(where: { $0.id == id })
     }
 
     var body: some View {
@@ -43,10 +62,14 @@ struct KnowledgeGraphView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-                    ToolbarItem(placement: .cancellationAction) { rebuildButton }
+                    ToolbarItemGroup(placement: .cancellationAction) {
+                        rebuildButton
+                        iosThresholdButton
+                    }
                 }
                 .toolbarBackground(.hidden, for: .navigationBar)
         }
+        .reclaimsStatusColumn()
         #else
         VStack(spacing: 0) {
             titleBar
@@ -93,7 +116,7 @@ struct KnowledgeGraphView: View {
 
     private var subtitleText: String {
         if loading { return "正在计算关系…" }
-        return "\(graph.nodes.count) 个节点 · \(graph.edges.count) 条关联 · \(graph.connectedNodeCount) 个相连"
+        return "\(graph.nodes.count) 个节点 · \(visibleEdges.count) 条关联 · \(graph.connectedNodeCount) 个相连"
     }
 
     private var rebuildButton: some View {
@@ -131,6 +154,39 @@ struct KnowledgeGraphView: View {
     }
     #else
     private var thresholdControl: some View { EmptyView() }
+
+    private var iosThresholdButton: some View {
+        Button {
+            showThresholdPopover.toggle()
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(minWidth: iPhoneDuoChromeMetrics.headerButtonSide, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("调整关联相似度阈值，当前 \(String(format: "%.2f", threshold))")
+        .popover(isPresented: $showThresholdPopover) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("关联相似度阈值")
+                        .font(.subheadline.weight(.bold))
+                    Spacer()
+                    Text(threshold, format: .number.precision(.fractionLength(2)))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(tint)
+                }
+                Slider(value: $threshold, in: 0.40...0.80, step: 0.05)
+                Text("调高阈值可过滤弱连线，让高密度知识图谱更清晰。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(minWidth: 250)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
     #endif
 
     @ViewBuilder
@@ -140,32 +196,204 @@ struct KnowledgeGraphView: View {
         } else if graph.nodes.count < 2 {
             emptyState
         } else {
-            // 节点多到放不下时先停在画布正中，不会只看到左上角。
-            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+            let scaledW = canvasSize.width * zoomScale
+            let scaledH = canvasSize.height * zoomScale
+            let scrollStage = ScrollView([.horizontal, .vertical], showsIndicators: true) {
                 graphCanvas
-                    .frame(width: canvasSize.width, height: canvasSize.height)
+                    .scaleEffect(zoomScale, anchor: .topLeading)
+                    .frame(width: scaledW, height: scaledH, alignment: .topLeading)
             }
             .defaultScrollAnchor(.center)
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { value in
+                        zoomScale = KnowledgeGraphLayout.clampedZoom(baseZoomScale * value.magnification)
+                    }
+                    .onEnded { _ in
+                        baseZoomScale = zoomScale
+                    }
+            )
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
             } action: { size in
                 guard viewportSize != size else { return }
                 viewportSize = size
-                positions = Self.computeLayout(graph: graph, canvas: canvasSize)
+                recomputeNodePositions()
             }
-            // 图例单独占一行，最下面的节点不会被它盖住。
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                legend.frame(maxWidth: .infinity)
+            .onChange(of: duoContext.hasVerticalHinge) { _, _ in
+                recomputeNodePositions()
             }
-            .background(backdrop)
+            .kownEraseToAnyView()
+
+            scrollStage
+                .overlay(alignment: .bottomTrailing) {
+                    zoomControlCapsule
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 8) {
+                        if let node = selectedNode {
+                            selectedNodeDetailCard(node)
+                                .padding(.horizontal, 14)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        legend.frame(maxWidth: .infinity)
+                    }
+                }
+                .background(backdrop)
         }
+    }
+
+    private var zoomControlCapsule: some View {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        return HStack(spacing: 2) {
+            Button {
+                applyZoom(zoomScale - 0.25)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption.weight(.bold))
+                    .frame(width: side, height: side)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("缩小图谱")
+
+            Button {
+                applyZoom(1.0)
+            } label: {
+                Text("\(Int((zoomScale * 100).rounded()))%")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: side)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("重置图谱缩放为 100%")
+
+            Button {
+                applyZoom(zoomScale + 0.25)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.bold))
+                    .frame(width: side, height: side)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("放大图谱")
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+        }
+        .accessibilityIdentifier("kown.knowledgeGraphZoomControls")
+    }
+
+    private func applyZoom(_ next: CGFloat) {
+        let clamped = KnowledgeGraphLayout.clampedZoom(next)
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            zoomScale = clamped
+            baseZoomScale = clamped
+        }
+    }
+
+    private func selectedNodeDetailCard(_ node: GraphNode) -> some View {
+        let color = kindColor(node.kind)
+        let degree = degreeOf(node.id)
+        let snippet = node.embedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let side = iPhoneDuoChromeMetrics.findControlButtonSide
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: kindIcon(node.kind))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(color, in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(node.title)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(2)
+                    Text("\(node.subtitle) · \(degree) 条关联")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    selectedNodeID = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: side, height: side)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭节点详情")
+            }
+
+            if !snippet.isEmpty {
+                Text(snippet)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+
+            HStack(spacing: 8) {
+                if node.kind == .conversation || node.kind == .knowledge {
+                    Button {
+                        activate(node)
+                    } label: {
+                        Label(node.kind == .conversation ? "跳转到对话" : "打开知识库", systemImage: "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: side)
+                            .background(color, in: Capsule())
+                            .foregroundStyle(.white)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    let quote = snippet.isEmpty ? node.title : "\(node.title)：\(String(snippet.prefix(240)))"
+                    Platform.copyText(quote)
+                    copiedNodeToast = "已复制节点内容"
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.8))
+                        if copiedNodeToast == "已复制节点内容" { copiedNodeToast = nil }
+                    }
+                } label: {
+                    Label(copiedNodeToast ?? "复制内容", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: side)
+                        .background(Color.platformControlBackground.opacity(0.85), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(color.opacity(0.28), lineWidth: 1)
+        }
+        .accessibilityIdentifier("kown.knowledgeGraphNodeDetailCard")
     }
 
     private var graphCanvas: some View {
         ZStack(alignment: .topLeading) {
             // 边:相似度越高线越亮越粗。点击穿透到节点。
             Canvas { ctx, _ in
-                for edge in graph.edges {
+                for edge in visibleEdges {
                     guard let p1 = positions[edge.a], let p2 = positions[edge.b] else { continue }
                     let highlighted = selectedNodeID == edge.a || selectedNodeID == edge.b
                     let strength = Double(max(0, min(1, (edge.weight - 0.4) / 0.4)))
@@ -229,7 +457,7 @@ struct KnowledgeGraphView: View {
                     .frame(width: 110)
                     .fixedSize(horizontal: false, vertical: true)
                 if selected {
-                    Text(node.subtitle + " · 点击打开")
+                    Text(node.kind == .memory ? "\(node.subtitle) · 下方查看详情" : "\(node.subtitle) · 点击打开")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -308,21 +536,33 @@ struct KnowledgeGraphView: View {
         case .knowledge:
             openKnowledge = true
         case .memory:
-            break   // 记忆无独立详情页,仅高亮其关联
+            selectedNodeID = node.id
         }
     }
 
     private func degreeOf(_ id: String) -> Int {
-        graph.edges.reduce(0) { $0 + (($1.a == id || $1.b == id) ? 1 : 0) }
+        visibleEdges.reduce(0) { $0 + (($1.a == id || $1.b == id) ? 1 : 0) }
     }
 
     // MARK: - 重算 + 布局
+
+    private func recomputeNodePositions() {
+        positions = Self.computeLayout(
+            graph: graph,
+            canvas: canvasSize,
+            avoidVerticalHinge: duoContext.hasVerticalHinge
+        )
+    }
 
     private func rebuild(force: Bool) async {
         loading = true
         let g = await viewModel.buildKnowledgeGraph(force: force)
         let canvas = KnowledgeGraphLayout.canvasSize(viewport: viewportSize, nodeCount: g.nodes.count)
-        let layout = Self.computeLayout(graph: g, canvas: canvas)
+        let layout = Self.computeLayout(
+            graph: g,
+            canvas: canvas,
+            avoidVerticalHinge: duoContext.hasVerticalHinge
+        )
         graph = g
         positions = layout
         selectedNodeID = nil
@@ -364,6 +604,22 @@ enum KnowledgeGraphLayout {
     /// 每个节点连同名称大约占用的面积。
     static let areaPerNode: CGFloat = 12_000
 
+    /// 缩放倍率下限 / 上限与安全钳制（纯函数，供手势与按钮共用）。
+    static let minZoomScale: CGFloat = 0.5
+    static let maxZoomScale: CGFloat = 2.4
+
+    static func clampedZoom(_ scale: CGFloat) -> CGFloat {
+        guard scale.isFinite, scale > 0 else { return 1.0 }
+        return min(maxZoomScale, max(minZoomScale, scale))
+    }
+
+    /// 边缘防裁切留白常量（容纳最大 72pt 节点圆 + 110pt 宽 3 行标题 + 副标题）。
+    static let horizontalMargin: CGFloat = 72
+    static let topMargin: CGFloat = 56
+    static let bottomMargin: CGFloat = 92
+    /// 951×669 竖直折痕排斥半宽（确保圆心与标签避开中央 24pt 物理折痕槽）。
+    static let defaultVerticalHingeHalfClearance: CGFloat = 36
+
     /// 节点放得下时返回可见区域本身，节点整体居中。放不下时按原来的宽高比放大。
     static func canvasSize(viewport: CGSize, nodeCount: Int) -> CGSize {
         guard viewport.width > 1, viewport.height > 1,
@@ -380,12 +636,21 @@ extension KnowledgeGraphView {
     /// 确定性布局:三类节点各占一条同心环带(知识内环 / 对话中环 / 记忆外环),
     /// 然后做少量弹簧松弛(相连节点相互靠拢、所有节点相互排斥)让相关簇聚拢。
     /// 一次性算完(非每帧),迭代数固定,O(节点² + 边×迭代),节点已在 actor 端截断,开销可控。
-    static func computeLayout(graph: KnowledgeGraph, canvas: CGSize) -> [String: CGPoint] {
+    static func computeLayout(
+        graph: KnowledgeGraph,
+        canvas: CGSize,
+        avoidVerticalHinge: Bool = false,
+        hingeHalfClearance: CGFloat = KnowledgeGraphLayout.defaultVerticalHingeHalfClearance
+    ) -> [String: CGPoint] {
         let nodes = graph.nodes
         guard !nodes.isEmpty else { return [:] }
         let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+        let minX = min(KnowledgeGraphLayout.horizontalMargin, max(16, canvas.width * 0.25))
+        let maxX = max(minX, canvas.width - minX)
+        let minY = min(KnowledgeGraphLayout.topMargin, max(16, canvas.height * 0.20))
+        let maxY = max(minY, canvas.height - min(KnowledgeGraphLayout.bottomMargin, max(24, canvas.height * 0.28)))
         // 外屏横屏的画布很矮，半径至少留 40 点，节点不会全部叠在正中。
-        let maxR = max(40, min(canvas.width, canvas.height) / 2 - 80)
+        let maxR = max(40, min(maxX - center.x, maxY - center.y))
 
         // 1) 初始位置:按类型分环,环内均匀铺角度(稳定、可复现)。
         let byKind: [GraphNodeKind: [GraphNode]] = Dictionary(grouping: nodes, by: \.kind)
@@ -412,6 +677,7 @@ extension KnowledgeGraphView {
         let iterations = 60
         let kRepel: CGFloat = 9000      // 排斥强度
         let kAttract: CGFloat = 0.012   // 吸引强度
+        let safeHingeHalf = max(0, hingeHalfClearance)
         for _ in 0..<iterations {
             var disp: [String: CGVector] = [:]
             // 排斥(O(n²),n 已截断)。
@@ -422,11 +688,20 @@ extension KnowledgeGraphView {
                     guard let pj = pos[ids[j]] else { continue }
                     var ddx = pi.x - pj.x, ddy = pi.y - pj.y
                     var dist2 = ddx * ddx + ddy * ddy
-                    if dist2 < 1 { dist2 = 1; ddx = CGFloat.random(in: -1...1); ddy = CGFloat.random(in: -1...1) }
+                    if dist2 < 1 { dist2 = 1; ddx = (i < j ? -1 : 1); ddy = (i.isMultiple(of: 2) ? 1 : -1) }
                     let force = kRepel / dist2
                     let dist = max(1, dist2.squareRoot())
                     dx += ddx / dist * force
                     dy += ddy / dist * force
+                }
+                if avoidVerticalHinge && safeHingeHalf > 0 {
+                    let offsetFromHinge = pi.x - center.x
+                    if abs(offsetFromHinge) < safeHingeHalf {
+                        let direction: CGFloat = offsetFromHinge == 0
+                            ? (i.isMultiple(of: 2) ? -1 : 1)
+                            : (offsetFromHinge < 0 ? -1 : 1)
+                        dx += direction * (safeHingeHalf - abs(offsetFromHinge)) * 0.65
+                    }
                 }
                 disp[ids[i]] = CGVector(dx: dx, dy: dy)
             }
@@ -440,14 +715,23 @@ extension KnowledgeGraphView {
                 disp[e.b]?.dx -= ddx * pull
                 disp[e.b]?.dy -= ddy * pull
             }
-            // 应用位移(限幅,避免抖飞),并夹回画布内。
-            for id in ids {
+            // 应用位移(限幅,避免抖飞),并夹回安全边距内（容纳最大节点圆与 3 行标签）。
+            for (index, id) in ids.enumerated() {
                 guard var p = pos[id], let d = disp[id] else { continue }
                 let cap: CGFloat = 18
                 p.x += max(-cap, min(cap, d.dx))
                 p.y += max(-cap, min(cap, d.dy))
-                p.x = max(60, min(canvas.width - 60, p.x))
-                p.y = max(60, min(canvas.height - 60, p.y))
+                p.x = max(minX, min(maxX, p.x))
+                p.y = max(minY, min(maxY, p.y))
+                if avoidVerticalHinge && safeHingeHalf > 0 && (maxX - minX) > safeHingeHalf * 2.5 {
+                    let offset = p.x - center.x
+                    if abs(offset) < safeHingeHalf {
+                        let goLeft = offset < 0 || (offset == 0 && index.isMultiple(of: 2))
+                        p.x = goLeft
+                            ? max(minX, center.x - safeHingeHalf)
+                            : min(maxX, center.x + safeHingeHalf)
+                    }
+                }
                 pos[id] = p
             }
         }

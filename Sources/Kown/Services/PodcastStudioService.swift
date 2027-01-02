@@ -1,5 +1,65 @@
 import Foundation
 @preconcurrency import AVFoundation
+#if os(iOS)
+import MediaPlayer
+#endif
+
+// MARK: - 播客音频会话与锁屏元数据策略（纯函数，跨平台可直接单测）
+
+/// 锁屏 / 控制中心 Now Playing 快照模型（跨平台纯值类型，供 iOS `MPNowPlayingInfoCenter` 与 macOS 单测共用）。
+struct PodcastNowPlayingSnapshot: Equatable, Sendable {
+    let title: String
+    let artist: String
+    let duration: TimeInterval
+    let elapsedTime: TimeInterval
+    let playbackRate: Float
+    let isPlaying: Bool
+
+    var effectiveNowPlayingRate: Double {
+        isPlaying ? Double(playbackRate) : 0.0
+    }
+}
+
+enum PodcastAudioSessionPolicy {
+    /// 来电/Siri 打断结束后是否自动续播播客。
+    static func shouldResumeAfterInterruption(
+        ended: Bool,
+        shouldResumeOption: Bool,
+        wasPlayingBeforeInterruption: Bool
+    ) -> Bool {
+        ended && shouldResumeOption && wasPlayingBeforeInterruption
+    }
+
+    /// 音频输出路由变化（如拔出有线耳机、摘下/断开 AirPods）时是否应立即暂停防外放。
+    static func shouldPauseForOldDeviceUnavailable(isOldDeviceUnavailable: Bool, isPlaying: Bool) -> Bool {
+        isOldDeviceUnavailable && isPlaying
+    }
+
+    /// 组装锁屏 / 控制中心元数据；无当前剧集时返回 nil 表示清空 Now Playing。
+    static func buildNowPlayingSnapshot(
+        episode: PodcastEpisode?,
+        currentChapterTitle: String?,
+        duration: TimeInterval,
+        currentTime: TimeInterval,
+        playbackRate: Float,
+        isPlaying: Bool
+    ) -> PodcastNowPlayingSnapshot? {
+        guard let episode else { return nil }
+        let safeDuration = max(0, duration.isFinite ? duration : 0)
+        let safeElapsed = max(0, min(currentTime.isFinite ? currentTime : 0, safeDuration > 0 ? safeDuration : max(0, currentTime)))
+        let subtitle = (currentChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? currentChapterTitle!
+            : "Kown 双人播客简报"
+        return PodcastNowPlayingSnapshot(
+            title: episode.title,
+            artist: subtitle,
+            duration: safeDuration,
+            elapsedTime: safeElapsed,
+            playbackRate: playbackRate,
+            isPlaying: isPlaying
+        )
+    }
+}
 
 // MARK: - 双人播客简报数据模型
 
@@ -646,6 +706,7 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
         didSet {
             player?.enableRate = true
             player?.rate = playbackRate
+            updateNowPlayingInfo()
         }
     }
     @Published private(set) var activeLineIndex: Int?
@@ -656,6 +717,13 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var generateTask: Task<Void, Never>?
+    #if os(iOS)
+    private var remoteCommandsRegistered = false
+    private var audioObserversInstalled = false
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private var wasPlayingBeforeInterruption = false
+    #endif
 
     private var episodesIndexURL: URL {
         PodcastStudioService.podcastDir.appendingPathComponent("episodes.json")
@@ -744,8 +812,9 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
         let url = PodcastStudioService.audioURL(for: episode)
         do {
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-            try? AVAudioSession.sharedInstance().setActive(true)
+            activatePodcastAudioSession()
+            registerRemoteCommandsIfNeeded()
+            installAudioSessionObserversIfNeeded()
             #endif
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = self
@@ -754,6 +823,7 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
             p.prepareToPlay()
             player = p
             if p.duration > 0 { duration = p.duration }
+            updateNowPlayingInfo()
             if autoPlay { play() }
         } catch {
             errorMessage = "无法加载播客音频：\(error.localizedDescription)"
@@ -773,17 +843,24 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
             if let ep = currentEpisode { loadEpisode(ep, autoPlay: true) }
             return
         }
+        #if os(iOS)
+        activatePodcastAudioSession()
+        registerRemoteCommandsIfNeeded()
+        installAudioSessionObserversIfNeeded()
+        #endif
         p.enableRate = true
         p.rate = playbackRate
         p.play()
         isPlaying = true
         startTimer()
+        updateNowPlayingInfo()
     }
 
     func pause() {
         player?.pause()
         isPlaying = false
         stopTimer()
+        updateNowPlayingInfo()
     }
 
     func stopPlayback() {
@@ -791,6 +868,17 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
         player?.stop()
         player = nil
         isPlaying = false
+        updateNowPlayingInfo()
+    }
+
+    /// 关闭全局迷你播客条：停止播放、清空当前剧集并释放锁屏 Now Playing 卡片。
+    func dismissPlayer() {
+        stopPlayback()
+        currentEpisode = nil
+        currentTime = 0
+        duration = 0
+        activeLineIndex = nil
+        updateNowPlayingInfo()
     }
 
     func seek(to time: TimeInterval) {
@@ -798,6 +886,7 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
         player?.currentTime = clamped
         currentTime = clamped
         syncActiveLine()
+        updateNowPlayingInfo()
     }
 
     func jumpToChapter(_ chapter: PodcastChapter) {
@@ -854,6 +943,156 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
             self.isPlaying = false
             self.stopTimer()
             self.currentTime = self.duration
+            self.updateNowPlayingInfo()
         }
     }
+
+    // MARK: - iOS 锁屏 / 控制中心 Now Playing 与音频会话中断/拔耳机治理
+
+    private func updateNowPlayingInfo() {
+        #if os(iOS)
+        let snapshot = PodcastAudioSessionPolicy.buildNowPlayingSnapshot(
+            episode: currentEpisode,
+            currentChapterTitle: currentChapter()?.title,
+            duration: duration,
+            currentTime: currentTime,
+            playbackRate: playbackRate,
+            isPlaying: isPlaying
+        )
+        guard let snapshot else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: snapshot.title,
+            MPMediaItemPropertyArtist: snapshot.artist,
+            MPMediaItemPropertyPlaybackDuration: snapshot.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.elapsedTime,
+            MPNowPlayingInfoPropertyPlaybackRate: snapshot.effectiveNowPlayingRate,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+        ]
+        #endif
+    }
+
+    #if os(iOS)
+    private func activatePodcastAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        // 移除 .mixWithOthers，采用 .playback + .spokenAudio，才能向 iOS 声明锁屏与控制中心 Now Playing 所有权。
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+        try? session.setActive(true)
+    }
+
+    private func registerRemoteCommandsIfNeeded() {
+        guard !remoteCommandsRegistered else { return }
+        remoteCommandsRegistered = true
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.play() }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.pause() }
+            return .success
+        }
+
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.togglePlayPause() }
+            return .success
+        }
+
+        center.skipForwardCommand.isEnabled = true
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.seek(to: self.currentTime + 15)
+            }
+            return .success
+        }
+
+        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.seek(to: self.currentTime - 15)
+            }
+            return .success
+        }
+
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let target = positionEvent.positionTime
+            Task { @MainActor [weak self] in
+                self?.seek(to: target)
+            }
+            return .success
+        }
+    }
+
+    private func installAudioSessionObserversIfNeeded() {
+        guard !audioObserversInstalled else { return }
+        audioObserversInstalled = true
+        let session = AVAudioSession.sharedInstance()
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    if self.isPlaying {
+                        self.pause()
+                    }
+                case .ended:
+                    let resume = PodcastAudioSessionPolicy.shouldResumeAfterInterruption(
+                        ended: true,
+                        shouldResumeOption: shouldResume,
+                        wasPlayingBeforeInterruption: self.wasPlayingBeforeInterruption
+                    )
+                    self.wasPlayingBeforeInterruption = false
+                    if resume {
+                        self.play()
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let isOldUnavailable = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) == .oldDeviceUnavailable
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if PodcastAudioSessionPolicy.shouldPauseForOldDeviceUnavailable(
+                    isOldDeviceUnavailable: isOldUnavailable,
+                    isPlaying: self.isPlaying
+                ) {
+                    self.pause()
+                }
+            }
+        }
+    }
+    #endif
 }

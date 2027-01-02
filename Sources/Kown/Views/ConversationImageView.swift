@@ -5,17 +5,66 @@ import AppKit
 import UIKit
 #endif
 
+/// 多模型生图画廊与拉帘对比的 Duo 折痕排版策略（纯函数，可直接单测）。
+enum ImageArenaDuoLayoutPolicy {
+    struct GridSpec: Equatable, Sendable {
+        let columns: Int
+        let spacing: CGFloat
+    }
+
+    static func gridSpec(
+        orderCount: Int,
+        duoContext: iPhoneDuoLayoutContext,
+        containerWidth: CGFloat,
+        embeddedInHalfPane: Bool
+    ) -> GridSpec {
+        guard orderCount > 1 else {
+            return GridSpec(columns: 1, spacing: 12)
+        }
+        if !embeddedInHalfPane && duoContext.isInnerUnfolded && duoContext.hasVerticalHinge {
+            return GridSpec(columns: 2, spacing: duoContext.hingeGutter)
+        }
+        if embeddedInHalfPane {
+            if containerWidth >= 420 && orderCount >= 2 {
+                return GridSpec(columns: 2, spacing: 10)
+            }
+            return GridSpec(columns: 1, spacing: 12)
+        }
+        if duoContext.isOuterCompact || (containerWidth > 0 && containerWidth < 460) {
+            return GridSpec(columns: 1, spacing: 12)
+        }
+        if duoContext.isInnerUnfolded {
+            return GridSpec(columns: 2, spacing: 14)
+        }
+        let usable = containerWidth > 0 ? containerWidth : 720
+        let cols = max(2, min(orderCount, Int((usable + 16) / 300)))
+        return GridSpec(columns: cols, spacing: 16)
+    }
+
+    /// 951×669 竖直折痕下将拉帘默认分割线偏置至 0.38（避开 0.5 物理折痕槽）。
+    static func initialCompareSplitRatio(hasVerticalHinge: Bool) -> CGFloat {
+        hasVerticalHinge ? 0.38 : 0.50
+    }
+}
+
 /// 渲染对话里的一张图片缩略图。
 /// 从 `ConversationImageStore` 异步加载;对端首次是 iCloud 占位文件时触发下载并轮询重试。
-/// 点击放大全屏查看，并支持「以此图继续微调」。
+/// 点击放大全屏查看（支持双指缩放、双击放大与拖拽），并支持「以此图继续微调」。
 struct ConversationImageView: View {
     let image: TurnImage
     var maxThumb: CGFloat = 150
+    /// 设为 true 时充满卡片宽度按原图比例铺开（用于生图对比卡片，替代 150pt 小邮票）。
+    var fillsContainerWidth: Bool = false
     var onRefine: ((TurnImage) -> Void)? = nil
 
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
     @State private var data: Data?
     @State private var failed = false
     @State private var showFull = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var baseZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
 
     private var aspect: CGFloat {
         guard image.pixelWidth > 0, image.pixelHeight > 0 else { return 1 }
@@ -24,24 +73,52 @@ struct ConversationImageView: View {
     private var thumbW: CGFloat { aspect >= 1 ? maxThumb : max(48, maxThumb * aspect) }
     private var thumbH: CGFloat { aspect >= 1 ? max(48, maxThumb / aspect) : maxThumb }
 
+    private var trailingStatusClearance: CGFloat {
+        AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+            windowSize: viewportMetrics.size,
+            safeArea: viewportMetrics.safeAreaTrailing
+        )
+    }
+
     var body: some View {
-        content
-            .frame(width: thumbW, height: thumbH)
+        let sized = Group {
+            if fillsContainerWidth {
+                content
+                    .aspectRatio(aspect, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+            } else {
+                content
+                    .frame(width: thumbW, height: thumbH)
+            }
+        }
+        sized
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
             }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .onTapGesture { if data != nil { showFull = true } }
+            .onTapGesture {
+                if data != nil {
+                    resetFullScreenTransform()
+                    showFull = true
+                }
+            }
             .task(id: image.fileName) { await load() }
             .sheet(isPresented: $showFull) { fullScreen }
+    }
+
+    private func resetFullScreenTransform() {
+        zoomScale = 1.0
+        baseZoomScale = 1.0
+        panOffset = .zero
+        lastPanOffset = .zero
     }
 
     @ViewBuilder
     private var content: some View {
         if let data, let img = Self.makeImage(from: data) {
-            img.resizable().aspectRatio(contentMode: .fill)
+            img.resizable().aspectRatio(contentMode: fillsContainerWidth ? .fit : .fill)
         } else {
             ZStack {
                 Rectangle().fill(Color.secondary.opacity(0.12))
@@ -56,18 +133,64 @@ struct ConversationImageView: View {
     }
 
     private var fullScreen: some View {
-        ZStack {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        let zoomable = ZStack {
             Color.black.ignoresSafeArea()
             if let data, let img = Self.makeImage(from: data) {
-                img.resizable().aspectRatio(contentMode: .fit)
+                img.resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { value in
+                                let next = min(max(baseZoomScale * value.magnification, 1.0), 4.0)
+                                zoomScale = next
+                                if next <= 1.01 {
+                                    panOffset = .zero
+                                    lastPanOffset = .zero
+                                }
+                            }
+                            .onEnded { _ in
+                                baseZoomScale = zoomScale
+                                if zoomScale <= 1.01 {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                        resetFullScreenTransform()
+                                    }
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 8)
+                            .onChanged { value in
+                                guard zoomScale > 1.01 else { return }
+                                panOffset = CGSize(
+                                    width: lastPanOffset.width + value.translation.width,
+                                    height: lastPanOffset.height + value.translation.height
+                                )
+                            }
+                            .onEnded { _ in
+                                lastPanOffset = panOffset
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            if zoomScale > 1.2 {
+                                resetFullScreenTransform()
+                            } else {
+                                zoomScale = 2.5
+                                baseZoomScale = 2.5
+                            }
+                        }
+                    }
             }
             VStack {
                 HStack(spacing: 10) {
-                    Text("\(image.pixelWidth) × \(image.pixelHeight)")
+                    Text("\(image.pixelWidth) × \(image.pixelHeight)\(zoomScale > 1.05 ? " · \(Int((zoomScale * 100).rounded()))%" : "")")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(.white.opacity(0.90))
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                         .background(.ultraThinMaterial, in: Capsule())
                     Spacer()
                     if let onRefine {
@@ -77,28 +200,35 @@ struct ConversationImageView: View {
                         } label: {
                             Label("以此图继续微调", systemImage: "wand.and.stars")
                                 .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: side)
                                 .background(Color.accentColor, in: Capsule())
                                 .foregroundStyle(.white)
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                     Button { showFull = false } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(8)
+                            .foregroundStyle(.white.opacity(0.90))
+                            .frame(width: side, height: side)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("关闭全屏看图")
                 }
-                .padding(12)
+                .padding(.leading, 14)
+                .padding(.trailing, 14 + trailingStatusClearance)
+                .padding(.top, 12)
                 Spacer()
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 520, minHeight: 400)
-        #endif
+        return zoomable
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 400)
+            #endif
+            .kownEraseToAnyView()
     }
 
     private func load() async {
@@ -133,10 +263,13 @@ struct ConversationImageView: View {
 /// 一行水平排列的对话图片缩略图(PromptBubble / 用户气泡里复用)。
 struct ConversationImagesRow: View {
     let images: [TurnImage]
+    var fillsSingleCardWidth: Bool = false
     var onRefine: ((TurnImage) -> Void)? = nil
 
     var body: some View {
-        if !images.isEmpty {
+        if fillsSingleCardWidth && images.count == 1, let only = images.first {
+            ConversationImageView(image: only, fillsContainerWidth: true, onRefine: onRefine)
+        } else if !images.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(images) { img in
@@ -167,11 +300,15 @@ struct GeneratedImageComparison: View {
     var cardStates: [String: ImageArenaCardStatus]? = nil
     /// 可选：是否默认开启盲测遮罩。
     var initialBlindMode: Bool = false
+    /// 可选：是否已嵌入 Duo 折痕右半屏（463.5pt），此时按半屏宽自动选择 1 列大图或紧凑 2 列。
+    var embeddedInHalfPane: Bool = false
     /// 可选：单卡重试回调。
     var onRetryProvider: ((String) -> Void)? = nil
     /// 可选：「以此图继续微调」回调。
     var onRefineImage: ((TurnImage, String) -> Void)? = nil
 
+    @Environment(\.duoLayoutContext) private var duoContext
+    @State private var containerWidth: CGFloat = 0
     @State private var blindSession: ImageArenaBlindSession
     @State private var blindMaskActive: Bool
     @State private var showSliderCompare = false
@@ -183,6 +320,7 @@ struct GeneratedImageComparison: View {
          errors: [String: String],
          cardStates: [String: ImageArenaCardStatus]? = nil,
          initialBlindMode: Bool = false,
+         embeddedInHalfPane: Bool = false,
          onRetryProvider: ((String) -> Void)? = nil,
          onRefineImage: ((TurnImage, String) -> Void)? = nil) {
         self.order = order
@@ -191,14 +329,28 @@ struct GeneratedImageComparison: View {
         self.errors = errors
         self.cardStates = cardStates
         self.initialBlindMode = initialBlindMode
+        self.embeddedInHalfPane = embeddedInHalfPane
         self.onRetryProvider = onRetryProvider
         self.onRefineImage = onRefineImage
         _blindSession = State(initialValue: ImageArenaBlindSession(providerIDs: order, shuffle: initialBlindMode))
         _blindMaskActive = State(initialValue: initialBlindMode && order.count >= 2)
     }
 
+    private var gridSpec: ImageArenaDuoLayoutPolicy.GridSpec {
+        ImageArenaDuoLayoutPolicy.gridSpec(
+            orderCount: renderedOrder.count,
+            duoContext: duoContext,
+            containerWidth: containerWidth,
+            embeddedInHalfPane: embeddedInHalfPane
+        )
+    }
+
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: 210, maximum: 330), spacing: 12, alignment: .top)]
+        let spec = gridSpec
+        return Array(
+            repeating: GridItem(.flexible(), spacing: spec.spacing, alignment: .top),
+            count: max(1, spec.columns)
+        )
     }
 
     private var renderedOrder: [String] {
@@ -228,10 +380,17 @@ struct GeneratedImageComparison: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: gridSpec.spacing) {
                 ForEach(renderedOrder, id: \.self) { pid in
                     card(pid: pid)
                 }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(containerWidth - newWidth) >= 1 {
+                containerWidth = newWidth
             }
         }
         .sheet(isPresented: $showSliderCompare) {
@@ -329,7 +488,7 @@ struct GeneratedImageComparison: View {
                 .background(Color.secondary.opacity(0.06),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else if !imgs.isEmpty {
-                ConversationImagesRow(images: imgs) { img in
+                ConversationImagesRow(images: imgs, fillsSingleCardWidth: true) { img in
                     triggerRefine(img, pid: pid)
                 }
                 HStack(spacing: 8) {
@@ -455,12 +614,22 @@ struct ImageCompareEntry: Identifiable, Equatable {
 struct BeforeAfterImageCompareSheet: View {
     let entries: [ImageCompareEntry]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
 
     @State private var leftIndex = 0
     @State private var rightIndex = 1
     @State private var splitRatio: CGFloat = 0.5
+    @State private var hasAppliedInitialRatio = false
     @State private var leftData: Data?
     @State private var rightData: Data?
+
+    private var trailingStatusClearance: CGFloat {
+        AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+            windowSize: viewportMetrics.size,
+            safeArea: viewportMetrics.safeAreaTrailing
+        )
+    }
 
     private var safeLeft: ImageCompareEntry? {
         entries.indices.contains(leftIndex) ? entries[leftIndex] : entries.first
@@ -501,16 +670,20 @@ struct BeforeAfterImageCompareSheet: View {
                         .position(x: dividerX, y: geo.size.height / 2)
                         .shadow(color: .black.opacity(0.5), radius: 3)
 
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 34, height: 34)
-                        .overlay {
-                            Image(systemName: "arrow.left.and.right")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.black)
-                        }
-                        .shadow(color: .black.opacity(0.35), radius: 5)
-                        .position(x: dividerX, y: geo.size.height / 2)
+                    ZStack {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 34, height: 34)
+                            .overlay {
+                                Image(systemName: "arrow.left.and.right")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.black)
+                            }
+                            .shadow(color: .black.opacity(0.35), radius: 5)
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .position(x: dividerX, y: geo.size.height / 2)
 
                     // 左右角标
                     VStack {
@@ -544,42 +717,89 @@ struct BeforeAfterImageCompareSheet: View {
         #if os(macOS)
         .frame(minWidth: 700, minHeight: 520)
         #endif
+        .onAppear {
+            if !hasAppliedInitialRatio {
+                hasAppliedInitialRatio = true
+                splitRatio = ImageArenaDuoLayoutPolicy.initialCompareSplitRatio(
+                    hasVerticalHinge: duoContext.hasVerticalHinge
+                )
+            }
+        }
         .task(id: "\(safeLeft?.image.fileName ?? "")|\(safeRight?.image.fileName ?? "")") {
             await loadBoth()
         }
     }
 
     private var topBar: some View {
-        HStack(spacing: 12) {
-            Text("双图拉帘对比")
-                .font(.headline)
-            if entries.count > 2 {
-                Picker("左图", selection: $leftIndex) {
-                    ForEach(entries.indices, id: \.self) { i in
-                        Text(entries[i].label).tag(i)
-                    }
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                Text("双图拉帘对比")
+                    .font(.headline)
+                    .lineLimit(1)
+                if entries.count > 2 {
+                    comparePickers
                 }
-                .labelsHidden()
-                Text("vs")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("右图", selection: $rightIndex) {
-                    ForEach(entries.indices, id: \.self) { i in
-                        Text(entries[i].label).tag(i)
-                    }
-                }
-                .labelsHidden()
+                Spacer(minLength: 8)
+                compareTrailingControls(buttonMinHeight: side)
             }
-            Spacer()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("双图拉帘对比")
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    compareTrailingControls(buttonMinHeight: side)
+                }
+                if entries.count > 2 {
+                    comparePickers
+                }
+            }
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 16 + trailingStatusClearance)
+        .padding(.vertical, 10)
+    }
+
+    private var comparePickers: some View {
+        HStack(spacing: 6) {
+            Picker("左图", selection: $leftIndex) {
+                ForEach(entries.indices, id: \.self) { i in
+                    Text(entries[i].label).tag(i)
+                }
+            }
+            .labelsHidden()
+            Text("vs")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("右图", selection: $rightIndex) {
+                ForEach(entries.indices, id: \.self) { i in
+                    Text(entries[i].label).tag(i)
+                }
+            }
+            .labelsHidden()
+        }
+    }
+
+    private func compareTrailingControls(buttonMinHeight: CGFloat) -> some View {
+        HStack(spacing: 10) {
             Text("\(Int((splitRatio * 100).rounded()))%")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-            Button("完成") { dismiss() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            Button {
+                dismiss()
+            } label: {
+                Text("完成")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: buttonMinHeight)
+                    .background(Color.accentColor, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("完成双图拉帘对比")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 
     private func badge(_ text: String) -> some View {

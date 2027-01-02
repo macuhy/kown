@@ -263,9 +263,67 @@ enum ArtifactExtractor {
         extractDataArtifacts(text).compactMap(\.csvTable)
     }
 
-    /// 统一抽取视图：同时返回传统 Web 预览块（HTML/SVG/Mermaid）与原生数据画布块（Chart/CSV）。
+    /// 统一单遍行扫描：同时提取传统 Web 预览块（HTML/SVG/Mermaid）与原生数据画布块（Chart/CSV），
+    /// 避免在流式刷新时对同一长文本执行两次全量按行切分。
     static func extractAllArtifacts(_ text: String) -> (renderable: [ArtifactBlock], data: [DataArtifactBlock]) {
-        (extract(text), extractDataArtifacts(text))
+        guard text.contains("```") || text.contains("~~~") else { return ([], []) }
+        var renderable: [ArtifactBlock] = []
+        var data: [DataArtifactBlock] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 3
+        var currentHint = ""
+        var currentRenderKind: ArtifactKind?
+        var buffer: [Substring] = []
+        var nextRenderID = 0
+        var nextDataID = 0
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if !inFence {
+                if let opener = parseFenceOpener(trimmed) {
+                    inFence = true
+                    fenceChar = opener.char
+                    fenceLen = opener.length
+                    currentHint = opener.info
+                    currentRenderKind = kind(forInfo: opener.info)
+                    buffer = []
+                }
+            } else {
+                let closesRenderable = currentRenderKind != nil && (trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~"))
+                if closesRenderable || isFenceCloser(trimmed, char: fenceChar, minLen: fenceLen) {
+                    let src = buffer.map(String.init).joined(separator: "\n").trimmingCharacters(in: .newlines)
+                    if let rk = currentRenderKind {
+                        if !src.isEmpty {
+                            renderable.append(ArtifactBlock(id: nextRenderID, kind: rk, source: src, isClosed: true))
+                            nextRenderID += 1
+                        }
+                    } else if let parsed = classifyDataBlock(id: nextDataID, hint: currentHint, source: src, isClosed: true) {
+                        data.append(parsed)
+                        nextDataID += 1
+                    }
+                    inFence = false
+                    currentHint = ""
+                    currentRenderKind = nil
+                    buffer = []
+                } else {
+                    buffer.append(rawLine)
+                }
+            }
+        }
+
+        if inFence {
+            let src = buffer.map(String.init).joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if let rk = currentRenderKind {
+                if !src.isEmpty {
+                    renderable.append(ArtifactBlock(id: nextRenderID, kind: rk, source: src, isClosed: false))
+                }
+            } else if let parsed = classifyDataBlock(id: nextDataID, hint: currentHint, source: src, isClosed: false) {
+                data.append(parsed)
+            }
+        }
+
+        return (renderable, data)
     }
 
     private static func classifyDataBlock(
@@ -343,5 +401,82 @@ enum ArtifactExtractor {
         let count = trimmed.prefix(while: { $0 == char }).count
         guard count >= minLen else { return false }
         return trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}
+
+// MARK: - 多模型产物来源候选（议会/对比/辩论全模型扫描与默认回退）
+
+/// 代表某个回答来源（流式模型、主席综合、合成结论或某一模型面板回复）的产物候选。
+struct ArtifactSourceCandidate: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    let text: String
+    let isLive: Bool
+    let providerID: UUID?
+    let turnID: UUID?
+    let renderableCount: Int
+    let dataCount: Int
+
+    var artifactCount: Int { renderableCount + dataCount }
+    var hasArtifacts: Bool { artifactCount > 0 }
+    var hasDataArtifacts: Bool { dataCount > 0 }
+
+    /// 紧凑切换胶囊文案（有产物时附加计数，如 `Gemini · 2`）。
+    var pillLabel: String {
+        artifactCount > 0 ? "\(label) · \(artifactCount)" : label
+    }
+
+    init(
+        id: String,
+        label: String,
+        text: String,
+        isLive: Bool = false,
+        providerID: UUID? = nil,
+        turnID: UUID? = nil,
+        renderableCount: Int? = nil,
+        dataCount: Int? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.text = text
+        self.isLive = isLive
+        self.providerID = providerID
+        self.turnID = turnID
+        if let renderableCount, let dataCount {
+            self.renderableCount = renderableCount
+            self.dataCount = dataCount
+        } else {
+            let extracted = ArtifactExtractor.extractAllArtifacts(text)
+            self.renderableCount = extracted.renderable.count
+            self.dataCount = extracted.data.count
+        }
+    }
+
+    /// 纯函数默认来源选择：
+    /// 1) 若用户当前显式选中的来源仍存在且包含产物（或全部来源都无产物），保持当前选择；
+    /// 2) 否则自动选中第一个实际包含可渲染/数据产物的来源（解决 Model 1 无代码块、Model 2 有代码块时右侧空态）；
+    /// 3) 均无产物时回退至首个来源。
+    static func resolveSelectedID(
+        from candidates: [ArtifactSourceCandidate],
+        preferredID: String?
+    ) -> String? {
+        guard !candidates.isEmpty else { return nil }
+        let anyHasArtifacts = candidates.contains(where: \.hasArtifacts)
+        if let preferredID,
+           let match = candidates.first(where: { $0.id == preferredID }),
+           match.hasArtifacts || !anyHasArtifacts {
+            return match.id
+        }
+        if let firstWithArtifacts = candidates.first(where: \.hasArtifacts) {
+            return firstWithArtifacts.id
+        }
+        return candidates.first?.id
+    }
+
+    /// 仅针对原生数据产物（图表 / CSV）选择最优来源。
+    static func resolveDataArtifactCandidate(
+        from candidates: [ArtifactSourceCandidate]
+    ) -> ArtifactSourceCandidate? {
+        candidates.first(where: \.hasDataArtifacts) ?? candidates.first
     }
 }

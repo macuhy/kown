@@ -1267,9 +1267,26 @@ struct InteractiveChartArtifactView: View {
         }
     }
 
-    // MARK: 顶栏（标题 + 图表形态切换 + 高清 PNG 导出）
+    // MARK: 顶栏（ViewThatFits 双行自适应，外屏 306pt / 半屏 411pt 标题零截断）
 
     private var headerBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                chartTitleBlock
+                Spacer(minLength: 6)
+                chartActionControls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                chartTitleBlock
+                HStack(spacing: 8) {
+                    chartActionControls
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private var chartTitleBlock: some View {
         HStack(spacing: 8) {
             Image(systemName: activeKind.symbol)
                 .foregroundStyle(Color.accentColor)
@@ -1284,51 +1301,63 @@ struct InteractiveChartArtifactView: View {
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 6)
-
-            Picker("图表类型", selection: $activeKind) {
-                ForEach(InteractiveChartSpec.ChartKind.allCases) { kind in
-                    Label(kind.displayName, systemImage: kind.symbol).tag(kind)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .fixedSize()
-            .help("切换图表类型")
-
-            Button {
-                let ok = InteractiveChartExporter.copyPNGToClipboard(
-                    for: spec,
-                    overrideKind: activeKind,
-                    darkMode: colorScheme == .dark
-                )
-                showNotice(ok ? "已复制高清 PNG" : "复制失败")
-            } label: {
-                Image(systemName: "doc.on.doc")
-                    .font(.caption)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("复制高清 PNG 到剪贴板")
-
-            Button {
-                let url = InteractiveChartExporter.savePNG(
-                    for: spec,
-                    overrideKind: activeKind,
-                    darkMode: colorScheme == .dark
-                )
-                #if os(iOS)
-                exportedShareURL = url
-                #endif
-                showNotice(url != nil ? "已导出 PNG" : nil)
-            } label: {
-                Label("导出 PNG", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.medium))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .help("一键导出高清 PNG 图片")
         }
+    }
+
+    @ViewBuilder
+    private var chartActionControls: some View {
+        let side = iPhoneDuoChromeMetrics.findControlButtonSide
+        Picker("图表类型", selection: $activeKind) {
+            ForEach(InteractiveChartSpec.ChartKind.allCases) { kind in
+                Label(kind.displayName, systemImage: kind.symbol).tag(kind)
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
+        .frame(minHeight: side)
+        .help("切换图表类型")
+
+        Button {
+            let ok = InteractiveChartExporter.copyPNGToClipboard(
+                for: spec,
+                overrideKind: activeKind,
+                darkMode: colorScheme == .dark
+            )
+            showNotice(ok ? "已复制高清 PNG" : "复制失败")
+        } label: {
+            Image(systemName: "doc.on.doc")
+                .font(.caption.weight(.semibold))
+                .frame(minWidth: side, minHeight: side)
+                .background(Color.platformControlBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("复制高清 PNG 到剪贴板")
+        .help("复制高清 PNG 到剪贴板")
+
+        Button {
+            let url = InteractiveChartExporter.savePNG(
+                for: spec,
+                overrideKind: activeKind,
+                darkMode: colorScheme == .dark
+            )
+            #if os(iOS)
+            exportedShareURL = url
+            #endif
+            showNotice(url != nil ? "已导出 PNG" : nil)
+        } label: {
+            Label("导出 PNG", systemImage: "square.and.arrow.up")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(minHeight: side)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("一键导出高清 PNG 图片")
     }
 
     // MARK: 十字准星悬浮读数条
@@ -1502,18 +1531,19 @@ struct InteractiveChartArtifactView: View {
         }
     }
 
-    // MARK: 底栏统计摘要
+    // MARK: 底栏统计摘要（外屏 306pt / 半屏 411pt 横滑不裁切）
 
     private var footerStatsBar: some View {
-        HStack(spacing: 12) {
-            statBadge(label: "数据点", value: "\(spec.points.count)")
-            statBadge(label: "合计", value: InteractiveChartSpec.formatCompactNumber(spec.totalValue))
-            statBadge(label: "均值", value: InteractiveChartSpec.formatCompactNumber(spec.averageValue))
-            statBadge(label: "范围", value: "\(InteractiveChartSpec.formatCompactNumber(spec.minValue)) ~ \(InteractiveChartSpec.formatCompactNumber(spec.maxValue))")
-            Spacer(minLength: 0)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                statBadge(label: "数据点", value: "\(spec.points.count)")
+                statBadge(label: "合计", value: InteractiveChartSpec.formatCompactNumber(spec.totalValue))
+                statBadge(label: "均值", value: InteractiveChartSpec.formatCompactNumber(spec.averageValue))
+                statBadge(label: "范围", value: "\(InteractiveChartSpec.formatCompactNumber(spec.minValue)) ~ \(InteractiveChartSpec.formatCompactNumber(spec.maxValue))")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
         }
-        .font(.caption2.monospacedDigit())
-        .foregroundStyle(.secondary)
     }
 
     private func statBadge(label: String, value: String) -> some View {
@@ -1523,6 +1553,7 @@ struct InteractiveChartArtifactView: View {
             Text(value)
                 .fontWeight(.medium)
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func showNotice(_ text: String?) {

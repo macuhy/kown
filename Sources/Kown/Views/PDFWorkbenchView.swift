@@ -569,8 +569,10 @@ struct PDFKitCanvasView: UIViewRepresentable {
 struct PDFWorkbenchView: View {
     @Bindable var viewModel: AppViewModel
     @Bindable var coordinator: DuoWorkbenchCoordinator
+    var isClamshellTopPane: Bool = false
     var onQuoteInserted: (() -> Void)? = nil
 
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var showFileImporter = false
     @State private var importError: String?
     @State private var showJumpField = false
@@ -581,6 +583,7 @@ struct PDFWorkbenchView: View {
     @State private var isLoadingDocument = false
     @State private var loadError: String?
     @State private var toolbarWidth: CGFloat = 0
+    @State private var containerHeight: CGFloat = 0
     @State private var selectionPage: Int?
     @State private var selectionClearToken = 0
     @State private var quoteInsertionGuard = DuoPDFQuoteInsertionGuard()
@@ -589,11 +592,26 @@ struct PDFWorkbenchView: View {
     init(
         viewModel: AppViewModel,
         coordinator: DuoWorkbenchCoordinator,
+        isClamshellTopPane: Bool = false,
         onQuoteInserted: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.coordinator = coordinator
+        self.isClamshellTopPane = isClamshellTopPane
         self.onQuoteInserted = onQuoteInserted
+    }
+
+    private var effectiveClamshellCompact: Bool {
+        DuoPDFWorkbenchPolicy.usesClamshellCompactLayout(
+            isExplicitClamshellTopPane: isClamshellTopPane,
+            isInnerUnfolded: duoContext.isInnerUnfolded,
+            hingeAxis: duoContext.hingeAxis,
+            containerHeight: containerHeight
+        )
+    }
+
+    private var hasTextSelection: Bool {
+        !coordinator.pdfSelectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private static let maxCachedDocuments = 6
@@ -618,9 +636,12 @@ struct PDFWorkbenchView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            documentBar
-            Divider()
+        let isClamshell = effectiveClamshellCompact
+        let stage1 = VStack(spacing: 0) {
+            if !isClamshell || coordinator.activePDF == nil {
+                documentBar
+                Divider()
+            }
             if let activePDF = coordinator.activePDF {
                 ZStack {
                     if let cachedDoc = cachedDocuments[activePDF.url] {
@@ -669,11 +690,20 @@ struct PDFWorkbenchView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                pageAndZoomToolbar(for: activePDF)
-                Divider()
-                quoteActionBar(for: activePDF)
+                pageAndZoomToolbar(for: activePDF, isClamshell: isClamshell)
+                if !isClamshell || hasTextSelection {
+                    Divider()
+                    quoteActionBar(for: activePDF)
+                }
             } else {
                 emptyPDFState
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            if abs(containerHeight - newHeight) >= 1 {
+                containerHeight = newHeight
             }
         }
         .onAppear {
@@ -681,18 +711,27 @@ struct PDFWorkbenchView: View {
                 coordinator.selectPDF(first)
             }
         }
-        .task(id: coordinator.activePDF?.url) {
-            await loadActivePDFIfNeeded()
+        .onChange(of: isJumpFieldFocused) { _, focused in
+            coordinator.setWorkbenchInputFocused(focused, source: "pdfJump")
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.pdf],
-            allowsMultipleSelection: false
-        ) { result in
-            handleImportedPDF(result)
+        .onDisappear {
+            coordinator.setWorkbenchInputFocused(false, source: "pdfJump")
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("kown.pdfWorkbench")
+        .kownEraseToAnyView()
+
+        stage1
+            .task(id: coordinator.activePDF?.url) {
+                await loadActivePDFIfNeeded()
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.pdf],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImportedPDF(result)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("kown.pdfWorkbench")
     }
 
     // MARK: - 顶部文档选择与导入栏
@@ -779,19 +818,60 @@ struct PDFWorkbenchView: View {
 
     // MARK: - 翻页、精准跳页与缩放栏（7.6" 竖屏 323pt 响应式零溢出）
 
-    private func pageAndZoomToolbar(for pdf: DuoPDFDocumentTarget) -> some View {
+    private func pageAndZoomToolbar(for pdf: DuoPDFDocumentTarget, isClamshell: Bool = false) -> some View {
         let side = iPhoneDuoChromeMetrics.findControlButtonSide
         let total = effectiveTotalPages
         let current = DuoFoldEscalationPlanner.clampedPDFPage(coordinator.currentPDFPage, pageCount: total)
         let zoomPercent = Int((coordinator.pdfZoomScale * 100).rounded())
-        let preferCompactZoom = DuoPDFWorkbenchPolicy.usesCompactZoomMenu(availableWidth: toolbarWidth)
+        let preferCompactZoom = isClamshell || DuoPDFWorkbenchPolicy.usesCompactZoomMenu(availableWidth: toolbarWidth)
 
         return VStack(spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                if !preferCompactZoom {
-                    fullPageAndZoomRow(side: side, current: current, total: total, zoomPercent: zoomPercent)
+            HStack(spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    if !preferCompactZoom {
+                        fullPageAndZoomRow(side: side, current: current, total: total, zoomPercent: zoomPercent)
+                    }
+                    compactPageAndZoomRow(side: side, current: current, total: total, zoomPercent: zoomPercent)
                 }
-                compactPageAndZoomRow(side: side, current: current, total: total, zoomPercent: zoomPercent)
+
+                if isClamshell {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(tint)
+                            .frame(width: side, height: side)
+                            .background(tint.opacity(0.11), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开 PDF")
+                    .accessibilityIdentifier("kown.pdfClamshellOpenButton")
+
+                    if !hasTextSelection {
+                        Button {
+                            insertQuote(from: pdf, page: current)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "text.quote")
+                                    .font(.caption2.weight(.bold))
+                                Text("引第\(current)页")
+                                    .font(.caption2.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: side)
+                            .background(tint, in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel("将第 \(current) 页引用到输入框追问")
+                        .accessibilityIdentifier("kown.pdfClamshellQuoteButton")
+                    }
+                }
             }
 
             if showJumpField {
@@ -844,7 +924,7 @@ struct PDFWorkbenchView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, isClamshell ? 4 : 7)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in

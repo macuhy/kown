@@ -5,13 +5,32 @@ import AppKit
 import UIKit
 #endif
 
-/// 交付物工作台的排布。只看可用宽度，不看设备型号。
+/// 交付物工作台的排布。兼顾桌面宽屏与 iPhone Duo 7.6" 内屏（951×669）折痕 50/50 双栏。
 enum DeliverableStudioLayout {
-    /// 表单 372、预览 540，加上中间 16 点和左右各 18 点。
+    /// 表单 372、预览 540，加上中间 16 点和左右各 18 点（桌面/iPad 宽屏阈值）。
     static let sideBySideMinimumWidth: CGFloat = 372 + 16 + 540 + 36
+    /// iPhone Duo 7.6" 内屏横向展开（951×669）启用 50/50 折痕双栏的最小宽度。
+    static let duoSideBySideMinimumWidth: CGFloat = 820
 
     static func usesSideBySide(availableWidth: CGFloat) -> Bool {
         availableWidth >= sideBySideMinimumWidth
+    }
+
+    static func usesDuoHingeSideBySide(
+        availableWidth: CGFloat,
+        duoContext: iPhoneDuoLayoutContext
+    ) -> Bool {
+        duoContext.isInnerUnfolded
+            && duoContext.hasVerticalHinge
+            && availableWidth >= duoSideBySideMinimumWidth
+    }
+
+    static func usesSideBySide(
+        availableWidth: CGFloat,
+        duoContext: iPhoneDuoLayoutContext
+    ) -> Bool {
+        usesDuoHingeSideBySide(availableWidth: availableWidth, duoContext: duoContext)
+            || usesSideBySide(availableWidth: availableWidth)
     }
 }
 
@@ -22,6 +41,7 @@ struct DeliverableStudioView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var request: DeliverableRequest
     @State private var deliverable: Deliverable
     @State private var previewMode: PreviewMode = .rendered
@@ -184,7 +204,7 @@ struct DeliverableStudioView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                HStack(spacing: 8) {
+                WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
                     metadataPill(request.sourceKind.displayName, systemImage: "tray.full", tint: studioTint)
                     metadataPill(request.targetKind.displayName, systemImage: request.targetKind.systemImage, tint: studioWarm)
                     metadataPill("素材 \(sourceCharacterCount) 字", systemImage: "text.alignleft", tint: .secondary)
@@ -224,17 +244,21 @@ struct DeliverableStudioView: View {
     }
 
     private var closeButton: some View {
-        Button {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        let visual = Image(systemName: "xmark")
+            .font(.system(size: 12, weight: .black))
+            .foregroundStyle(.secondary)
+            .frame(width: 34, height: 34)
+            .background(.regularMaterial, in: Circle())
+            .overlay {
+                Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            }
+        return Button {
             dismiss()
         } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 12, weight: .black))
-                .foregroundStyle(.secondary)
-                .frame(width: 34, height: 34)
-                .background(.regularMaterial, in: Circle())
-                .overlay {
-                    Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                }
+            eraseView(visual)
+                .frame(width: side, height: side)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .keyboardShortcut(.cancelAction)
@@ -243,13 +267,39 @@ struct DeliverableStudioView: View {
     }
 
     #if os(iOS)
-    /// 窄窗口只留一层滚动。表单和预览各自再套一层滚动时，外屏横屏只剩十几点能编辑，底部也会被切掉。
+    /// 951×669 Duo 展开态使用 50/50 24pt 折痕双栏；超宽 iPad 走经典双栏；外屏/竖屏只留一层滚动并回收状态列。
     @ViewBuilder
     private var iOSStudioBody: some View {
-        Group {
-            if DeliverableStudioLayout.usesSideBySide(availableWidth: studioWidth) {
+        let isDuoHingeSplit = DeliverableStudioLayout.usesDuoHingeSideBySide(
+            availableWidth: studioWidth,
+            duoContext: duoContext
+        )
+        let bodyStage = Group {
+            if isDuoHingeSplit {
+                let gutter = duoContext.hingeGutter
+                let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                    totalWidth: studioWidth,
+                    hingeGutter: gutter
+                )
                 VStack(spacing: 0) {
-                    header
+                    eraseView(header)
+                    HStack(alignment: .top, spacing: 0) {
+                        eraseView(formPane)
+                            .padding(.leading, 14)
+                            .padding(.trailing, 8)
+                            .padding(.bottom, 14)
+                            .frame(width: panes.chatWidth)
+                        DuoHingeGutterDivider(width: gutter, axis: .verticalCrease)
+                        eraseView(previewPane)
+                            .padding(.leading, 8)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 14)
+                            .frame(width: panes.workbenchWidth)
+                    }
+                }
+            } else if DeliverableStudioLayout.usesSideBySide(availableWidth: studioWidth) {
+                VStack(spacing: 0) {
+                    eraseView(header)
                     HStack(alignment: .top, spacing: 16) {
                         formPane
                             .frame(width: 372)
@@ -262,7 +312,7 @@ struct DeliverableStudioView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
-                        header
+                        eraseView(header)
                         VStack(spacing: 16) {
                             formContent
                                 .background { panelBackground(tint: studioTint, cornerRadius: 24) }
@@ -287,7 +337,15 @@ struct DeliverableStudioView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            studioWidth = width
+            if abs(studioWidth - width) >= 1 {
+                studioWidth = width
+            }
+        }
+
+        if duoContext.isOuterCompact {
+            eraseView(bodyStage).reclaimsStatusColumn()
+        } else {
+            eraseView(bodyStage)
         }
     }
     #endif
@@ -353,7 +411,10 @@ struct DeliverableStudioView: View {
                     .frame(minHeight: 220)
                     .padding(10)
 
-                eraseView(editorBase)
+                let editorWithAccessory = eraseView(editorBase)
+                    .kownSocialTextEditorKeyboardAccessory()
+
+                eraseView(editorWithAccessory)
                     .scrollContentBackground(.hidden)
                     .background(Color.platformTextBackground.opacity(0.68), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay {
@@ -1140,7 +1201,13 @@ private struct DeliverableSharePayload: Identifiable {
 private struct DeliverableShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = controller.view
+            popover.sourceRect = CGRect(x: 200, y: 200, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        return controller
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

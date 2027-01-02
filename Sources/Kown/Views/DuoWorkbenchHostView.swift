@@ -1,20 +1,32 @@
 import SwiftUI
 
 /// iPhone Duo 折痕双栏 Studio 统一工作台宿主：
-/// 承载 Artifact 实时画布预览（Canvas）与原生 PDF 对照阅读器，支持跨折展状态与页码记忆。
+/// 承载 Artifact 实时画布预览（Canvas）、原生 PDF 对照阅读器与生成式交互工具（Tool），
+/// 支持书本左右分屏、笔记本上下分屏（Clamshell Top Pane）紧凑单行集成栏与焦点追踪。
 struct DuoWorkbenchHostView: View {
     @Bindable var viewModel: AppViewModel
     @Bindable var coordinator: DuoWorkbenchCoordinator
+    var isClamshellTopPane: Bool = false
     var onClose: (() -> Void)? = nil
     var onQuoteInserted: (() -> Void)? = nil
 
     @Environment(\.duoLayoutContext) private var duoContext
     @State private var headerWidth: CGFloat = 0
+    @State private var hostHeight: CGFloat = 0
 
     private var tint: Color { viewModel.currentMode.kownTint }
 
+    private var effectiveClamshellCompact: Bool {
+        DuoPDFWorkbenchPolicy.usesClamshellCompactLayout(
+            isExplicitClamshellTopPane: isClamshellTopPane,
+            isInnerUnfolded: duoContext.isInnerUnfolded,
+            hingeAxis: duoContext.hingeAxis,
+            containerHeight: hostHeight
+        )
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let base = VStack(spacing: 0) {
             workbenchHeader
             Divider()
             Group {
@@ -23,26 +35,60 @@ struct DuoWorkbenchHostView: View {
                     ArtifactPreviewPanel(
                         viewModel: viewModel,
                         embeddedInWorkbench: true,
+                        coordinator: coordinator,
+                        isCompactClamshell: effectiveClamshellCompact,
                         onClose: handleClose
                     )
                 case .pdf:
                     PDFWorkbenchView(
                         viewModel: viewModel,
                         coordinator: coordinator,
+                        isClamshellTopPane: effectiveClamshellCompact,
                         onQuoteInserted: onQuoteInserted
+                    )
+                case .tool:
+                    GenerativeToolPanel(
+                        viewModel: viewModel,
+                        embeddedInWorkbench: true,
+                        coordinator: coordinator,
+                        isCompactClamshell: effectiveClamshellCompact
                     )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color.platformWindowBackground)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("kown.duoWorkbenchHost")
+        .background(Color.platformWindowBackground.ignoresSafeArea())
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            if abs(hostHeight - newHeight) >= 1 {
+                hostHeight = newHeight
+            }
+        }
+        .onDisappear {
+            coordinator.clearWorkbenchInputFocus()
+        }
+        .kownEraseToAnyView()
+
+        let finalView = base
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("kown.duoWorkbenchHost")
+
+        #if os(iOS)
+        if duoContext.isOuterCompact {
+            finalView.reclaimsStatusColumn()
+        } else {
+            finalView
+        }
+        #else
+        finalView
+        #endif
     }
 
     private var workbenchHeader: some View {
         let buttonSide = iPhoneDuoChromeMetrics.headerButtonSide
-        let showBadgeByWidth = DuoPDFWorkbenchPolicy.showsStudioBadge(
+        let isClamshell = effectiveClamshellCompact
+        let showBadgeByWidth = !isClamshell && DuoPDFWorkbenchPolicy.showsStudioBadge(
             isInnerUnfolded: duoContext.isInnerUnfolded,
             availableWidth: headerWidth
         )
@@ -50,7 +96,7 @@ struct DuoWorkbenchHostView: View {
             workbenchHeaderRow(
                 buttonSide: buttonSide,
                 showsStudioBadge: showBadgeByWidth,
-                isCompact: false
+                isCompact: isClamshell
             )
             workbenchHeaderRow(
                 buttonSide: buttonSide,
@@ -59,11 +105,13 @@ struct DuoWorkbenchHostView: View {
             )
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, isClamshell ? 4 : 8)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
-            headerWidth = newWidth
+            if abs(headerWidth - newWidth) >= 0.5 {
+                headerWidth = newWidth
+            }
         }
         .background {
             ZStack {
@@ -74,6 +122,7 @@ struct DuoWorkbenchHostView: View {
                     endPoint: .bottomTrailing
                 )
             }
+            .ignoresSafeArea(edges: .horizontal)
         }
     }
 
@@ -121,6 +170,17 @@ struct DuoWorkbenchHostView: View {
 
             Spacer(minLength: 4)
 
+            if effectiveClamshellCompact,
+               coordinator.activeTab == .pdf,
+               let activePDF = coordinator.activePDF {
+                Text(activePDF.title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 180, alignment: .trailing)
+            }
+
             if showsStudioBadge {
                 Text("Duo Studio")
                     .font(.caption2.weight(.black))
@@ -158,6 +218,8 @@ struct DuoWorkbenchHostView: View {
                 return "PDF · P.\(coordinator.currentPDFPage)"
             }
             return isCompact ? "PDF" : tab.title
+        case .tool:
+            return isCompact ? "工具" : tab.title
         }
     }
 
