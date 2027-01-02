@@ -630,6 +630,25 @@ final class AppViewModel {
         if let conv = conversations.first(where: { $0.id == id }) {
             activeMode = conv.mode
         }
+        notifyConversationOpenedForLiveActivity(id)
+    }
+
+    /// 当用户在主 App 打开已完工的目标会话时通知 `LiveActivityController` 主动清理对应的已完成灵动岛/锁屏卡片。
+    /// 若该会话当前仍在流式运行中，不发送清理信号，避免误伤进行中的进度卡片。
+    @discardableResult
+    func notifyConversationOpenedForLiveActivity(
+        _ conversationID: UUID,
+        notificationCenter: NotificationCenter = .default
+    ) -> Bool {
+        if isRunning && runningConvID == conversationID {
+            return false
+        }
+        notificationCenter.post(
+            name: .kownDidOpenConversation,
+            object: nil,
+            userInfo: ["conversationID": conversationID.uuidString]
+        )
+        return true
     }
 
     /// 全局搜索命中后,跳到某会话并定位到某一轮。

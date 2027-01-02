@@ -19,6 +19,7 @@ final class LiveActivityController: NSObject {
         static let updated = Notification.Name("kown.multiModeActivity.updated")
         static let ended = Notification.Name("kown.multiModeActivity.ended")
         static let cancelRequested = LiveActivityCancelSignalBridge.cancelRequestedNotification
+        static let conversationOpened = Notification.Name("kown.liveActivity.didOpenConversation")
     }
 
     private var installed = false
@@ -28,6 +29,9 @@ final class LiveActivityController: NSObject {
     private var activeMode: DeepTaskActivityMode = .deepResearch
     private var activeTaskID: String = ""
     private var activeConversationID: String?
+    /// 最近一张已完成并处于 10 分钟驻留窗口的 Live Activity（便于用户在主 App 打开目标会话时秒清卡片）。
+    private var lingeringCompletedActivityID: String?
+    private var lingeringCompletedConversationID: String?
     private var currentRound = 0
     private var totalRounds = 12
     private var completedModels = 0
@@ -175,6 +179,14 @@ final class LiveActivityController: NSObject {
                     taskID: taskID,
                     conversationID: conversationID
                 )
+            }
+        }
+
+        // 4) 主 App 打开已完工会话时主动清理对应已完成 Live Activity 卡片（不打断进行中的活动）
+        center.addObserver(forName: BridgeNotifications.conversationOpened, object: nil, queue: .main) { note in
+            let conversationID = note.userInfo?["conversationID"] as? String
+            MainActor.assumeIsolated {
+                LiveActivityController.shared.dismissCompletedActivities(forConversationID: conversationID)
             }
         }
     }
@@ -331,7 +343,34 @@ final class LiveActivityController: NSObject {
         let dismissAfter = (cancelled || !success)
             ? Self.cancelledDismissAfterSeconds
             : Self.completedDismissAfterSeconds
+        if success && !cancelled {
+            lingeringCompletedActivityID = activityID
+            lingeringCompletedConversationID = activeConversationID
+        } else {
+            lingeringCompletedActivityID = nil
+            lingeringCompletedConversationID = nil
+        }
         enqueueEnd(id: activityID, state: state, dismissAfterSeconds: dismissAfter)
+    }
+
+    /// 当用户在主 App 打开目标会话时，立即清理该会话所有已完成驻留中的 Live Activity 卡片；
+    /// 进行中的 Live Activity 不受影响。
+    func dismissCompletedActivities(forConversationID conversationID: String?) {
+        let targetConv = (conversationID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetConv.isEmpty else { return }
+
+        if let lingeringID = lingeringCompletedActivityID,
+           let lingeringConv = lingeringCompletedConversationID,
+           lingeringConv.caseInsensitiveCompare(targetConv) == .orderedSame {
+            lingeringCompletedActivityID = nil
+            lingeringCompletedConversationID = nil
+            enqueueEnd(id: lingeringID, state: nil, dismissAfterSeconds: nil)
+        }
+
+        // 同时兜底扫描系统 ActivityKit 中仍驻留的该会话已完成卡片（例如跨冷启动残留的已完成卡片）。
+        appendOperation {
+            await Self.performDismissCompleted(forConversationID: targetConv)
+        }
     }
 
     private func handleExternalCancel(taskID: String?, conversationID: String?) {
@@ -414,6 +453,18 @@ final class LiveActivityController: NSObject {
             let policy: ActivityUIDismissalPolicy =
                 dismissAfterSeconds.map { .after(.now + $0) } ?? .immediate
             await act.end(content, dismissalPolicy: policy)
+        }
+    }
+
+    private nonisolated static func performDismissCompleted(forConversationID conversationID: String) async {
+        for act in Activity<DeepTaskActivityAttributes>.activities {
+            guard let actConv = act.attributes.conversationID,
+                  actConv.caseInsensitiveCompare(conversationID) == .orderedSame else {
+                continue
+            }
+            // 只清理已完成/已停止的驻留卡片，绝不误杀进行中的任务卡片。
+            guard act.content.state.completed || act.content.state.cancelled else { continue }
+            await act.end(nil, dismissalPolicy: .immediate)
         }
     }
 }

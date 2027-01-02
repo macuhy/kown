@@ -110,15 +110,30 @@ private struct BudgetView: View {
         return Color(red: 0.24, green: 0.84, blue: 0.52)
     }
 
+    /// 跨自然月或超过 48 小时的用量快照判定为过期缓存，友好提示用户打开 App 同步最新账单。
+    private func isDifferentMonth(_ updatedAt: Date) -> Bool {
+        !Calendar.current.isDate(updatedAt, equalTo: entry.date, toGranularity: .month)
+    }
+
+    private func isStaleCache(_ updatedAt: Date) -> Bool {
+        isDifferentMonth(updatedAt) || entry.date.timeIntervalSince(updatedAt) > 48 * 3600
+    }
+
+    private func staleHint(for updatedAt: Date) -> String {
+        isDifferentMonth(updatedAt) ? "上月缓存 · 打开同步" : "缓存待同步 · 轻点更新"
+    }
+
     // MARK: - 小尺寸
 
     @ViewBuilder
     private var smallView: some View {
         if let snap = entry.snapshot {
-            let spend = max(0, snap.monthSpendUSD)
+            let isPrevMonth = isDifferentMonth(snap.updatedAt)
+            let spend = isPrevMonth ? 0 : max(0, snap.monthSpendUSD)
             let cap = max(0, snap.monthlyCapUSD)
             let tint = gaugeColor(spend: spend, cap: cap)
             let isOverBudget = cap > 0 && spend >= cap
+            let stale = isStaleCache(snap.updatedAt)
 
             VStack(spacing: 6) {
                 HStack(spacing: 4) {
@@ -126,9 +141,9 @@ private struct BudgetView: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(secondaryText)
                     Spacer(minLength: 0)
-                    Image(systemName: isOverBudget ? "exclamationmark.triangle.fill" : "chart.bar.fill")
+                    Image(systemName: stale ? "clock.arrow.circlepath" : (isOverBudget ? "exclamationmark.triangle.fill" : "chart.bar.fill"))
                         .font(.caption2)
-                        .foregroundStyle(tint)
+                        .foregroundStyle(stale ? secondaryText : tint)
                         .widgetAccentable()
                 }
 
@@ -149,7 +164,12 @@ private struct BudgetView: View {
                     Text(verbatim: String(format: "$%.2f / $%.0f", spend, cap))
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(primaryText)
-                    if isOverBudget {
+                    if stale {
+                        Text(staleHint(for: snap.updatedAt))
+                            .font(.caption2)
+                            .foregroundStyle(secondaryText)
+                            .lineLimit(1)
+                    } else if isOverBudget {
                         Label("已超预算", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(tint)
@@ -167,9 +187,10 @@ private struct BudgetView: View {
                     Text(verbatim: String(format: "$%.2f", spend))
                         .font(.system(.title3, design: .rounded).bold().monospacedDigit())
                         .foregroundStyle(primaryText)
-                    Text("未设月度上限")
+                    Text(stale ? staleHint(for: snap.updatedAt) : "未设月度上限")
                         .font(.caption2)
                         .foregroundStyle(secondaryText)
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 0)
@@ -185,10 +206,12 @@ private struct BudgetView: View {
     @ViewBuilder
     private var mediumView: some View {
         if let snap = entry.snapshot {
-            let spend = max(0, snap.monthSpendUSD)
+            let isPrevMonth = isDifferentMonth(snap.updatedAt)
+            let spend = isPrevMonth ? 0 : max(0, snap.monthSpendUSD)
             let cap = max(0, snap.monthlyCapUSD)
             let tint = gaugeColor(spend: spend, cap: cap)
             let isOverBudget = cap > 0 && spend >= cap
+            let stale = isStaleCache(snap.updatedAt)
 
             HStack(spacing: 14) {
                 VStack(spacing: 6) {
@@ -229,9 +252,11 @@ private struct BudgetView: View {
                                 .widgetAccentable()
                         }
                     }
-                    Text(cap > 0
-                         ? String(format: "上限 $%.0f · 剩余 $%.2f", cap, max(0, cap - spend))
-                         : "尚未设置月度预算上限")
+                    Text(stale
+                         ? staleHint(for: snap.updatedAt)
+                         : (cap > 0
+                            ? String(format: "上限 $%.0f · 剩余 $%.2f", cap, max(0, cap - spend))
+                            : "尚未设置月度预算上限"))
                         .font(.caption)
                         .foregroundStyle(secondaryText)
                         .lineLimit(1)
@@ -240,7 +265,7 @@ private struct BudgetView: View {
 
                     HStack(spacing: 6) {
                         Link(destination: BudgetLinks.workspace) {
-                            Label("打开工作台", systemImage: "square.grid.2x2.fill")
+                            Label(stale ? "同步用量" : "打开工作台", systemImage: stale ? "arrow.clockwise" : "square.grid.2x2.fill")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(primaryText)
                                 .padding(.horizontal, 9)
