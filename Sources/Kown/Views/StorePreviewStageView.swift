@@ -1003,6 +1003,8 @@ struct StorePreviewStageView: View {
     @State private var selectedPreset: StageGlanceCanvasPreset = .duoOuter
     @State private var exportFeedback: String?
     @State private var isExporting = false
+    /// 舞台容器实测宽度（用于按容器等比钳制 .macOS 预览与 StageGlanceCard 缩放系数，消灭外屏爆宽）。
+    @State private var stageWidth: CGFloat = 0
 
     private let slides = StageGlanceSlide.presets
 
@@ -1042,9 +1044,24 @@ struct StorePreviewStageView: View {
 
                 if isStoreExportMode {
                     storeExportStudioBody
+                        #if os(iOS)
+                        .reclaimsStatusColumn()
+                        #endif
+                        .kownEraseToAnyView()
                 } else {
                     interactiveStageBody
+                        #if os(iOS)
+                        .reclaimsStatusColumn()
+                        #endif
+                        .kownEraseToAnyView()
                 }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width.isFinite, width > 1, abs(stageWidth - width) >= 0.5 {
+                stageWidth = width
             }
         }
         .preferredColorScheme(.dark)
@@ -1161,11 +1178,11 @@ struct StorePreviewStageView: View {
                 }
                 .padding(.horizontal, 20)
 
-                // 中央 1:1 复刻黑框结论卡片
+                // 中央 1:1 复刻黑框结论卡片（窄屏按 stageWidth 等比钳制，避免外屏 350pt 下文字挤压）
                 StageGlanceCard(
                     slide: activeSlide,
                     showComparison: showComparison,
-                    scaleFactor: 1.0,
+                    scaleFactor: StorePreviewStageLayout.glanceCardScaleFactor(stageWidth: stageWidth),
                     onToggleComparison: {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                             showComparison.toggle()
@@ -1435,8 +1452,13 @@ struct StorePreviewStageView: View {
     }
 
     private var storeScaledCanvasPreview: some View {
-        let previewHeight: CGFloat = selectedPreset.isLandscape ? 280 : 410
-        let previewWidth = previewHeight * selectedPreset.aspectRatio
+        let previewSize = StorePreviewStageLayout.exportPreviewSize(
+            stageWidth: stageWidth,
+            isLandscape: selectedPreset.isLandscape,
+            aspectRatio: selectedPreset.aspectRatio
+        )
+        let previewWidth = previewSize.width
+        let previewHeight = previewSize.height
         let scale = previewWidth / selectedPreset.logicalSize.width
 
         return VStack(spacing: 8) {
@@ -1535,6 +1557,29 @@ struct StorePreviewStageView: View {
         } else {
             exportFeedback = "已取消批量导出"
         }
+    }
+}
+
+/// 预览舞台窄屏自适应缩放策略（纯值逻辑，便于单元测试验证外屏 382/466pt 下不再横向爆宽）。
+enum StorePreviewStageLayout {
+    static func glanceCardScaleFactor(stageWidth: CGFloat) -> CGFloat {
+        guard stageWidth.isFinite, stageWidth > 0 else { return 1.0 }
+        return min(1.0, max(0.72, (stageWidth - 32) / 412.0))
+    }
+
+    static func exportPreviewSize(
+        stageWidth: CGFloat,
+        isLandscape: Bool,
+        aspectRatio: CGFloat
+    ) -> CGSize {
+        let safeRatio = (aspectRatio.isFinite && aspectRatio > 0) ? aspectRatio : 1.0
+        let maxPreviewW: CGFloat = (stageWidth.isFinite && stageWidth > 0)
+            ? max(200, stageWidth - 68)
+            : 340
+        let rawHeight: CGFloat = isLandscape ? 280 : 410
+        let previewWidth = min(rawHeight * safeRatio, maxPreviewW)
+        let previewHeight = previewWidth / safeRatio
+        return CGSize(width: previewWidth, height: previewHeight)
     }
 }
 

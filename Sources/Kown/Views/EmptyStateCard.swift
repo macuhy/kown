@@ -50,6 +50,46 @@ private struct EmptyStateCardPressStyle: ButtonStyle {
     }
 }
 
+/// 空会话页上收到稳定宿主（`MainContentView` / `RootView.iOSSheets`）的弹窗路由，
+/// 避免新轮次到达或模式切换销毁 `EmptyStateCard` 时把正在填写的向导/小程序表单闪退。
+enum EmptyStateModalRoute: Identifiable {
+    case onboardingWizard
+    case storePreviewStage
+    case miniAppForm(Persona)
+
+    var id: String {
+        switch self {
+        case .onboardingWizard: return "empty-state-onboarding-wizard"
+        case .storePreviewStage: return "empty-state-store-preview-stage"
+        case .miniAppForm(let bot): return "empty-state-mini-app-\(bot.id.uuidString)"
+        }
+    }
+}
+
+/// 空会话页在 `dense` 介绍卡与非 `dense` 介绍卡下的预览舞台入口槽位决策（纯值逻辑，杜绝 520..<760pt 盲区）。
+enum EmptyStateHeroPreviewSlot: Equatable, Sendable {
+    /// 标题行尾部 44pt 图标按钮（极矮 < 520pt）。
+    case headerIcon
+    /// 介绍卡内单行精巧胶囊（520..<760pt，含 dense 短介绍卡）。
+    case inlineCapsule
+    /// 介绍卡内完整大入口卡片（>= 760pt 或高度未知）。
+    case fullCard
+}
+
+extension EmptyStateLayout {
+    /// 无论介绍卡是否处于 `dense` 态，任意高度都保证返回一个明确渲染的入口槽位，彻底消除 520..<760pt 盲区。
+    static func heroStorePreviewSlot(availableHeight: CGFloat, dense: Bool) -> EmptyStateHeroPreviewSlot {
+        switch storePreviewStageEntryStyle(availableHeight: availableHeight) {
+        case .icon:
+            return .headerIcon
+        case .capsule:
+            return .inlineCapsule
+        case .card:
+            return dense ? .inlineCapsule : .fullCard
+        }
+    }
+}
+
 /// 预设「场景」:一键用某个模式 + 系统提示开聊(代码审查 / 写作 / 头脑风暴等)。
 struct ScenarioTemplate: Identifiable, Hashable {
     let id: String
@@ -88,6 +128,10 @@ struct EmptyStateCard: View {
     var personas: [Persona]? = nil
     /// 可选透传 AppViewModel 给「60 秒粘贴 Key 向导」，缺省为 nil 以保持所有既有调用点零改动。
     var viewModel: AppViewModel? = nil
+    /// 可选由外层稳定宿主接管 3 个弹窗，避免新轮次到达销毁空会话页时闪退；未传时退回本地 Sheet 兜底。
+    var onPresentOnboardingWizard: (() -> Void)? = nil
+    var onPresentStorePreviewStage: (() -> Void)? = nil
+    var onPresentMiniAppForm: ((Persona) -> Void)? = nil
     @State private var showOnboardingWizard = false
     @State private var showStorePreviewStage = false
     @State private var formLaunchBot: Persona? = nil
@@ -99,6 +143,7 @@ struct EmptyStateCard: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.duoLayoutContext) private var duoContext
     #endif
 
     private var effectiveProviders: [ProviderConfig] {
@@ -216,6 +261,14 @@ struct EmptyStateCard: View {
                     refreshLocalProviders()
                 }
             )
+            #if os(iOS)
+            .presentationDetents([.large])
+            .presentationSizing(.page)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(.regularMaterial)
+            .presentationContentInteraction(.scrolls)
+            #endif
         }
         .onChange(of: providers) { _, _ in
             localRefreshedProviders = nil
@@ -228,6 +281,14 @@ struct EmptyStateCard: View {
             MiniAppFormLauncherView(persona: bot) { assembled in
                 applyMiniAppLaunch(bot: bot, assembledPrompt: assembled)
             }
+            #if os(iOS)
+            .presentationDetents([.large])
+            .presentationSizing(.page)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(.regularMaterial)
+            .presentationContentInteraction(.scrolls)
+            #endif
         }
         .sheet(isPresented: $showStorePreviewStage) {
             StorePreviewStageView(
@@ -235,8 +296,40 @@ struct EmptyStateCard: View {
                     onUseSamplePrompt(question)
                 }
             )
+            #if os(iOS)
+            .presentationDetents([.large])
+            .presentationSizing(.page)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(.regularMaterial)
+            .presentationContentInteraction(.scrolls)
+            #endif
         }
         .kownEraseToAnyView()
+    }
+
+    private func triggerOnboardingWizard() {
+        if let onPresentOnboardingWizard {
+            onPresentOnboardingWizard()
+        } else {
+            showOnboardingWizard = true
+        }
+    }
+
+    private func triggerStorePreviewStage() {
+        if let onPresentStorePreviewStage {
+            onPresentStorePreviewStage()
+        } else {
+            showStorePreviewStage = true
+        }
+    }
+
+    private func triggerMiniAppForm(for bot: Persona) {
+        if let onPresentMiniAppForm {
+            onPresentMiniAppForm(bot)
+        } else {
+            formLaunchBot = bot
+        }
     }
 
     private func refreshLocalProviders() {
@@ -284,7 +377,7 @@ struct EmptyStateCard: View {
             }
             Spacer(minLength: 8)
             Button {
-                showOnboardingWizard = true
+                triggerOnboardingWizard()
             } label: {
                 Label("60 秒快配向导", systemImage: "wand.and.stars")
                     .font(.caption.weight(.bold))
@@ -313,7 +406,7 @@ struct EmptyStateCard: View {
                 ForEach(miniAppBots) { bot in
                     Button {
                         if bot.hasMiniAppForm {
-                            formLaunchBot = bot
+                            triggerMiniAppForm(for: bot)
                         } else {
                             applyMiniAppLaunch(bot: bot, assembledPrompt: bot.starterPrompts.first ?? "")
                         }
@@ -421,9 +514,12 @@ struct EmptyStateCard: View {
         )
     }
 
-    /// 分栏时走宽窗口边距。单栏手机继续用紧凑壳的间距。
+    /// 分栏时走宽窗口边距。单栏手机与内置 5.4" 外屏模拟预览对齐紧凑边距（12pt），与顶栏/输入坞保持一致。
     private var usesCompactPhoneChrome: Bool {
-        AdaptiveLayoutPolicy.usesCompactPhoneChrome(
+        if duoContext.isSimulatedPreview {
+            return duoContext.isOuterCompact
+        }
+        return AdaptiveLayoutPolicy.usesCompactPhoneChrome(
             horizontal: horizontalSizeClass,
             vertical: verticalSizeClass
         )
@@ -533,11 +629,16 @@ struct EmptyStateCard: View {
                 // 很矮的窗口把启用入口收进标题行，下面才能露出示例提问。
                 if dense {
                     settingsHeroButton
-                    // 极矮窗口（外屏横屏）也保留预览舞台入口：标题行尾部 44pt 图标按钮。
-                    if storePreviewEntryStyle == .icon {
+                    // 极矮窗口（< 520pt）标题行尾部保留 44pt 图标按钮入口。
+                    if heroPreviewSlot(dense: true) == .headerIcon {
                         storePreviewStageIconButton
                     }
                 }
+            }
+
+            // 修复 520..<760pt 区间 `dense == true` 时 `.capsule` 预览舞台入口被吞掉的盲区。
+            if dense && heroPreviewSlot(dense: true) == .inlineCapsule {
+                storePreviewStageCapsule
             }
 
             if !dense {
@@ -559,15 +660,15 @@ struct EmptyStateCard: View {
                     }
                 }
 
-                switch storePreviewEntryStyle {
-                case .card:
+                switch heroPreviewSlot(dense: false) {
+                case .fullCard:
                     StageGlanceCompactEntryButton {
-                        showStorePreviewStage = true
+                        triggerStorePreviewStage()
                     }
-                case .capsule:
+                case .inlineCapsule:
                     // 矮窗口（Duo 内屏横屏 ~669 / 外屏竖屏 ~678）不再永远隐藏入口，改为单行精巧胶囊。
                     storePreviewStageCapsule
-                case .icon:
+                case .headerIcon:
                     EmptyView()
                 }
             }
@@ -594,7 +695,7 @@ struct EmptyStateCard: View {
             EmptyView()
         case .compactStrip:
             Button {
-                showOnboardingWizard = true
+                triggerOnboardingWizard()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "bolt.shield.fill")
@@ -654,7 +755,7 @@ struct EmptyStateCard: View {
                 }
 
                 Button {
-                    showOnboardingWizard = true
+                    triggerOnboardingWizard()
                 } label: {
                     Label("粘贴 API Key 快速配置", systemImage: "wand.and.stars")
                         .font(.caption.weight(.bold))
@@ -702,10 +803,14 @@ struct EmptyStateCard: View {
         EmptyStateLayout.storePreviewStageEntryStyle(availableHeight: availableHeight)
     }
 
+    private func heroPreviewSlot(dense: Bool) -> EmptyStateHeroPreviewSlot {
+        EmptyStateLayout.heroStorePreviewSlot(availableHeight: availableHeight, dense: dense)
+    }
+
     /// 矮窗口单行预览舞台胶囊（视觉 ~30pt，热区 44pt）。
     private var storePreviewStageCapsule: some View {
         Button {
-            showStorePreviewStage = true // pragma: allowlist secret
+            triggerStorePreviewStage()
         } label: {
             HStack(spacing: 6) {
                 StageGlanceMicroGridIcon(size: 12)
@@ -734,7 +839,7 @@ struct EmptyStateCard: View {
     /// 极矮窗口标题行尾部的预览舞台图标按钮。
     private var storePreviewStageIconButton: some View {
         Button {
-            showStorePreviewStage = true // pragma: allowlist secret
+            triggerStorePreviewStage()
         } label: {
             StageGlanceMicroGridIcon(size: 14)
                 .frame(width: 32, height: 32)
@@ -838,7 +943,7 @@ struct EmptyStateCard: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Button {
-                        showOnboardingWizard = true
+                        triggerOnboardingWizard()
                     } label: {
                         Label("60 秒智能粘贴 Key 向导", systemImage: "bolt.shield.fill")
                             .font(.caption.weight(.bold))
@@ -931,7 +1036,7 @@ struct EmptyStateCard: View {
                     .fixedSize(horizontal: false, vertical: true) // pragma: allowlist secret
                     .frame(maxWidth: 560)
                 StageGlanceCompactEntryButton {
-                    showStorePreviewStage = true
+                    triggerStorePreviewStage()
                 }
                 .padding(.top, 2)
             }
@@ -1255,7 +1360,7 @@ struct EmptyStateCard: View {
     private func useSamplePrompt(_ prompt: String) {
         onUseSamplePrompt(prompt)
         if EmptyStateSamplePromptPolicy.shouldPresentOnboarding(enabledProvidersCount: enabledProviders.count) {
-            showOnboardingWizard = true // pragma: allowlist secret
+            triggerOnboardingWizard() // pragma: allowlist secret
         }
     }
 
@@ -1471,7 +1576,7 @@ struct EmptyStateCard: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button {
-                showOnboardingWizard = true
+                triggerOnboardingWizard()
             } label: {
                 Label("粘贴 API Key 快速配置", systemImage: "bolt.shield.fill")
                     .font(.caption.weight(.bold))

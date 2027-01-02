@@ -77,6 +77,14 @@ struct BatchView: View {
                     prompt: runner.prompts[cell.promptIndex],
                     providerName: runner.providersUsed[cell.providerIndex].displayName
                 )
+                #if os(iOS)
+                .presentationDetents([.large])
+                .presentationSizing(.page)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
+                .presentationContentInteraction(.scrolls)
+                #endif
             }
             #if os(iOS)
             .sheet(item: $shareItem) { item in
@@ -174,6 +182,9 @@ struct BatchView: View {
             }
         }
         .formStyle(.grouped)
+        #if os(iOS)
+        .reclaimsStatusColumnBelowTopBand(topBandHeight: 96)
+        #endif
     }
 
     private func toggle(_ id: UUID) {
@@ -201,6 +212,9 @@ struct BatchView: View {
                 matrixGrid
                     .padding(12)
             }
+            #if os(iOS)
+            .reclaimsStatusColumn()
+            #endif
         }
     }
 
@@ -414,6 +428,9 @@ private struct BatchCellDetailSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
             }
+            #if os(iOS)
+            .reclaimsStatusColumnBelowTopBand(topBandHeight: 96)
+            #endif
             .navigationTitle("结果详情")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -446,11 +463,19 @@ private struct BatchShareItem: Identifiable {
 }
 
 /// UIActivityViewController 封装(与 MainContentView 私有 ShareSheet 等价,独立一份避免跨文件耦合)。
+/// regular SizeClass（iPhone Duo 内屏 / iPad）下补齐 popoverPresentationController 锚点并避开中央 24pt 折痕。
 private struct BatchShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        configureDuoSharePopover(for: controller, hingeRect: viewportMetrics.hingeRectInViewport)
+        return controller
     }
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {
+        configureDuoSharePopover(for: controller, hingeRect: viewportMetrics.hingeRectInViewport)
+    }
 }
 #endif

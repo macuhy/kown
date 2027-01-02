@@ -116,6 +116,31 @@ enum AdaptiveLayoutPolicy {
         return true
     }
 
+    /// 判定 iPhone Duo 7.6" 内屏工作台的分屏壳层形态：
+    /// - 951×669 书本横展（竖直折痕）：`.sideBySide`（左对话 + 24pt 竖直折痕 + 右工作台）；
+    /// - 669×951 笔记本竖持（水平折痕）：`.clamshellTopBottom`（上工作台 + 24pt 水平折痕 + 下对话）；
+    /// - 外屏 / 桌面宽屏 / 尺寸不足：`.none`。
+    static func duoWorkbenchSplitLayout(
+        posture: DuoDisplayPosture,
+        availableWidth: CGFloat,
+        availableHeight: CGFloat
+    ) -> DuoWorkbenchSplitLayout {
+        guard posture == .innerUnfolded else { return .none }
+        guard availableWidth.isFinite, availableHeight.isFinite,
+              availableWidth > 0, availableHeight > 0 else { return .none }
+        if availableWidth >= artifactInspectorMinimumWidth {
+            return .sideBySide
+        }
+        guard availableWidth >= duoSplitWorkbenchMinimumWidth else { return .none }
+        if availableWidth > availableHeight {
+            return .sideBySide
+        }
+        if availableHeight >= duoSplitWorkbenchMinimumWidth {
+            return .clamshellTopBottom
+        }
+        return .none
+    }
+
     /// 系统 NavigationSplitView 开始稳定并排的最小窗口宽度。
     /// iPhone Duo 内屏竖屏约 669 点，系统会把侧栏叠在对话上并裁掉左侧文字；横屏约 951 点才会并排。
     /// 阈值只看可用宽度，不看设备型号或朝向。
@@ -268,17 +293,23 @@ enum AdaptiveLayoutPolicy {
         return visibleHeight < topInset + modeRailMinimumContentHeight + 16
     }
 
-    /// 矮窗口弹出键盘后，标题行和模式栏先收起，把剩下的高度留给对话。
-    /// Duo 外屏横屏高约 466 点，两行顶栏会把对话压到只剩 80 点。键盘收起后两行照常回来。
-    /// 外接键盘的快捷栏只有几十点高，不算弹出键盘。
+    /// 矮窗口或笔记本上下分屏下半屏弹出键盘后，标题行和模式栏先收起，把剩下的高度留给对话。
+    /// Duo 外屏横屏高约 466 点，两行顶栏会把对话压到只剩 80 点；669×951 笔记本下半屏约 463pt，
+    /// 弹软键盘时折叠顶栏可立释 124pt。外接键盘的快捷栏只有几十点高，不算弹出键盘。
     static func collapsesChromeForKeyboard(
         compactChrome: Bool,
         windowSize: CGSize,
-        keyboardMinY: CGFloat
+        keyboardMinY: CGFloat,
+        isClamshellBottomPane: Bool = false
     ) -> Bool {
-        guard compactChrome, keyboardMinY.isFinite else { return false }
-        guard windowSize.height > 0, windowSize.height < EmptyStateLayout.denseShortWindowMaximumHeight else { return false }
-        return windowSize.height - keyboardMinY > 100
+        guard keyboardMinY.isFinite, windowSize.height > 0 else { return false }
+        let keyboardVisible = windowSize.height - keyboardMinY > 100
+        guard keyboardVisible else { return false }
+        if isClamshellBottomPane {
+            return true
+        }
+        guard compactChrome else { return false }
+        return windowSize.height < EmptyStateLayout.denseShortWindowMaximumHeight
     }
 
     /// 竖屏弹窗的右侧留着状态列时，状态图标只占上面一段。图标下面的正文可以用到右边缘。
@@ -327,19 +358,84 @@ enum AdaptiveLayoutPolicy {
         return max(0, measured)
     }
 
+    /// 结合窗口级真实安全区与局部安全区读数，解析当前有效的右侧状态列宽度。
+    /// 窗口级 `viewportMetrics.safeAreaTrailing` 永远不受子节点 `.ignoresSafeArea` 影响：
+    /// 当窗口尺寸有效时直接采信窗口级真实值（外屏竖屏→669×951 内屏竖屏展开瞬间精确归零，不永久滞留 84pt）；
+    /// 仅在窗口度量尚未就绪时降级使用局部滞回逻辑。
+    static func resolvedStatusColumnTrailingInset(
+        windowSize: CGSize,
+        windowSafeAreaTrailing: CGFloat,
+        previousLocal: CGFloat,
+        measuredLocal: CGFloat,
+        contentSize: CGSize
+    ) -> CGFloat {
+        if windowSize.width > 0, windowSize.height > 0, windowSafeAreaTrailing.isFinite {
+            return max(0, windowSafeAreaTrailing)
+        }
+        return stableStatusColumnTrailingInset(
+            previous: previousLocal,
+            measured: measuredLocal,
+            contentSize: contentSize
+        )
+    }
+
+    /// 分带回收判定：对于 `NavigationStack` 根 `ScrollView`（顶部从 `y ≈ 56..64pt` 起步），
+    /// 在外屏竖屏存在右侧状态列（`trailingSafeArea >= 56pt`）时允许滚动区用满 466pt 宽度，
+    /// 并返回顶部首带需要避让状态图标的右侧留白宽度（否则为 0）。
+    static func topBandStatusColumnTrailingAvoidance(
+        viewportSize: CGSize,
+        trailingSafeArea: CGFloat
+    ) -> CGFloat {
+        guard reclaimsTrailingStatusColumn(contentSize: viewportSize, trailingSafeArea: trailingSafeArea) else {
+            return 0
+        }
+        return max(0, trailingSafeArea)
+    }
+
+    /// 计算 regular SizeClass（iPhone Duo 内屏 / iPad）下 `UIActivityViewController` popover 的安全锚点：
+    /// 锚定在右下安全区并避开中央 24pt 竖直物理折痕，防止无锚点崩溃或弹窗正压折痕。
+    static func sharePopoverAnchorRect(
+        in bounds: CGRect,
+        safeAreaInsets: EdgeInsets,
+        hingeRect: CGRect? = nil
+    ) -> CGRect {
+        guard bounds.width.isFinite, bounds.height.isFinite,
+              bounds.width > 0, bounds.height > 0 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let trailingSafe = safeAreaInsets.trailing.isFinite ? max(0, safeAreaInsets.trailing) : 0
+        let bottomSafe = safeAreaInsets.bottom.isFinite ? max(0, safeAreaInsets.bottom) : 0
+        var anchorX = max(bounds.minX + 24, bounds.maxX - trailingSafe - 24)
+        let anchorY = max(bounds.minY + 24, bounds.maxY - bottomSafe - 24)
+        if let hinge = hingeRect, hinge.height >= hinge.width {
+            if anchorX >= hinge.minX - 8 && anchorX <= hinge.maxX + 8 {
+                let rightCandidate = hinge.maxX + 20
+                anchorX = rightCandidate <= bounds.maxX - 16
+                    ? rightCandidate
+                    : max(bounds.minX + 16, hinge.minX - 20)
+            }
+        }
+        return CGRect(x: anchorX, y: anchorY, width: 1, height: 1)
+    }
+
     /// 竖屏的时间和 Wi-Fi 停在窗口上半段，下面的圆点大约到 150 点。
     static let trailingStatusIconsBottom: CGFloat = 156
 
     /// 从底部弹出的会话列表能不能用满右侧。`frame` 是列表在窗口里的位置，不含右侧安全区。
     /// 半屏时整张弹窗都在状态图标下面，标题、搜索和列表一起放宽。
     /// 拉到全屏时，标题和搜索仍让开图标，只有下面的列表放宽。横屏的图标可能停在任意高度，不放宽。
+    /// `previouslyReclaimingHeader` 复用 12pt 滞回线（156pt 打开 / 144pt 收回），消除拖动临界点闪烁。
     static func sheetStatusColumnReclaim(
         frame: CGRect,
-        trailingSafeArea: CGFloat
+        trailingSafeArea: CGFloat,
+        previouslyReclaimingHeader: Bool = false
     ) -> (header: Bool, list: Bool) {
         guard trailingSafeArea.isFinite, trailingSafeArea >= trailingModeRailMinimumWidth else { return (false, false) }
         guard frame.width > 0, frame.maxY > frame.width + trailingSafeArea else { return (false, false) }
-        return (frame.minY >= trailingStatusIconsBottom, true) // pragma: allowlist secret
+        let headerThreshold = previouslyReclaimingHeader
+            ? trailingStatusIconsBottom - statusColumnReclaimHysteresis
+            : trailingStatusIconsBottom
+        return (frame.minY >= headerThreshold, true) // pragma: allowlist secret
     }
 
     /// 模式轨在卡片右侧的空位里左右居中。这块空位比轨宽时，两侧留出同样的空隙，按钮中线才能和 Wi-Fi 中线对齐。
@@ -349,17 +445,19 @@ enum AdaptiveLayoutPolicy {
         return (reservedWidth - trailingModeRailWidth) / 2
     }
 
-    /// 分栏对话列给右侧模式轨补的宽度。已经让开的边距够放轨或已激活 Duo 双栏工作台时返回 0，避免再往左挤出空边。
+    /// 分栏对话列给右侧模式轨补的宽度。已经让开的边距够放轨、已激活 Duo 双栏工作台或竖直折痕展开侧栏时返回 0，避免再往左挤出空边。
     static func splitModeRailTrailingPadding(
         windowSize: CGSize,
         currentTrailingReserved: CGFloat,
-        isWorkbenchSplitActive: Bool = false
+        isWorkbenchSplitActive: Bool = false,
+        isVerticalHingeSidebarActive: Bool = false
     ) -> CGFloat {
         guard usesTrailingModeRail(
             compactChrome: false,
             windowSize: windowSize,
             trailingReservedWidth: currentTrailingReserved,
-            isWorkbenchSplitActive: isWorkbenchSplitActive
+            isWorkbenchSplitActive: isWorkbenchSplitActive,
+            isVerticalHingeSidebarActive: isVerticalHingeSidebarActive
         ) else { return 0 }
         guard currentTrailingReserved.isFinite else { return trailingModeRailWidth }
         // 对话列已经停在窗口右缘内侧时，只补到轨宽。内屏横屏右侧本来就留着状态图标的空位，够放这条轨。
@@ -368,17 +466,19 @@ enum AdaptiveLayoutPolicy {
 
     /// 竖屏紧凑窗口右侧状态轨够宽时，模式选择改放到这条轨上。
     /// 分栏大屏同样放到右侧，切换会话时模式轨也留在右边，主屏不再挤一排模式图标。
-    /// 7.6" 内屏激活 Duo 双栏工作台（`isWorkbenchSplitActive == true`）时立即收起右侧模式轨并回退到左栏顶部紧凑模式条，
-    /// 防止悬浮模式轨压在左对话列与中央折痕之间。
+    /// 7.6" 内屏激活 Duo 双栏工作台（`isWorkbenchSplitActive == true`）或竖直折痕展开且侧栏可见
+    /// （`isVerticalHingeSidebarActive == true`）时立即收起右侧模式轨并回退到对话列顶部紧凑模式条，
+    /// 将右半屏对话列从 392pt 解放回 464pt（跨越双列对比与 380pt 工具行门槛）。
     /// 紧凑横屏不走这条轨，外屏横屏的状态图标不占右侧整列。普通 iPhone 右侧让开不够，继续用顶部模式栏。
-    /// 只看窗口尺寸、是否紧凑壳、右侧让开的宽度和双栏工作台激活态，不看设备型号。
+    /// 只看窗口尺寸、是否紧凑壳、右侧让开的宽度和双栏/侧栏激活态，不看设备型号。
     static func usesTrailingModeRail(
         compactChrome: Bool,
         windowSize: CGSize,
         trailingReservedWidth: CGFloat,
-        isWorkbenchSplitActive: Bool = false
+        isWorkbenchSplitActive: Bool = false,
+        isVerticalHingeSidebarActive: Bool = false
     ) -> Bool {
-        guard !isWorkbenchSplitActive else { return false }
+        guard !isWorkbenchSplitActive, !isVerticalHingeSidebarActive else { return false }
         guard windowSize.width > 0, windowSize.height > 0 else { return false }
         if !compactChrome {
             // 分栏要够宽够高。对话列让出轨宽后，正文仍留在侧栏右侧。

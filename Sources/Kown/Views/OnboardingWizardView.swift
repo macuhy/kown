@@ -452,6 +452,9 @@ struct OnboardingWizardView: View {
                             showStorePreviewStage = true
                         }
                     )
+                    #if os(iOS)
+                    .avoidsStatusColumnTopBand()
+                    #endif
                     heroBanner
                     apiKeyInputCard
                     if detection != nil {
@@ -467,7 +470,10 @@ struct OnboardingWizardView: View {
                 .frame(maxWidth: 680, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
-            .background(Color.platformWindowBackground)
+            #if os(iOS)
+            .reclaimsStatusColumnBelowTopBand(topBandHeight: 96)
+            #endif
+            .background(Color.platformWindowBackground.ignoresSafeArea())
             .navigationTitle("60 秒快速配置")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -508,6 +514,14 @@ struct OnboardingWizardView: View {
                     launchStageQuestion(question)
                 }
             )
+            #if os(iOS)
+            .presentationDetents([.large])
+            .presentationSizing(.page)
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(.regularMaterial)
+            .presentationContentInteraction(.scrolls)
+            #endif
         }
         .kownEraseToAnyView()
     }
