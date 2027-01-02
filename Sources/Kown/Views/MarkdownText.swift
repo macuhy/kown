@@ -1134,21 +1134,20 @@ private struct KownTableContainer: View {
     }
 
     private func tableToolbar(_ table: MarkdownTableData) -> some View {
-        HStack(spacing: isNarrow ? 5 : 8) {
+        let info = HStack(spacing: isNarrow ? 5 : 8) {
             Label("\(table.bodyRowCount) 行 × \(table.columnCount) 列", systemImage: "tablecells")
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
 
             if isNarrow && table.columnCount >= 3 {
                 Text("可横滑")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-
-            Spacer(minLength: 4)
-
+        }
+        let actions = HStack(spacing: 6) {
             tableCopyPill(
                 key: "md",
                 title: isNarrow ? "MD" : "复制表格",
@@ -1160,9 +1159,21 @@ private struct KownTableContainer: View {
                 payload: table.csvText
             )
         }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: isNarrow ? 5 : 8) {
+                info
+                Spacer(minLength: 4)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                info
+                actions
+            }
+        }
         .padding(.horizontal, isNarrow ? 8 : 10)
         .padding(.vertical, 5)
         .background(Color.primary.opacity(isDark ? 0.055 : 0.032))
+        .accessibilityElement(children: .contain)
     }
 
     private func tableCopyPill(key: String, title: String, payload: String) -> some View {

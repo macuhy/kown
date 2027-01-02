@@ -1642,11 +1642,14 @@ struct LongAnswerSectionOutlineBar: View {
                                     .background(isSelected ? tint : Color.secondary.opacity(0.10), in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("第 \(sec.id + 1) 节：\(sec.title)")
+                            .accessibilityHint(isSelected ? "点击恢复显示全文" : "点击聚焦阅读本节内容")
                         }
                     }
                 }
             }
         }
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -1670,59 +1673,15 @@ struct ResponseErrorDiagnosisCard: View {
         let isLongRaw = errorMessage.count > 120
 
         VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: diagnosis.symbol)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(tone)
-                    .frame(width: 26, height: 26)
-                    .background(tone.opacity(isDark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(diagnosis.title)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(tone)
-                            .lineLimit(2)
-                        if let status = diagnosis.httpStatus {
-                            Text("HTTP \(status)")
-                                .font(.system(.caption2, design: .monospaced).weight(.bold))
-                                .monospacedDigit()
-                                .foregroundStyle(tone)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(tone.opacity(0.14), in: Capsule())
-                        }
-                    }
-                    Text(diagnosis.recoveryHint)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 8) {
+                    errorHeaderIdentity(diagnosis: diagnosis, tone: tone)
+                    Spacer(minLength: 4)
+                    errorRetryButton
                 }
-
-                Spacer(minLength: 4)
-
-                if let onRetry {
-                    Button(action: onRetry) {
-                        HStack(spacing: 4) {
-                            if isRetrying {
-                                ProgressView().controlSize(.small)
-                                Text("重试中")
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                Text("原地重试")
-                            }
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .frame(minHeight: TapTarget.chipHeight)
-                        .background(tint.opacity(0.15), in: Capsule())
-                        .overlay { Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 1) }
-                        .foregroundStyle(tint)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(FooterChipButtonStyle())
-                    .disabled(isRetrying)
-                    .accessibilityLabel(isRetrying ? "正在重试" : "原地重试该模型")
+                VStack(alignment: .leading, spacing: 8) {
+                    errorHeaderIdentity(diagnosis: diagnosis, tone: tone)
+                    errorRetryButton
                 }
             }
 
@@ -1792,6 +1751,70 @@ struct ResponseErrorDiagnosisCard: View {
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(tone.opacity(isDark ? 0.28 : 0.20), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("请求异常：\(diagnosis.title)")
+    }
+
+    private func errorHeaderIdentity(diagnosis: ResponseCardMetrics.ErrorDiagnosis, tone: Color) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: diagnosis.symbol)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(tone)
+                .frame(width: 26, height: 26)
+                .background(tone.opacity(isDark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(diagnosis.title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(tone)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let status = diagnosis.httpStatus {
+                        Text("HTTP \(status)")
+                            .font(.system(.caption2, design: .monospaced).weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(tone)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(tone.opacity(0.14), in: Capsule())
+                    }
+                }
+                Text(diagnosis.recoveryHint)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var errorRetryButton: some View {
+        if let onRetry {
+            Button(action: onRetry) {
+                HStack(spacing: 4) {
+                    if isRetrying {
+                        ProgressView().controlSize(.small)
+                        Text("重试中")
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                        Text("原地重试")
+                    }
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(tint.opacity(0.15), in: Capsule())
+                .overlay { Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 1) }
+                .foregroundStyle(tint)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(FooterChipButtonStyle())
+            .disabled(isRetrying)
+            .accessibilityLabel(isRetrying ? "正在重试" : "原地重试该模型")
+            .accessibilityHint("重新向该模型发送本轮请求")
         }
     }
 }

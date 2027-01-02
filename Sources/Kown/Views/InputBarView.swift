@@ -906,6 +906,7 @@ struct InputBarView: View {
                 inputFocused = true // pragma: allowlist secret
             }
         }
+        .kownEraseToAnyView()
         .sheet(isPresented: $showEnhancer, onDismiss: { viewModel.dismissEnhancer() }) {
             PromptEnhancerSheet(viewModel: viewModel, isPresented: $showEnhancer)
                 #if os(macOS)
@@ -930,6 +931,7 @@ struct InputBarView: View {
             VoiceConversationView(viewModel: viewModel)
         }
         #endif
+        .kownEraseToAnyView()
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: {
@@ -944,6 +946,7 @@ struct InputBarView: View {
             handlePicked(result, isImage: false)
         }
         #if os(macOS)
+        .kownEraseToAnyView()
         .fileImporter(
             isPresented: $showImageImporter,
             allowedContentTypes: [.image]

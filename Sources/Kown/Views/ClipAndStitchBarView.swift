@@ -556,32 +556,31 @@ struct ClipAndStitchBarView: View {
     }
 
     private func header(stats: ClipStitchPreviewBuilder.PreviewStats) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "scissors.badge.ellipsis")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(tint)
-                    Text("摘录拼装篮 (\(stats.clipCount))")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(tint)
-                    if stats.clipCount > 0 {
-                        Text("\(stats.uniqueModelCount) 家 · \(stats.totalChars) 字")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.bold))
+        let titleButton = Button {
+            withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "scissors.badge.ellipsis")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                Text("摘录拼装篮 (\(stats.clipCount))")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                if stats.clipCount > 0 {
+                    Text("\(stats.uniqueModelCount) 家 · \(stats.totalChars) 字")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "收起摘录拼装篮，共 \(stats.clipCount) 条" : "展开摘录拼装篮，共 \(stats.clipCount) 条")
 
-            Spacer(minLength: 4)
-
+        let trailingControls = HStack(spacing: 8) {
             if stats.clipCount > 0 {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -608,6 +607,19 @@ struct ClipAndStitchBarView: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .buttonStyle(.plain)
+                .accessibilityLabel("清空全部摘录")
+            }
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                titleButton
+                Spacer(minLength: 4)
+                trailingControls
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                titleButton
+                trailingControls
             }
         }
     }
