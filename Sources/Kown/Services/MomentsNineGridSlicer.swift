@@ -599,37 +599,37 @@ enum MomentsNineGridSlicer {
 
         for row in 0..<gridCount {
             for col in 0..<gridCount {
-                let index = row * gridCount + col + 1
-                let tileRect = CGRect(
-                    x: originX + col * nativeTileSide,
-                    y: originY + row * nativeTileSide,
-                    width: nativeTileSide,
-                    height: nativeTileSide
-                )
-
-                guard let rawTile = cgImage.cropping(to: tileRect) else {
-                    throw MomentsSlicerError.croppingFailed
-                }
-
-                let finalTile: CGImage
-                if outputTileSide == nativeTileSide && !options.showSequenceBadge {
-                    // 纯无损原像素直出，零重采样
-                    finalTile = rawTile
-                } else {
-                    finalTile = try renderProcessedTile(
-                        rawTile,
-                        targetSide: outputTileSide,
-                        sequenceIndex: index,
-                        totalCount: options.layout.tileCount,
-                        showBadge: options.showSequenceBadge,
-                        badgePosition: options.badgePosition
+                let tile: MomentsGridTile = try autoreleasepool {
+                    let index = row * gridCount + col + 1
+                    let tileRect = CGRect(
+                        x: originX + col * nativeTileSide,
+                        y: originY + row * nativeTileSide,
+                        width: nativeTileSide,
+                        height: nativeTileSide
                     )
-                }
 
-                let pngData = try encodePNG(finalTile)
-                let fileName = String(format: "moments_%@_%02d.png", gridTag, index)
-                tiles.append(
-                    MomentsGridTile(
+                    guard let rawTile = cgImage.cropping(to: tileRect) else {
+                        throw MomentsSlicerError.croppingFailed
+                    }
+
+                    let finalTile: CGImage
+                    if outputTileSide == nativeTileSide && !options.showSequenceBadge {
+                        // 纯无损原像素直出，零重采样
+                        finalTile = rawTile
+                    } else {
+                        finalTile = try renderProcessedTile(
+                            rawTile,
+                            targetSide: outputTileSide,
+                            sequenceIndex: index,
+                            totalCount: options.layout.tileCount,
+                            showBadge: options.showSequenceBadge,
+                            badgePosition: options.badgePosition
+                        )
+                    }
+
+                    let pngData = try encodePNG(finalTile)
+                    let fileName = String(format: "moments_%@_%02d.png", gridTag, index)
+                    return MomentsGridTile(
                         index: index,
                         row: row,
                         column: col,
@@ -639,7 +639,8 @@ enum MomentsNineGridSlicer {
                         pngData: pngData,
                         suggestedFileName: fileName
                     )
-                )
+                }
+                tiles.append(tile)
             }
         }
 
@@ -772,11 +773,10 @@ enum MomentsNineGridSlicer {
         let innerX = cardRect.minX + s * 0.055
         let innerWidth = cardRect.width - s * 0.11
 
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "多模型圆桌 · 核心结论"
-            : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedTitle = SocialTextSanitizer.cleanInlineForCard(title)
+        let cleanTitle = sanitizedTitle.isEmpty ? "多模型圆桌 · 核心结论" : sanitizedTitle
         drawCoreText(
-            cleanTitle,
+            SocialTypographyGuard.applyCJKLineBreakPolish(cleanTitle),
             in: CGRect(x: innerX, y: cardRect.maxY - s * 0.24, width: innerWidth, height: s * 0.145),
             fontSize: s * 0.044,
             bold: true,
@@ -784,10 +784,10 @@ enum MomentsNineGridSlicer {
             context: ctx
         )
 
-        let cleanSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSubtitle = SocialTextSanitizer.cleanInlineForCard(subtitle)
         if !cleanSubtitle.isEmpty {
             drawCoreText(
-                cleanSubtitle,
+                SocialTypographyGuard.applyCJKLineBreakPolish(cleanSubtitle),
                 in: CGRect(x: innerX, y: cardRect.maxY - s * 0.31, width: innerWidth, height: s * 0.065),
                 fontSize: s * 0.024,
                 bold: false,
@@ -797,7 +797,12 @@ enum MomentsNineGridSlicer {
         }
 
         // 要点卡片列表（最多 4 条，均匀分布在画布中部，九宫格切开每张均有内容）
-        let visibleHighlights = Array(highlights.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.prefix(4))
+        let visibleHighlights = Array(
+            highlights
+                .map { SocialTextSanitizer.cleanInlineForCard($0) }
+                .filter { !$0.isEmpty }
+                .prefix(4)
+        )
         let items = visibleHighlights.isEmpty ? ["多模型并行分析，收敛核心共识与关键分歧。"] : visibleHighlights
         let listTopY = cardRect.maxY - s * 0.335
         let listBottomY = cardRect.minY + s * 0.11
@@ -821,7 +826,7 @@ enum MomentsNineGridSlicer {
             ctx.fillPath()
             ctx.restoreGState()
 
-            let numbered = String(format: "%02d  %@", idx + 1, item)
+            let numbered = String(format: "%02d  %@", idx + 1, SocialTypographyGuard.applyCJKLineBreakPolish(item))
             let textInsetX = s * 0.028
             let textInsetY = rowHeight * 0.14
             drawCoreText(
@@ -1008,28 +1013,50 @@ enum MomentsNineGridSlicer {
         context: CGContext
     ) {
         let fontName = bold ? "PingFangSC-Semibold" : "PingFangSC-Regular"
-        let font = CTFontCreateWithName(fontName as CFString, fontSize, nil)
-        var lineSpacing = fontSize * 0.35
-        let paragraphStyle: CTParagraphStyle = withUnsafePointer(to: &lineSpacing) { spacingPtr in
-            let setting = CTParagraphStyleSetting(
-                spec: .lineSpacingAdjustment,
-                valueSize: MemoryLayout<CGFloat>.size,
-                value: spacingPtr
-            )
-            return withUnsafePointer(to: setting) { settingPtr in
-                CTParagraphStyleCreate(settingPtr, 1)
+        let minFontSize = max(10, fontSize * 0.64)
+        var resolvedFontSize = fontSize
+
+        func buildFramesetter(size: CGFloat) -> (CTFramesetter, Int) {
+            let font = CTFontCreateWithName(fontName as CFString, size, nil)
+            var lineSpacing = size * 0.32
+            let paragraphStyle: CTParagraphStyle = withUnsafePointer(to: &lineSpacing) { spacingPtr in
+                let setting = CTParagraphStyleSetting(
+                    spec: .lineSpacingAdjustment,
+                    valueSize: MemoryLayout<CGFloat>.size,
+                    value: spacingPtr
+                )
+                return withUnsafePointer(to: setting) { settingPtr in
+                    CTParagraphStyleCreate(settingPtr, 1)
+                }
             }
+            let attrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+                NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraphStyle
+            ]
+            let attrStr = NSAttributedString(string: text, attributes: attrs)
+            return (CTFramesetterCreateWithAttributedString(attrStr), attrStr.length)
         }
 
-        let attrs: [NSAttributedString.Key: Any] = [
-            NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
-            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraphStyle
-        ]
-        let attrStr = NSAttributedString(string: text, attributes: attrs)
-        let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
+        // 若文本在基准字号下超出容器高度，逐步自适应缩减字号防纵轴裁切溢出
+        var (framesetter, length) = buildFramesetter(size: resolvedFontSize)
+        while resolvedFontSize > minFontSize {
+            let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter,
+                CFRange(location: 0, length: length),
+                nil,
+                CGSize(width: rect.width, height: CGFloat.greatestFiniteMagnitude),
+                nil
+            )
+            if suggested.height <= rect.height {
+                break
+            }
+            resolvedFontSize = max(minFontSize, resolvedFontSize * 0.88)
+            (framesetter, length) = buildFramesetter(size: resolvedFontSize)
+        }
+
         let path = CGPath(rect: rect, transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attrStr.length), path, nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: length), path, nil)
 
         context.saveGState()
         context.textMatrix = .identity

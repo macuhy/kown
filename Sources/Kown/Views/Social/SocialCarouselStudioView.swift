@@ -183,6 +183,81 @@ struct SocialCarouselThemePalette: Sendable {
     }
 }
 
+// MARK: - 轮播卡片防溢出排版策略（纯值类型，供视图与单测共用）
+
+/// 针对小红书 3:4、Instagram 4:5 与方图 1:1 在极端超长/超短文本下的自适应字号与行预算策略。
+struct SocialCarouselTypographySpec: Equatable, Sendable {
+    let coverTitleSize: CGFloat
+    let sectionTitleSize: CGFloat
+    let bodyFontSize: CGFloat
+    let bodyLineLimit: Int
+    let checklistMaxItems: Int
+    let aiPointsMaxItems: Int
+    let rowFontSize: CGFloat
+    let sectionSpacing: CGFloat
+    let showsInlineHighlightQuote: Bool
+
+    static func resolve(
+        aspectRatio: SocialCarouselAspectRatio,
+        slide: SocialCarouselSlide
+    ) -> SocialCarouselTypographySpec {
+        let isSquare = (aspectRatio == .square1x1)
+        let isIG4x5 = (aspectRatio == .instagram4x5)
+        let titleLen = slide.title.count
+        let bodyLen = slide.body.count
+        let bulletCount = slide.bulletPoints.count
+        let aiCount = slide.aiPoints.count
+
+        let coverTitleSize = SocialTypographyGuard.dynamicFontSize(
+            base: isSquare ? 25 : (isIG4x5 ? 28 : 31),
+            minSize: isSquare ? 18 : 21,
+            textLength: titleLen,
+            softThreshold: 14,
+            hardThreshold: 34
+        )
+        let sectionTitleSize = SocialTypographyGuard.dynamicFontSize(
+            base: isSquare ? 18 : 22,
+            minSize: isSquare ? 14.5 : 17,
+            textLength: titleLen,
+            softThreshold: 12,
+            hardThreshold: 28
+        )
+        let bodyFontSize = SocialTypographyGuard.dynamicFontSize(
+            base: isSquare ? 13 : 14.5,
+            minSize: isSquare ? 11 : 12.5,
+            textLength: bodyLen,
+            softThreshold: 64,
+            hardThreshold: 120
+        )
+        let rowFontSize = SocialTypographyGuard.dynamicFontSize(
+            base: isSquare ? 12 : 13.5,
+            minSize: isSquare ? 10.5 : 11.5,
+            textLength: max(slide.bulletPoints.map(\.count).max() ?? 0, slide.aiPoints.map(\.summary.count).max() ?? 0),
+            softThreshold: 28,
+            hardThreshold: 56
+        )
+
+        let bodyLineLimit: Int = isSquare ? 4 : (isIG4x5 ? 6 : 7)
+        let checklistMaxItems: Int = isSquare ? min(3, max(1, bulletCount)) : min(4, max(1, bulletCount))
+        let aiPointsMaxItems: Int = isSquare ? min(2, max(1, aiCount)) : min(3, max(1, aiCount))
+        let sectionSpacing: CGFloat = isSquare ? 8 : (isIG4x5 ? 11 : 13)
+
+        // 方图 1:1 在内容极满（如 3 条清单或 2 条长 AI 观点+正文）时自动收起装饰金句条，绝不把署名栏挤出画布
+        let denseSquare = isSquare && (bulletCount >= 3 || (aiCount >= 2 && bodyLen > 0) || bodyLen > 90)
+        return SocialCarouselTypographySpec(
+            coverTitleSize: coverTitleSize,
+            sectionTitleSize: sectionTitleSize,
+            bodyFontSize: bodyFontSize,
+            bodyLineLimit: bodyLineLimit,
+            checklistMaxItems: checklistMaxItems,
+            aiPointsMaxItems: aiPointsMaxItems,
+            rowFontSize: rowFontSize,
+            sectionSpacing: sectionSpacing,
+            showsInlineHighlightQuote: !denseSquare
+        )
+    }
+}
+
 // MARK: - 重点句荧光笔下划线组件
 
 /// 杂志级重点金句渲染器：在文字底部叠加半透明荧光笔手绘感下划线与左侧强调竖线。
@@ -202,10 +277,12 @@ struct SocialCarouselHighlightQuoteView: View {
                     .frame(width: 3.5)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(trimmed)
+                    Text(SocialTypographyGuard.applyCJKLineBreakPolish(trimmed))
                         .font(.system(size: compact ? 12.5 : 14, weight: .bold, design: palette.titleDesign))
                         .foregroundStyle(palette.inkPrimary)
                         .lineSpacing(3)
+                        .lineLimit(compact ? 2 : 3)
+                        .minimumScaleFactor(0.84)
                         .fixedSize(horizontal: false, vertical: true)
                         .background(alignment: .bottomLeading) {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -397,14 +474,19 @@ struct SocialCarouselSlideCanvasView: View {
         slide.showsSwipeHint && pageIndex < max(0, totalPages - 1)
     }
 
+    private var typo: SocialCarouselTypographySpec {
+        SocialCarouselTypographySpec.resolve(aspectRatio: aspectRatio, slide: slide)
+    }
+
     var body: some View {
         ZStack {
             SocialCarouselThemeBackdropView(palette: palette, size: canvasSize)
 
-            VStack(alignment: .leading, spacing: isCompactSquare ? 11 : 14) {
+            VStack(alignment: .leading, spacing: isCompactSquare ? 9 : 13) {
                 topEditorialBar
                 slideKindContent
-                Spacer(minLength: 4)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .clipped()
                 bottomSignatureAndSwipeBar
             }
             .padding(.horizontal, horizontalPadding)
@@ -470,29 +552,31 @@ struct SocialCarouselSlideCanvasView: View {
 
     // 1) 封面爆款钩子页
     private var coverHookBody: some View {
-        VStack(alignment: .leading, spacing: isCompactSquare ? 12 : 16) {
-            Spacer(minLength: isCompactSquare ? 4 : 16)
+        let spec = typo
+        return VStack(alignment: .leading, spacing: spec.sectionSpacing) {
+            Spacer(minLength: isCompactSquare ? 2 : 12)
 
             RoundedRectangle(cornerRadius: 2, style: .continuous)
                 .fill(palette.accent)
                 .frame(width: 42, height: 4)
 
-            Text(slide.title.isEmpty ? "值得收藏的高密度实测" : slide.title)
-                .font(.system(size: isCompactSquare ? 26 : 31, weight: .heavy, design: palette.titleDesign))
+            Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.title.isEmpty ? "值得收藏的高密度实测" : slide.title))
+                .font(.system(size: spec.coverTitleSize, weight: .heavy, design: palette.titleDesign))
                 .foregroundStyle(palette.inkPrimary)
-                .lineSpacing(4)
+                .lineSpacing(isCompactSquare ? 3 : 4)
                 .lineLimit(3)
                 .minimumScaleFactor(0.72)
 
             if !slide.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(slide.subtitle)
-                    .font(.system(size: isCompactSquare ? 13 : 14.5, weight: .medium, design: palette.bodyDesign))
+                Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.subtitle))
+                    .font(.system(size: isCompactSquare ? 12.5 : 14.5, weight: .medium, design: palette.bodyDesign))
                     .foregroundStyle(palette.inkSecondary)
-                    .lineSpacing(4)
-                    .lineLimit(3)
+                    .lineSpacing(3.5)
+                    .lineLimit(isCompactSquare ? 2 : 3)
             }
 
-            if !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if spec.showsInlineHighlightQuote,
+               !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SocialCarouselHighlightQuoteView(
                     text: slide.highlightQuote,
                     palette: palette,
@@ -501,14 +585,14 @@ struct SocialCarouselSlideCanvasView: View {
             }
 
             if !slide.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(slide.body)
-                    .font(.system(size: 13, weight: .regular, design: palette.bodyDesign))
+                Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.body))
+                    .font(.system(size: spec.bodyFontSize, weight: .regular, design: palette.bodyDesign))
                     .foregroundStyle(palette.inkSecondary)
-                    .lineSpacing(3.5)
-                    .lineLimit(3)
+                    .lineSpacing(3)
+                    .lineLimit(isCompactSquare ? 2 : 3)
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .kownEraseToAnyView()
@@ -516,8 +600,9 @@ struct SocialCarouselSlideCanvasView: View {
 
     // 2) 核心结论速览页
     private var verdictOverviewBody: some View {
-        VStack(alignment: .leading, spacing: isCompactSquare ? 10 : 14) {
-            VStack(alignment: .leading, spacing: 6) {
+        let spec = typo
+        return VStack(alignment: .leading, spacing: spec.sectionSpacing) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text("核心结论")
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
                     .foregroundStyle(palette.accentTextOnFill)
@@ -525,20 +610,20 @@ struct SocialCarouselSlideCanvasView: View {
                     .padding(.vertical, 3)
                     .background(palette.accent, in: Capsule())
 
-                Text(slide.title.isEmpty ? "先看核心判断" : slide.title)
-                    .font(.system(size: isCompactSquare ? 20 : 23, weight: .heavy, design: palette.titleDesign))
+                Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.title.isEmpty ? "先看核心判断" : slide.title))
+                    .font(.system(size: spec.sectionTitleSize, weight: .heavy, design: palette.titleDesign))
                     .foregroundStyle(palette.inkPrimary)
                     .lineLimit(2)
-                    .minimumScaleFactor(0.78)
+                    .minimumScaleFactor(0.76)
 
                 if !slide.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(slide.subtitle)
-                        .font(.system(size: 12.5, weight: .semibold, design: palette.bodyDesign))
+                    Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.subtitle))
+                        .font(.system(size: 12, weight: .semibold, design: palette.bodyDesign))
                         .foregroundStyle(palette.accent)
-                        .lineLimit(2)
+                        .lineLimit(isCompactSquare ? 1 : 2)
                 }
             }
-            .padding(isCompactSquare ? 12 : 15)
+            .padding(isCompactSquare ? 10 : 14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(palette.surfaceFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
@@ -548,15 +633,16 @@ struct SocialCarouselSlideCanvasView: View {
             .kownEraseToAnyView()
 
             if !slide.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(slide.body)
-                    .font(.system(size: isCompactSquare ? 13.5 : 15, weight: .medium, design: palette.bodyDesign))
+                Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.body))
+                    .font(.system(size: spec.bodyFontSize, weight: .medium, design: palette.bodyDesign))
                     .foregroundStyle(palette.inkPrimary)
-                    .lineSpacing(5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(isCompactSquare ? 5 : 7)
+                    .lineSpacing(isCompactSquare ? 3.5 : 5)
+                    .lineLimit(spec.bodyLineLimit)
+                    .minimumScaleFactor(0.84)
             }
 
-            if !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if spec.showsInlineHighlightQuote,
+               !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SocialCarouselHighlightQuoteView(
                     text: slide.highlightQuote,
                     palette: palette,
@@ -570,24 +656,26 @@ struct SocialCarouselSlideCanvasView: View {
 
     // 3) 多 AI 观点拆解页
     private var aiPerspectiveBody: some View {
-        VStack(alignment: .leading, spacing: isCompactSquare ? 9 : 12) {
+        let spec = typo
+        return VStack(alignment: .leading, spacing: spec.sectionSpacing) {
             slideSectionHeader
 
-            VStack(spacing: isCompactSquare ? 8 : 10) {
-                ForEach(slide.aiPoints.prefix(isCompactSquare ? 2 : 3)) { point in
+            VStack(spacing: isCompactSquare ? 7 : 10) {
+                ForEach(slide.aiPoints.prefix(spec.aiPointsMaxItems)) { point in
                     aiPerspectiveRow(point)
                 }
             }
 
             if !slide.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(slide.body)
-                    .font(.system(size: 13, weight: .medium, design: palette.bodyDesign))
+                Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.body))
+                    .font(.system(size: spec.bodyFontSize, weight: .medium, design: palette.bodyDesign))
                     .foregroundStyle(palette.inkSecondary)
-                    .lineSpacing(3.5)
-                    .lineLimit(3)
+                    .lineSpacing(3)
+                    .lineLimit(isCompactSquare ? 2 : 3)
             }
 
-            if !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if spec.showsInlineHighlightQuote,
+               !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SocialCarouselHighlightQuoteView(
                     text: slide.highlightQuote,
                     palette: palette,
@@ -600,9 +688,10 @@ struct SocialCarouselSlideCanvasView: View {
     }
 
     private func aiPerspectiveRow(_ point: SocialCarouselAIPoint) -> some View {
+        let spec = typo
         let cardFill = point.isHighlighted ? palette.highlightCardFill : palette.surfaceFill
         let cardBorder = point.isHighlighted ? palette.highlightCardBorder : palette.surfaceBorder
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(point.modelName)
                     .font(.system(size: 12.5, weight: .heavy, design: palette.titleDesign))
@@ -622,14 +711,14 @@ struct SocialCarouselSlideCanvasView: View {
                     )
             }
 
-            Text(point.summary)
-                .font(.system(size: isCompactSquare ? 12.5 : 13.5, weight: .medium, design: palette.bodyDesign))
+            Text(SocialTypographyGuard.applyCJKLineBreakPolish(point.summary))
+                .font(.system(size: spec.rowFontSize, weight: .medium, design: palette.bodyDesign))
                 .foregroundStyle(palette.inkSecondary)
-                .lineSpacing(3.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .lineLimit(3)
+                .lineSpacing(3)
+                .lineLimit(isCompactSquare ? 2 : 3)
+                .minimumScaleFactor(0.84)
         }
-        .padding(isCompactSquare ? 10 : 12)
+        .padding(isCompactSquare ? 9 : 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
@@ -641,31 +730,33 @@ struct SocialCarouselSlideCanvasView: View {
 
     // 4) 干货清单页
     private var actionChecklistBody: some View {
-        VStack(alignment: .leading, spacing: isCompactSquare ? 9 : 12) {
+        let spec = typo
+        return VStack(alignment: .leading, spacing: spec.sectionSpacing) {
             slideSectionHeader
 
             if !slide.bulletPoints.isEmpty {
-                VStack(spacing: isCompactSquare ? 7 : 9) {
-                    ForEach(Array(slide.bulletPoints.prefix(isCompactSquare ? 3 : 4).enumerated()), id: \.offset) { idx, item in
+                VStack(spacing: isCompactSquare ? 6 : 9) {
+                    ForEach(Array(slide.bulletPoints.prefix(spec.checklistMaxItems).enumerated()), id: \.offset) { idx, item in
                         checklistRow(index: idx, text: item)
                     }
                 }
             }
 
             if !slide.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(slide.body)
-                    .font(.system(size: isCompactSquare ? 13 : 14.5, weight: .medium, design: palette.bodyDesign))
+                Text(SocialTypographyGuard.applyCJKLineBreakPolish(slide.body))
+                    .font(.system(size: spec.bodyFontSize, weight: .medium, design: palette.bodyDesign))
                     .foregroundStyle(palette.inkPrimary)
-                    .lineSpacing(4.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(isCompactSquare ? 4 : 6)
-                    .padding(12)
+                    .lineSpacing(isCompactSquare ? 3.5 : 4.5)
+                    .lineLimit(spec.bodyLineLimit)
+                    .minimumScaleFactor(0.84)
+                    .padding(isCompactSquare ? 10 : 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(palette.surfaceFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .kownEraseToAnyView()
             }
 
-            if !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if spec.showsInlineHighlightQuote,
+               !slide.highlightQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SocialCarouselHighlightQuoteView(
                     text: slide.highlightQuote,
                     palette: palette,
@@ -678,23 +769,24 @@ struct SocialCarouselSlideCanvasView: View {
     }
 
     private func checklistRow(index: Int, text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        let spec = typo
+        return HStack(alignment: .top, spacing: 10) {
             Text(String(format: "%02d", index + 1))
                 .font(.system(size: 11, weight: .heavy, design: .monospaced))
                 .foregroundStyle(palette.accentTextOnFill)
                 .frame(width: 24, height: 24)
                 .background(palette.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-            Text(text)
-                .font(.system(size: isCompactSquare ? 12.5 : 13.5, weight: .semibold, design: palette.bodyDesign))
+            Text(SocialTypographyGuard.applyCJKLineBreakPolish(text))
+                .font(.system(size: spec.rowFontSize, weight: .semibold, design: palette.bodyDesign))
                 .foregroundStyle(palette.inkPrimary)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .lineLimit(3)
+                .lineSpacing(2.8)
+                .lineLimit(isCompactSquare ? 2 : 3)
+                .minimumScaleFactor(0.84)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, isCompactSquare ? 8 : 10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, isCompactSquare ? 7 : 10)
         .background(palette.surfaceFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -2693,7 +2785,7 @@ enum SocialCarouselExporter {
         }
     }
 
-    /// 渲染单张轮播卡片为 3× 高清 PNG（严格对齐平台目标像素，如 1242×1656 / 1080×1350 / 1080×1080）。
+    /// 渲染单张轮播卡片为 3× 高清 PNG（严格对齐平台目标像素，使用 `autoreleasepool` 及时释放单页位图内存）。
     @MainActor
     static func renderSlidePNG(
         slide: SocialCarouselSlide,
@@ -2705,35 +2797,41 @@ enum SocialCarouselExporter {
         fileName: String,
         scale: CGFloat = defaultExportScale
     ) -> RenderedSlidePNG? {
-        let targetScale = scale.isFinite && scale > 0 ? scale : defaultExportScale
-        let canvas = SocialCarouselSlideCanvasView(
-            slide: slide,
-            pageIndex: pageIndex,
-            totalPages: totalPages,
-            aspectRatio: aspectRatio,
-            theme: theme,
-            author: author
+        let targetScale = SocialTypographyGuard.safeBatchRenderScale(
+            requestedScale: scale,
+            canvasPointSize: aspectRatio.pointSize,
+            slideCount: totalPages
         )
-        let renderer = ImageRenderer(content: canvas)
-        renderer.proposedSize = ProposedViewSize(aspectRatio.pointSize)
-        renderer.scale = targetScale
+        return autoreleasepool {
+            let canvas = SocialCarouselSlideCanvasView(
+                slide: slide,
+                pageIndex: pageIndex,
+                totalPages: totalPages,
+                aspectRatio: aspectRatio,
+                theme: theme,
+                author: author
+            )
+            let renderer = ImageRenderer(content: canvas)
+            renderer.proposedSize = ProposedViewSize(aspectRatio.pointSize)
+            renderer.scale = targetScale
 
-        guard let cgImage = renderer.cgImage,
-              let pngData = encodePNG(cgImage) else {
-            return nil
+            guard let cgImage = renderer.cgImage,
+                  let pngData = encodePNG(cgImage) else {
+                return nil
+            }
+
+            return RenderedSlidePNG(
+                pageIndex: pageIndex,
+                fileName: fileName,
+                pngData: pngData,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height,
+                appliedScale: targetScale
+            )
         }
-
-        return RenderedSlidePNG(
-            pageIndex: pageIndex,
-            fileName: fileName,
-            pngData: pngData,
-            pixelWidth: cgImage.width,
-            pixelHeight: cgImage.height,
-            appliedScale: targetScale
-        )
     }
 
-    /// 批量渲染整套轮播图（自动执行 SafeShare 隐私脱敏，并在每页之间 `Task.yield()` 保持主线程流畅响应）。
+    /// 批量渲染整套轮播图（自动执行 SafeShare 隐私脱敏，并在每页之间 `Task.yield()` 与取消检查，保持主线程流畅与内存平稳）。
     @MainActor
     static func renderDeck(
         deck: SocialCarouselDeck,
@@ -2751,6 +2849,7 @@ enum SocialCarouselExporter {
         outputs.reserveCapacity(total)
 
         for (index, slide) in cleanDeck.slides.enumerated() {
+            try Task.checkCancellation()
             if index > 0 {
                 await Task.yield()
             }
@@ -2778,7 +2877,7 @@ enum SocialCarouselExporter {
         )
     }
 
-    /// 将整套轮播图批量导出到目标目录（自动写入编号 3× PNG 序列与可选 `种草文案.txt`）。
+    /// 将整套轮播图逐页流式渲染并直接落盘（单页 `autoreleasepool` 渲染后立即写盘释放，峰值内存从 N 页降至 1 页）。
     @MainActor
     static func exportDeckToDirectory(
         deck: SocialCarouselDeck,
@@ -2789,17 +2888,17 @@ enum SocialCarouselExporter {
         scale: CGFloat = defaultExportScale,
         onProgress: (@MainActor (Int, Int) -> Void)? = nil
     ) async throws -> BatchExportArtifact {
-        let batch = try await renderDeck(
-            deck: deck,
-            sanitizationOptions: sanitizationOptions,
-            scale: scale,
-            onProgress: onProgress
-        )
+        guard !deck.slides.isEmpty else {
+            throw ExportError.emptyDeck
+        }
+        let resolved = deck.resolvedForExport(sanitizationOptions: sanitizationOptions)
+        let cleanDeck = resolved.deck
+        let total = cleanDeck.slides.count
 
         let destinationDir: URL
         if createSubfolder {
             destinationDir = parentDirectoryURL.appendingPathComponent(
-                deck.suggestedFolderName,
+                cleanDeck.suggestedFolderName,
                 isDirectory: true
             )
         } else {
@@ -2812,17 +2911,36 @@ enum SocialCarouselExporter {
         )
 
         var imageURLs: [URL] = []
-        imageURLs.reserveCapacity(batch.slides.count)
-        for rendered in batch.slides {
+        imageURLs.reserveCapacity(total)
+        for (index, slide) in cleanDeck.slides.enumerated() {
+            try Task.checkCancellation()
+            if index > 0 {
+                await Task.yield()
+            }
+            onProgress?(index + 1, total)
+            let fileName = cleanDeck.suggestedSlideFileName(at: index)
+            guard let rendered = renderSlidePNG(
+                slide: slide,
+                pageIndex: index,
+                totalPages: total,
+                aspectRatio: cleanDeck.aspectRatio,
+                theme: cleanDeck.theme,
+                author: cleanDeck.author,
+                fileName: fileName,
+                scale: scale
+            ) else {
+                throw ExportError.renderFailed(pageIndex: index)
+            }
             let fileURL = destinationDir.appendingPathComponent(rendered.fileName)
             try rendered.pngData.write(to: fileURL, options: .atomic)
             imageURLs.append(fileURL)
         }
 
+        let captionText = cleanDeck.caption.formattedPostText
         var captionURL: URL?
-        if includeCaptionFile && !batch.captionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if includeCaptionFile && !captionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let target = destinationDir.appendingPathComponent("种草文案.txt")
-            try batch.captionText.write(to: target, atomically: true, encoding: .utf8)
+            try captionText.write(to: target, atomically: true, encoding: .utf8)
             captionURL = target
         }
 
@@ -2830,7 +2948,7 @@ enum SocialCarouselExporter {
             directoryURL: destinationDir,
             imageURLs: imageURLs,
             captionFileURL: captionURL,
-            sanitizationReport: batch.sanitizationReport
+            sanitizationReport: resolved.report
         )
     }
 

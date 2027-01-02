@@ -73,6 +73,14 @@ enum PosterShareSheetContrast {
         }
         return Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10)
     }
+
+    /// 卡片编辑区超长文案预警提示色（深浅色均维持 ≥ 4.5:1 可读对比度）。
+    static func overflowWarningColor(isOverBudget: Bool, colorScheme: ColorScheme) -> Color {
+        guard isOverBudget else { return .secondary }
+        return colorScheme == .dark
+            ? PosterGlancePalette.amberBanner
+            : Color(red: 0.72, green: 0.32, blue: 0.02)
+    }
 }
 
 /// 打开「一眼看结论」分享海报弹窗的请求载荷。
@@ -1222,6 +1230,14 @@ struct GlancePosterShareSheetView: View {
                     .frame(width: 96)
                 TextField("一句话理由", text: card.rationale)
                     .textFieldStyle(.roundedBorder)
+            }
+
+            if current.verdict.count > 6 || current.rationale.count > 36 {
+                let overBudget = current.verdict.count > 6 || current.rationale.count > 36
+                Text("当前结论 \(current.verdict.count) 字 · 理由 \(current.rationale.count) 字（建议 ≤6 字结论 / ≤36 字理由，确保 1:1 与 16:9 画幅不裁切）")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(PosterShareSheetContrast.overflowWarningColor(isOverBudget: overBudget, colorScheme: colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(10)

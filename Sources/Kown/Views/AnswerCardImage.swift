@@ -12,6 +12,125 @@ import UIKit
 typealias PlatformImage = UIImage
 #endif
 
+// MARK: - 社媒卡片与海报排布护栏（避头尾标点 / 极端长短文自适应 / 批量 3× 峰值内存预算）
+
+/// 面向海报、轮播卡片与九宫格总结图的纯排版护栏：
+/// 1. 中英混排标点避头尾（Word Joiner 防孤立句号/逗号落行首、防左括号悬行尾）与超长无空格英文/代码词元安全断行；
+/// 2. 极端超长/超短文本动态字号衰减曲线；
+/// 3. 批量 3× PNG 渲染的峰值像素预算与倍率收敛。
+enum SocialTypographyGuard: Sendable {
+    /// 行首禁止孤立出现的闭合/终止标点集合。
+    private static let noLineStartPunctuation: Set<Character> = [
+        "。", "，", "、", "！", "？", "；", "：", "）", "」", "』", "》", "】", "”", "’", "…",
+        ".", ",", "!", "?", ";", ":", ")", "]"
+    ]
+    /// 行尾禁止孤立悬挂的开启标点集合。
+    private static let noLineEndPunctuation: Set<Character> = [
+        "（", "「", "『", "《", "【", "“", "‘", "("
+    ]
+    /// Word Joiner（U+2060）：在不引入可见空格的前提下禁止换行断开。
+    static let wordJoiner: Character = "\u{2060}"
+    /// Zero-Width Space（U+200B）：为超长连续英文/哈希词元提供隐形断行点，防止撑破窄卡。
+    static let zeroWidthBreak: Character = "\u{200B}"
+
+    /// 对中英混排展示文案施加标点避头尾与超长连续 ASCII 词元安全断行。
+    static func applyCJKLineBreakPolish(_ raw: String, maxUnbrokenASCIIToken: Int = 22) -> String {
+        guard !raw.isEmpty else { return raw }
+        let limit = max(12, maxUnbrokenASCIIToken)
+        let chars = Array(raw)
+        var out = ""
+        out.reserveCapacity(chars.count + chars.count / 8)
+        var asciiRunLength = 0
+
+        for idx in chars.indices {
+            let ch = chars[idx]
+            let prev: Character? = idx > 0 ? chars[idx - 1] : nil
+
+            if noLineStartPunctuation.contains(ch), let prev, !prev.isWhitespace && !prev.isNewline && prev != wordJoiner {
+                // 小数点（如 3.14）或相邻标点均通过 wordJoiner 绑定前字，避免行首孤立标点
+                out.append(wordJoiner)
+                out.append(ch)
+                asciiRunLength = 0
+                continue
+            }
+
+            if noLineEndPunctuation.contains(ch) {
+                out.append(ch)
+                if idx + 1 < chars.count, !chars[idx + 1].isWhitespace && !chars[idx + 1].isNewline {
+                    out.append(wordJoiner)
+                }
+                asciiRunLength = 0
+                continue
+            }
+
+            if ch.isASCII && !ch.isWhitespace && !ch.isNewline {
+                asciiRunLength += 1
+                if asciiRunLength > limit {
+                    out.append(zeroWidthBreak)
+                    asciiRunLength = 1
+                }
+            } else {
+                asciiRunLength = 0
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// 按文本长度在 `[minSize, base]` 之间平滑缩放字号，兼顾极短文本留白均衡与极端长文本防溢出。
+    static func dynamicFontSize(
+        base: CGFloat,
+        minSize: CGFloat,
+        textLength: Int,
+        softThreshold: Int,
+        hardThreshold: Int
+    ) -> CGFloat {
+        guard base > minSize, hardThreshold > softThreshold else { return min(base, max(minSize, base)) }
+        if textLength <= softThreshold { return base }
+        if textLength >= hardThreshold { return minSize }
+        let ratio = CGFloat(textLength - softThreshold) / CGFloat(hardThreshold - softThreshold)
+        return base - (base - minSize) * ratio
+    }
+
+    /// 计算批量 3× PNG 导出时的安全缩放倍率：常规 4～9 页严格保持 3.0×，极端大画布或超多页自动按总像素上限收敛防内存峰值飙升。
+    static func safeBatchRenderScale(
+        requestedScale: CGFloat,
+        canvasPointSize: CGSize,
+        slideCount: Int,
+        maxPerSlidePixels: CGFloat = 16_000,
+        maxSingleBitmapArea: CGFloat = 16_000_000
+    ) -> CGFloat {
+        let base = requestedScale.isFinite && requestedScale > 0 ? requestedScale : 3.0
+        guard canvasPointSize.width > 0, canvasPointSize.height > 0 else { return base }
+        let edgeScale = maxPerSlidePixels / max(canvasPointSize.width, canvasPointSize.height)
+        let areaScale = sqrt(maxSingleBitmapArea / (canvasPointSize.width * canvasPointSize.height))
+        // 超过 12 页超大套图时温和封顶单张倍率，控制后台峰值占用
+        let countCap: CGFloat = slideCount > 12 ? 2.5 : base
+        return max(1.0, min(base, min(countCap, min(edgeScale, areaScale))))
+    }
+
+    /// 为以代码块为主的回答提炼简洁中文代码摘要（避免海报/卡片把代码全部剥光变成空理由）。
+    static func extractCodeBlockSummary(from raw: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"```([A-Za-z0-9_+#.-]*)\s*\n([\s\S]*?)```"#) else {
+            return nil
+        }
+        let ns = raw as NSString
+        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard let first = matches.first, first.numberOfRanges >= 3 else { return nil }
+        let lang = ns.substring(with: first.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = ns.substring(with: first.range(at: 2))
+        let nonEmptyLines = code
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let langLabel = lang.isEmpty ? "代码" : "\(lang.uppercased()) 代码"
+        if matches.count > 1 {
+            return "提供了 \(matches.count) 段\(langLabel)示例（共 \(nonEmptyLines.count)+ 行）实现方案。"
+        }
+        return "提供了 \(nonEmptyLines.count) 行\(langLabel)核心实现示例。"
+    }
+}
+
 // MARK: - 移动端 & iPhone Duo 分享长图排版策略
 
 /// 回答/整轮/整会话分享图的尺寸、分栏与高 DPI 渲染策略（纯函数，便于单测验证）。
@@ -1697,33 +1816,32 @@ enum PosterGlanceBuilder {
 
     private static func stripMarkdown(_ raw: String) -> String {
         var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let codeSummary = SocialTypographyGuard.extractCodeBlockSummary(from: text)
         // 去掉 fenced code blocks 避免代码噪声污染结论词
         text = text.replacingOccurrences(
             of: "```[\\s\\S]*?```",
             with: " ",
             options: .regularExpression
         )
-        // 去掉 Markdown 链接但保留锚文本
+        // 先转换表格与清洗 HTML/LaTeX/脚注，彻底杜绝 |---|、$...$、<!-- --> 裸露在海报卡片上
+        text = SocialTextSanitizer.convertMarkdownTables(text, bulletPrefix: "")
+        text = SocialTextSanitizer.cleanInlineForCard(text, preserveURLs: false)
+        // 去掉常见列表序号前缀
         text = text.replacingOccurrences(
-            of: "\\[([^\\]]+)\\]\\([^\\)]+\\)",
-            with: "$1",
-            options: .regularExpression
-        )
-        // 去掉常见强调、标题、引用与列表符号
-        text = text.replacingOccurrences(
-            of: "(?m)^\\s{0,3}(#{1,6}\\s+|[-*•>]+\\s+|\\d+\\.\\s+)",
+            of: #"(?m)^\s{0,3}(?:[-*•>]+\s+|\d+\.\s+)"#,
             with: "",
             options: .regularExpression
         )
-        text = text.replacingOccurrences(of: "**", with: "")
-        text = text.replacingOccurrences(of: "__", with: "")
-        text = text.replacingOccurrences(of: "`", with: "")
         text = text.replacingOccurrences(
             of: "\\s+",
             with: " ",
             options: .regularExpression
         )
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty, let codeSummary {
+            return codeSummary
+        }
+        return trimmed
     }
 
     private static func inferVerdict(
@@ -2403,6 +2521,25 @@ struct PosterGlanceCanvasView: View {
         let primaryInk = card.isDissenting ? skin.dissentInkPrimary.color : skin.majorityInkPrimary.color
         let secondaryInk = card.isDissenting ? skin.dissentInkSecondary.color : skin.majorityInkSecondary.color
         let mutedInk = card.isDissenting ? skin.dissentInkMuted.color : skin.majorityInkMuted.color
+        let polishedRationale = SocialTypographyGuard.applyCJKLineBreakPolish(
+            card.rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "详见完整回答对比。"
+                : card.rationale
+        )
+        let fittedVerdictSize = SocialTypographyGuard.dynamicFontSize(
+            base: metrics.cardVerdictSize,
+            minSize: max(18, metrics.cardVerdictSize * 0.62),
+            textLength: card.verdict.count,
+            softThreshold: 3,
+            hardThreshold: 8
+        )
+        let fittedRationaleSize = SocialTypographyGuard.dynamicFontSize(
+            base: metrics.cardRationaleSize,
+            minSize: max(9.5, metrics.cardRationaleSize * 0.80),
+            textLength: card.rationale.count,
+            softThreshold: 22,
+            hardThreshold: 56
+        )
 
         return VStack(alignment: .leading, spacing: 0) {
             Text(card.headerLabel(for: options.labelMode))
@@ -2412,20 +2549,21 @@ struct PosterGlanceCanvasView: View {
                 .minimumScaleFactor(0.72)
 
             Text(card.verdict.isEmpty ? "—" : card.verdict)
-                .font(.system(size: metrics.cardVerdictSize, weight: .black))
+                .font(.system(size: fittedVerdictSize, weight: .black))
                 .foregroundStyle(primaryInk)
                 .lineLimit(1)
                 .minimumScaleFactor(0.42)
                 .padding(.top, 2)
                 .kownEraseToAnyView()
 
-            Text(card.rationale)
-                .font(.system(size: metrics.cardRationaleSize, weight: .medium))
+            Text(polishedRationale)
+                .font(.system(size: fittedRationaleSize, weight: .medium))
                 .foregroundStyle(secondaryInk)
                 .lineSpacing(2)
                 .lineLimit(metrics.cardRationaleLineLimit)
+                .truncationMode(.tail)
                 .kownEraseToAnyView()
-                .minimumScaleFactor(0.75)
+                .minimumScaleFactor(0.74)
                 .padding(.top, 4)
 
             Spacer(minLength: 0)
@@ -2719,6 +2857,18 @@ struct PosterGlanceCanvasView: View {
         let secondaryInk = card.isDissenting ? skin.dissentInkSecondary.color : skin.majorityInkSecondary.color
         let mutedInk = card.isDissenting ? skin.dissentInkMuted.color : skin.majorityInkMuted.color
         let cardHeight: CGFloat = payload.cards.count <= 2 ? 200 : 194
+        let polishedRationale = SocialTypographyGuard.applyCJKLineBreakPolish(
+            card.rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "详见完整回答对比。"
+                : card.rationale
+        )
+        let verdictSize = SocialTypographyGuard.dynamicFontSize(
+            base: 46,
+            minSize: 28,
+            textLength: card.verdict.count,
+            softThreshold: 3,
+            hardThreshold: 8
+        )
 
         return VStack(alignment: .leading, spacing: 0) {
             Text(card.headerLabel(for: options.labelMode))
@@ -2728,20 +2878,21 @@ struct PosterGlanceCanvasView: View {
                 .minimumScaleFactor(0.75)
 
             Text(card.verdict.isEmpty ? "—" : card.verdict)
-                .font(.system(size: 46, weight: .black))
+                .font(.system(size: verdictSize, weight: .black))
                 .foregroundStyle(primaryInk)
                 .lineLimit(1)
                 .minimumScaleFactor(0.42)
                 .padding(.top, 5)
                 .kownEraseToAnyView()
 
-            Text(card.rationale)
+            Text(polishedRationale)
                 .font(.system(size: 15.5, weight: .medium))
                 .foregroundStyle(secondaryInk)
                 .lineSpacing(4)
                 .lineLimit(3)
+                .truncationMode(.tail)
                 .kownEraseToAnyView()
-                .minimumScaleFactor(0.85)
+                .minimumScaleFactor(0.82)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 10)
 
@@ -2810,38 +2961,40 @@ enum PosterGlanceRenderer {
         let sanitizationReport: ExportSanitizationReport
     }
 
-    /// 将海报渲染为 3× 高清 PNG 字节及像素尺寸。
+    /// 将海报渲染为 3× 高清 PNG 字节及像素尺寸（使用 `autoreleasepool` 及时回收位图缓冲降低峰值内存）。
     @MainActor
     static func renderPNG(
         payload: PosterGlancePayload,
         options: PosterGlanceRenderOptions = PosterGlanceRenderOptions()
     ) -> RenderOutput? {
         let resolved = payload.resolvedForDisplay(options: options)
-        let renderer = ImageRenderer(
-            content: PosterGlanceCanvasView(payload: resolved.payload, options: options)
-        )
-        var contentSize: CGSize = .zero
-        renderer.render { size, _ in contentSize = size }
-        guard contentSize.width > 1, contentSize.height > 1 else { return nil }
+        return autoreleasepool {
+            let renderer = ImageRenderer(
+                content: PosterGlanceCanvasView(payload: resolved.payload, options: options)
+            )
+            var contentSize: CGSize = .zero
+            renderer.render { size, _ in contentSize = size }
+            guard contentSize.width > 1, contentSize.height > 1 else { return nil }
 
-        let targetScale = AnswerCardExportLayout.renderScale(
-            for: contentSize,
-            preferredScale: options.exportScale
-        )
-        renderer.scale = targetScale
+            let targetScale = AnswerCardExportLayout.renderScale(
+                for: contentSize,
+                preferredScale: options.exportScale
+            )
+            renderer.scale = targetScale
 
-        guard let cgImage = renderer.cgImage,
-              let pngData = encodePNG(cgImage) else {
-            return nil
+            guard let cgImage = renderer.cgImage,
+                  let pngData = encodePNG(cgImage) else {
+                return nil
+            }
+            return RenderOutput(
+                pngData: pngData,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height,
+                pointSize: contentSize,
+                appliedScale: targetScale,
+                sanitizationReport: resolved.report
+            )
         }
-        return RenderOutput(
-            pngData: pngData,
-            pixelWidth: cgImage.width,
-            pixelHeight: cgImage.height,
-            pointSize: contentSize,
-            appliedScale: targetScale,
-            sanitizationReport: resolved.report
-        )
     }
 
     /// 一键渲染 3× 高清 PNG 并写入系统剪贴板。
