@@ -1301,15 +1301,27 @@ struct GlancePosterShareSheetView: View {
     }
 
     private var copySocialCaptionButton: some View {
-        Button {
-            copySocialPostText()
-        } label: {
-            Label("复制发帖文案", systemImage: "text.badge.plus")
-                .font(.caption.weight(.semibold))
+        HStack(spacing: 6) {
+            Button {
+                copySocialPostText()
+            } label: {
+                Label("复制发帖文案", systemImage: "text.badge.plus")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .disabled(isExporting)
+            .accessibilityLabel("复制配套爆款发帖文案")
+
+            Button {
+                enqueuePosterToPublishHub()
+            } label: {
+                Label("入排期库", systemImage: "calendar.badge.plus")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .disabled(isExporting)
+            .accessibilityLabel("将当前多模型海报文案送入社媒排期总控台并自动预检")
         }
-        .buttonStyle(.bordered)
-        .disabled(isExporting)
-        .accessibilityLabel("复制配套爆款发帖文案")
         .kownEraseToAnyView()
     }
 
@@ -1386,6 +1398,26 @@ struct GlancePosterShareSheetView: View {
         UIPasteboard.general.string = generated.fullText
         #endif
         showFeedback("已复制配套爆款发帖文案与标签（\(generated.hashtags.count) 个标签）", isError: false)
+    }
+
+    private func enqueuePosterToPublishHub() {
+        let generated = generatedSocialCopy
+        guard !generated.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showFeedback("暂无可入库的文案", isError: true)
+            return
+        }
+        let targetPlatform: SocialPlatform = options.aspectStyle == .square1x1 ? .wechatMoments : .xiaohongshu
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: payload.promptText.isEmpty ? "多模型决策结论海报" : payload.promptText,
+            platform: targetPlatform,
+            hookLine: payload.promptText,
+            body: generated.fullText,
+            tags: generated.hashtags,
+            notes: "来源：一眼看结论海报工坊（\(activeSkin.shortName) · \(options.aspectStyle?.pixelSpecLabel ?? "高清")）",
+            sourceTitle: payload.promptText,
+            sourceExcerpt: payload.cards.first?.verdict ?? ""
+        )
+        showFeedback(receipt.feedbackMessage, isError: false)
     }
 
     private func copyPosterPNG() {

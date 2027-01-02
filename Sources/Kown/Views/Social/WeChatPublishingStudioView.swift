@@ -727,17 +727,41 @@ struct WeChatPublishingStudioView: View {
     }
 
     private func copyOfficialAccountButton(article: WeChatFormattedArticle) -> some View {
-        Button {
-            let result = WeChatArticleFormatter.copyToClipboard(article)
-            statusMessage = result.statusMessage
-            statusIsError = !result.succeeded
-        } label: {
-            Label("一键复制带样式排版（⌘V 直贴公众号后台）", systemImage: "doc.on.clipboard.fill")
-                .font(.callout.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 40)
+        HStack(spacing: 8) {
+            Button {
+                let result = WeChatArticleFormatter.copyToClipboard(article)
+                statusMessage = result.statusMessage
+                statusIsError = !result.succeeded
+            } label: {
+                Label("一键复制带样式排版（⌘V 直贴）", systemImage: "doc.on.clipboard.fill")
+                    .font(.callout.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 40)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(colorFromHex(selectedTheme.accentHex))
+
+            Button {
+                let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+                    title: articleTitle.isEmpty ? "公众号深度专栏" : articleTitle,
+                    platform: .wechatArticle,
+                    hookLine: leadSummary.isEmpty ? articleTitle : leadSummary,
+                    body: article.plainTextFallback,
+                    tags: ["公众号", selectedTheme.displayName],
+                    notes: "来源：微信排版工坊（皮肤：\(selectedTheme.displayName) · \(article.characterCount) 字 · \(article.footnotes.count) 条脚注）",
+                    sourceTitle: articleTitle,
+                    sourceExcerpt: leadSummary,
+                    sanitize: safeShareEnabled
+                )
+                statusMessage = receipt.feedbackMessage
+                statusIsError = false
+            } label: {
+                Label("入排期库", systemImage: "calendar.badge.plus")
+                    .font(.callout.weight(.semibold))
+                    .frame(minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("将公众号文章送入社媒排期总控台并自动预检")
         }
-        .buttonStyle(.borderedProminent)
-        .tint(colorFromHex(selectedTheme.accentHex))
         .kownEraseToAnyView()
     }
 
@@ -1008,6 +1032,32 @@ struct WeChatPublishingStudioView: View {
                     .frame(minHeight: 38)
             }
             .buttonStyle(.bordered)
+            .kownEraseToAnyView()
+
+            Button {
+                let firstLine = momentsDraft
+                    .components(separatedBy: .newlines)
+                    .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? "朋友圈短评"
+                let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+                    title: String(firstLine.prefix(28)),
+                    platform: .wechatMoments,
+                    hookLine: firstLine,
+                    body: momentsDraft,
+                    tags: ["朋友圈", gridLayout.displayName],
+                    notes: "来源：微信朋友圈防折叠工坊（\(momentsAnalysis.visualLineCount) 行）",
+                    sourceTitle: articleTitle,
+                    sourceExcerpt: firstLine,
+                    sanitize: safeShareEnabled
+                )
+                statusMessage = receipt.feedbackMessage
+                statusIsError = false
+            } label: {
+                Label("入排期库", systemImage: "calendar.badge.plus")
+                    .font(.callout.weight(.semibold))
+                    .frame(minHeight: 38)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("将朋友圈文案送入社媒排期总控台并自动预检")
             .kownEraseToAnyView()
         }
         .kownEraseToAnyView()

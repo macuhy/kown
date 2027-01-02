@@ -1024,6 +1024,17 @@ struct SocialThreadComposerView: View {
                 .kownDuoShareAnchor(shareAnchor)
 
                 Button {
+                    enqueueThreadToPublishHub()
+                } label: {
+                    Label("入排期库", systemImage: "calendar.badge.plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(draft.posts.isEmpty)
+                .accessibilityLabel("将当前串推草稿送入社媒排期总控台并自动预检")
+
+                Button {
                     launchXIntent(forPostAt: 0)
                 } label: {
                     Label("首推一键发 X", systemImage: "paperplane.fill")
@@ -1212,6 +1223,27 @@ struct SocialThreadComposerView: View {
         }
         Platform.copyText(exported.text)
         showFeedback("已复制整串 \(draft.posts.count) 楼带分隔符文本", isError: false)
+    }
+
+    private func enqueueThreadToPublishHub() {
+        let exported = draft.exportPlainText()
+        guard !exported.text.isEmpty else {
+            showFeedback("暂无可入库的串推内容", isError: true)
+            return
+        }
+        let firstHook = draft.posts.first?.body ?? draft.title
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: draft.title.isEmpty ? "X 串推草稿" : draft.title,
+            platform: .xThread,
+            hookLine: firstHook,
+            body: exported.text,
+            tags: ["X串推", draft.platform.shortLabel],
+            notes: "来源：X/Twitter 串推与微博长文工坊（共 \(draft.posts.count) 楼）",
+            sourceTitle: draft.title,
+            sourceExcerpt: firstHook,
+            sanitize: draft.sanitizePII
+        )
+        showFeedback(receipt.feedbackMessage, isError: false)
     }
 
     private func launchXIntent(forPostAt index: Int) {

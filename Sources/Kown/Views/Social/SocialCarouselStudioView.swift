@@ -1632,6 +1632,7 @@ struct SocialCarouselStudioView: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
                 copyCaptionButton
+                enqueueToHubButton
                 Spacer(minLength: 6)
                 exportImageButtons
             }
@@ -1639,12 +1640,26 @@ struct SocialCarouselStudioView: View {
                 HStack(spacing: 8) {
                     exportImageButtons
                 }
-                HStack {
+                HStack(spacing: 8) {
                     copyCaptionButton
+                    enqueueToHubButton
                     Spacer(minLength: 0)
                 }
             }
         }
+        .kownEraseToAnyView()
+    }
+
+    private var enqueueToHubButton: some View {
+        Button {
+            enqueueDeckToPublishHub()
+        } label: {
+            Label("入排期库", systemImage: "calendar.badge.plus")
+                .font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .disabled(isExporting || deck.slides.isEmpty)
+        .accessibilityLabel("将当前轮播图文送入社媒排期总控台并自动预检")
         .kownEraseToAnyView()
     }
 
@@ -1855,6 +1870,25 @@ struct SocialCarouselStudioView: View {
         let suffix = result.report.sanitizationEnabled ? "（已通过 SafeShare 隐私校验）" : ""
         let count = resolvedOutput.deck.caption.normalizedHashtags.count
         showFeedback("已复制爆款标题 + Emoji 正文 + \(count) 个标签\(suffix)", isError: false)
+    }
+
+    private func enqueueDeckToPublishHub() {
+        let coverTitle = deck.slides.first?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = coverTitle.isEmpty ? deck.caption.headline : coverTitle
+        let bodyText = deck.caption.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? deck.slides.map { "\($0.title)\n\($0.bulletPoints.joined(separator: "\n"))" }.joined(separator: "\n\n")
+            : deck.caption.body
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: resolvedTitle,
+            platform: .xiaohongshu,
+            hookLine: deck.caption.headline.isEmpty ? coverTitle : deck.caption.headline,
+            body: bodyText,
+            tags: deck.caption.normalizedHashtags,
+            notes: "来源：小红书/图文轮播工坊（\(deck.slides.count) 页 · \(deck.aspectRatio.displayName) · \(deck.theme.displayName)）",
+            sourceTitle: deck.sourceTitle,
+            sourceExcerpt: coverTitle
+        )
+        showFeedback(receipt.feedbackMessage, isError: false)
     }
 
     private func performCopyCurrentSlideAction() {

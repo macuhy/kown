@@ -672,12 +672,40 @@ struct ShortVideoTeleprompterView: View {
                 aiRefineMenuButton
                 subtitleExportMenuButton
                 dualExportMenuButton
+                enqueueShortVideoToHubButton
                 publishPackToggleButton
                 subtitlePreviewToggleButton
             }
             .padding(.vertical, 2)
         }
         .kownEraseToAnyView()
+    }
+
+    private var enqueueShortVideoToHubButton: AnyView {
+        Button {
+            enqueueShortVideoToPublishHub()
+        } label: {
+            toolbarChipLabel(title: "入排期库", symbol: "calendar.badge.plus", tint: .teal)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("将当前短视频口播脚本送入社媒排期总控台并自动预检")
+        .kownEraseToAnyView()
+    }
+
+    private func enqueueShortVideoToPublishHub() {
+        let pack = project.publishPack ?? ShortVideoScriptService.generatePublishPack(for: project)
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: project.title,
+            platform: .shortVideo,
+            hookLine: project.openingHook.spokenLine,
+            body: project.fullSpokenScript,
+            tags: pack.hashtags,
+            notes: "来源：短视频分镜与提词工坊（\(project.template.displayName) · \(project.shots.count) 镜 · 约 \(project.formattedTotalSecondsShort)）",
+            sourceTitle: project.topic,
+            sourceExcerpt: project.openingHook.spokenLine
+        )
+        statusBanner = receipt.feedbackMessage
+        errorBanner = nil
     }
 
     private var templateMenuButton: AnyView {

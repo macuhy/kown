@@ -1259,8 +1259,22 @@ struct SocialHotTopicRadarView: View {
         .buttonStyle(.plain)
         .kownDuoShareAnchor(shareAnchor)
 
+        let enqueueBtn = Button {
+            enqueueTopicToPublishHub(topic, activeAngle: activeAngle)
+        } label: {
+            Label("入排期库", systemImage: "calendar.badge.plus")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                .background(Color.platformControlBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("将当前热点选题与爆款切角送入社媒排期总控台")
+
         return HStack(spacing: 8) {
             exportBriefBtn
+            enqueueBtn
             launchBtn
         }
         .padding(10)
@@ -1379,6 +1393,33 @@ struct SocialHotTopicRadarView: View {
             return copy
         }
         showToast(saved ? "已收藏到本地选题灵感库（JSON）" : "已从选题灵感库移除")
+    }
+
+    private func enqueueTopicToPublishHub(_ topic: SocialTopicBrief, activeAngle: SocialTopicAngle?) {
+        let angle = activeAngle ?? topic.topAngle
+        let winningTitle = angle?.titlePair.winner.headline ?? topic.title
+        let outlineBody = angle.map { a in
+            let bullets = a.outlinePoints.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            return "\(a.thesis)\n\n\(bullets)"
+        } ?? topic.summary
+        let targetPlatform: SocialPlatform = {
+            let joined = (angle?.targetPlatforms ?? []).joined(separator: " ").lowercased()
+            if joined.contains("x") || joined.contains("twitter") { return .xThread }
+            if joined.contains("公众号") { return .wechatArticle }
+            if joined.contains("抖音") || joined.contains("视频") || joined.contains("b 站") { return .shortVideo }
+            return .xiaohongshu
+        }()
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: winningTitle,
+            platform: targetPlatform,
+            hookLine: winningTitle,
+            body: outlineBody,
+            tags: [topic.track.displayName, angle?.archetype.displayName ?? "热点选题"],
+            notes: "来源：全网热点雷达（爆款潜力 \(topic.potential.overallScore) · 争议 \(topic.controversyIndex)）",
+            sourceTitle: topic.title,
+            sourceExcerpt: topic.summary
+        )
+        showToast(receipt.feedbackMessage)
     }
 
     private func exportSingleTopicBrief(_ topic: SocialTopicBrief, activeAngle: SocialTopicAngle?) {

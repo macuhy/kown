@@ -2214,9 +2214,20 @@ struct SocialQuoteAndAudiogramView: View {
     }
 
     private var footerActionButtons: AnyView {
+        let enqueueBtn = Button {
+            enqueueQuoteAssetToPublishHub()
+        } label: {
+            Label("入排期库", systemImage: "calendar.badge.plus")
+                .font(.subheadline.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("将当前金句声波作品送入社媒排期总控台并自动预检")
+        .kownEraseToAnyView()
+
         switch activeTab {
         case .quotePoster:
             return HStack(spacing: 8) {
+                enqueueBtn
                 Button {
                     copyPosterPNG()
                 } label: {
@@ -2244,6 +2255,7 @@ struct SocialQuoteAndAudiogramView: View {
                     }
                     .buttonStyle(.bordered)
                 } else {
+                    enqueueBtn
                     if let url = lastExportedMP4URL, FileManager.default.fileExists(atPath: url.path) {
                         Button {
                             revealOrShareURL(url)
@@ -2267,14 +2279,17 @@ struct SocialQuoteAndAudiogramView: View {
             .kownEraseToAnyView()
 
         case .showNotes:
-            return Button {
-                Platform.copyText(currentShowNotesDocument.formattedText)
-                showFeedback("已复制 Show Notes 到剪贴板", isError: false)
-            } label: {
-                Label("复制 Show Notes", systemImage: "doc.on.doc.fill")
-                    .font(.subheadline.weight(.bold))
+            return HStack(spacing: 8) {
+                enqueueBtn
+                Button {
+                    Platform.copyText(currentShowNotesDocument.formattedText)
+                    showFeedback("已复制 Show Notes 到剪贴板", isError: false)
+                } label: {
+                    Label("复制 Show Notes", systemImage: "doc.on.doc.fill")
+                        .font(.subheadline.weight(.bold))
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
             .kownEraseToAnyView()
         }
     }
@@ -2439,6 +2454,24 @@ struct SocialQuoteAndAudiogramView: View {
             hingeRectInWindow: duoViewport.hingeRectInViewport
         )
         #endif
+    }
+
+    private func enqueueQuoteAssetToPublishHub() {
+        let quote = activeQuote
+        let isShowNotes = activeTab == .showNotes
+        let title = quote.contextTitle.isEmpty ? "\(quote.speaker) 高光金句" : quote.contextTitle
+        let body = isShowNotes ? currentShowNotesDocument.formattedText : quote.text
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: title,
+            platform: .podcastAudiogram,
+            hookLine: quote.text,
+            body: body,
+            tags: ["高光金句", selectedStyle.displayName, quote.speaker],
+            notes: "来源：金句画报 & 声波短视频工坊（\(selectedStyle.displayName) · \(selectedAspectRatio.shortBadge)）",
+            sourceTitle: title,
+            sourceExcerpt: quote.text
+        )
+        showFeedback(receipt.feedbackMessage, isError: false)
     }
 
     private func showFeedback(_ message: String, isError: Bool) {

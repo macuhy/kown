@@ -465,6 +465,104 @@ enum WorkspaceHubChromePolicy {
     }
 }
 
+/// AI 工作台中心「收藏置顶 & 最近使用」持久化快捷访问存储（支持独立 `UserDefaults` 注入单测）。
+@MainActor
+@Observable
+final class WorkspaceHubQuickAccessStore {
+    static let shared = WorkspaceHubQuickAccessStore()
+    static let maxPinnedCount = 8
+    static let maxRecentCount = 6
+
+    struct QuickAccessEntry: Identifiable, Equatable, Sendable {
+        var id: String { tool.rawValue }
+        let tool: WorkspaceHubTool
+        let isPinned: Bool
+    }
+
+    private(set) var pinnedTools: [WorkspaceHubTool] = []
+    private(set) var recentTools: [WorkspaceHubTool] = []
+
+    private let defaults: UserDefaults
+    private let pinnedKey: String
+    private let recentKey: String
+
+    init(
+        userDefaults: UserDefaults = .standard,
+        keyPrefix: String = "kown.workspaceHub.quickAccess"
+    ) {
+        self.defaults = userDefaults
+        self.pinnedKey = "\(keyPrefix).pinned"
+        self.recentKey = "\(keyPrefix).recent"
+        reload()
+    }
+
+    func reload() {
+        let savedPinned = (defaults.stringArray(forKey: pinnedKey) ?? [])
+            .compactMap(WorkspaceHubTool.init(rawValue:))
+        let savedRecent = (defaults.stringArray(forKey: recentKey) ?? [])
+            .compactMap(WorkspaceHubTool.init(rawValue:))
+        pinnedTools = Array(Self.deduped(savedPinned).prefix(Self.maxPinnedCount))
+        recentTools = Array(Self.deduped(savedRecent).prefix(Self.maxRecentCount))
+    }
+
+    func isPinned(_ tool: WorkspaceHubTool) -> Bool {
+        pinnedTools.contains(tool)
+    }
+
+    /// 切换工具置顶状态；返回切换后是否处于置顶状态。
+    @discardableResult
+    func togglePin(_ tool: WorkspaceHubTool) -> Bool {
+        if let idx = pinnedTools.firstIndex(of: tool) {
+            pinnedTools.remove(at: idx)
+            persist()
+            return false
+        }
+        pinnedTools.insert(tool, at: 0)
+        if pinnedTools.count > Self.maxPinnedCount {
+            pinnedTools = Array(pinnedTools.prefix(Self.maxPinnedCount))
+        }
+        persist()
+        return true
+    }
+
+    /// 记录一次工具访问（置顶到最近使用队列首位并自动去重）。
+    func recordVisit(_ tool: WorkspaceHubTool) {
+        recentTools.removeAll { $0 == tool }
+        recentTools.insert(tool, at: 0)
+        if recentTools.count > Self.maxRecentCount {
+            recentTools = Array(recentTools.prefix(Self.maxRecentCount))
+        }
+        persist()
+    }
+
+    func clearRecents() {
+        recentTools.removeAll()
+        persist()
+    }
+
+    /// 合并后的快捷访问队列：收藏置顶优先，其余最近访问紧随其后（零重复）。
+    var quickAccessEntries: [QuickAccessEntry] {
+        var result: [QuickAccessEntry] = pinnedTools.map {
+            QuickAccessEntry(tool: $0, isPinned: true)
+        }
+        let pinnedSet = Set(pinnedTools)
+        for tool in recentTools where !pinnedSet.contains(tool) {
+            result.append(QuickAccessEntry(tool: tool, isPinned: false))
+        }
+        return result
+    }
+
+    private func persist() {
+        defaults.set(pinnedTools.map(\.rawValue), forKey: pinnedKey)
+        defaults.set(recentTools.map(\.rawValue), forKey: recentKey)
+    }
+
+    private static func deduped(_ tools: [WorkspaceHubTool]) -> [WorkspaceHubTool] {
+        var seen = Set<WorkspaceHubTool>()
+        return tools.filter { seen.insert($0).inserted }
+    }
+}
+
 /// 独立一级「AI 工作台中心（Workspace Hub）」。
 /// 以四大业务分区整合全部高频生产力工作台，并自动将当前活跃会话上下文透传给会议、交付物与安全分享模块。
 struct WorkspaceHubView: View {
@@ -491,6 +589,7 @@ struct WorkspaceHubView: View {
     @State private var expandsSocialHubChrome = false
     @State private var hubBodyFrameInGlobal: CGRect = .zero
     @State private var podcastShareAnchor = DuoShareAnchorBox()
+    @State private var quickAccess = WorkspaceHubQuickAccessStore.shared
     @ObservedObject private var podcastController = PodcastPlayerController.shared
 
     init(
@@ -536,6 +635,13 @@ struct WorkspaceHubView: View {
                 }
             #endif
         }
+        .onAppear {
+            quickAccess.recordVisit(selectedTool)
+        }
+        .onChange(of: selectedTool) { _, newTool in
+            quickAccess.recordVisit(newTool)
+        }
+        .kownEraseToAnyView()
         .sheet(isPresented: $showOnboarding) {
             OnboardingWizardView(
                 viewModel: viewModel,
@@ -626,6 +732,11 @@ struct WorkspaceHubView: View {
 
                 hubSearchField
 
+                if toolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !quickAccess.quickAccessEntries.isEmpty {
+                    quickAccessCompactSection
+                }
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         let visibleSections = WorkspaceHubSection.allCases.compactMap { section -> (WorkspaceHubSection, [WorkspaceHubTool])? in
@@ -665,37 +776,52 @@ struct WorkspaceHubView: View {
 
                                     ForEach(tools) { tool in
                                         let active = selectedTool == tool
-                                        Button {
-                                            selectedSection = section
-                                            selectedTool = tool
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                Image(systemName: tool.symbol)
-                                                    .font(.caption.weight(.bold))
-                                                    .foregroundStyle(active ? .white : section.tint)
-                                                    .frame(width: 24, height: 24)
-                                                    .background(active ? section.tint : section.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                                Text(tool.title)
-                                                    .font(.callout.weight(active ? .semibold : .regular))
-                                                    .foregroundStyle(active ? .primary : .secondary)
-                                                    .lineLimit(1)
-                                                Spacer(minLength: 0)
-                                                if tool.isSocialStudioTool {
-                                                    Text("社媒")
-                                                        .font(.system(size: 9, weight: .bold))
-                                                        .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.62, blue: 0.64) : Color(red: 0.84, green: 0.20, blue: 0.26))
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 1.5)
-                                                        .background(Color(red: 0.94, green: 0.25, blue: 0.34).opacity(colorScheme == .dark ? 0.24 : 0.12), in: Capsule())
+                                        let pinned = quickAccess.isPinned(tool)
+                                        HStack(spacing: 4) {
+                                            Button {
+                                                selectedSection = section
+                                                selectedTool = tool
+                                            } label: {
+                                                HStack(spacing: 8) {
+                                                    Image(systemName: tool.symbol)
+                                                        .font(.caption.weight(.bold))
+                                                        .foregroundStyle(active ? .white : section.tint)
+                                                        .frame(width: 24, height: 24)
+                                                        .background(active ? section.tint : section.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                                    Text(tool.title)
+                                                        .font(.callout.weight(active ? .semibold : .regular))
+                                                        .foregroundStyle(active ? .primary : .secondary)
+                                                        .lineLimit(1)
+                                                    Spacer(minLength: 0)
+                                                    if tool.isSocialStudioTool {
+                                                        Text("社媒")
+                                                            .font(.system(size: 9, weight: .bold))
+                                                            .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.62, blue: 0.64) : Color(red: 0.84, green: 0.20, blue: 0.26))
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1.5)
+                                                            .background(Color(red: 0.94, green: 0.25, blue: 0.34).opacity(colorScheme == .dark ? 0.24 : 0.12), in: Capsule())
+                                                    }
                                                 }
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 6)
+                                                .background(active ? section.tint.opacity(colorScheme == .dark ? 0.22 : 0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                .contentShape(Rectangle())
                                             }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 6)
-                                            .background(active ? section.tint.opacity(colorScheme == .dark ? 0.22 : 0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                            .contentShape(Rectangle())
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("切换到\(tool.title)")
+
+                                            Button {
+                                                _ = quickAccess.togglePin(tool)
+                                            } label: {
+                                                Image(systemName: pinned ? "pin.fill" : "pin")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(pinned ? section.tint : Color.secondary.opacity(0.45))
+                                                    .frame(width: 22, height: 22)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel(pinned ? "取消置顶\(tool.title)" : "置顶收藏\(tool.title)")
                                         }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("切换到\(tool.title)")
                                     }
                                 }
                             }
@@ -865,6 +991,10 @@ struct WorkspaceHubView: View {
         return VStack(alignment: .leading, spacing: 10) {
             contextBanner
             hubSearchField
+            if toolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !quickAccess.quickAccessEntries.isEmpty {
+                quickAccessCompactSection
+            }
             flagshipQuickLaunchStrip
 
             ScrollView {
@@ -1024,6 +1154,9 @@ struct WorkspaceHubView: View {
                 }
                 contextBanner
                 hubSearchField
+                if trimmedQuery.isEmpty, !quickAccess.quickAccessEntries.isEmpty {
+                    quickAccessCompactSection
+                }
                 flagshipQuickLaunchStrip
 
                 if trimmedQuery.isEmpty {
@@ -1148,6 +1281,80 @@ struct WorkspaceHubView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
+    }
+
+    // MARK: - 收藏置顶 & 最近使用快捷访问条
+
+    private var quickAccessCompactSection: some View {
+        let entries = quickAccess.quickAccessEntries
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.orange)
+                Text("常用置顶与最近")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if !quickAccess.pinnedTools.isEmpty {
+                    Text("\(quickAccess.pinnedTools.count) 置顶")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 2)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(entries) { entry in
+                        quickAccessChip(entry)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("kown.workspaceHub.quickAccessStrip")
+        .kownEraseToAnyView()
+    }
+
+    private func quickAccessChip(_ entry: WorkspaceHubQuickAccessStore.QuickAccessEntry) -> AnyView {
+        let tool = entry.tool
+        let active = selectedTool == tool
+        let tint = tool.section.tint
+        return Button {
+            selectedSection = tool.section
+            selectedTool = tool
+            if tool.isSocialStudioTool {
+                expandsSocialHubChrome = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if entry.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(active ? Color.white : Color.orange)
+                }
+                Image(systemName: tool.symbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(active ? Color.white : tint)
+                Text(tool.title)
+                    .font(.caption2.weight(active ? .bold : .semibold))
+                    .foregroundStyle(active ? Color.white : Color.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(active ? tint : tint.opacity(colorScheme == .dark ? 0.20 : 0.10), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                _ = quickAccess.togglePin(tool)
+            } label: {
+                Label(entry.isPinned ? "取消置顶" : "置顶收藏", systemImage: entry.isPinned ? "pin.slash" : "pin.fill")
+            }
+        }
+        .accessibilityLabel("\(entry.isPinned ? "已置顶" : "最近使用")：\(tool.title)")
+        .kownEraseToAnyView()
     }
 
     // MARK: - 四大旗舰新功能直达卡片条
@@ -1460,7 +1667,7 @@ struct WorkspaceHubView: View {
         let opts = safeShareSanitizeEnabled ? ExportSanitizer.defaultOptions : .disabled
         let scanReport: ExportSanitizationReport = {
             guard let conv else { return .clean }
-            return ExportSanitizer.sanitizeConversation(conv, options: opts).report
+            return SocialExportRedactor.sanitizeConversation(conv, options: opts).report
         }()
         let extractedTables: [TableDataExporter.ExtractedTable] = {
             guard let conv else { return [] }
