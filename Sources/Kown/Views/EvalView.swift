@@ -1632,9 +1632,16 @@ private struct EvalShareSheetPayload: Identifiable {
 
 private struct EvalShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        configureDuoSharePopover(for: controller, hingeRect: viewportMetrics.hingeRectInViewport)
+        return controller
     }
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {
+        configureDuoSharePopover(for: controller, hingeRect: viewportMetrics.hingeRectInViewport)
+    }
 }
 #endif

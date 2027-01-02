@@ -1,19 +1,115 @@
 import SwiftUI
 
+/// 多模型并发与 Duo 矮横屏自适应深度思考展示策略（纯函数，便于单测）。
+enum ReasoningDisplayPolicy {
+    enum Mode: Equatable, Sendable {
+        case collapsed
+        case liveTicker(maxLines: Int)
+        case expandedScrollable(maxHeight: CGFloat)
+    }
+
+    static let concurrentNarrowColumnThreshold: CGFloat = 500
+    static let shortViewportHeightThreshold: CGFloat = 520
+    static let defaultTickerLines: Int = 4
+
+    /// 多模型并发列（`panelColumnWidth ∈ (0, 500)` 或 `concurrentPanelCount >= 2`）或矮横屏（`viewportHeight < 520`）
+    /// 在流式思考期默认使用零嵌套 `ScrollView` 的 3–4 行实时尾窗，防止首屏被思考链撑爆与滚动手势劫持。
+    static func usesCompactLiveTicker(
+        panelColumnWidth: CGFloat,
+        viewportHeight: CGFloat,
+        concurrentPanelCount: Int = 1
+    ) -> Bool {
+        if concurrentPanelCount >= 2 { return true }
+        if panelColumnWidth.isFinite, panelColumnWidth > 0, panelColumnWidth < concurrentNarrowColumnThreshold {
+            return true
+        }
+        if viewportHeight.isFinite, viewportHeight > 0, viewportHeight < shortViewportHeightThreshold {
+            return true
+        }
+        return false
+    }
+
+    static func maxExpandedHeight(viewportHeight: CGFloat, isNarrow: Bool) -> CGFloat {
+        let baseCap: CGFloat = isNarrow ? 200 : 260
+        guard viewportHeight.isFinite, viewportHeight > 0 else { return baseCap }
+        return min(baseCap, max(120, (viewportHeight * 0.30).rounded()))
+    }
+
+    static func resolve(
+        isThinkingActive: Bool,
+        userExpanded: Bool?,
+        panelColumnWidth: CGFloat,
+        viewportHeight: CGFloat,
+        concurrentPanelCount: Int = 1,
+        isNarrow: Bool = false
+    ) -> Mode {
+        if let userExpanded {
+            if userExpanded {
+                return .expandedScrollable(maxHeight: maxExpandedHeight(viewportHeight: viewportHeight, isNarrow: isNarrow))
+            }
+            return .collapsed
+        }
+        guard isThinkingActive else { return .collapsed }
+        if usesCompactLiveTicker(
+            panelColumnWidth: panelColumnWidth,
+            viewportHeight: viewportHeight,
+            concurrentPanelCount: concurrentPanelCount
+        ) {
+            return .liveTicker(maxLines: defaultTickerLines)
+        }
+        return .expandedScrollable(maxHeight: maxExpandedHeight(viewportHeight: viewportHeight, isNarrow: isNarrow))
+    }
+
+    /// 抽取流式思考末尾 `maxLines` 行非空实时摘录（仅扫描尾段 1,200 字符，零全量扫描开销）。
+    static func liveTailExcerpt(from reasoning: String, maxLines: Int = defaultTickerLines) -> String {
+        guard !reasoning.isEmpty, maxLines > 0 else { return "" }
+        let tailSlice = reasoning.count > 1_200 ? String(reasoning.suffix(1_200)) : reasoning
+        let nonEmpty = tailSlice
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return "" }
+        return nonEmpty.suffix(maxLines).joined(separator: "\n")
+    }
+}
+
 /// 可折叠的「💭 思考过程」区块。供 live 回答卡(ResponseColumnView)、历史卡
 /// (HistoricalResponseCard)、Chair/Summary 卡复用。
-/// - streaming 期间默认展开(便于看推理实时流出),生成结束自动收起。
-/// - 思考文本一般是较长的纯文本,这里用轻量的滚动 Text 渲染(不走 cmark),避免拖慢。
+/// - 单模型正常竖屏 streaming 期间默认展开（动态封顶高度并自动滚底）；
+/// - 多模型并发列或 Duo 矮横屏默认展示零嵌套 ScrollView 的 3–4 行实时尾窗，点击即可展开全文；
+/// - 生成结束自动收起。
 struct ReasoningDisclosure: View {
     let reasoning: String
     var streaming: Bool = false
     var tint: Color = .purple
 
-    @State private var expanded = false
+    @State private var userExpanded: Bool? = nil
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     /// 流式时只渲染最新一段思考文本。完整 reasoning 仍保存在 ResponseState 里,结束后可展开查看。
     /// 这样扩展思考模型输出几十 KB 时,不会每次 UI flush 都让单个 Text 重测全文。
     private static let liveVisibleReasoningChars = 8_000
+
+    private var isNarrow: Bool {
+        horizontalSizeClass == .compact || (panelColumnWidth.isFinite && panelColumnWidth > 0 && panelColumnWidth < 500)
+    }
+
+    private var displayMode: ReasoningDisplayPolicy.Mode {
+        ReasoningDisplayPolicy.resolve(
+            isThinkingActive: streaming,
+            userExpanded: userExpanded,
+            panelColumnWidth: panelColumnWidth,
+            viewportHeight: viewportMetrics.size.height,
+            isNarrow: isNarrow
+        )
+    }
+
+    private var isFullExpanded: Bool {
+        if case .expandedScrollable = displayMode { return true }
+        return false
+    }
 
     /// 渲染用文本:实时流式已在 ResponseState.flushPending 封顶,但更早落盘的历史 reasoning 可能超长。
     /// 再兜一层,避免单个 Text(reasoning) 整段测量烧 CPU(与 ResponseState.maxReasoningChars 对齐)。
@@ -36,7 +132,9 @@ struct ReasoningDisclosure: View {
         if !reasoning.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        userExpanded = !isFullExpanded
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "brain")
@@ -51,7 +149,12 @@ struct ReasoningDisclosure: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 4)
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        if case .liveTicker = displayMode {
+                            Text("展开全文")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tint.opacity(0.85))
+                        }
+                        Image(systemName: isFullExpanded ? "chevron.up" : "chevron.down")
                             .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(tint)
@@ -66,9 +169,30 @@ struct ReasoningDisclosure: View {
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(expanded ? "收起思考过程" : "展开思考过程")
+                .accessibilityLabel(isFullExpanded ? "收起思考过程" : "展开思考过程")
 
-                if expanded {
+                switch displayMode {
+                case .collapsed:
+                    EmptyView()
+                case .liveTicker(let maxLines):
+                    let excerpt = ReasoningDisplayPolicy.liveTailExcerpt(from: reasoning, maxLines: maxLines)
+                    if !excerpt.isEmpty {
+                        Text(excerpt)
+                            .font(.system(.caption, design: .default))
+                            .lineSpacing(3)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(maxLines)
+                            .truncationMode(.head)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.18)) { userExpanded = true }
+                            }
+                    }
+                case .expandedScrollable(let maxHeight):
                     ScrollView {
                         Text(displayReasoning)
                             .font(.system(.caption, design: .default))
@@ -77,14 +201,16 @@ struct ReasoningDisclosure: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(10)
                     }
-                    .frame(maxHeight: 260)
+                    .defaultScrollAnchor(.bottom)
+                    .frame(maxHeight: maxHeight)
                     .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onAppear { expanded = streaming }
             .onChange(of: streaming) { _, nowStreaming in
-                if !nowStreaming { withAnimation(.easeInOut(duration: 0.18)) { expanded = false } }
+                if !nowStreaming {
+                    withAnimation(.easeInOut(duration: 0.18)) { userExpanded = nil }
+                }
             }
         }
     }

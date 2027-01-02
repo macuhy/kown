@@ -1,3 +1,4 @@
+import ImageIO
 import Photos
 import UIKit
 
@@ -11,6 +12,8 @@ enum KeyboardScreenshot {
     static let appGroupID = "group.com.xiaobo.kown"
     /// 上次已自动处理过的截图 localIdentifier —— 同一张不重复自动跑(省 token)。
     static let lastIDKey = "kown.keyboard.lastScreenshotID.v1"
+    /// 键盘扩展 48MB 内存墙保护：ImageIO 缩略图长边像素硬上限（2853×2007 → 1280×900，RGBA 位图 ≤ 4.6MB）。
+    static let maxThumbnailPixelSize: Int = 1280
 
     enum ScreenshotError: LocalizedError {
         case photoAccessDenied
@@ -99,30 +102,52 @@ enum KeyboardScreenshot {
         }
     }
 
-    /// 请求降采样图(宽 ~1080,竖长截图按比例)。highQualityFormat 只回调一次,
-    /// 但仍用一次性保护避免极端情况下重复 resume continuation。
+    /// 使用 `ImageIO` 硬上限降采样编码数据（避免全分辨率解码撑爆 48MB 内存墙）。
+    static func downsampleImageData(_ data: Data, maxPixelSize: Int = maxThumbnailPixelSize) -> UIImage? {
+        autoreleasepool {
+            let sourceOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false
+            ]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+                return nil
+            }
+            return UIImage(cgImage: cgImage)
+        }
+    }
+
+    /// 请求原始编码数据并通过 `ImageIO` 严格限长边像素 1280px 降采样，
+    /// 彻底避免 `PHImageRequestOptions.resizeMode = .fast` 返回 5.73MP 原图位图触发 Jetsam OOM。
     private static func requestDownsampled(_ asset: PHAsset) async -> UIImage? {
         await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
             let opts = PHImageRequestOptions()
             opts.deliveryMode = .highQualityFormat
-            opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = false   // 截图都在本地,不下 iCloud
             opts.isSynchronous = false
 
-            // 截图常是竖长条;给足高度,宽限 1080,contentMode .aspectFit 保比例。
-            let target = CGSize(width: 1080, height: 1080 * 4)
             let resumed = ResumeOnce()
-            PHImageManager.default().requestImage(for: asset,
-                                                  targetSize: target,
-                                                  contentMode: .aspectFit,
-                                                  options: opts) { image, _ in
-                if resumed.fire() { cont.resume(returning: image) }
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: opts) { data, _, _, _ in
+                guard resumed.fire() else { return }
+                guard let data, !data.isEmpty else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let downsampled = downsampleImageData(data, maxPixelSize: maxThumbnailPixelSize)
+                cont.resume(returning: downsampled)
             }
         }
     }
 
     /// 保证 continuation 只 resume 一次。
-    private final class ResumeOnce {
+    private final class ResumeOnce: @unchecked Sendable {
         private var done = false
         private let lock = NSLock()
         func fire() -> Bool {

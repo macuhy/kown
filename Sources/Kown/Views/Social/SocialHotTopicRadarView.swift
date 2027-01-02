@@ -29,6 +29,21 @@ enum SocialHotTopicRadarLayout {
         case .desktopWide:   return 0.40
         }
     }
+
+    /// 折痕轴向感知分屏：951×669 严格 50/50 避让 24pt 竖折痕，669×951 上下 24pt 横折痕分屏。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect
+    ) -> SocialWorkshopSplitMode {
+        let desktopRight = max(360, (containerFrameInGlobal.width * 0.58).rounded())
+        return SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: context,
+            viewport: viewport,
+            containerFrameInGlobal: containerFrameInGlobal,
+            desktopInspectorWidth: desktopRight
+        )
+    }
 }
 
 // MARK: - 颜色语义映射
@@ -91,6 +106,8 @@ struct SocialHotTopicRadarView: View {
     let onClose: (() -> Void)?
 
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
     @Environment(\.dismiss) private var dismiss
 
     @State private var activeTab: BoardTab = .radar
@@ -109,6 +126,8 @@ struct SocialHotTopicRadarView: View {
     @State private var showingCompactDetail: Bool = false
     @State private var toastMessage: String?
     @State private var containerWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     @MainActor
     init(
@@ -172,9 +191,20 @@ struct SocialHotTopicRadarView: View {
         return displayedTopics.first
     }
 
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        return SocialHotTopicRadarLayout.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame
+        )
+    }
+
     private var usesDualPane: Bool {
-        SocialHotTopicRadarLayout.usesDualPaneComparison(for: duoContext)
-            && SocialStudioSheetChromeSpec.usesDualPane(posture: duoContext.posture, containerWidth: containerWidth)
+        !resolvedSplitMode.isSingleColumn
     }
 
     private var isCompactHeader: Bool {
@@ -193,15 +223,23 @@ struct SocialHotTopicRadarView: View {
                 .fill(KownTheme.hairline)
                 .frame(height: 1)
             mainWorkspaceBody
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 120, abs(containerWidth - frame.width) > 2 {
+                        containerWidth = frame.width
+                    }
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
         }
         .background(backdropLayer)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if width > 120, abs(containerWidth - width) > 2 {
-                containerWidth = width
-            }
-        }
         .kownEraseToAnyView()
 
         let sized: AnyView = {
@@ -232,17 +270,20 @@ struct SocialHotTopicRadarView: View {
     // MARK: - 顶栏
 
     private var topHeaderBar: AnyView {
+        let embeddedHost = chromeHost.isEmbedded
         let leftGroup = HStack(spacing: 10) {
             headerIconBadge
             VStack(alignment: .leading, spacing: 2) {
                 Text("社媒热点雷达")
-                    .font(.headline.weight(.black))
+                    .font(embeddedHost ? .subheadline.weight(.black) : .headline.weight(.black))
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
-                Text(duoContext.isOuterCompact ? "5.4\" 紧凑单列 · 四维风暴" : "多引擎聚合 · 四维切入 · 议会深聊")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !embeddedHost {
+                    Text(duoContext.isOuterCompact ? "5.4\" 紧凑单列 · 四维风暴" : "多引擎聚合 · 四维切入 · 议会深聊")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .kownEraseToAnyView()
@@ -254,7 +295,9 @@ struct SocialHotTopicRadarView: View {
                         leftGroup
                         Spacer(minLength: 6)
                         rescanHeaderButton
-                        closeButton
+                        if !embeddedHost {
+                            closeButton
+                        }
                     }
                     tabTogglePill
                 }
@@ -266,7 +309,9 @@ struct SocialHotTopicRadarView: View {
                 HStack(spacing: 8) {
                     tabTogglePill
                     rescanHeaderButton
-                    closeButton
+                    if !embeddedHost {
+                        closeButton
+                    }
                 }
             }
             .kownEraseToAnyView()
@@ -274,7 +319,7 @@ struct SocialHotTopicRadarView: View {
 
         return content
             .padding(.horizontal, duoContext.contentHorizontalInset)
-            .padding(.vertical, 10)
+            .padding(.vertical, embeddedHost ? 6 : 10)
             .background(.ultraThinMaterial)
             .kownEraseToAnyView()
     }
@@ -367,41 +412,81 @@ struct SocialHotTopicRadarView: View {
         .kownEraseToAnyView()
     }
 
-    // MARK: - 主工作区（外屏单列 vs 内屏双栏折痕对照）
+    // MARK: - 主工作区（外屏单列 vs 内屏折痕轴向双栏对照）
 
     private var mainWorkspaceBody: AnyView {
-        if usesDualPane {
-            return dualPaneComparisonBody
+        let mode = resolvedSplitMode
+        if mode.isSingleColumn {
+            return compactSingleColumnBody
         }
-        return compactSingleColumnBody
+        return multiPaneComparisonBody(splitMode: mode)
     }
 
-    /// 7.6" 内屏展开态与桌面宽屏：左列表 + 中央 24pt 折痕安全槽 + 右详情对照。
-    private var dualPaneComparisonBody: AnyView {
-        let spacing = SocialHotTopicRadarLayout.paneSpacing(for: duoContext)
-        let ratio = SocialHotTopicRadarLayout.leftPaneWidthRatio(for: duoContext)
+    /// 7.6" 内屏（951×669 竖折痕左右 / 669×951 横折痕上下）与桌面宽屏：严格避让 24pt 物理折痕。
+    private func multiPaneComparisonBody(splitMode: SocialWorkshopSplitMode) -> AnyView {
+        let inset = duoContext.contentHorizontalInset
+        let isHorizontalCrease = splitMode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
 
-        return GeometryReader { proxy in
-            let totalWidth = max(320, proxy.size.width - duoContext.contentHorizontalInset * 2)
-            let leftWidth = max(240, ((totalWidth - spacing) * ratio).rounded(.down))
-            let rightWidth = max(260, totalWidth - spacing - leftWidth)
-
-            HStack(alignment: .top, spacing: spacing) {
-                leftRadarColumn
-                    .frame(width: leftWidth)
-                    .kownEraseToAnyView()
-                rightDetailColumn
-                    .frame(width: rightWidth)
-                    .kownEraseToAnyView()
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = splitMode { return w }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
             }
-            .padding(.horizontal, duoContext.contentHorizontalInset)
-            .padding(.vertical, 12)
-            .kownEraseToAnyView()
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = splitMode { return h }
+            return nil
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = splitMode { return h }
+            return nil
+        }()
+
+        return stackLayout {
+            leftRadarColumn
+                .padding(.horizontal, inset)
+                .padding(.vertical, 10)
+                .frame(width: leftW, height: upperH)
+                .frame(
+                    maxWidth: leftW == nil ? .infinity : nil,
+                    maxHeight: upperH == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
+
+            switch splitMode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
+                Divider()
+            case .singleColumn:
+                EmptyView()
+            }
+
+            rightDetailColumn
+                .padding(.horizontal, inset)
+                .padding(.vertical, 10)
+                .frame(width: rightW, height: lowerH)
+                .frame(
+                    maxWidth: rightW == nil ? .infinity : nil,
+                    maxHeight: lowerH == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
     }
 
-    /// 5.4" 外屏紧凑单列态：列表与详情页内丝滑切换，避免折叠态闪弹嵌套 Sheet。
+    /// 5.4" 外屏紧凑单列态：列表与详情页内丝滑切换，并回收右侧 84pt 状态列空间。
     private var compactSingleColumnBody: AnyView {
         if showingCompactDetail, let topic = selectedTopic {
             return VStack(spacing: 0) {
@@ -410,12 +495,12 @@ struct SocialHotTopicRadarView: View {
             }
             .padding(.horizontal, duoContext.contentHorizontalInset)
             .padding(.vertical, 8)
-            .kownEraseToAnyView()
+            .kownSocialReclaimOuterStatusColumn()
         }
         return leftRadarColumn
             .padding(.horizontal, duoContext.contentHorizontalInset)
             .padding(.vertical, 10)
-            .kownEraseToAnyView()
+            .kownSocialReclaimOuterStatusColumn()
     }
 
     private func compactDetailBackBar(topic: SocialTopicBrief) -> AnyView {
@@ -1172,7 +1257,7 @@ struct SocialHotTopicRadarView: View {
                 .background(Color.platformControlBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(.plain)
-        .kownEraseToAnyView()
+        .kownDuoShareAnchor(shareAnchor)
 
         return HStack(spacing: 8) {
             exportBriefBtn
@@ -1300,7 +1385,16 @@ struct SocialHotTopicRadarView: View {
         let markdown = SocialTopicBriefExporter.renderMarkdownBrief(for: topic, selectedAngle: activeAngle)
         Platform.copyText(markdown)
         if let fileURL = try? SocialTopicBriefExporter.exportMarkdownFile(for: topic, selectedAngle: activeAngle) {
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: [fileURL],
+                from: shareAnchor,
+                hingeRectInWindow: duoViewport.hingeRectInViewport
+            )
+            showToast("已复制简报并调起系统分享：\(fileURL.lastPathComponent)")
+            #else
             showToast("已复制简报并导出 \(fileURL.lastPathComponent)")
+            #endif
         } else {
             showToast("已复制 Markdown 选题简报到剪贴板")
         }
@@ -1311,7 +1405,16 @@ struct SocialHotTopicRadarView: View {
         let markdown = SocialTopicBriefExporter.renderMarkdownCollection(bookmarkedTopics)
         Platform.copyText(markdown)
         if let fileURL = try? SocialTopicBriefExporter.exportMarkdownCollectionFile(bookmarkedTopics) {
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: [fileURL],
+                from: shareAnchor,
+                hingeRectInWindow: duoViewport.hingeRectInViewport
+            )
+            showToast("已导出并调起分享：\(fileURL.lastPathComponent)")
+            #else
             showToast("已导出 \(bookmarkedTopics.count) 条选题至 \(fileURL.lastPathComponent)")
+            #endif
         } else {
             showToast("已复制 \(bookmarkedTopics.count) 条选题汇总简报")
         }

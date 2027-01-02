@@ -32,6 +32,33 @@ struct DirectTurnsView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏 regular 但聊天列很窄时，气泡也改用紧凑边距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.duoLayoutContext) private var duoContext
+
+    /// 5.4" 外屏紧凑态将模型头像内联进标题行，回收 +47pt 正文净宽。
+    static func usesInlineCompactAvatar(usesCompactChatLayout: Bool) -> Bool {
+        usesCompactChatLayout
+    }
+
+    /// 7.6" 书本展开 Translate 模式：左页原文 + 24pt 折痕槽 + 右页译文并排双页对照。
+    static func usesBookSplitTranslateLayout(
+        mode: ConversationMode,
+        duoContext: iPhoneDuoLayoutContext,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard mode == .translate, duoContext.hasVerticalHinge else { return false }
+        return availableWidth <= 0 || availableWidth >= 640
+    }
+
+    /// 7.6" 书本展开 Direct 模式含辅助卡（工具步骤 / 自动升级重答）：左右沿 24pt 折痕分栏。
+    static func usesBookSplitAuxiliaryLayout(
+        mode: ConversationMode,
+        duoContext: iPhoneDuoLayoutContext,
+        availableWidth: CGFloat,
+        hasAuxiliaryCard: Bool
+    ) -> Bool {
+        guard mode == .direct, hasAuxiliaryCard, duoContext.hasVerticalHinge else { return false }
+        return availableWidth <= 0 || availableWidth >= 640
+    }
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 18) {
@@ -55,33 +82,44 @@ struct DirectTurnsView: View {
 
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
+        let usesTranslateBookSplit = Self.usesBookSplitTranslateLayout(
+            mode: mode,
+            duoContext: duoContext,
+            availableWidth: chatColumnWidth
+        )
+        let hasSteps = !(turn.toolSteps?.isEmpty ?? true)
+        let hasEscalation = turn.autoEscalation != nil
+        let usesDirectAuxSplit = Self.usesBookSplitAuxiliaryLayout(
+            mode: mode,
+            duoContext: duoContext,
+            availableWidth: chatColumnWidth,
+            hasAuxiliaryCard: !isImageComparisonTurn(turn) && (hasSteps || hasEscalation)
+        )
         return directTurnShell(
             isLive: false,
             collapsed: isCollapsed,
             collapsedPreview: TurnFold.preview(turn),
             onToggleCollapse: { TurnFold.toggle(turn.id, in: &collapsedTurns) }
         ) {
-            userBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
-                       onFork: onForkTurn.map { f in { f(turn.id) } },
-                       onEdit: onEditTurn.map { f in { f(turn.id) } },
-                       onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
-                       onExportReport: onExportTurn.map { f in { f(turn.id) } },
-                       onShareImage: onShareTurn.map { f in { f(turn.id) } })
-            if isImageComparisonTurn(turn) {
-                GeneratedImageComparison(
-                    order: turn.panelOrder,
-                    snapshot: turn.providerSnapshot,
-                    imagesByProvider: turn.generatedImagesByProvider ?? [:],
-                    errors: turn.imageGenErrors ?? [:]
-                )
-            } else {
-                // 历史回看:有留痕的工具步骤树就展示(深入模式 / 带工具的回答)。
-                if let steps = turn.toolSteps, !steps.isEmpty {
-                    AgentStepsView(steps: steps)
-                }
-                if let cfg = turn.orderedPanelConfigs.first {
-                    let key = cfg.id.uuidString
-                    let sourceKind: DeliverableSourceKind = isDeepResearchTurn(turn) ? .research : .answer
+            if usesTranslateBookSplit, !isImageComparisonTurn(turn), let cfg = turn.orderedPanelConfigs.first {
+                let key = cfg.id.uuidString
+                let sourceKind: DeliverableSourceKind = isDeepResearchTurn(turn) ? .research : .answer
+                PanelGridRowLayout(
+                    columnCount: 2,
+                    columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                    rowSpacing: 12,
+                    equalizesRowHeights: false
+                ) {
+                    translateSourceBubble(
+                        prompt: turn.prompt,
+                        timestamp: turn.timestamp,
+                        images: turn.images ?? [],
+                        onFork: onForkTurn.map { f in { f(turn.id) } },
+                        onEdit: onEditTurn.map { f in { f(turn.id) } },
+                        onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
+                        onExportReport: onExportTurn.map { f in { f(turn.id) } },
+                        onShareImage: onShareTurn.map { f in { f(turn.id) } }
+                    )
                     assistantBubble(
                         config: cfg,
                         text: turn.responses[key] ?? "",
@@ -95,15 +133,103 @@ struct DirectTurnsView: View {
                         onRegenerate: onRegenerate.map { f in { pid in f(turn.id, pid) } },
                         routeNote: turn.routeNote,
                         deliverableTitle: deliverableTitle(for: turn, sourceKind: sourceKind),
-                        deliverableSourceKind: sourceKind
+                        deliverableSourceKind: sourceKind,
+                        fullColumnWidth: true
                     )
                 }
-                // 省钱级联(实验):初答被裁判打了低分、已自动旗舰档重答 → 升级答单独一张卡,标注「已自动升级」。
-                if let esc = turn.autoEscalation {
-                    AutoEscalationCard(escalation: esc)
-                }
-                if let gen = turn.generatedImages, !gen.isEmpty {
-                    ConversationImagesRow(images: gen)
+            } else {
+                userBubble(prompt: turn.prompt, timestamp: turn.timestamp, images: turn.images ?? [],
+                           onFork: onForkTurn.map { f in { f(turn.id) } },
+                           onEdit: onEditTurn.map { f in { f(turn.id) } },
+                           onFollowUp: onFollowUpTurn.map { f in { f(turn.id) } },
+                           onExportReport: onExportTurn.map { f in { f(turn.id) } },
+                           onShareImage: onShareTurn.map { f in { f(turn.id) } })
+                if isImageComparisonTurn(turn) {
+                    GeneratedImageComparison(
+                        order: turn.panelOrder,
+                        snapshot: turn.providerSnapshot,
+                        imagesByProvider: turn.generatedImagesByProvider ?? [:],
+                        errors: turn.imageGenErrors ?? [:]
+                    )
+                } else if usesDirectAuxSplit, let cfg = turn.orderedPanelConfigs.first {
+                    let key = cfg.id.uuidString
+                    let sourceKind: DeliverableSourceKind = isDeepResearchTurn(turn) ? .research : .answer
+                    let primaryAnswer = assistantBubble(
+                        config: cfg,
+                        text: turn.responses[key] ?? "",
+                        error: turn.errors[key],
+                        streaming: false,
+                        reasoning: turn.reasoningByProvider?[key],
+                        tokenUsage: turn.tokenUsage?[key],
+                        showActions: true,
+                        sources: turn.sourcesByProvider?[key] ?? (turn.sources ?? []),
+                        knowledgeSources: turn.knowledgeSources ?? [],
+                        onRegenerate: onRegenerate.map { f in { pid in f(turn.id, pid) } },
+                        routeNote: turn.routeNote,
+                        deliverableTitle: deliverableTitle(for: turn, sourceKind: sourceKind),
+                        deliverableSourceKind: sourceKind,
+                        fullColumnWidth: true
+                    )
+                    if let esc = turn.autoEscalation {
+                        PanelGridRowLayout(
+                            columnCount: 2,
+                            columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                            rowSpacing: 12,
+                            equalizesRowHeights: false
+                        ) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if let steps = turn.toolSteps, !steps.isEmpty {
+                                    AgentStepsView(steps: steps)
+                                }
+                                primaryAnswer
+                            }
+                            AutoEscalationCard(escalation: esc)
+                        }
+                    } else if let steps = turn.toolSteps, !steps.isEmpty {
+                        PanelGridRowLayout(
+                            columnCount: 2,
+                            columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                            rowSpacing: 12,
+                            equalizesRowHeights: false
+                        ) {
+                            AgentStepsView(steps: steps)
+                            primaryAnswer
+                        }
+                    }
+                    if let gen = turn.generatedImages, !gen.isEmpty {
+                        ConversationImagesRow(images: gen)
+                    }
+                } else {
+                    // 历史回看:有留痕的工具步骤树就展示(深入模式 / 带工具的回答)。
+                    if let steps = turn.toolSteps, !steps.isEmpty {
+                        AgentStepsView(steps: steps)
+                    }
+                    if let cfg = turn.orderedPanelConfigs.first {
+                        let key = cfg.id.uuidString
+                        let sourceKind: DeliverableSourceKind = isDeepResearchTurn(turn) ? .research : .answer
+                        assistantBubble(
+                            config: cfg,
+                            text: turn.responses[key] ?? "",
+                            error: turn.errors[key],
+                            streaming: false,
+                            reasoning: turn.reasoningByProvider?[key],
+                            tokenUsage: turn.tokenUsage?[key],
+                            showActions: true,
+                            sources: turn.sourcesByProvider?[key] ?? (turn.sources ?? []),
+                            knowledgeSources: turn.knowledgeSources ?? [],
+                            onRegenerate: onRegenerate.map { f in { pid in f(turn.id, pid) } },
+                            routeNote: turn.routeNote,
+                            deliverableTitle: deliverableTitle(for: turn, sourceKind: sourceKind),
+                            deliverableSourceKind: sourceKind
+                        )
+                    }
+                    // 省钱级联(实验):初答被裁判打了低分、已自动旗舰档重答 → 升级答单独一张卡,标注「已自动升级」。
+                    if let esc = turn.autoEscalation {
+                        AutoEscalationCard(escalation: esc)
+                    }
+                    if let gen = turn.generatedImages, !gen.isEmpty {
+                        ConversationImagesRow(images: gen)
+                    }
                 }
             }
             if let writes = turn.appliedWrites, !writes.isEmpty {
@@ -125,23 +251,137 @@ struct DirectTurnsView: View {
     }
 
     private func liveTurn(prompt: String) -> some View {
-        directTurnShell(isLive: true) {
-            userBubble(prompt: prompt, timestamp: Date(), images: liveImages)
-            if let cfg = livePanel.first, let state = liveStates[cfg.id] {
-                if !state.toolSteps.isEmpty {
-                    AgentStepsView(steps: state.toolSteps)
+        let liveConfig = livePanel.first
+        let liveState = liveConfig.flatMap { liveStates[$0.id] }
+        let usesTranslateBookSplit = Self.usesBookSplitTranslateLayout(
+            mode: mode,
+            duoContext: duoContext,
+            availableWidth: chatColumnWidth
+        )
+        return directTurnShell(isLive: true) {
+            if let cfg = liveConfig, let state = liveState {
+                if usesTranslateBookSplit {
+                    PanelGridRowLayout(
+                        columnCount: 2,
+                        columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                        rowSpacing: 12,
+                        equalizesRowHeights: false
+                    ) {
+                        translateSourceBubble(prompt: prompt, timestamp: Date(), images: liveImages)
+                        LiveDirectTurnRow(
+                            config: cfg,
+                            state: state,
+                            usesCompactChatLayout: usesCompactChatLayout,
+                            fullColumnWidth: true
+                        )
+                    }
+                } else {
+                    userBubble(prompt: prompt, timestamp: Date(), images: liveImages)
+                    LiveDirectTurnRow(
+                        config: cfg,
+                        state: state,
+                        usesCompactChatLayout: usesCompactChatLayout,
+                        fullColumnWidth: false
+                    )
                 }
-                assistantBubble(
-                    config: cfg,
-                    text: state.text,
-                    error: errorMessage(state.phase),
-                    streaming: isStreaming(state.phase),
-                    reasoning: state.reasoning,
-                    tokenUsage: (state.inputTokens > 0 || state.outputTokens > 0)
-                        ? TurnTokenUsage(input: state.inputTokens, output: state.outputTokens) : nil
-                )
+            } else {
+                userBubble(prompt: prompt, timestamp: Date(), images: liveImages)
             }
         }
+    }
+
+    /// 7.6" 书本展开 Translate 模式左页「原文」气泡：铺满左半页，与右侧译文沿 24pt 折痕槽对齐对照。
+    private func translateSourceBubble(
+        prompt: String,
+        timestamp: Date,
+        images: [TurnImage] = [],
+        onFork: (() -> Void)? = nil,
+        onEdit: (() -> Void)? = nil,
+        onFollowUp: (() -> Void)? = nil,
+        onExportReport: (() -> Void)? = nil,
+        onShareImage: (() -> Void)? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("原文", systemImage: "doc.plaintext")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(directTint)
+                Spacer(minLength: 4)
+                if onFork != nil || onEdit != nil || onFollowUp != nil || onExportReport != nil || onShareImage != nil {
+                    turnActionMenu(
+                        onFork: onFork,
+                        onEdit: onEdit,
+                        onFollowUp: onFollowUp,
+                        onExportReport: onExportReport,
+                        onShareImage: onShareImage
+                    )
+                }
+                Text(ConversationChromeCopy.messageTime(timestamp))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityIdentifier("kown.turn.time")
+            }
+            if !images.isEmpty {
+                ConversationImagesRow(images: images)
+            }
+            if !prompt.isEmpty {
+                Text(prompt)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, messageHorizontalPadding)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(
+            LinearGradient(
+                colors: [directTint.opacity(0.18), directTint.opacity(0.08)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(directTint.opacity(0.24), lineWidth: 1)
+        }
+    }
+
+    private func turnActionMenu(
+        onFork: (() -> Void)?,
+        onEdit: (() -> Void)?,
+        onFollowUp: (() -> Void)?,
+        onExportReport: (() -> Void)?,
+        onShareImage: (() -> Void)?
+    ) -> some View {
+        Menu {
+            if let onEdit {
+                Button { onEdit() } label: { Label("编辑并重发", systemImage: "pencil") }
+            }
+            if let onFollowUp {
+                Button { onFollowUp() } label: { Label("追问", systemImage: "arrowshape.turn.up.left") }
+            }
+            if let onFork {
+                Button { onFork() } label: { Label("从这里分支", systemImage: "arrow.triangle.branch") }
+            }
+            if let onShareImage {
+                Button { onShareImage() } label: { Label("复制本轮为图片", systemImage: "photo.on.rectangle") }
+            }
+            if let onExportReport {
+                Button { onExportReport() } label: { Label("导出本轮报告", systemImage: "square.and.arrow.up") }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: TapTarget.iconSide == 22 ? 30 : 44, height: TapTarget.iconSide == 22 ? 30 : 44)
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("本轮问题操作")
     }
 
     private func directTurnShell<Content: View>(
@@ -290,94 +530,26 @@ struct DirectTurnsView: View {
                                  onRegenerate: ((UUID) -> Void)? = nil,
                                  routeNote: String? = nil,
                                  deliverableTitle: String? = nil,
-                                 deliverableSourceKind: DeliverableSourceKind = .answer) -> some View {
-        HStack(alignment: .top, spacing: assistantSpacing) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [accentColor(config).opacity(0.90), accentColor(config).opacity(0.46)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                Image(systemName: providerSymbol(config))
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: assistantAvatarSize, height: assistantAvatarSize)
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
-            }
-            .shadow(color: accentColor(config).opacity(0.16), radius: 10, x: 0, y: 5)
-
-            VStack(alignment: .leading, spacing: 8) {
-                assistantHeader(config: config, streaming: streaming, tokenUsage: tokenUsage)
-                // 学习型成本路由的可解释理由角标(仅自动选模型 + 学习决策生效的轮有)。
-                if let routeNote, !routeNote.isEmpty {
-                    Label(routeNote, systemImage: "arrow.triangle.branch")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(accentColor(config).opacity(0.08), in: Capsule())
-                        .overlay { Capsule().strokeBorder(accentColor(config).opacity(0.16), lineWidth: 1) }
-                }
-                if let reasoning, !reasoning.isEmpty {
-                    ReasoningDisclosure(reasoning: reasoning, streaming: streaming, tint: accentColor(config))
-                }
-                if let error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                } else if text.isEmpty {
-                    Text(streaming ? "正在思考..." : "(空响应)")
-                        .font(.body)
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    MarkdownText(text: streaming ? text : citationLinkified(text, sources: sources, knowledgeSources: knowledgeSources),
-                                 streaming: streaming)
-                        .knowledgeCitationHost(streaming ? [] : knowledgeSources)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if showActions, error == nil, !text.isEmpty {
-                    AnswerFooterBar(text: text, providerName: config.displayName, model: config.model,
-                                    deliverableTitle: deliverableTitle,
-                                    deliverableSourceKind: deliverableSourceKind,
-                                    sources: sources, tint: accentColor(config),
-                                    regenerateProviders: onRegenerate == nil ? [] : regenerateProviders,
-                                    onRegenerate: onRegenerate)
-                        .padding(.top, 2)
-                }
-            }
-            .padding(.horizontal, messageHorizontalPadding)
-            .padding(.vertical, 12)
-            .background(
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color.platformControlBackground.opacity(0.55))
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [accentColor(config).opacity(0.08), Color.clear],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                }
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(accentColor(config).opacity(0.20), lineWidth: 1)
-            }
-            Spacer(minLength: assistantTrailingGutter)
-        }
+                                 deliverableSourceKind: DeliverableSourceKind = .answer,
+                                 fullColumnWidth: Bool = false) -> some View {
+        DirectAssistantBubbleView(
+            config: config,
+            text: text,
+            error: error,
+            streaming: streaming,
+            reasoning: reasoning,
+            tokenUsage: tokenUsage,
+            showActions: showActions,
+            sources: sources,
+            knowledgeSources: knowledgeSources,
+            regenerateProviders: regenerateProviders,
+            onRegenerate: onRegenerate,
+            routeNote: routeNote,
+            deliverableTitle: deliverableTitle,
+            deliverableSourceKind: deliverableSourceKind,
+            usesCompactChatLayout: usesCompactChatLayout,
+            fullColumnWidth: fullColumnWidth
+        )
     }
 
     private func isDeepResearchTurn(_ turn: Turn) -> Bool {
@@ -389,59 +561,6 @@ struct DirectTurnsView: View {
         let prefix = sourceKind == .research ? "深度研究" : "回答"
         guard !prompt.isEmpty else { return "\(prefix)交付物" }
         return "\(prefix) · \(String(prompt.prefix(36)))"
-    }
-
-    private func assistantHeader(config: ProviderConfig, streaming: Bool, tokenUsage: TurnTokenUsage?) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                Text(config.displayName)
-                    .font(.caption.weight(.bold))
-                    .lineLimit(1)
-                Text(config.model)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
-                    TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
-                }
-                if streaming {
-                    streamingBadge(config: config)
-                }
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(config.displayName)
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    if streaming {
-                        streamingBadge(config: config)
-                    }
-                }
-                Text(config.model)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
-                    TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
-                }
-            }
-        }
-    }
-
-    private func streamingBadge(config: ProviderConfig) -> some View {
-        HStack(spacing: 5) {
-            ProgressView().controlSize(.small)
-            Text("生成中")
-        }
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(accentColor(config))
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(accentColor(config).opacity(0.10), in: Capsule())
     }
 
     private var usesCompactChatLayout: Bool {
@@ -471,30 +590,8 @@ struct DirectTurnsView: View {
         usesCompactChatLayout ? 20 : 60
     }
 
-    private var assistantTrailingGutter: CGFloat {
-        usesCompactChatLayout ? 8 : 60
-    }
-
-    private var assistantSpacing: CGFloat {
-        usesCompactChatLayout ? 9 : 12
-    }
-
-    private var assistantAvatarSize: CGFloat {
-        usesCompactChatLayout ? 30 : 34
-    }
-
     private var messageHorizontalPadding: CGFloat {
         usesCompactChatLayout ? 13 : 15
-    }
-
-    private func isStreaming(_ phase: ResponsePhase) -> Bool {
-        if case .streaming = phase { return true }
-        return false
-    }
-
-    private func errorMessage(_ phase: ResponsePhase) -> String? {
-        if case .failed(let m) = phase { return m }
-        return nil
     }
 
     /// 多模型图像生成对比的轮:有按 provider 分组的出图或出图错误。
@@ -502,16 +599,249 @@ struct DirectTurnsView: View {
         !(turn.generatedImagesByProvider?.isEmpty ?? true) || !(turn.imageGenErrors?.isEmpty ?? true)
     }
 
-    private func accentColor(_ cfg: ProviderConfig) -> Color {
-        cfg.kownTint
-    }
-
-    private func providerSymbol(_ cfg: ProviderConfig) -> String {
-        cfg.kownSymbol
-    }
-
     private var directTint: Color {
         mode.kownTint
+    }
+}
+
+/// 隔离 Direct / Translate 流式观察的独立子视图：
+/// 内部读取 `state.text / reasoning / phase / toolSteps / tokens`，避免 10Hz token flush 触发整个 `DirectTurnsView` 全部历史轮次重排。
+private struct LiveDirectTurnRow: View {
+    let config: ProviderConfig
+    let state: ResponseState
+    let usesCompactChatLayout: Bool
+    let fullColumnWidth: Bool
+
+    private var isStreaming: Bool {
+        if case .streaming = state.phase { return true }
+        return false
+    }
+
+    private var errorMessage: String? {
+        if case .failed(let message) = state.phase { return message }
+        return nil
+    }
+
+    private var tokenUsage: TurnTokenUsage? {
+        (state.inputTokens > 0 || state.outputTokens > 0)
+            ? TurnTokenUsage(input: state.inputTokens, output: state.outputTokens)
+            : nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !state.toolSteps.isEmpty {
+                AgentStepsView(steps: state.toolSteps)
+            }
+            DirectAssistantBubbleView(
+                config: config,
+                text: state.text,
+                error: errorMessage,
+                streaming: isStreaming,
+                reasoning: state.reasoning,
+                tokenUsage: tokenUsage,
+                showActions: false,
+                sources: [],
+                knowledgeSources: [],
+                regenerateProviders: [],
+                onRegenerate: nil,
+                routeNote: nil,
+                deliverableTitle: nil,
+                deliverableSourceKind: .answer,
+                usesCompactChatLayout: usesCompactChatLayout,
+                fullColumnWidth: fullColumnWidth
+            )
+        }
+    }
+}
+
+/// Direct / Translate 回答气泡（供历史轮次与 `LiveDirectTurnRow` 共享）：
+/// - 5.4" 外屏紧凑态（`usesCompactChatLayout == true`）将模型头像内联进标题行并移除右侧 8pt 留白，回收 +47pt 正文宽度；
+/// - 7.6" 双页模式（`fullColumnWidth == true`）同样移除独立右侧 60pt 留白并铺满所属折痕半页。
+private struct DirectAssistantBubbleView: View {
+    let config: ProviderConfig
+    let text: String
+    let error: String?
+    let streaming: Bool
+    let reasoning: String?
+    let tokenUsage: TurnTokenUsage?
+    let showActions: Bool
+    let sources: [SourceRef]
+    let knowledgeSources: [KnowledgeSourceRef]
+    let regenerateProviders: [ProviderConfig]
+    let onRegenerate: ((UUID) -> Void)?
+    let routeNote: String?
+    let deliverableTitle: String?
+    let deliverableSourceKind: DeliverableSourceKind
+    let usesCompactChatLayout: Bool
+    let fullColumnWidth: Bool
+
+    private var inlineAvatar: Bool {
+        DirectTurnsView.usesInlineCompactAvatar(usesCompactChatLayout: usesCompactChatLayout) || fullColumnWidth
+    }
+
+    private var messageHorizontalPadding: CGFloat { usesCompactChatLayout ? 13 : 15 }
+    private var assistantTrailingGutter: CGFloat { (usesCompactChatLayout || fullColumnWidth) ? 0 : 60 }
+    private var accentColor: Color { config.kownTint }
+
+    var body: some View {
+        if inlineAvatar {
+            bubbleCard
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .top, spacing: 12) {
+                avatarBadge(size: 34, iconSize: 14, cornerRadius: 12)
+                bubbleCard
+                Spacer(minLength: assistantTrailingGutter)
+            }
+        }
+    }
+
+    private func avatarBadge(size: CGFloat, iconSize: CGFloat, cornerRadius: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [accentColor.opacity(0.90), accentColor.opacity(0.46)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Image(systemName: config.kownSymbol)
+                .font(.system(size: iconSize, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+        }
+        .shadow(color: accentColor.opacity(0.16), radius: inlineAvatar ? 4 : 10, x: 0, y: inlineAvatar ? 2 : 5)
+    }
+
+    private var bubbleCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            assistantHeader
+            if let routeNote, !routeNote.isEmpty {
+                Label(routeNote, systemImage: "arrow.triangle.branch")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(accentColor.opacity(0.08), in: Capsule())
+                    .overlay { Capsule().strokeBorder(accentColor.opacity(0.16), lineWidth: 1) }
+            }
+            if let reasoning, !reasoning.isEmpty {
+                ReasoningDisclosure(reasoning: reasoning, streaming: streaming, tint: accentColor)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if text.isEmpty {
+                Text(streaming ? "正在思考..." : "(空响应)")
+                    .font(.body)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                MarkdownText(text: streaming ? text : citationLinkified(text, sources: sources, knowledgeSources: knowledgeSources),
+                             streaming: streaming)
+                    .knowledgeCitationHost(streaming ? [] : knowledgeSources)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if showActions, error == nil, !text.isEmpty {
+                AnswerFooterBar(text: text, providerName: config.displayName, model: config.model,
+                                deliverableTitle: deliverableTitle,
+                                deliverableSourceKind: deliverableSourceKind,
+                                sources: sources, tint: accentColor,
+                                regenerateProviders: onRegenerate == nil ? [] : regenerateProviders,
+                                onRegenerate: onRegenerate)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, messageHorizontalPadding)
+        .padding(.vertical, 12)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.platformControlBackground.opacity(0.55))
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [accentColor.opacity(0.08), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.20), lineWidth: 1)
+        }
+    }
+
+    private var assistantHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                if inlineAvatar {
+                    avatarBadge(size: 22, iconSize: 10, cornerRadius: 7)
+                }
+                Text(config.displayName)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                Text(config.model)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
+                    TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
+                }
+                if streaming {
+                    streamingBadge
+                }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    if inlineAvatar {
+                        avatarBadge(size: 22, iconSize: 10, cornerRadius: 7)
+                    }
+                    Text(config.displayName)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    if streaming {
+                        streamingBadge
+                    }
+                }
+                Text(config.model)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let tokenUsage, tokenUsage.input > 0 || tokenUsage.output > 0 {
+                    TokenCostPill(usage: tokenUsage, model: config.model, providerKind: config.kind)
+                }
+            }
+        }
+    }
+
+    private var streamingBadge: some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.small)
+            Text("生成中")
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(accentColor)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(accentColor.opacity(0.10), in: Capsule())
     }
 }
 
@@ -524,22 +854,35 @@ struct AutoEscalationCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+            let badgeAndModel = HStack(spacing: 6) {
                 Label("已自动升级", systemImage: "arrow.up.circle.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(tint.opacity(0.12), in: Capsule())
+                    .fixedSize()
                 Text(escalation.toModel)
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Spacer(minLength: 8)
-                if let usage = escalation.tokenUsage, usage.input > 0 || usage.output > 0 {
-                    TokenCostPill(usage: usage, model: escalation.toModel,
-                                  providerKind: ProviderKind(rawValue: escalation.providerKind) ?? .openAICompatible)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    badgeAndModel
+                    Spacer(minLength: 8)
+                    if let usage = escalation.tokenUsage, usage.input > 0 || usage.output > 0 {
+                        TokenCostPill(usage: usage, model: escalation.toModel,
+                                      providerKind: ProviderKind(rawValue: escalation.providerKind) ?? .openAICompatible)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    badgeAndModel
+                    if let usage = escalation.tokenUsage, usage.input > 0 || usage.output > 0 {
+                        TokenCostPill(usage: usage, model: escalation.toModel,
+                                      providerKind: ProviderKind(rawValue: escalation.providerKind) ?? .openAICompatible)
+                    }
                 }
             }
             Text("初答(\(escalation.fromModel))评分 \(escalation.score)/10,低于阈值 \(escalation.threshold),已自动用旗舰档重答。")
@@ -608,14 +951,13 @@ struct EscalationBanner: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            HStack(spacing: 8) {
+            WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
                 if let onStronger {
                     actionButton("换更强模型重答", icon: "arrow.up.circle.fill", action: onStronger)
                 }
                 if let onCouncil {
                     actionButton("转议会重答", icon: "person.3.fill", action: onCouncil)
                 }
-                Spacer(minLength: 0)
             }
         }
         .padding(11)
@@ -634,9 +976,11 @@ struct EscalationBanner: View {
                 .lineLimit(1)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
+                .frame(minHeight: TapTarget.chipHeight)
                 .background(tint.opacity(0.14), in: Capsule())
                 .overlay(Capsule().strokeBorder(tint.opacity(0.30), lineWidth: 1))
                 .foregroundStyle(tint)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }

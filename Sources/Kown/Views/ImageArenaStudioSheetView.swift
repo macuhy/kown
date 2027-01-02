@@ -175,6 +175,7 @@ struct ImageArenaStudioSheetView: View {
     var embedded: Bool = false
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var promptText: String
     @State private var showReferenceImporter = false
     @State private var uploadError: String?
@@ -255,19 +256,70 @@ struct ImageArenaStudioSheetView: View {
         }
     }
 
+    private var usesDuoHingeSplit: Bool {
+        duoContext.isInnerUnfolded && duoContext.hingeAxis == .vertical
+    }
+
     private var studioContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                heroHeader
-                controlsCard
-                promptAndLaunchCard
-                gallerySection
+        let base = Group {
+            if usesDuoHingeSplit {
+                GeometryReader { geo in
+                    let gutter = duoContext.hingeGutter
+                    let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                        totalWidth: geo.size.width,
+                        hingeGutter: gutter
+                    )
+                    HStack(spacing: 0) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                heroHeader
+                                controlsCard
+                                promptAndLaunchCard
+                            }
+                            .padding(16)
+                        }
+                        .kownSocialScrollKeyboardDismiss()
+                        .frame(width: panes.chatWidth)
+
+                        DuoHingeGutterDivider(width: gutter, axis: .verticalCrease)
+
+                        ScrollView {
+                            gallerySection(embeddedInHalfPane: true)
+                                .padding(16)
+                        }
+                        .kownSocialScrollKeyboardDismiss()
+                        .frame(width: panes.workbenchWidth)
+                    }
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        heroHeader
+                        controlsCard
+                        promptAndLaunchCard
+                        gallerySection(embeddedInHalfPane: false)
+                    }
+                    .padding(embedded ? 20 : 18)
+                    .frame(maxWidth: 960, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .kownSocialScrollKeyboardDismiss()
             }
-            .padding(embedded ? 20 : 18)
-            .frame(maxWidth: 960, alignment: .leading)
         }
-        .kownSocialScrollKeyboardDismiss()
-        .background(Color.platformWindowBackground)
+        .background(Color.platformWindowBackground.ignoresSafeArea())
+        .kownEraseToAnyView()
+
+        return Group {
+            #if os(iOS)
+            if !embedded && duoContext.isOuterCompact {
+                base.reclaimsStatusColumn()
+            } else {
+                base
+            }
+            #else
+            base
+            #endif
+        }
     }
 
     // MARK: - 1. 顶部工坊横幅
@@ -607,7 +659,7 @@ struct ImageArenaStudioSheetView: View {
     // MARK: - 4. 画廊盲测结果区
 
     @ViewBuilder
-    private var gallerySection: some View {
+    private func gallerySection(embeddedInHalfPane: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if !arena.cardOrder.isEmpty {
                 HStack {
@@ -628,6 +680,7 @@ struct ImageArenaStudioSheetView: View {
                     errors: [:],
                     cardStates: arena.cardStates,
                     initialBlindMode: arena.blindModeEnabled,
+                    embeddedInHalfPane: embeddedInHalfPane,
                     onRetryProvider: { pid in viewModel.retryImageArenaCard(providerID: pid) },
                     onRefineImage: { img, label in
                         _ = viewModel.refineGeneratedImage(img, sourceLabel: label)
@@ -643,6 +696,7 @@ struct ImageArenaStudioSheetView: View {
                     imagesByProvider: prevTurn.generatedImagesByProvider ?? [:],
                     errors: prevTurn.imageGenErrors ?? [:],
                     initialBlindMode: false,
+                    embeddedInHalfPane: embeddedInHalfPane,
                     onRefineImage: { img, label in
                         _ = viewModel.refineGeneratedImage(img, sourceLabel: label)
                     }

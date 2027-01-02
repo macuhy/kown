@@ -59,12 +59,71 @@ final class KeyboardViewController: UIInputViewController {
 
     override func updateViewConstraints() {
         super.updateViewConstraints()
-        // 面板高度 ~260pt:挂到 window 后再加约束,优先级 999 避免和系统约束打架。
-        guard heightConstraint == nil, view.window != nil else { return }
-        let c = view.heightAnchor.constraint(equalToConstant: 260)
-        c.priority = UILayoutPriority(999)
-        c.isActive = true
-        heightConstraint = c
+        // 挂到 window 后再建高度约束,优先级 999 避免和系统约束打架;并按内外屏/横竖屏动态更新高度。
+        if heightConstraint == nil, view.window != nil {
+            let initialHeight = preferredKeyboardHeight(for: view.bounds.size)
+            let c = view.heightAnchor.constraint(equalToConstant: initialHeight)
+            c.priority = UILayoutPriority(999)
+            c.isActive = true
+            heightConstraint = c
+        } else {
+            updatePreferredHeightIfNeeded(for: view.bounds.size)
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updatePreferredHeightIfNeeded(for: view.bounds.size)
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.updatePreferredHeightIfNeeded(for: size)
+        }, completion: { [weak self] _ in
+            guard let self else { return }
+            self.updatePreferredHeightIfNeeded(for: self.view.bounds.size)
+        })
+    }
+
+    /// iPhone Duo 多形态动态键盘高度策略：
+    /// - 外屏竖屏 (`w < 500`): `252pt`
+    /// - 外屏横屏矮窗 (`500 <= w < 760` 且宿主屏高 `< 520`): `184pt`（≤39.5% 屏高）
+    /// - 内屏竖屏 (`600 <= w < 760` 且宿主屏高 `>= 800`): `256pt`
+    /// - 内屏横屏 (`w >= 760`): `216pt`（≤32.3% 屏高，释放 ~44pt 给宿主对话）
+    static func preferredKeyboardHeight(viewWidth: CGFloat, hostScreenHeight: CGFloat) -> CGFloat {
+        if viewWidth >= 760 {
+            return 216
+        }
+        if viewWidth >= 500 && hostScreenHeight > 0 && hostScreenHeight < 520 {
+            return 184
+        }
+        if viewWidth >= 600 && hostScreenHeight >= 800 {
+            return 256
+        }
+        if viewWidth > 0 && viewWidth < 500 {
+            return 252
+        }
+        return 220
+    }
+
+    private func preferredKeyboardHeight(for containerSize: CGSize) -> CGFloat {
+        let screenHeight = view.window?.windowScene?.screen.bounds.height
+            ?? view.window?.bounds.height
+            ?? containerSize.height
+        let width = containerSize.width > 0
+            ? containerSize.width
+            : (view.window?.bounds.width ?? 0)
+        return Self.preferredKeyboardHeight(viewWidth: width, hostScreenHeight: screenHeight)
+    }
+
+    private func updatePreferredHeightIfNeeded(for containerSize: CGSize) {
+        guard let constraint = heightConstraint else { return }
+        let target = preferredKeyboardHeight(for: containerSize)
+        if abs(constraint.constant - target) >= 0.5 {
+            constraint.constant = target
+            view.setNeedsLayout()
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {

@@ -430,12 +430,23 @@ private struct VoiceError: Error {
 
 /// 语音对话全屏界面:顶部紧凑状态 + 可滚动的对话历史(渲染 markdown)+ 结束按钮。
 struct VoiceConversationView: View {
+    private static let awakeToken = "kown.voiceConversation"
+
     let viewModel: AppViewModel
     @StateObject private var controller: VoiceLoopController
     @ObservedObject private var speech = SpeechService.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
     /// 切到「实时双工(Beta)」全屏:进入前停掉经典轮询循环(共用麦克风,不能并存),退出后恢复。
     @State private var showRealtime = false
+
+    private var trailingStatusClearance: CGFloat {
+        AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+            windowSize: viewportMetrics.size,
+            safeArea: viewportMetrics.safeAreaTrailing
+        )
+    }
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -458,7 +469,7 @@ struct VoiceConversationView: View {
 
     private var classicBody: some View {
         let mode = viewModel.currentMode
-        return ZStack {
+        let base = ZStack {
             LinearGradient(
                 colors: [
                     mode.kownTint.opacity(0.14),
@@ -482,8 +493,27 @@ struct VoiceConversationView: View {
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 600)
         #endif
-        .onAppear { controller.start() }
-        .onDisappear { controller.stop() }
+        .onAppear {
+            DuoScreenAwakeGuard.acquire(Self.awakeToken)
+            controller.start()
+        }
+        .onDisappear {
+            DuoScreenAwakeGuard.release(Self.awakeToken)
+            controller.stop()
+        }
+        .kownEraseToAnyView()
+
+        return Group {
+            #if os(iOS)
+            if duoContext.isOuterCompact {
+                base.reclaimsStatusColumn()
+            } else {
+                base
+            }
+            #else
+            base
+            #endif
+        }
     }
 
     // MARK: - 顶部状态
@@ -552,14 +582,16 @@ struct VoiceConversationView: View {
             realtimeEntry
             continuousToggle
         }
-        .padding(.horizontal, 18)
+        .padding(.leading, 18)
+        .padding(.trailing, 18 + trailingStatusClearance)
         .padding(.vertical, 14)
     }
 
     /// 进入「实时双工(Beta)」:真双工低延迟语音(Gemini Live),与经典轮询模式并存。
     /// 点击前先停掉经典循环(释放麦克风/STT/TTS),再切到 RealtimeVoiceView。
     private var realtimeEntry: some View {
-        Button {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        return Button {
             controller.stop()
             showRealtime = true
         } label: {
@@ -570,6 +602,8 @@ struct VoiceConversationView: View {
                     .font(.system(size: 9, weight: .bold))
             }
             .foregroundStyle(.purple)
+            .frame(minWidth: side, minHeight: side)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("实时双工(Beta):基于 Gemini Live 的真双工低延迟语音,说话时可随时打断")
@@ -578,7 +612,8 @@ struct VoiceConversationView: View {
 
     /// 连续对话(duplex)开关:开启后自动发送 + 朗读时可被打断,体感接近实时语音助手。
     private var continuousToggle: some View {
-        Button {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        return Button {
             controller.continuousMode.toggle()
         } label: {
             VStack(spacing: 2) {
@@ -588,6 +623,8 @@ struct VoiceConversationView: View {
                     .font(.system(size: 9, weight: .bold))
             }
             .foregroundStyle(controller.continuousMode ? viewModel.currentMode.kownTint : .secondary)
+            .frame(minWidth: side, minHeight: side)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(controller.continuousMode

@@ -603,6 +603,29 @@ final class ICloudSync {
         return triggered
     }
 
+    /// 检查指定目录内是否存在尚未下载到本地的 iCloud 占位文件（不阻塞主线程，供后台/轻量检查用）。
+    nonisolated static func pendingDownloadCount(in directory: URL) -> Int {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.ubiquitousItemDownloadingStatusKey, .isUbiquitousItemKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        var pending = 0
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: [
+                .ubiquitousItemDownloadingStatusKey,
+                .isUbiquitousItemKey
+            ])
+            guard values?.isUbiquitousItem == true else { continue }
+            if values?.ubiquitousItemDownloadingStatus != .current {
+                pending += 1
+            }
+        }
+        return pending
+    }
+
     /// 触发下载 + 等待(给 iCloud 一点时间真把字节拉到本地)。
     /// 默认最多等 5 秒,超时后剩余文件等下次 reload 时再补。
     /// 关键:文件枚举在 detached task 里跑,不阻塞 main thread。

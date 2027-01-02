@@ -27,6 +27,9 @@ struct CommandPaletteView: View {
             field
             Divider()
             results
+                #if os(iOS)
+                .reclaimsStatusColumn()
+                #endif
         }
         #if os(macOS)
         // 桌面窗口保留命令面板的最小尺寸,方便键盘操作和结果阅读。

@@ -23,9 +23,32 @@ struct StructuredTurnsView: View {
     @State private var matrixModeTurns: Set<UUID> = []
     @State private var schemaDraft: String = ""
     @State private var schemaLoadedForConv: UUID?
+    /// 会话已有轮次时 Schema 编辑器默认折叠，用户可手动切换展开/收起。
+    @State private var schemaExpandedOverride: Bool? = nil
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+
+    /// 会话已有轮次时默认折叠 Schema 编辑器为单行摘要胶囊，省出约 300pt 首屏空间。
+    static func shouldCollapseSchemaByDefault(turnCount: Int) -> Bool {
+        turnCount > 0
+    }
+
+    /// 窄列（< 460pt 或 compact）采用「按字段堆叠卡片（Field-First Card）」避免横向滚动丢失字段路径。
+    static func usesFieldFirstCardLayout(
+        columnWidth: CGFloat,
+        horizontalSizeClass: UserInterfaceSizeClass?
+    ) -> Bool {
+        if horizontalSizeClass == .compact { return true }
+        return columnWidth.isFinite && columnWidth > 0 && columnWidth < 460
+    }
+
+    private var isSchemaEditorCollapsed: Bool {
+        if let override = schemaExpandedOverride {
+            return !override
+        }
+        return Self.shouldCollapseSchemaByDefault(turnCount: conversation.turns.count)
+    }
 
     private var stacksVertically: Bool {
         #if os(iOS)
@@ -114,12 +137,66 @@ struct StructuredTurnsView: View {
         if force || schemaLoadedForConv != conversation.id {
             schemaDraft = conversation.structuredSchema ?? StructuredOutput.defaultSchema
             schemaLoadedForConv = conversation.id
+            schemaExpandedOverride = nil
         }
     }
 
     // MARK: - Schema 编辑器
 
+    @ViewBuilder
     private var schemaEditorCard: some View {
+        if isSchemaEditorCollapsed {
+            collapsedSchemaBanner
+        } else {
+            expandedSchemaEditorCard
+        }
+    }
+
+    private var collapsedSchemaBanner: some View {
+        let hasError = (viewModel.structuredSchemaError ?? StructuredOutput.schemaError(schemaDraft)) != nil
+        let keys = StructuredOutput.requiredTopLevelKeys(from: schemaDraft)
+        let statusTint: Color = hasError ? .orange : .green
+        let statusLabel = hasError ? "有误" : "合法"
+        let fieldsSummary = keys.isEmpty ? "自定义结构" : "\(keys.count) 字段"
+
+        let row = HStack(spacing: 8) {
+            Image(systemName: "curlybraces")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(structuredTint)
+            Text("JSON Schema · \(statusLabel) · \(fieldsSummary)")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Circle()
+                .fill(statusTint)
+                .frame(width: 6, height: 6)
+            Spacer(minLength: 4)
+            Label("编辑", systemImage: "chevron.down")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(structuredTint)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(structuredTint.opacity(0.12), in: Capsule())
+                .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight, alignment: .leading)
+
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) { schemaExpandedOverride = true }
+        } label: {
+            eraseView(row)
+                .background(Color.platformControlBackground.opacity(0.55), in: Capsule())
+                .overlay { Capsule().strokeBorder(structuredTint.opacity(0.24), lineWidth: 1) }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("展开 JSON Schema 编辑器")
+    }
+
+    private var expandedSchemaEditorCard: some View {
         ModeTurnCard(
             title: "JSON Schema",
             // 矮窗口去掉说明行，编辑器和校验结果才能整段停在输入坞上方。
@@ -128,6 +205,26 @@ struct StructuredTurnsView: View {
             tint: structuredTint
         ) {
             VStack(alignment: .leading, spacing: usesCompactEditor ? 6 : 10) {
+                if !conversation.turns.isEmpty {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) { schemaExpandedOverride = false }
+                        } label: {
+                            let pill = Label("收起 Schema", systemImage: "chevron.up")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(structuredTint)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(structuredTint.opacity(0.12), in: Capsule())
+
+                            eraseView(pill)
+                                .frame(minHeight: TapTarget.chipHeight)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 // 外屏横屏高度不够同时放下预设和校验行。预设仍可滚动查看，首屏先留给编辑器和校验结果。
                 if !usesCompactEditor {
                 // 预设模板
@@ -719,9 +816,19 @@ private struct StructuredFieldMatrixView: View {
     /// 用户逐字段选择的取值来源: fieldPath → providerID。
     @State private var selections: [String: String] = [:]
     @State private var copiedConsensus = false
+    @State private var measuredRowHeights: [String: CGFloat] = [:]
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var conflictColor: Color { Color(red: 0.88, green: 0.45, blue: 0.14) }
     private var agreeColor: Color { Color(red: 0.16, green: 0.62, blue: 0.40) }
+
+    private var usesFieldFirstCards: Bool {
+        StructuredTurnsView.usesFieldFirstCardLayout(
+            columnWidth: chatColumnWidth,
+            horizontalSizeClass: horizontalSizeClass
+        )
+    }
 
     private var matrix: StructuredFieldMatrix.MatrixResult {
         let inputs = turn.orderedPanelConfigs.map { cfg in
@@ -743,44 +850,8 @@ private struct StructuredFieldMatrixView: View {
         )
 
         VStack(alignment: .leading, spacing: 12) {
-            // 顶部统计与筛选条
-            HStack(spacing: 8) {
-                Label("字段对照表 (\(result.rows.count) 项)", systemImage: "tablecells")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(tint)
-
-                if result.conflictCount > 0 {
-                    Text("\(result.conflictCount) 冲突")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(conflictColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(conflictColor.opacity(0.14), in: Capsule())
-                }
-                if result.consistentCount > 0 {
-                    Text("\(result.consistentCount) 一致")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(agreeColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(agreeColor.opacity(0.13), in: Capsule())
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { onlyConflicts.toggle() }
-                } label: {
-                    Label(onlyConflicts ? "显示全部字段" : "仅看冲突字段",
-                          systemImage: onlyConflicts ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(onlyConflicts ? Color.white : conflictColor)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(onlyConflicts ? conflictColor : conflictColor.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+            // 顶部统计与筛选条（ViewThatFits 防窄列截断，按钮满足 44pt 热区）
+            matrixHeaderBar(result: result)
 
             if result.rows.isEmpty {
                 Text("当前各模型回答中未能解析出可对照的 JSON 字段。")
@@ -792,40 +863,15 @@ private struct StructuredFieldMatrixView: View {
                     .font(.caption)
                     .foregroundStyle(agreeColor)
                     .padding(10)
-            } else {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        // 表头
-                        HStack(spacing: 8) {
-                            Text("JSON 字段路径")
-                                .font(.caption2.weight(.heavy))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 150, alignment: .leading)
-                            ForEach(result.columns) { col in
-                                HStack(spacing: 4) {
-                                    Text(col.modelName)
-                                        .font(.caption2.weight(.heavy))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    if !col.isValidJSON {
-                                        Image(systemName: "exclamationmark.triangle.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    }
-                                }
-                                .frame(width: 190, alignment: .leading)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        // 字段行
-                        ForEach(visibleRows) { row in
-                            fieldRowView(row: row, columns: result.columns)
-                        }
+            } else if usesFieldFirstCards {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(visibleRows) { row in
+                        eraseView(fieldFirstCardView(row: row, columns: result.columns))
                     }
                 }
+            } else {
+                // 宽屏矩阵：冻结左侧 fieldPath 首列，右侧各模型列独立横向滚动。
+                frozenColumnMatrixView(rows: visibleRows, columns: result.columns)
             }
 
             // 合成共识 JSON 预览与复制
@@ -889,28 +935,271 @@ private struct StructuredFieldMatrixView: View {
         }
     }
 
-    private func fieldRowView(
+    private func matrixHeaderBar(result: StructuredFieldMatrix.MatrixResult) -> some View {
+        let stats = HStack(spacing: 8) {
+            Label("字段对照表 (\(result.rows.count) 项)", systemImage: "tablecells")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+
+            if result.conflictCount > 0 {
+                Text("\(result.conflictCount) 冲突")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(conflictColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(conflictColor.opacity(0.14), in: Capsule())
+                    .fixedSize()
+            }
+            if result.consistentCount > 0 {
+                Text("\(result.consistentCount) 一致")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(agreeColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(agreeColor.opacity(0.13), in: Capsule())
+                    .fixedSize()
+            }
+        }
+
+        let filterPill = Label(
+            onlyConflicts ? "显示全部" : "仅看冲突",
+            systemImage: onlyConflicts ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
+        )
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(onlyConflicts ? Color.white : conflictColor)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(onlyConflicts ? conflictColor : conflictColor.opacity(0.12), in: Capsule())
+
+        let filterButton = Button {
+            withAnimation(.easeInOut(duration: 0.15)) { onlyConflicts.toggle() }
+        } label: {
+            eraseView(filterPill)
+                .frame(minHeight: TapTarget.chipHeight)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                stats
+                Spacer(minLength: 4)
+                filterButton
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                stats
+                filterButton
+            }
+        }
+    }
+
+    /// 外屏窄列专用「按字段堆叠卡片（Field-First Card）」：每卡顶行展示字段路径与状态，下方全宽列各模型取值。
+    private func fieldFirstCardView(
         row: StructuredFieldMatrix.FieldRow,
         columns: [StructuredFieldMatrix.ModelColumn]
     ) -> some View {
         let activeProviderID = selections[row.path] ?? row.recommendedProviderID
         let rowTint = row.hasConflict ? conflictColor : agreeColor
 
-        return HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
+        let cardBody = VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Text(row.path)
                     .font(.system(.caption, design: .monospaced).weight(.bold))
                     .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
                 Text(row.hasConflict ? "冲突" : "一致")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(rowTint)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(rowTint.opacity(0.13), in: Capsule())
+                    .fixedSize()
             }
-            .frame(width: 150, alignment: .leading)
 
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(columns) { col in
+                    if let cell = row.cells[col.providerID] {
+                        let isSelected = !cell.isMissing && activeProviderID == col.providerID
+                        fieldFirstCellButton(rowPath: row.path, col: col, cell: cell, isSelected: isSelected)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        return eraseView(cardBody)
+            .background(
+                row.hasConflict ? conflictColor.opacity(0.07) : Color.secondary.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                if row.hasConflict {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(conflictColor.opacity(0.24), lineWidth: 1)
+                }
+            }
+    }
+
+    private func fieldFirstCellButton(
+        rowPath: String,
+        col: StructuredFieldMatrix.ModelColumn,
+        cell: StructuredFieldMatrix.FieldCell,
+        isSelected: Bool
+    ) -> some View {
+        let iconName = isSelected ? "checkmark.circle.fill" : (cell.isMissing ? "minus.circle" : "circle")
+        let iconStyle: AnyShapeStyle = isSelected
+            ? AnyShapeStyle(tint)
+            : (cell.isMissing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+        let textStyle: AnyShapeStyle = cell.isMissing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary)
+
+        let labelBox = HStack(alignment: .top, spacing: 6) {
+            Image(systemName: iconName)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(iconStyle)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(col.modelName)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if !col.isValidJSON {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Text(cell.displayValue)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(textStyle)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight, alignment: .leading)
+
+        return Button {
+            guard !cell.isMissing else { return }
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selections[rowPath] = col.providerID
+            }
+        } label: {
+            eraseView(labelBox)
+                .background(
+                    isSelected ? tint.opacity(0.12) : Color.platformTextBackground.opacity(0.50),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(isSelected ? tint.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.2 : 0.8)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(cell.isMissing)
+    }
+
+    /// 宽屏冻结首列矩阵：左侧固定 `fieldPath` 列，右侧各模型取值横向滚动且行高实时同步。
+    private func frozenColumnMatrixView(
+        rows: [StructuredFieldMatrix.FieldRow],
+        columns: [StructuredFieldMatrix.ModelColumn]
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("JSON 字段路径")
+                    .font(.caption2.weight(.heavy))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(width: 150, height: 30, alignment: .leading)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                ForEach(rows) { row in
+                    let rowTint = row.hasConflict ? conflictColor : agreeColor
+                    let syncedHeight = max(56, measuredRowHeights[row.path] ?? 56)
+                    let cell = VStack(alignment: .leading, spacing: 4) {
+                        Text(row.path)
+                            .font(.system(.caption, design: .monospaced).weight(.bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(row.hasConflict ? "冲突" : "一致")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(rowTint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(rowTint.opacity(0.13), in: Capsule())
+                    }
+                    .padding(8)
+                    .frame(minWidth: 150, maxWidth: 150, minHeight: syncedHeight, alignment: .topLeading)
+
+                    eraseView(cell)
+                        .background(
+                            row.hasConflict ? conflictColor.opacity(0.07) : Color.secondary.opacity(0.04),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay {
+                            if row.hasConflict {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(conflictColor.opacity(0.24), lineWidth: 1)
+                            }
+                        }
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ForEach(columns) { col in
+                            HStack(spacing: 4) {
+                                Text(col.modelName)
+                                    .font(.caption2.weight(.heavy))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if !col.isValidJSON {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            .frame(width: 190, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(height: 30)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    ForEach(rows) { row in
+                        fieldModelsRowView(row: row, columns: columns)
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { h in
+                                guard h.isFinite, h > 0 else { return }
+                                let prev = measuredRowHeights[row.path] ?? 0
+                                if abs(prev - h) >= 0.5 {
+                                    measuredRowHeights[row.path] = h
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    private func fieldModelsRowView(
+        row: StructuredFieldMatrix.FieldRow,
+        columns: [StructuredFieldMatrix.ModelColumn]
+    ) -> some View {
+        let activeProviderID = selections[row.path] ?? row.recommendedProviderID
+
+        return HStack(alignment: .top, spacing: 8) {
             ForEach(columns) { col in
                 if let cell = row.cells[col.providerID] {
                     let isSelected = !cell.isMissing && activeProviderID == col.providerID
@@ -919,34 +1208,36 @@ private struct StructuredFieldMatrixView: View {
                         ? AnyShapeStyle(tint)
                         : (cell.isMissing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
                     let textStyle: AnyShapeStyle = cell.isMissing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary)
+                    let cellBox = HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: iconName)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(iconStyle)
+                            .padding(.top, 2)
+                        Text(cell.displayValue)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(textStyle)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(8)
+                    .frame(minWidth: 190, maxWidth: 190, minHeight: TapTarget.chipHeight ?? 36, alignment: .topLeading)
+
                     Button {
                         guard !cell.isMissing else { return }
                         withAnimation(.easeInOut(duration: 0.14)) {
                             selections[row.path] = col.providerID
                         }
                     } label: {
-                        HStack(alignment: .top, spacing: 5) {
-                            Image(systemName: iconName)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(iconStyle)
-                                .padding(.top, 2)
-                            Text(cell.displayValue)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(textStyle)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(8)
-                        .frame(width: 190, alignment: .topLeading)
-                        .background(
-                            isSelected ? tint.opacity(0.12) : Color.platformTextBackground.opacity(0.45),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(isSelected ? tint.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.2 : 0.8)
-                        }
+                        eraseView(cellBox)
+                            .background(
+                                isSelected ? tint.opacity(0.12) : Color.platformTextBackground.opacity(0.45),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(isSelected ? tint.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.2 : 0.8)
+                            }
                     }
                     .buttonStyle(.plain)
                     .disabled(cell.isMissing)
@@ -954,6 +1245,7 @@ private struct StructuredFieldMatrixView: View {
             }
         }
         .padding(8)
+        .frame(minHeight: 56, alignment: .topLeading)
         .background(row.hasConflict ? conflictColor.opacity(0.07) : Color.secondary.opacity(0.04),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {

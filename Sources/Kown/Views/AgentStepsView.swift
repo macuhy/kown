@@ -4,9 +4,22 @@ import SwiftUI
 /// 每步显示 工具名 + 参数摘要 + 状态(转圈 / ✓ / ✗)+ 结果摘要。数据来自 `ResponseState.toolSteps`。
 struct AgentStepsView: View {
     let steps: [ToolStep]
-    @State private var collapsed = false
+    @State private var collapsed: Bool
+    @State private var userToggled = false
 
     private var tint: Color { Color(red: 0.36, green: 0.45, blue: 0.92) }
+
+    /// 历史已完成态或工具步骤 > 4 步时默认折叠为单行进度摘要，避免推走首屏正文。
+    static func shouldCollapseByDefault(steps: [ToolStep]) -> Bool {
+        let hasRunning = steps.contains { $0.status == .running }
+        if !hasRunning { return true }
+        return steps.count > 4
+    }
+
+    init(steps: [ToolStep]) {
+        self.steps = steps
+        _collapsed = State(initialValue: Self.shouldCollapseByDefault(steps: steps))
+    }
 
     /// 按 round 分组,round 升序。
     private var rounds: [(round: Int, steps: [ToolStep])] {
@@ -32,12 +45,23 @@ struct AgentStepsView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(tint.opacity(0.16), lineWidth: 1)
         }
+        .onChange(of: steps.count) { _, newCount in
+            if !userToggled, newCount > 4, !collapsed {
+                withAnimation(.easeInOut(duration: 0.18)) { collapsed = true }
+            }
+        }
+        .onChange(of: anyRunning) { _, running in
+            if !userToggled, !running, !collapsed {
+                withAnimation(.easeInOut(duration: 0.18)) { collapsed = true }
+            }
+        }
     }
 
     private var anyRunning: Bool { steps.contains { $0.status == .running } }
 
     private var header: some View {
         Button {
+            userToggled = true
             withAnimation(.easeInOut(duration: 0.18)) { collapsed.toggle() }
         } label: {
             HStack(spacing: 7) {
@@ -51,14 +75,23 @@ struct AgentStepsView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-                Spacer(minLength: 0)
+                if collapsed, let latest = steps.last {
+                    Text("· \(latest.displayName)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 4)
                 Image(systemName: collapsed ? "chevron.down" : "chevron.up")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
             }
+            .frame(minHeight: TapTarget.chipHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(collapsed ? "展开工具步骤，共 \(steps.count) 步" : "收起工具步骤")
     }
 
     private func roundBlock(index: Int, steps: [ToolStep]) -> some View {

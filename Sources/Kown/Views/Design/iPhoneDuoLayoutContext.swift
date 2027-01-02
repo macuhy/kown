@@ -158,11 +158,62 @@ enum DuoDisplayPosture: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 内置设备形态预览切换模式：支持自动响应真实窗口尺寸，或手动模拟 iPhone Duo 外屏 / 内屏形态。
+/// iPhone Duo 7.6" 内屏工作台分屏壳层形态。
+/// - `.none`：不启用内屏分屏（外屏走顶栏胶囊/整页 Sheet，宽屏走系统 `.inspector`）；
+/// - `.sideBySide`：书本式横向展开（如 951×669，竖直折痕），左对话 + 24pt 竖直折痕槽 + 右工作台；
+/// - `.clamshellTopBottom`：笔记本式竖向展开（如 669×951，水平折痕），上工作台 + 24pt 水平折痕槽 + 下对话。
+enum DuoWorkbenchSplitLayout: String, Equatable, Sendable {
+    case none
+    case sideBySide
+    case clamshellTopBottom
+
+    var isActive: Bool { self != .none }
+}
+
+/// iPhone Duo 7.6" 内屏工作台分屏比例预设。
+/// 默认 `.balanced`（50/50）严格对齐物理 24pt 折痕中线；用户也可在笔记本上下分屏中轻点切换 60/40 或 40/60。
+enum DuoWorkbenchSplitRatioPreset: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case balanced
+    case topHeavy
+    case bottomHeavy
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .balanced: return "50/50"
+        case .topHeavy: return "60/40"
+        case .bottomHeavy: return "40/60"
+        }
+    }
+
+    var primaryFraction: CGFloat {
+        switch self {
+        case .balanced: return 0.50
+        case .topHeavy: return 0.60
+        case .bottomHeavy: return 0.40
+        }
+    }
+
+    var locksPhysicalHinge: Bool {
+        self == .balanced
+    }
+
+    var nextPreset: DuoWorkbenchSplitRatioPreset {
+        switch self {
+        case .balanced: return .topHeavy
+        case .topHeavy: return .bottomHeavy
+        case .bottomHeavy: return .balanced
+        }
+    }
+}
+
+/// 内置设备形态预览切换模式：支持自动响应真实窗口尺寸，或手动模拟 iPhone Duo 外屏 / 内屏书本 / 内屏笔记本形态。
 enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
     case auto
     case outer54
     case inner76
+    case inner76Laptop
 
     static let storageKey = "kown.duo.previewMode.v1"
 
@@ -173,6 +224,7 @@ enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return "自动响应"
         case .outer54: return "外屏 5.4\""
         case .inner76: return "内屏 7.6\""
+        case .inner76Laptop: return "内屏 7.6\" 笔记本"
         }
     }
 
@@ -181,6 +233,7 @@ enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return "跟随当前窗口/屏幕尺寸"
         case .outer54: return "466×678 pt · 1398×2034 @ 460ppi · 紧凑单列"
         case .inner76: return "951×669 pt · 1878×2670 @ 430ppi · 双栏折痕避让"
+        case .inner76Laptop: return "669×951 pt · 1878×2670 @ 430ppi · 笔记本上下分屏"
         }
     }
 
@@ -189,6 +242,7 @@ enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return "arrow.up.left.and.arrow.down.right"
         case .outer54: return "iphone"
         case .inner76: return "rectangle.split.2x1.fill"
+        case .inner76Laptop: return "rectangle.split.1x2.fill"
         }
     }
 
@@ -229,6 +283,7 @@ enum DuoPreviewMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return nil
         case .outer54: return iPhoneDuoSpec.outerLogicalSize
         case .inner76: return iPhoneDuoSpec.innerLogicalLandscapeSize
+        case .inner76Laptop: return iPhoneDuoSpec.innerLogicalPortraitSize
         }
     }
 }
@@ -337,6 +392,25 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
         )
     }
 
+    /// 依据含安全区的完整窗口宽度定位物理折痕中心，再换算为安全区内部的左/右栏宽度。
+    /// 保证在非零水平安全区（如内屏横屏右侧 72pt 状态区）下，24pt 物理折痕槽中线严格锚定在物理屏幕中线。
+    static func physicalHingePaneWidths(
+        fullWindowWidth: CGFloat,
+        safeLeading: CGFloat,
+        safeTrailing: CGFloat,
+        hingeGutter: CGFloat
+    ) -> (leadingPaneWidth: CGFloat, trailingPaneWidth: CGFloat) {
+        guard fullWindowWidth.isFinite, fullWindowWidth > 0 else { return (0, 0) }
+        let gutter = max(0, hingeGutter.isFinite ? hingeGutter : 0)
+        let leadingSafe = max(0, safeLeading.isFinite ? safeLeading : 0)
+        let trailingSafe = max(0, safeTrailing.isFinite ? safeTrailing : 0)
+        let hingeMinX = fullWindowWidth * 0.5 - gutter * 0.5
+        let hingeMaxX = hingeMinX + gutter
+        let leadingPane = max(0, (hingeMinX - leadingSafe).rounded(.down))
+        let trailingPane = max(0, (fullWindowWidth - trailingSafe - hingeMaxX).rounded(.down))
+        return (leadingPane, trailingPane)
+    }
+
     /// 折痕双栏 Studio 下左对话列与右工作台列的推荐宽度（对称 50/50 分布，中央留出 `hingeGutter` 安全槽）。
     static func duoWorkbenchPaneWidths(
         totalWidth: CGFloat,
@@ -348,6 +422,69 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
         let chatWidth = (usable / 2).rounded(.down)
         let workbenchWidth = max(0, usable - chatWidth)
         return (chatWidth, workbenchWidth)
+    }
+
+    /// 统一计算左右分屏（`.sideBySide`）与笔记本上下分屏（`.clamshellTopBottom`）两栏主轴尺寸。
+    /// - `.sideBySide`：`primaryExtent` = 左对话宽，`secondaryExtent` = 右工作台宽；
+    /// - `.clamshellTopBottom`：`primaryExtent` = 上工作台高，`secondaryExtent` = 下对话高；
+    /// - `.balanced`（50/50）严格对齐物理折痕中心（扣减对应方向安全区）；`60/40` / `40/60` 按可用空间切分。
+    static func duoWorkbenchPaneExtents(
+        layout: DuoWorkbenchSplitLayout,
+        fullWindowSize: CGSize,
+        safeLeading: CGFloat = 0,
+        safeTrailing: CGFloat = 0,
+        safeTop: CGFloat = 0,
+        safeBottom: CGFloat = 0,
+        hingeGutter: CGFloat,
+        ratioPreset: DuoWorkbenchSplitRatioPreset = .balanced
+    ) -> (primaryExtent: CGFloat, secondaryExtent: CGFloat, dividerExtent: CGFloat) {
+        guard fullWindowSize.width.isFinite, fullWindowSize.height.isFinite,
+              fullWindowSize.width > 0, fullWindowSize.height > 0 else {
+            return (0, 0, 0)
+        }
+        let gutter = max(0, hingeGutter.isFinite ? hingeGutter : 0)
+        switch layout {
+        case .none:
+            return (0, 0, 0)
+        case .sideBySide:
+            let sLeading = max(0, safeLeading.isFinite ? safeLeading : 0)
+            let sTrailing = max(0, safeTrailing.isFinite ? safeTrailing : 0)
+            let usableW = max(0, fullWindowSize.width - sLeading - sTrailing)
+            if ratioPreset.locksPhysicalHinge {
+                if sLeading == 0 && sTrailing == 0 {
+                    let panes = duoWorkbenchPaneWidths(totalWidth: fullWindowSize.width, hingeGutter: gutter)
+                    return (panes.chatWidth, panes.workbenchWidth, max(gutter, usableW - panes.chatWidth - panes.workbenchWidth))
+                }
+                let panes = physicalHingePaneWidths(
+                    fullWindowWidth: fullWindowSize.width,
+                    safeLeading: sLeading,
+                    safeTrailing: sTrailing,
+                    hingeGutter: gutter
+                )
+                let divider = max(gutter, usableW - panes.leadingPaneWidth - panes.trailingPaneWidth)
+                return (panes.leadingPaneWidth, panes.trailingPaneWidth, divider)
+            }
+            let contentW = max(0, usableW - gutter)
+            let primary = (contentW * ratioPreset.primaryFraction).rounded(.down)
+            let secondary = max(0, contentW - primary)
+            return (primary, secondary, gutter)
+        case .clamshellTopBottom:
+            let sTop = max(0, safeTop.isFinite ? safeTop : 0)
+            let sBottom = max(0, safeBottom.isFinite ? safeBottom : 0)
+            let usableH = max(0, fullWindowSize.height - sTop - sBottom)
+            if ratioPreset.locksPhysicalHinge {
+                let hingeMinY = fullWindowSize.height * 0.5 - gutter * 0.5
+                let hingeMaxY = hingeMinY + gutter
+                let topExtent = max(0, (hingeMinY - sTop).rounded(.down))
+                let bottomExtent = max(0, (fullWindowSize.height - sBottom - hingeMaxY).rounded(.down))
+                let divider = max(gutter, usableH - topExtent - bottomExtent)
+                return (topExtent, bottomExtent, divider)
+            }
+            let contentH = max(0, usableH - gutter)
+            let topExtent = (contentH * ratioPreset.primaryFraction).rounded(.down)
+            let bottomExtent = max(0, contentH - topExtent)
+            return (topExtent, bottomExtent, gutter)
+        }
     }
 
     /// 根据当前形态与实测聊天列宽度，计算并发模型卡片的推荐列数。
@@ -405,6 +542,18 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
             return iPhoneDuoLayoutContext(
                 posture: .innerUnfolded,
                 previewMode: .inner76,
+                containerSize: size,
+                isSimulatedPreview: true
+            )
+        case .inner76Laptop:
+            let target = iPhoneDuoSpec.innerLogicalPortraitSize
+            let size = containerSize.width > 0
+                ? CGSize(width: min(containerSize.width, target.width),
+                         height: min(containerSize.height, target.height))
+                : target
+            return iPhoneDuoLayoutContext(
+                posture: .innerUnfolded,
+                previewMode: .inner76Laptop,
                 containerSize: size,
                 isSimulatedPreview: true
             )
@@ -470,6 +619,9 @@ extension EnvironmentValues {
 
     /// 当前是否激活 7.6" 内屏「折痕双栏 Studio」工作台（由 RootView 注入，供 MainContentView 收起右侧模式轨）。
     @Entry var isDuoWorkbenchSplitActive: Bool = false
+
+    /// 当前 7.6" 内屏工作台分屏壳层形态（`.none` / `.sideBySide` / `.clamshellTopBottom`），由 RootView 注入。
+    @Entry var duoWorkbenchSplitLayout: DuoWorkbenchSplitLayout = .none
 
     /// 视口容器在 `kown.duoViewport` 命名坐标空间下的尺寸与安全区度量。
     @Entry var duoViewportMetrics: DuoViewportMetrics = .zero
@@ -607,6 +759,7 @@ struct DuoPreviewSwitcherMenu: View {
         case .auto: return "自适应"
         case .outer54: return "5.4\" 单列"
         case .inner76: return "7.6\" 双栏"
+        case .inner76Laptop: return "7.6\" 上下屏"
         }
     }
 }
@@ -722,16 +875,32 @@ struct DuoFoldContinuityTransition: Equatable, Sendable {
 
     /// 内屏分栏侧栏与对话列的宽度分配。
     /// - 竖直折痕（951×669 书本展开）：侧栏恰好占满折痕左半，分隔线即折痕安全槽，对话列完整落在右半，
-    ///   任何卡片与文字都不会横跨物理折痕；
+    ///   任何卡片与文字都不会横跨物理折痕；传入非零水平安全区时按含安全区的完整窗口宽定位物理折痕中线；
     /// - 其余情况沿用黄金比例侧栏宽度与 1pt 细分隔线。
     static func hingeAwareSidebarLayout(
         availableWidth: CGFloat,
         hingeAxis: DuoHingeAxis?,
-        hingeGutter: CGFloat
+        hingeGutter: CGFloat,
+        safeLeading: CGFloat = 0,
+        safeTrailing: CGFloat = 0
     ) -> (sidebarWidth: CGFloat, dividerWidth: CGFloat) {
-        let fallback = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: availableWidth)
+        let sLeading = max(0, safeLeading.isFinite ? safeLeading : 0)
+        let sTrailing = max(0, safeTrailing.isFinite ? safeTrailing : 0)
+        let usableWidth = max(0, availableWidth - sLeading - sTrailing)
+        let fallback = iPhoneDuoLayoutContext.innerSplitSidebarWidth(availableWidth: usableWidth > 0 ? usableWidth : availableWidth)
         guard hingeAxis == .vertical, availableWidth.isFinite, availableWidth > 0 else {
             return (fallback, 1)
+        }
+        if sLeading > 0 || sTrailing > 0 {
+            let panes = iPhoneDuoLayoutContext.physicalHingePaneWidths(
+                fullWindowWidth: availableWidth,
+                safeLeading: sLeading,
+                safeTrailing: sTrailing,
+                hingeGutter: hingeGutter
+            )
+            guard panes.leadingPaneWidth > 0 else { return (fallback, 1) }
+            let divider = max(1, usableWidth - panes.leadingPaneWidth - panes.trailingPaneWidth)
+            return (panes.leadingPaneWidth, divider)
         }
         let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(totalWidth: availableWidth, hingeGutter: hingeGutter)
         guard panes.chatWidth > 0 else { return (fallback, 1) }
@@ -886,6 +1055,19 @@ struct DuoPreviewStage<Content: View>: View {
                         )
                         .frame(width: 1)
                         .padding(.vertical, 14)
+                        .allowsHitTesting(false)
+                    } else if isSimulated && context.hingeAxis == .horizontal {
+                        LinearGradient(
+                            colors: [
+                                Color.clear,
+                                (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)),
+                                Color.clear
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(height: 1)
+                        .padding(.horizontal, 14)
                         .allowsHitTesting(false)
                     }
                 }

@@ -110,18 +110,23 @@ struct CodeRunResultPanel: View {
     // MARK: 状态行
 
     private var statusRow: some View {
-        HStack(spacing: 8) {
+        let leadingInfo = HStack(spacing: 8) {
             statusIcon
             Text(statusText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 6)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        let trailingControls = HStack(spacing: 4) {
             if controller.phase == .running {
                 Button("停止") { controller.cancel() }
                     .font(.caption2.weight(.semibold))
-                    .buttonStyle(.plain)
                     .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: TapTarget.chipHeight ?? 28)
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
             }
             if didFail {
                 fixButton
@@ -131,9 +136,10 @@ struct CodeRunResultPanel: View {
                     withAnimation(.easeInOut(duration: 0.15)) { controller.collapsed.toggle() }
                 } label: {
                     Image(systemName: controller.collapsed ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .padding(3)
+                        .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(controller.collapsed ? "展开输出" : "折叠输出")
@@ -143,13 +149,30 @@ struct CodeRunResultPanel: View {
                 controller.clear()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(3)
+                    .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("关闭结果")
             .accessibilityLabel("关闭结果")
+        }
+        .fixedSize()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                leadingInfo
+                Spacer(minLength: 6)
+                trailingControls
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                leadingInfo
+                HStack {
+                    Spacer(minLength: 0)
+                    trailingControls
+                }
+            }
         }
     }
 
@@ -286,7 +309,7 @@ struct CodeRunResultPanel: View {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFit()
-                .frame(maxWidth: 360, maxHeight: 280)
+                .frame(maxWidth: .infinity, maxHeight: 280)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         #endif
@@ -326,9 +349,12 @@ struct CodeRunResultPanel: View {
             Label("让 AI 修复", systemImage: "wand.and.stars")
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
-                .padding(.horizontal, 7).padding(.vertical, 3)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
                 .background(Color.accentColor.opacity(0.12), in: Capsule())
                 .foregroundStyle(Color.accentColor)
+                .frame(minHeight: TapTarget.chipHeight)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("把代码和报错拼成追问预填到输入框")
@@ -372,6 +398,20 @@ struct InteractiveDataPreviewView: View {
     let source: String
 
     @State private var selectedPointID: Int?
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isNarrow: Bool {
+        let effectiveWidth = MarkdownLayoutMetrics.effectiveColumnWidth(
+            panelColumnWidth: panelColumnWidth,
+            chatColumnWidth: chatColumnWidth
+        )
+        return MarkdownLayoutMetrics.isNarrowColumn(
+            columnWidth: effectiveWidth,
+            horizontalSizeClass: horizontalSizeClass
+        )
+    }
 
     var body: some View {
         switch kind {
@@ -461,7 +501,7 @@ struct InteractiveDataPreviewView: View {
                             Text(pt.label)
                                 .font(.caption2.weight(isSelected ? .bold : .medium))
                                 .foregroundStyle(.primary)
-                                .frame(width: 72, alignment: .trailing)
+                                .frame(width: isNarrow ? 56 : 72, alignment: .trailing)
                                 .lineLimit(1)
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
@@ -476,8 +516,10 @@ struct InteractiveDataPreviewView: View {
                             Text(formatNumber(pt.value))
                                 .font(.caption2.monospacedDigit().weight(isSelected ? .bold : .regular))
                                 .foregroundStyle(isSelected ? barColor : .secondary)
-                                .frame(minWidth: 48, alignment: .trailing)
+                                .frame(minWidth: isNarrow ? 40 : 48, alignment: .trailing)
                         }
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

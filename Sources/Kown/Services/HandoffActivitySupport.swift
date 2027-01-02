@@ -210,19 +210,47 @@ extension View {
 
 extension AppViewModel {
     /// 响应来自另一台 Apple 设备的 Handoff 会话接力载荷：
-    /// 优先按需打开目标会话（兼容内存前 100 条与磁盘 SQLite/JSON 历史），必要时刷新 iCloud，并按需恢复草稿。
+    /// 优先按需打开目标会话（兼容内存前 100 条与磁盘 SQLite/JSON 历史），
+    /// 若目标会话尚在云端同步中则暂存至 `pendingHandoffPayload`，待 iCloud 增量/全量同步落地后自动打开并恢复草稿。
     @discardableResult
     func handleHandoff(_ payload: KownHandoff.ConversationPayload) -> Bool {
+        dismissAllOverlaysRequest &+= 1
         let opened = openConversationByID(payload.conversationID, scrollToTurnID: payload.lastTurnID)
-        if !opened, iCloudSync.isEnabled, iCloudSync.isAvailable, !iCloudMigrationInFlight {
+        if opened {
+            pendingHandoffPayload = nil
+            applyHandoffDraftIfEmpty(payload.draftPrompt)
+            return true
+        }
+        // 目标会话尚未在本地落地：暂存接力载荷，待初始化加载或 iCloud 同步完成后自动延续打开。
+        pendingHandoffPayload = payload
+        applyHandoffDraftIfEmpty(payload.draftPrompt)
+        if iCloudSync.isEnabled, iCloudSync.isAvailable, !iCloudMigrationInFlight {
             refreshFromICloud()
         }
-        if let draft = payload.draftPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+        return false
+    }
+
+    /// 在冷启动加载或 iCloud 同步落地后，自动尝试消费暂存的 Handoff 接力会话。
+    @discardableResult
+    func consumePendingHandoffIfNeeded(from dir: URL? = nil) -> Bool {
+        guard let payload = pendingHandoffPayload else { return false }
+        let opened = openConversationByID(
+            payload.conversationID,
+            scrollToTurnID: payload.lastTurnID,
+            from: dir
+        )
+        guard opened else { return false }
+        pendingHandoffPayload = nil
+        applyHandoffDraftIfEmpty(payload.draftPrompt)
+        return true
+    }
+
+    private func applyHandoffDraftIfEmpty(_ draftPrompt: String?) {
+        if let draft = draftPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
            !draft.isEmpty,
            prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             prompt = draft
             focusInputRequest &+= 1
         }
-        return opened
     }
 }

@@ -139,11 +139,12 @@ struct ModeTabsView: View {
     }
 
     private var activeModeIndex: Int {
-        ConversationMode.allCases.firstIndex(of: viewModel.currentMode) ?? 0
+        ConversationMode.allCases.firstIndex(of: viewModel.activeConversationMode) ?? 0
     }
 
     var body: some View {
-        let tint = viewModel.currentMode.kownTint
+        let activeMode = viewModel.activeConversationMode
+        let tint = activeMode.kownTint
         // 按实测宽度选排版。按内容自适应会把带文字的标签压窄，Duo 内屏侧栏打开时文字只剩半截。
         Group {
             if axis == .vertical {
@@ -182,14 +183,14 @@ struct ModeTabsView: View {
             railBorder(tint: tint)
         }
         .shadow(color: tint.opacity(colorScheme == .dark ? 0.16 : 0.10), radius: 18, x: 0, y: 9)
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: viewModel.currentMode)
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: activeMode)
         .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showsLabels)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: iconStartIndex)
         .kownEraseToAnyView()
         .onAppear {
             syncIconWindowToActiveMode()
         }
-        .onChange(of: viewModel.currentMode) { _, _ in
+        .onChange(of: activeMode) { _, _ in
             syncIconWindowToActiveMode()
         }
         .onChange(of: duoContext.posture) { _, _ in
@@ -231,7 +232,7 @@ struct ModeTabsView: View {
     @ViewBuilder
     private func railBackground(tint: Color) -> some View {
         let gradient = LinearGradient(
-            colors: [tint.opacity(0.12), viewModel.currentMode.kownSecondaryTint.opacity(0.05), Color.clear],
+            colors: [tint.opacity(0.12), viewModel.activeConversationMode.kownSecondaryTint.opacity(0.05), Color.clear],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -282,7 +283,7 @@ struct ModeTabsView: View {
             capacity: iconCapacity,
             totalCount: total
         )
-        let tint = viewModel.currentMode.kownTint
+        let tint = viewModel.activeConversationMode.kownTint
         let wrapsToStart = DuoModeTabPagination.pagingButtonWrapsToStart(
             startIndex: iconStartIndex,
             capacity: iconCapacity,
@@ -331,7 +332,7 @@ struct ModeTabsView: View {
                         Button {
                             handleTap(mode)
                         } label: {
-                            if viewModel.currentMode == mode {
+                            if viewModel.activeConversationMode == mode {
                                 Label(mode.localizedDisplayName, systemImage: "checkmark")
                             } else {
                                 Label(mode.localizedDisplayName, systemImage: mode.symbol)
@@ -417,7 +418,7 @@ struct ModeTabsView: View {
     }
 
     private func tab(for mode: ConversationMode, showLabel: Bool) -> some View {
-        let isActive = viewModel.currentMode == mode
+        let isActive = viewModel.activeConversationMode == mode
         let tint = mode.kownTint
         return Button {
             handleTap(mode)
@@ -513,10 +514,8 @@ struct ModeTabsView: View {
     }
 
     private func handleTap(_ mode: ConversationMode) {
-        guard viewModel.currentMode != mode else { return }
-        if let id = viewModel.selectedConversationID,
-           let conv = viewModel.conversations.first(where: { $0.id == id }),
-           !conv.turns.isEmpty {
+        guard viewModel.activeConversationMode != mode else { return }
+        if viewModel.selectedConversationID != nil, viewModel.activeConversationHasTurns {
             pendingMode = mode
             confirmSwitch = true // pragma: allowlist secret
         } else {

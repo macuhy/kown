@@ -60,7 +60,8 @@ final class RealtimeVoiceController: ObservableObject {
     private let viewModel: AppViewModel
     private var session: (any RealtimeSessionTransport)?
     private var pipeline: RealtimeAudioPipeline?
-    private let videoCapturer = RealtimeVideoCapturer()
+    let videoCapturer = RealtimeVideoCapturer()
+    @Published private(set) var cameraFacing: RealtimeCameraFacing = .back
     /// 本次会话用的 provider(落档时做 providerSnapshot)。
     private var activeProviderConfig: ProviderConfig?
     private var activeModelName = ""
@@ -207,6 +208,12 @@ final class RealtimeVoiceController: ObservableObject {
     func stopVisionSharing() {
         isSharingVision = false
         videoCapturer.stop()
+    }
+
+    /// 切换前后置摄像头（iOS 实时更新取景预览与上行帧方向）。
+    func switchCameraPosition() {
+        videoCapturer.switchCameraPosition()
+        cameraFacing = videoCapturer.cameraFacing
     }
 
     /// 手动拍图 / 提交单张静态画面帧给实时会话。
@@ -607,9 +614,39 @@ final class RealtimeVoiceController: ObservableObject {
     }
 }
 
+// MARK: - iPhone Duo 实时音视频分屏策略（纯函数，可直接单测）
+
+enum RealtimeVoiceDuoLayout {
+    static let awakeToken = "kown.realtimeVoice"
+
+    enum SplitMode: Equatable, Sendable {
+        /// 5.4" 外屏或桌面紧凑态：单列纵向排布（取景框紧凑浮在顶部）。
+        case compactStack
+        /// 7.6" 内屏旋转 90° 支架态（669×951，水平折痕）：上半屏取景/声波球 + 24pt 横槽 + 下半屏字幕与 ≥48pt 触控键。
+        case clamshellTopBottom
+        /// 7.6" 内屏书本横展态（951×669，竖直折痕）：左半屏取景/状态球/控制 + 24pt 竖槽 + 右半屏实时字幕。
+        case bookSideBySide
+    }
+
+    static func splitMode(for context: iPhoneDuoLayoutContext) -> SplitMode {
+        guard context.isInnerUnfolded else { return .compactStack }
+        switch context.hingeAxis {
+        case .horizontal: return .clamshellTopBottom
+        case .vertical: return .bookSideBySide
+        case .none: return .compactStack
+        }
+    }
+
+    static func controlMinHeight(for mode: SplitMode, isIOS: Bool) -> CGFloat {
+        if mode == .clamshellTopBottom { return 48 }
+        return isIOS ? iPhoneDuoChromeMetrics.minimumTouchTarget : 34
+    }
+}
+
 // MARK: - 视图
 
-/// 实时双工全屏界面:Gemini + OpenAI 双引擎状态 + 画面共享隐私指示胶囊 + 工具调用进度 + 实时双向字幕。
+/// 实时双工全屏界面:Gemini + OpenAI 双引擎状态 + 实时相机取景框 + 画面共享隐私指示胶囊 +
+/// iPhone Duo 支架态上下分屏 / 书本态左右分屏 + 亮屏保活。
 /// 动画纪律:**禁 repeatForever**(CPU 卡死前科),全部用事件驱动的一次性过渡。
 struct RealtimeVoiceView: View {
     let viewModel: AppViewModel
@@ -617,6 +654,8 @@ struct RealtimeVoiceView: View {
     let onExit: () -> Void
     @StateObject private var controller: RealtimeVoiceController
     @State private var showSettings = false
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
 
     init(viewModel: AppViewModel, onExit: @escaping () -> Void) {
         self.viewModel = viewModel
@@ -626,17 +665,88 @@ struct RealtimeVoiceView: View {
 
     private var tint: Color { viewModel.currentMode.kownTint }
 
+    private var splitMode: RealtimeVoiceDuoLayout.SplitMode {
+        RealtimeVoiceDuoLayout.splitMode(for: duoContext)
+    }
+
+    private var trailingStatusClearance: CGFloat {
+        AdaptiveLayoutPolicy.extraLandscapeStatusClearance(
+            windowSize: viewportMetrics.size,
+            safeArea: viewportMetrics.safeAreaTrailing
+        )
+    }
+
     var body: some View {
-        let stage = ZStack {
+        let stage1 = ZStack {
             LinearGradient(
                 colors: [tint.opacity(0.16), Color.purple.opacity(0.06), Color.platformWindowBackground],
                 startPoint: .topLeading, endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
 
+            splitBody
+        }
+        .onAppear {
+            DuoScreenAwakeGuard.acquire(RealtimeVoiceDuoLayout.awakeToken)
+            controller.start()
+        }
+        .onDisappear {
+            DuoScreenAwakeGuard.release(RealtimeVoiceDuoLayout.awakeToken)
+            controller.shutdownIfNeeded()
+        }
+
+        let stage2 = eraseView(stage1)
+            .interactiveDismissDisabled(controller.phase == .live)
+            .sheet(isPresented: $showSettings) {
+                RealtimeVoiceSettingsSheet()
+            }
+
+        #if os(iOS)
+        if duoContext.isOuterCompact {
+            eraseView(stage2).reclaimsStatusColumn()
+        } else {
+            eraseView(stage2)
+        }
+        #else
+        eraseView(stage2)
+        #endif
+    }
+
+    @ViewBuilder
+    private var splitBody: some View {
+        switch splitMode {
+        case .clamshellTopBottom:
+            GeometryReader { geo in
+                let gutter = duoContext.hingeGutter
+                let topHeight = max(180, ((geo.size.height - gutter) / 2).rounded(.down))
+                VStack(spacing: 0) {
+                    eraseView(clamshellTopStage)
+                        .frame(height: topHeight)
+                    DuoHingeGutterDivider(width: gutter, axis: .horizontalCrease)
+                    eraseView(clamshellBottomStage)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        case .bookSideBySide:
+            GeometryReader { geo in
+                let gutter = duoContext.hingeGutter
+                let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                    totalWidth: geo.size.width,
+                    hingeGutter: gutter
+                )
+                HStack(spacing: 0) {
+                    eraseView(bookLeftStage)
+                        .frame(width: panes.chatWidth)
+                    DuoHingeGutterDivider(width: gutter, axis: .verticalCrease)
+                    eraseView(bookRightStage)
+                        .frame(width: panes.workbenchWidth)
+                }
+            }
+        case .compactStack:
             VStack(spacing: 0) {
                 eraseView(header)
                 if controller.isSharingVision {
+                    eraseView(compactCameraPreviewCard)
                     eraseView(visionPrivacyCapsule)
                 }
                 if let toolText = controller.activeToolActivity {
@@ -652,13 +762,189 @@ struct RealtimeVoiceView: View {
                     .padding(.vertical, 12)
             }
         }
-        .onAppear { controller.start() }
-        .onDisappear { controller.shutdownIfNeeded() }
+    }
 
-        eraseView(stage)
-            .sheet(isPresented: $showSettings) {
-                RealtimeVoiceSettingsSheet()
+    /// 669×951 支架态上半屏：实时相机取景框或大尺寸动态 AI 声波状态球。
+    private var clamshellTopStage: some View {
+        VStack(spacing: 0) {
+            eraseView(header)
+            if controller.isSharingVision {
+                eraseView(liveCameraStageView)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+            } else {
+                eraseView(ambientAcousticStage)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
             }
+        }
+    }
+
+    /// 669×951 支架态下半屏：双向实时字幕 + ≥48pt 桌立触控键。
+    private var clamshellBottomStage: some View {
+        VStack(spacing: 0) {
+            if let toolText = controller.activeToolActivity {
+                eraseView(toolActivityBar(toolText))
+            }
+            if let notice = controller.notice {
+                eraseView(noticeBar(notice))
+            }
+            eraseView(captions)
+            Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+            eraseView(controls)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+        }
+    }
+
+    /// 951×669 书本态左半屏：相机取景/状态球 + 控制栏。
+    private var bookLeftStage: some View {
+        VStack(spacing: 0) {
+            eraseView(header)
+            if controller.isSharingVision {
+                eraseView(liveCameraStageView)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            } else {
+                eraseView(ambientAcousticStage)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            }
+            if let notice = controller.notice {
+                eraseView(noticeBar(notice))
+            }
+            Spacer(minLength: 4)
+            Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+            eraseView(controls)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+        }
+    }
+
+    /// 951×669 书本态右半屏：实时字幕与工具调用轨迹。
+    private var bookRightStage: some View {
+        VStack(spacing: 0) {
+            if let toolText = controller.activeToolActivity {
+                eraseView(toolActivityBar(toolText))
+            }
+            eraseView(captions)
+                .padding(.trailing, trailingStatusClearance)
+        }
+    }
+
+    /// 外屏/紧凑态 16:9 实时取景卡片。
+    private var compactCameraPreviewCard: some View {
+        eraseView(liveCameraStageView)
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .frame(maxHeight: 196)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+    }
+
+    /// 实时相机取景框（iOS 使用 `AVCaptureVideoPreviewLayer`，macOS 展示最新截屏帧），含前后摄切换与隐私胶囊。
+    private var liveCameraStageView: some View {
+        let side = iPhoneDuoChromeMetrics.headerButtonSide
+        let frameView = ZStack {
+            #if os(iOS)
+            RealtimeCameraPreviewView(capturer: controller.videoCapturer)
+            #else
+            if let data = controller.videoCapturer.latestPreviewJPEG,
+               let img = NSImage(data: data) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Color.black.opacity(0.85)
+                Label("正在共享屏幕画面…", systemImage: "display")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            #endif
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(alignment: .topLeading) {
+            HStack(spacing: 6) {
+                Circle().fill(Color.red).frame(width: 8, height: 8)
+                Text("\(controller.cameraFacing.displayName) · \(controller.visionFramesSent) 帧")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.black.opacity(0.60), in: Capsule())
+            .padding(10)
+        }
+
+        return eraseView(frameView)
+            .overlay(alignment: .topTrailing) {
+                HStack(spacing: 6) {
+                    #if os(iOS)
+                    Button {
+                        controller.switchCameraPosition()
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: side, height: side)
+                            .background(.black.opacity(0.60), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换前后摄像头")
+                    .accessibilityIdentifier("kown.realtimeSwitchCamera")
+                    #endif
+
+                    Button {
+                        controller.stopVisionSharing()
+                    } label: {
+                        Image(systemName: "video.slash.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: side, height: side)
+                            .background(Color.red.opacity(0.85), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("停止共享画面")
+                }
+                .padding(8)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.red.opacity(0.35), lineWidth: 1.5)
+            }
+    }
+
+    /// 未开摄像头时，在支架上半屏/书本左半屏展示的大尺寸 AI 动态声波状态球。
+    private var ambientAcousticStage: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(orbTint.opacity(0.10))
+                    .frame(width: 146, height: 146)
+                    .scaleEffect(controller.isModelSpeaking ? 1.14 : 1.0)
+                    .animation(.easeInOut(duration: 0.28), value: controller.isModelSpeaking)
+                Circle()
+                    .fill(orbTint.opacity(0.18))
+                    .frame(width: 102, height: 102)
+                if controller.phase == .connecting {
+                    ProgressView().controlSize(.large).tint(orbTint)
+                } else {
+                    Image(systemName: orbIcon)
+                        .font(.system(size: 36, weight: .bold))
+                        .foregroundStyle(orbTint)
+                }
+            }
+            Text(statusSubtitle)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .padding(.horizontal, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.platformControlBackground.opacity(0.35), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     // MARK: 顶部状态
@@ -708,11 +994,12 @@ struct RealtimeVoiceView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.leading, 18)
+        .padding(.trailing, 18 + (splitMode == .bookSideBySide ? 0 : trailingStatusClearance))
+        .padding(.vertical, splitMode == .clamshellTopBottom ? 10 : 14)
     }
 
-    /// 画面共享隐私指示胶囊：只要视觉上行开启，顶部常驻醒目红点 + 帧计数 + 一键停止按钮。
+    /// 画面共享隐私指示胶囊：只要视觉上行开启，顶部常驻醒目红点 + 帧计数 + 一键停止按钮（≥44pt 热区）。
     private var visionPrivacyCapsule: some View {
         HStack(spacing: 10) {
             Circle()
@@ -724,17 +1011,26 @@ struct RealtimeVoiceView: View {
             Text("画面共享中 · ~1fps 768px · 已发送 \(controller.visionFramesSent) 帧")
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
-            Spacer(minLength: 0)
-            Button("停止共享") {
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 4)
+            Button {
                 controller.stopVisionSharing()
+            } label: {
+                Text("停止共享")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+                    .background(Color.red, in: Capsule())
+                    .contentShape(Capsule())
             }
-            .font(.caption.weight(.bold))
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.mini)
+            .buttonStyle(.plain)
+            .accessibilityLabel("停止共享画面")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.leading, 14)
+        .padding(.trailing, 14 + trailingStatusClearance)
+        .padding(.vertical, 6)
         .background(Color.red.opacity(0.10))
     }
 
@@ -903,6 +1199,14 @@ struct RealtimeVoiceView: View {
                              tint: controller.isSharingVision ? .red : .blue) {
                     controller.toggleVisionSharing()
                 }
+                #if os(iOS)
+                if controller.isSharingVision {
+                    actionButton(controller.cameraFacing.switchButtonTitle,
+                                 systemImage: "arrow.triangle.2.circlepath.camera") {
+                        controller.switchCameraPosition()
+                    }
+                }
+                #endif
                 actionButton("设置", systemImage: "gearshape") { showSettings = true }
                 actionButton("结束", systemImage: "xmark.circle.fill", role: .destructive,
                              prominent: true, tint: .red) { endAndExit() }
@@ -937,10 +1241,18 @@ struct RealtimeVoiceView: View {
         tint buttonTint: Color? = nil,
         action: @escaping () -> Void
     ) -> some View {
+        #if os(iOS)
+        let isIOS = true
+        #else
+        let isIOS = false
+        #endif
+        let minHeight = RealtimeVoiceDuoLayout.controlMinHeight(for: splitMode, isIOS: isIOS)
         let button = Button(role: role, action: action) {
             Label(title, systemImage: systemImage)
                 .font(.callout.weight(.semibold))
-                .padding(.vertical, 4)
+                .frame(minHeight: minHeight)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
         }
         if prominent {
             button.buttonStyle(.borderedProminent).tint(buttonTint ?? tint)

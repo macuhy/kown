@@ -487,6 +487,12 @@ enum GenerativeToolHTMLBuilder {
 /// 以及直接在原生离线数据画布中预览当前会话抽取出的交互图表与 CSV 数据表。
 struct GenerativeToolPanel: View {
     @Bindable var viewModel: AppViewModel
+    /// 嵌入 `DuoWorkbenchHostView` 第 3 标签页时隐藏重复顶栏，放宽最小列宽适配 Duo 半屏。
+    var embeddedInWorkbench: Bool = false
+    /// 可选工作台协调器，用于同步底部修改框的焦点状态给外层智能键盘避让。
+    var coordinator: DuoWorkbenchCoordinator? = nil
+    /// 笔记本上半屏紧凑布局模式。
+    var isCompactClamshell: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private enum PanelTab: String, CaseIterable {
@@ -506,33 +512,27 @@ struct GenerativeToolPanel: View {
     @State private var sandboxManifest: SessionDataSandboxBridge.SessionMountManifest?
     @State private var sandboxNotice: String?
     @State private var blockedNavigationBanner: (reason: String, url: String)?
+    @FocusState private var isReviseFocused: Bool
 
     private var currentSessionID: String {
         viewModel.selectedConversationID?.uuidString ?? "scratch-session"
     }
 
-    /// 当前会话最近一条回答中自动抽取的图表与 CSV 数据产物。
+    /// 扫描当前流式/最近一轮所有模型及主席综合回答中自动抽取的图表与 CSV 数据产物。
     private var extractedDataArtifacts: [ArtifactExtractor.DataArtifactBlock] {
-        let text = latestResponseSourceText
-        guard !text.isEmpty else { return [] }
-        return ArtifactExtractor.extractDataArtifacts(text)
-    }
-
-    private var latestResponseSourceText: String {
-        if let cfg = viewModel.providersForCurrentSend().panel.first,
-           let s = viewModel.liveStates[cfg.id], !s.text.isEmpty {
-            return s.text
-        }
-        if let conv = viewModel.selectedConversation, let turn = conv.turns.last,
-           let cfg = turn.orderedPanelConfigs.first {
-            return turn.responses[cfg.id.uuidString] ?? ""
-        }
-        return ""
+        let candidates = ArtifactSourceCandidate.candidates(from: viewModel)
+        guard let target = ArtifactSourceCandidate.resolveDataArtifactCandidate(from: candidates),
+              !target.text.isEmpty else { return [] }
+        return ArtifactExtractor.extractDataArtifacts(target.text)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
+        let content = VStack(spacing: 0) {
+            if !embeddedInWorkbench {
+                header
+            } else {
+                embeddedSubHeader
+            }
             sandboxBridgeBar
             if let blocked = blockedNavigationBanner {
                 blockedBanner(reason: blocked.reason, url: blocked.url)
@@ -550,12 +550,82 @@ struct GenerativeToolPanel: View {
                 emptyState
             }
         }
-        .frame(minWidth: 320)
+        .frame(minWidth: embeddedInWorkbench ? 220 : 320)
         .onChange(of: viewModel.selectedConversationID) { _, _ in
             sandboxManifest = nil
             sandboxNotice = nil
             blockedNavigationBanner = nil
         }
+        .onChange(of: isReviseFocused) { _, focused in
+            coordinator?.setWorkbenchInputFocused(focused, source: "generativeTool")
+        }
+        .onDisappear {
+            coordinator?.setWorkbenchInputFocused(false, source: "generativeTool")
+        }
+        .kownEraseToAnyView()
+
+        if embeddedInWorkbench {
+            content
+        } else {
+            #if os(iOS)
+            content
+                .background(Color.platformWindowBackground.ignoresSafeArea())
+                .reclaimsStatusColumn()
+            #else
+            content
+                .background(Color.platformWindowBackground.ignoresSafeArea())
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var embeddedSubHeader: some View {
+        let tools = viewModel.generativeToolsForCurrentConversation
+        let showPicker = !extractedDataArtifacts.isEmpty || viewModel.activeGenerativeTool != nil
+        if showPicker || tools.count > 1 {
+            HStack(spacing: 8) {
+                if showPicker {
+                    Picker("", selection: $selectedTab) {
+                        ForEach(PanelTab.allCases, id: \.self) { tab in
+                            Text(tab.title).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 190)
+                }
+                Spacer(minLength: 4)
+                if tools.count > 1 && selectedTab == .tool {
+                    toolHistoryMenu(tools: tools)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, isCompactClamshell ? 4 : 6)
+        }
+    }
+
+    private func toolHistoryMenu(tools: [StoredGenerativeTool]) -> some View {
+        Menu {
+            ForEach(tools.reversed()) { t in
+                Button {
+                    viewModel.openGenerativeTool(t)
+                } label: {
+                    let mark = (viewModel.activeGenerativeTool?.id == t.id) ? "✓ " : ""
+                    Text("\(mark)\(t.spec.title)\(t.version > 1 ? " · v\(t.version)" : "")")
+                }
+            }
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .foregroundStyle(.secondary)
+                .frame(
+                    minWidth: iPhoneDuoChromeMetrics.headerButtonSide,
+                    minHeight: iPhoneDuoChromeMetrics.headerButtonSide
+                )
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityLabel("工具历史")
+        .help("工具历史")
     }
 
     // MARK: 头部(标题 + 视图切换 + 工具历史 + 关闭)
@@ -581,28 +651,21 @@ struct GenerativeToolPanel: View {
 
             let tools = viewModel.generativeToolsForCurrentConversation
             if tools.count > 1 && selectedTab == .tool {
-                Menu {
-                    ForEach(tools.reversed()) { t in
-                        Button {
-                            viewModel.openGenerativeTool(t)
-                        } label: {
-                            let mark = (viewModel.activeGenerativeTool?.id == t.id) ? "✓ " : ""
-                            Text("\(mark)\(t.spec.title)\(t.version > 1 ? " · v\(t.version)" : "")")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("工具历史")
+                toolHistoryMenu(tools: tools)
             }
             Button {
                 viewModel.showGenerativeToolPanel = false
             } label: {
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .frame(
+                        minWidth: iPhoneDuoChromeMetrics.headerButtonSide,
+                        minHeight: iPhoneDuoChromeMetrics.headerButtonSide
+                    )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭交互画布")
             .help("关闭")
         }
         .padding(.horizontal, 14)
@@ -813,7 +876,8 @@ struct GenerativeToolPanel: View {
     }
 
     private var reviseBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let buttonSide = iPhoneDuoChromeMetrics.headerButtonSide
+        return VStack(alignment: .leading, spacing: 6) {
             if let err = viewModel.generativeToolError {
                 Text(err)
                     .font(.caption2)
@@ -824,9 +888,12 @@ struct GenerativeToolPanel: View {
                 TextField("让 AI 改这个工具…(如『加一个利率滑块』)", text: $instruction, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...3)
+                    .focused($isReviseFocused)
                     .onSubmit { sendRevision() }
                 if viewModel.generatingTool {
-                    ProgressView().controlSize(.small)
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: buttonSide, height: buttonSide)
                 } else {
                     Button {
                         sendRevision()
@@ -837,15 +904,18 @@ struct GenerativeToolPanel: View {
                                 instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                     ? Color.secondary : ConversationMode.direct.kownTint
                             )
+                            .frame(minWidth: buttonSide, minHeight: buttonSide)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("发送工具修改要求")
                     .help("按要求修改工具(产出新版本)")
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, isCompactClamshell ? 4 : 8)
     }
 
     private func sendRevision() {

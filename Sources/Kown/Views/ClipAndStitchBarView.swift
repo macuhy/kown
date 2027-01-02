@@ -82,6 +82,18 @@ struct TurnDiffAndClipWorkspace: View {
     let tint: Color
 
     @State private var filterKind: AnswerDiffEngine.SegmentKind? = nil
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+
+    /// 7.6" 书本展开态：≥ 2 模型组时启用 2 列折痕对齐对照。
+    static func usesTwoColumnComparisonGrid(
+        duoContext: iPhoneDuoLayoutContext,
+        groupCount: Int,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard duoContext.hasVerticalHinge, groupCount >= 2 else { return false }
+        return availableWidth <= 0 || availableWidth >= 560
+    }
 
     private var modelAnswers: [AnswerDiffEngine.ModelAnswer] {
         let configs = maxModels.map { Array(turn.orderedPanelConfigs.prefix($0)) } ?? turn.orderedPanelConfigs
@@ -106,6 +118,22 @@ struct TurnDiffAndClipWorkspace: View {
                 Text("当前轮次暂无可分析的多模型回答。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else if Self.usesTwoColumnComparisonGrid(
+                duoContext: duoContext,
+                groupCount: analysis.groups.count,
+                availableWidth: chatColumnWidth
+            ) {
+                AdaptivePanelGrid(
+                    minColumnWidth: 420,
+                    dualColumnThreshold: 560,
+                    spacing: 12,
+                    count: analysis.groups.count
+                ) {
+                    ForEach(analysis.groups) { group in
+                        modelGroupCard(group)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+                }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(analysis.groups) { group in
@@ -228,13 +256,14 @@ struct TurnDiffAndClipWorkspace: View {
                 .frame(width: 3.5)
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
+                let badges = HStack(spacing: 6) {
                     Label(seg.kind.label, systemImage: kindIcon(seg.kind))
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(color)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(color.opacity(0.13), in: Capsule())
+                        .fixedSize()
 
                     if seg.isCodeBlock {
                         Label("代码块", systemImage: "chevron.left.forwardslash.chevron.right")
@@ -243,24 +272,38 @@ struct TurnDiffAndClipWorkspace: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.10), in: Capsule())
+                            .fixedSize()
                     }
+                }
 
-                    Spacer(minLength: 4)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            viewModel.toggleClip(segment: seg, in: turn.id)
-                        }
-                    } label: {
-                        Label(clipped ? "已摘录" : "加入摘录",
-                              systemImage: clipped ? "checkmark.circle.fill" : "plus.circle")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(clipped ? Color.white : tint)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(clipped ? tint : tint.opacity(0.12), in: Capsule())
+                let clipButton = Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        viewModel.toggleClip(segment: seg, in: turn.id)
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    Label(clipped ? "已摘录" : "加入摘录",
+                          systemImage: clipped ? "checkmark.circle.fill" : "plus.circle")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(clipped ? Color.white : tint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background(clipped ? tint : tint.opacity(0.12), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        badges
+                        Spacer(minLength: 4)
+                        clipButton
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        badges
+                        clipButton
+                    }
                 }
 
                 if seg.isCodeBlock {

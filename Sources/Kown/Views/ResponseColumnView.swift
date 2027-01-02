@@ -1398,16 +1398,39 @@ private struct ResponseReasoningDrawer: View {
     let tint: Color
     let isNarrow: Bool
 
-    @State private var expanded = false
-    @State private var userOverrode = false
+    @State private var userExpanded: Bool? = nil
     @State private var copied = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
 
     private static let liveVisibleReasoningChars = 8_000
 
     private var isDark: Bool { colorScheme == .dark }
     private var isThinkingActive: Bool { streaming && !hasAnswerStarted }
     private var charCount: Int { reasoning.utf16.count }
+
+    /// `ResponseColumnView` 主要承载多模型并发列；窄列（含外屏堆叠或内屏双列）或矮横屏默认用 3–4 行实时尾窗。
+    private var displayMode: ReasoningDisplayPolicy.Mode {
+        ReasoningDisplayPolicy.resolve(
+            isThinkingActive: isThinkingActive,
+            userExpanded: userExpanded,
+            panelColumnWidth: panelColumnWidth,
+            viewportHeight: viewportMetrics.size.height,
+            concurrentPanelCount: isNarrow ? 2 : 1,
+            isNarrow: isNarrow
+        )
+    }
+
+    private var expanded: Bool {
+        if case .expandedScrollable = displayMode { return true }
+        return false
+    }
+
+    private var isLiveTicker: Bool {
+        if case .liveTicker = displayMode { return true }
+        return false
+    }
 
     /// 根据实时流入字数计算的轻量微光位置（0.0...1.0），无额外动画计时器开销。
     private var shimmerOffset: CGFloat {
@@ -1427,7 +1450,7 @@ private struct ResponseReasoningDrawer: View {
     }
 
     private var previewLine: String? {
-        guard !expanded, !isThinkingActive else { return nil }
+        guard !expanded, !isLiveTicker, !isThinkingActive else { return nil }
         return ResponseCardMetrics.reasoningPreviewLine(reasoning, maxChars: isNarrow ? 44 : 72)
     }
 
@@ -1435,8 +1458,13 @@ private struct ResponseReasoningDrawer: View {
         if !reasoning.isEmpty {
             let styledCard = VStack(alignment: .leading, spacing: 0) {
                 drawerHeader
-                if expanded {
-                    drawerBody
+                switch displayMode {
+                case .collapsed:
+                    EmptyView()
+                case .liveTicker(let maxLines):
+                    liveTickerBody(maxLines: maxLines)
+                case .expandedScrollable(let maxHeight):
+                    drawerBody(maxHeight: maxHeight)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
@@ -1455,19 +1483,16 @@ private struct ResponseReasoningDrawer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             eraseView(styledCard)
-                .onAppear {
-                    expanded = isThinkingActive
-                }
                 .onChange(of: isThinkingActive) { _, active in
-                    guard !userOverrode else { return }
+                    guard !active, userExpanded == nil else { return }
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        expanded = active
+                        userExpanded = nil
                     }
                 }
                 .onChange(of: streaming) { _, nowStreaming in
-                    if !nowStreaming, !userOverrode {
+                    if !nowStreaming, userExpanded == nil {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            expanded = false
+                            userExpanded = nil
                         }
                     }
                 }
@@ -1476,9 +1501,8 @@ private struct ResponseReasoningDrawer: View {
 
     private var drawerHeader: some View {
         Button {
-            userOverrode = true
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                expanded.toggle()
+                userExpanded = !expanded
             }
         } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -1521,7 +1545,11 @@ private struct ResponseReasoningDrawer: View {
                     Spacer(minLength: 4)
 
                     HStack(spacing: 3) {
-                        if !isNarrow {
+                        if isLiveTicker {
+                            Text("展开全文")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tint.opacity(0.84))
+                        } else if !isNarrow {
                             Text(expanded ? "收起" : "展开")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(tint.opacity(0.84))
@@ -1565,7 +1593,45 @@ private struct ResponseReasoningDrawer: View {
         .accessibilityLabel(expanded ? "收起深度思考" : "展开深度思考")
     }
 
-    private var drawerBody: some View {
+    /// 零嵌套 ScrollView 的 3–4 行实时尾部滚动摘录（~68pt），绝不劫持外层聊天滑动。
+    private func liveTickerBody(maxLines: Int) -> some View {
+        let excerpt = ReasoningDisplayPolicy.liveTailExcerpt(from: reasoning, maxLines: maxLines)
+        let tickerContent = VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(tint.opacity(isDark ? 0.16 : 0.10))
+                .frame(height: 1)
+
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(tint.opacity(0.68))
+                    .frame(width: 2.5)
+                    .padding(.vertical, 2)
+
+                let textNode = Text(excerpt.isEmpty ? "…" : excerpt)
+                    .font(.system(.caption, design: .default))
+                    .lineSpacing(3)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(maxLines)
+
+                eraseView(textNode)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.platformTextBackground.opacity(isDark ? 0.16 : 0.30))
+        }
+
+        return eraseView(tickerContent)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    userExpanded = true
+                }
+            }
+    }
+
+    private func drawerBody(maxHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Rectangle()
                 .fill(tint.opacity(isDark ? 0.18 : 0.12))
@@ -1589,15 +1655,18 @@ private struct ResponseReasoningDrawer: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     ScrollView {
-                        Text(displayReasoning)
+                        let bodyText = Text(displayReasoning)
                             .font(.system(.caption, design: .default))
                             .lineSpacing(4)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+
+                        eraseView(bodyText)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 2)
                     }
-                    .frame(maxHeight: isNarrow ? 210 : 260)
+                    .defaultScrollAnchor(.bottom)
+                    .frame(maxHeight: maxHeight)
 
                     if !streaming {
                         HStack {
@@ -1610,11 +1679,13 @@ private struct ResponseReasoningDrawer: View {
                                     withAnimation(.easeInOut(duration: 0.15)) { copied = false }
                                 }
                             } label: {
-                                Label(copied ? "已复制思考" : "复制思考", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                let copyPill = Label(copied ? "已复制思考" : "复制思考", systemImage: copied ? "checkmark" : "doc.on.doc")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(copied ? .green : .secondary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3.5)
+
+                                eraseView(copyPill)
                                     .background(
                                         (copied ? Color.green : Color.secondary).opacity(isDark ? 0.16 : 0.09),
                                         in: Capsule()

@@ -9,8 +9,11 @@ import UniformTypeIdentifiers
 ///  2. 得到转写文字后,`MeetingNotesSummarizer` 调模型提炼出摘要 / 决议 / 行动项。
 ///  3. 勾选行动项,一键写进系统「提醒事项」(可选同时写日历),走 `EventKitService`。
 struct MeetingNotesView: View {
+    private static let awakeToken = "kown.voiceDictation.meetingNotes"
+
     @Bindable var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
 
     // 转写
     @StateObject private var recognizer = SpeechRecognizer.shared
@@ -39,7 +42,7 @@ struct MeetingNotesView: View {
     private let tint = Color(red: 0.85, green: 0.42, blue: 0.18)
 
     var body: some View {
-        NavigationStack {
+        let navStage = NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     heroCard
@@ -50,11 +53,12 @@ struct MeetingNotesView: View {
                     transcriptCard
                     if let notes { notesSection(notes) }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, duoContext.isOuterCompact ? 14 : 20)
                 .padding(.top, 18)
                 .padding(.bottom, 28)
             }
             .scrollIndicators(.hidden)
+            .background(Color.platformWindowBackground.ignoresSafeArea())
             .navigationTitle("会议纪要")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -92,50 +96,74 @@ struct MeetingNotesView: View {
             .frame(minWidth: 600, minHeight: 640)
         }
         #endif
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: audioTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                transcribeFile(url)
+        .onChange(of: recognizer.isRecording) { _, recording in
+            if recording {
+                DuoScreenAwakeGuard.acquire(Self.awakeToken)
+            } else {
+                DuoScreenAwakeGuard.release(Self.awakeToken)
             }
         }
-        .alert("出错了", isPresented: Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("好", role: .cancel) { errorMessage = nil }
-        } message: {
-            Text(errorMessage ?? "")
+        .onDisappear {
+            DuoScreenAwakeGuard.release(Self.awakeToken)
         }
-        .onChange(of: recognizer.lastError) { _, new in
-            if let new, !new.isEmpty { errorMessage = new }
-        }
-        .sheet(isPresented: $showWorkflowStudio) {
-            NavigationStack {
-                MeetingWorkflowView(
-                    title: inferredWorkflowTitle,
-                    attendees: inferredAttendees,
-                    transcript: transcript,
-                    notes: notes,
-                    preferredProvider: pickProvider(),
-                    autoRunLLM: true
-                )
-                .navigationTitle("会议闭环工作台")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showWorkflowStudio = false }
-                    }
+        .kownEraseToAnyView()
+
+        let presentationStage = navStage
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: audioTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    transcribeFile(url)
                 }
             }
-            #if os(macOS)
-            .frame(minWidth: 680, minHeight: 700)
-            #endif
+            .alert("出错了", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("好", role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+            .onChange(of: recognizer.lastError) { _, new in
+                if let new, !new.isEmpty { errorMessage = new }
+            }
+            .kownEraseToAnyView()
+            .sheet(isPresented: $showWorkflowStudio) {
+                NavigationStack {
+                    MeetingWorkflowView(
+                        title: inferredWorkflowTitle,
+                        attendees: inferredAttendees,
+                        transcript: transcript,
+                        notes: notes,
+                        preferredProvider: pickProvider(),
+                        autoRunLLM: true
+                    )
+                    .navigationTitle("会议闭环工作台")
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.inline)
+                    #endif
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showWorkflowStudio = false }
+                        }
+                    }
+                }
+                #if os(macOS)
+                .frame(minWidth: 680, minHeight: 700)
+                #endif
+            }
+
+        #if os(iOS)
+        if duoContext.isOuterCompact {
+            presentationStage.kownEraseToAnyView().reclaimsStatusColumn()
+        } else {
+            presentationStage
         }
+        #else
+        presentationStage
+        #endif
     }
 
     // MARK: - 头部
@@ -275,6 +303,7 @@ struct MeetingNotesView: View {
                 .frame(minHeight: 120, maxHeight: 220)
                 .scrollContentBackground(.hidden)
                 .padding(8)
+                .kownSocialTextEditorKeyboardAccessory()
                 .background(Color.secondary.opacity(0.08),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 #if os(iOS)

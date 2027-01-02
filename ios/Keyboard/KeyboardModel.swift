@@ -140,7 +140,11 @@ final class KeyboardModel {
     /// 宿主输入框当前 Return 键的文案(发送 / 换行 / 完成 / …)。
     var returnKeyLabel: String = "换行"
 
-    private var task: Task<Void, Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
+    /// 100ms 流式缓冲，把 50-80Hz SSE chunk 聚合压回 ≤10Hz 重排。
+    @ObservationIgnored private var pendingDelta = ""
+    @ObservationIgnored private var flushTask: Task<Void, Never>?
+    static let streamFlushIntervalNanoseconds: UInt64 = 100_000_000
 
     func reload(hasFullAccess: Bool, needsGlobe: Bool) {
         self.hasFullAccess = hasFullAccess
@@ -207,7 +211,8 @@ final class KeyboardModel {
         sourceNote = "读取最近截图…"
 
         Task { [weak self] in
-            let shot: KeyboardScreenshot.Shot
+            var shotID: String?
+            let replyOCR: OCRService.ScreenshotReplyResult
             do {
                 guard let freshShot = try await KeyboardScreenshot.latestFresh() else {
                     if showMissingErrors {
@@ -216,44 +221,38 @@ final class KeyboardModel {
                     self?.cancelShotPrep()
                     return
                 }
-                shot = freshShot
+                shotID = freshShot.localIdentifier
+                // 单遍 Vision 推理同时覆盖双栏聊天识别与平铺文本回退，识别完毕立即释放位图内存。
+                replyOCR = try await OCRService.recognizeScreenshotForReply(in: freshShot.image, maxMessages: 30)
+            } catch let shotError as KeyboardScreenshot.ScreenshotError {
+                self?.errorText = shotError.localizedDescription
+                self?.cancelShotPrep()
+                return
             } catch {
-                if let shotError = error as? KeyboardScreenshot.ScreenshotError {
-                    self?.errorText = shotError.localizedDescription
-                } else if showMissingErrors {
-                    self?.errorText = "读取截图失败:\(error.localizedDescription)"
+                // OCR 没识别到文字等:标记已处理避免同一张图反复自动尝试。
+                if let shotID { KeyboardScreenshot.lastHandledID = shotID }
+                if showMissingErrors {
+                    self?.errorText = "截图识别失败:\(error.localizedDescription)"
                 }
                 self?.cancelShotPrep()
                 return
             }
 
-            do {
-                // 优先按聊天界面识别(右=我、左=对方,合并气泡内换行),模型能分清
-                // 谁说了什么、针对对方最新发言拟回复;不是聊天截图再回退平铺 OCR。
-                let text: String
-                let note: String
-                if let messages = try? await OCRService.recognizeChatMessages(in: shot.image),
-                   messages.contains(where: { $0.side == .other }) {
-                    text = OCRService.chatTranscript(Array(messages.suffix(30)))
-                    note = "取材:最近截图(已识别对话)"
-                } else {
-                    text = try await OCRService.recognizeText(in: shot.image)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    note = "取材:最近截图"
-                }
-                // 标记这张已处理:同一张重复开键盘不再自动跑。
-                KeyboardScreenshot.lastHandledID = shot.localIdentifier
-                guard let self, !text.isEmpty else { self?.cancelShotPrep(); return }
-                self.isPreparingShot = false
-                self.startStream(systemPrompt: KeyboardAction.reply.systemPrompt, action: .reply, skillID: nil, source: text, note: note)
-            } catch {
-                // OCR 没识别到文字等:标记已处理避免同一张图反复自动尝试。
-                KeyboardScreenshot.lastHandledID = shot.localIdentifier
-                if showMissingErrors {
-                    self?.errorText = "截图识别失败:\(error.localizedDescription)"
-                }
-                self?.cancelShotPrep()
+            let text = replyOCR.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let note: String
+            if replyOCR.isChatConversation {
+                note = replyOCR.usedSplitPaneFocus ? "取材:双栏截图(已聚焦右栏对话)" : "取材:最近截图(已识别对话)"
+            } else {
+                note = "取材:最近截图"
             }
+            // 标记这张已处理:同一张重复开键盘不再自动跑。
+            if let shotID { KeyboardScreenshot.lastHandledID = shotID }
+            guard let self, !text.isEmpty else {
+                self?.cancelShotPrep()
+                return
+            }
+            self.isPreparingShot = false
+            self.startStream(systemPrompt: KeyboardAction.reply.systemPrompt, action: .reply, skillID: nil, source: text, note: note)
         }
     }
 
@@ -271,6 +270,9 @@ final class KeyboardModel {
         note: String
     ) {
         guard let cfg = config else { return }
+        flushTask?.cancel()
+        flushTask = nil
+        pendingDelta = ""
         result = ""
         errorText = nil
         inserted = false
@@ -298,6 +300,7 @@ final class KeyboardModel {
     func cancel() {
         task?.cancel()
         task = nil
+        flushPendingDelta()
         isStreaming = false
         runningAction = nil
         runningSkillID = nil
@@ -326,10 +329,26 @@ final class KeyboardModel {
     }
 
     private func append(_ delta: String) {
-        result += delta
+        guard !delta.isEmpty else { return }
+        pendingDelta += delta
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.streamFlushIntervalNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingDelta()
+        }
+    }
+
+    private func flushPendingDelta() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !pendingDelta.isEmpty else { return }
+        result += pendingDelta
+        pendingDelta = ""
     }
 
     private func finish(error: Error?) {
+        flushPendingDelta()
         isStreaming = false
         runningAction = nil
         runningSkillID = nil

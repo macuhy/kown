@@ -991,6 +991,21 @@ enum SocialCarouselStudioLayout {
             )
         }
     }
+
+    /// 折痕轴向感知分屏：951×669 严格 50/50 避让 24pt 竖折痕，669×951 上下 24pt 横折痕分屏。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect
+    ) -> SocialWorkshopSplitMode {
+        let inspectorW: CGFloat = containerFrameInGlobal.width >= 1160 ? 420 : 380
+        return SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: context,
+            viewport: viewport,
+            containerFrameInGlobal: containerFrameInGlobal,
+            desktopInspectorWidth: inspectorW
+        )
+    }
 }
 
 /// 右侧 / 下方工坊控制面板的 3 个分区标签。
@@ -1031,12 +1046,15 @@ struct SocialCarouselStudioView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
 
     @State private var selectedTurnID: UUID?
     @State private var deck: SocialCarouselDeck
     @State private var currentSlideIndex: Int = 0
     @State private var activeTab: SocialCarouselInspectorTab = .slideEditor
-    @State private var containerWidth: CGFloat = 960
+    @State private var containerWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
 
     // 流式大模型种草文案改写状态
     @State private var isStreamingCaption = false
@@ -1052,9 +1070,7 @@ struct SocialCarouselStudioView: View {
     // 外屏紧凑单列「看预览也能打字」：软键盘弹起或手动收起时预览缩为顶部迷你横条
     @State private var isSoftKeyboardVisible = false
     @State private var userCollapsedPreview = false
-    #if os(iOS)
-    @State private var shareActivityItems: SocialCarouselSharePayload?
-    #endif
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     init(request: SocialCarouselStudioRequest, onClose: (() -> Void)? = nil) {
         self.request = request
@@ -1090,11 +1106,27 @@ struct SocialCarouselStudioView: View {
         #endif
     }
 
+    private var effectiveContainerWidth: CGFloat {
+        containerWidth > 0 ? containerWidth : duoContext.containerSize.width
+    }
+
     private var layoutMetrics: SocialCarouselStudioLayout.Metrics {
         SocialCarouselStudioLayout.resolve(
             posture: duoContext.posture,
-            availableWidth: containerWidth,
+            availableWidth: effectiveContainerWidth,
             isMacOS: isMacOS
+        )
+    }
+
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        return SocialCarouselStudioLayout.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame
         )
     }
 
@@ -1116,22 +1148,30 @@ struct SocialCarouselStudioView: View {
             headerBar
             Divider()
             adaptiveBodyContent
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 120, abs(containerWidth - frame.width) > 2 {
+                        containerWidth = frame.width
+                    }
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
             Divider()
             footerActionBar
         }
-        .background(Color.platformWindowBackground)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if width > 120, abs(containerWidth - width) > 2 {
-                containerWidth = width
-            }
-        }
+        .kownSocialFullBleedWindowBackground()
         .kownTrackSoftKeyboard(isVisible: $isSoftKeyboardVisible)
 
         let sizedContent = applyPlatformChrome(to: baseContent)
 
-        let withTurnObserver = sizedContent
+        return sizedContent
             .onChange(of: selectedTurnID) { _, nextID in
                 guard let nextID,
                       let turn = request.turns.first(where: { $0.id == nextID }) else { return }
@@ -1141,16 +1181,6 @@ struct SocialCarouselStudioView: View {
                 captionTask?.cancel()
             }
             .kownEraseToAnyView()
-
-        #if os(iOS)
-        return withTurnObserver
-            .sheet(item: $shareActivityItems) { payload in
-                SocialCarouselActivitySheet(activityItems: payload.items)
-            }
-            .kownEraseToAnyView()
-        #else
-        return withTurnObserver
-        #endif
     }
 
     private func applyPlatformChrome(to view: AnyView) -> AnyView {
@@ -1175,28 +1205,31 @@ struct SocialCarouselStudioView: View {
 
     private var headerBar: some View {
         let metrics = layoutMetrics
+        let embeddedHost = chromeHost.isEmbedded
         let compact = metrics.showsCompactHeader
-            || SocialStudioSheetChromeSpec.usesCompactHeader(posture: duoContext.posture, containerWidth: containerWidth)
+            || SocialStudioSheetChromeSpec.usesCompactHeader(posture: duoContext.posture, containerWidth: effectiveContainerWidth)
         let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
         return HStack(spacing: 8) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(SocialCarouselThemePalette.palette(for: deck.theme).accent)
                 Image(systemName: "rectangle.stack.fill")
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.system(size: embeddedHost ? 12 : 14, weight: .bold))
                     .foregroundStyle(SocialCarouselThemePalette.palette(for: deck.theme).accentTextOnFill)
             }
-            .frame(width: 32, height: 32)
+            .frame(width: embeddedHost ? 28 : 32, height: embeddedHost ? 28 : 32)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(compact ? "轮播图文工坊" : "小红书 / IG 多页爆款图文工坊")
-                    .font(.system(.headline, design: .rounded).weight(.bold))
+                Text(compact || embeddedHost ? "轮播图文工坊" : "小红书 / IG 多页爆款图文工坊")
+                    .font(.system(embeddedHost ? .subheadline : .headline, design: .rounded).weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
-                Text("\(deck.aspectRatio.shortLabel) · \(deck.aspectRatio.resolutionBadge) · 共 \(deck.slides.count) 页")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !embeddedHost {
+                    Text("\(deck.aspectRatio.shortLabel) · \(deck.aspectRatio.resolutionBadge) · 共 \(deck.slides.count) 页")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 6)
@@ -1215,7 +1248,7 @@ struct SocialCarouselStudioView: View {
             Button {
                 regenerateCurrentSource()
             } label: {
-                Label(compact ? "重拆" : "一键重拆", systemImage: "wand.and.stars")
+                Label(compact || embeddedHost ? "重拆" : "一键重拆", systemImage: "wand.and.stars")
                     .font(.caption.weight(.semibold))
                     .frame(minHeight: btnHeight)
             }
@@ -1223,23 +1256,25 @@ struct SocialCarouselStudioView: View {
             .controlSize(.small)
             .fixedSize()
 
-            Button {
-                captionTask?.cancel()
-                SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
-            } label: {
-                Text("完成")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: btnHeight)
+            if !embeddedHost {
+                Button {
+                    captionTask?.cancel()
+                    SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
+                } label: {
+                    Text("完成")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: btnHeight)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("完成并关闭轮播图文工坊")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .fixedSize()
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("完成并关闭轮播图文工坊")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, embeddedHost ? 6 : 10)
         .background(.bar)
         .kownEraseToAnyView()
     }
@@ -1247,137 +1282,133 @@ struct SocialCarouselStudioView: View {
     // MARK: - Duo 三形态自适应主体
 
     private var adaptiveBodyContent: AnyView {
-        let metrics = layoutMetrics
+        let mode = resolvedSplitMode
         let resolved = resolvedOutput
 
-        switch metrics.mode {
-        case .outerStacked:
+        if mode.isSingleColumn {
             // 结构保持稳定（预览条 / 大预览均为可选分支），软键盘弹起切换时编辑区身份不变、不丢输入焦点。
             let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
                 usesCompactLayout: true,
                 keyboardVisible: isSoftKeyboardVisible,
                 userCollapsed: userCollapsedPreview
             )
-            return AnyView(
-                VStack(spacing: 0) {
-                    if collapsed {
-                        carouselMiniPreviewStrip(deck: resolved.deck)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                        Divider()
-                    }
-                    ScrollView {
-                        VStack(spacing: 14) {
-                            if !collapsed {
-                                SocialWorkshopCollapsePreviewButton(
-                                    tint: SocialCarouselThemePalette.palette(for: deck.theme).accent
-                                ) {
-                                    withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
-                                }
-                                SocialCarouselPreviewStageView(
-                                    displayDeck: resolved.deck,
-                                    sanitizationReport: resolved.report,
-                                    currentIndex: $currentSlideIndex,
-                                    compactMode: true,
-                                    onAddSlide: addNewSlide,
-                                    onDuplicateSlide: duplicateCurrentSlide,
-                                    onDeleteSlide: deleteCurrentSlide,
-                                    onMoveSlide: moveCurrentSlide
-                                )
-                            }
-                            inspectorPanel(report: resolved.report)
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 16)
-                        }
-                        .padding(.top, collapsed ? 12 : 4)
-                    }
-                    .kownSocialScrollKeyboardDismiss()
-                }
-                .animation(.easeInOut(duration: 0.22), value: collapsed)
-                .kownEraseToAnyView()
-            )
-
-        case .innerDualPane:
-            let leftW = metrics.previewColumnWidth ?? 360
-            let rightW = metrics.editorColumnWidth ?? 360
-            return AnyView(
-                HStack(spacing: 0) {
-                    ScrollView {
-                        SocialCarouselPreviewStageView(
-                            displayDeck: resolved.deck,
-                            sanitizationReport: resolved.report,
-                            currentIndex: $currentSlideIndex,
-                            compactMode: false,
-                            onAddSlide: addNewSlide,
-                            onDuplicateSlide: duplicateCurrentSlide,
-                            onDeleteSlide: deleteCurrentSlide,
-                            onMoveSlide: moveCurrentSlide
-                        )
-                        .padding(.vertical, 12)
-                    }
-                    .frame(width: leftW)
-                    .kownEraseToAnyView()
-
-                    // 7.6" 内屏中央 24pt 折痕安全槽
-                    ZStack {
-                        Color.platformWindowBackground
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(width: 1)
-                            .padding(.vertical, 20)
-                    }
-                    .frame(width: metrics.hingeGutter)
-
-                    ScrollView {
-                        inspectorPanel(report: resolved.report)
-                            .padding(14)
-                    }
-                    .frame(width: rightW)
-                    .kownEraseToAnyView()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .kownEraseToAnyView()
-            )
-
-        case .desktopWide:
-            let editorW = metrics.editorColumnWidth ?? 400
-            return AnyView(
-                HStack(spacing: 0) {
-                    ScrollView {
-                        SocialCarouselPreviewStageView(
-                            displayDeck: resolved.deck,
-                            sanitizationReport: resolved.report,
-                            currentIndex: $currentSlideIndex,
-                            compactMode: false,
-                            onAddSlide: addNewSlide,
-                            onDuplicateSlide: duplicateCurrentSlide,
-                            onDeleteSlide: deleteCurrentSlide,
-                            onMoveSlide: moveCurrentSlide
-                        )
-                        .padding(.vertical, 16)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .kownEraseToAnyView()
-
+            return VStack(spacing: 0) {
+                if collapsed {
+                    carouselMiniPreviewStrip(deck: resolved.deck)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                     Divider()
-
-                    ScrollView {
-                        inspectorPanel(report: resolved.report)
-                            .padding(18)
-                    }
-                    .frame(width: editorW)
-                    .kownEraseToAnyView()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .kownEraseToAnyView()
-            )
+                ScrollView {
+                    VStack(spacing: 14) {
+                        if !collapsed {
+                            SocialWorkshopCollapsePreviewButton(
+                                tint: SocialCarouselThemePalette.palette(for: deck.theme).accent
+                            ) {
+                                withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
+                            }
+                            SocialCarouselPreviewStageView(
+                                displayDeck: resolved.deck,
+                                sanitizationReport: resolved.report,
+                                currentIndex: $currentSlideIndex,
+                                compactMode: true,
+                                onAddSlide: addNewSlide,
+                                onDuplicateSlide: duplicateCurrentSlide,
+                                onDeleteSlide: deleteCurrentSlide,
+                                onMoveSlide: moveCurrentSlide
+                            )
+                        }
+                        inspectorPanel(report: resolved.report)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 16)
+                    }
+                    .padding(.top, collapsed ? 12 : 4)
+                }
+                .kownSocialScrollKeyboardDismiss()
+                .kownSocialReclaimOuterStatusColumn()
+            }
+            .animation(.easeInOut(duration: 0.22), value: collapsed)
+            .kownEraseToAnyView()
         }
+
+        let isHorizontalCrease = mode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
+
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = mode { return w }
+            return nil
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = mode { return h }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch mode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
+            }
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = mode { return h }
+            return nil
+        }()
+
+        return stackLayout {
+            ScrollView {
+                SocialCarouselPreviewStageView(
+                    displayDeck: resolved.deck,
+                    sanitizationReport: resolved.report,
+                    currentIndex: $currentSlideIndex,
+                    compactMode: isHorizontalCrease,
+                    onAddSlide: addNewSlide,
+                    onDuplicateSlide: duplicateCurrentSlide,
+                    onDeleteSlide: deleteCurrentSlide,
+                    onMoveSlide: moveCurrentSlide
+                )
+                .padding(.vertical, 12)
+            }
+            .frame(width: leftW, height: upperH)
+            .frame(
+                maxWidth: leftW == nil ? .infinity : nil,
+                maxHeight: upperH == nil ? .infinity : nil
+            )
+            .kownEraseToAnyView()
+
+            switch mode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
+                Divider()
+            case .singleColumn:
+                EmptyView()
+            }
+
+            ScrollView {
+                inspectorPanel(report: resolved.report)
+                    .padding(14)
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .frame(width: rightW, height: lowerH)
+            .frame(
+                maxWidth: rightW == nil ? .infinity : nil,
+                maxHeight: lowerH == nil ? .infinity : nil
+            )
+            .kownEraseToAnyView()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .kownEraseToAnyView()
     }
 
     /// 外屏紧凑态顶部固定的实时迷你预览横条（当前页缩略图 + 页码 + 展开大图）。
     private func carouselMiniPreviewStrip(deck displayDeck: SocialCarouselDeck) -> AnyView {
         let index = min(max(0, currentSlideIndex), max(0, displayDeck.slides.count - 1))
         let canvas = displayDeck.aspectRatio.pointSize
-        let scale = SocialWorkshopPreviewStripSpec.thumbnailScale(canvasSize: canvas)
+        let thumbMaxH = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight(keyboardVisible: isSoftKeyboardVisible)
+        let scale = SocialWorkshopPreviewStripSpec.thumbnailScale(canvasSize: canvas, maxHeight: thumbMaxH)
         let thumbnail: AnyView
         if displayDeck.slides.indices.contains(index) {
             thumbnail = SocialCarouselSlideCanvasView(
@@ -1398,7 +1429,8 @@ struct SocialCarouselStudioView: View {
             thumbnail: thumbnail,
             title: "实时预览 · 第 \(index + 1)/\(max(1, displayDeck.slides.count)) 页",
             subtitle: isSoftKeyboardVisible ? "边打字边看效果，收起键盘恢复大图" : "已收起预览，点右侧按钮恢复大图",
-            tint: SocialCarouselThemePalette.palette(for: displayDeck.theme).accent
+            tint: SocialCarouselThemePalette.palette(for: displayDeck.theme).accent,
+            isKeyboardCompact: isSoftKeyboardVisible
         ) {
             withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
         }
@@ -1537,30 +1569,44 @@ struct SocialCarouselStudioView: View {
     }
 
     private var exportImageButtons: some View {
-        HStack(spacing: 8) {
-            Button {
-                performCopyCurrentSlideAction()
-            } label: {
-                Label("复制当前页 3× PNG", systemImage: "photo.on.rectangle")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .disabled(isExporting || deck.slides.isEmpty)
+        let copySingleBtn = Button {
+            performCopyCurrentSlideAction()
+        } label: {
+            Label("复制当前页 3× PNG", systemImage: "photo.on.rectangle")
+                .font(.caption.weight(.semibold))
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isExporting || deck.slides.isEmpty)
+        .kownEraseToAnyView()
 
-            Button {
-                performBatchExportAction()
-            } label: {
-                #if os(macOS)
-                Label("批量导出整套 \(deck.slides.count) 张 3× PNG…", systemImage: "square.and.arrow.down.on.square.fill")
-                    .font(.subheadline.weight(.bold))
-                #else
-                Label("批量分享 \(deck.slides.count) 张 3× PNG", systemImage: "square.and.arrow.up.on.square.fill")
-                    .font(.subheadline.weight(.bold))
-                #endif
+        let batchBtn = Button {
+            performBatchExportAction()
+        } label: {
+            #if os(macOS)
+            Label("批量导出整套 \(deck.slides.count) 张 3× PNG…", systemImage: "square.and.arrow.down.on.square.fill")
+                .font(.subheadline.weight(.bold))
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+            #else
+            Label("批量分享 \(deck.slides.count) 张 3× PNG", systemImage: "square.and.arrow.up.on.square.fill")
+                .font(.subheadline.weight(.bold))
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+            #endif
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(SocialCarouselThemePalette.palette(for: deck.theme).accent)
+        .disabled(isExporting || deck.slides.isEmpty)
+        .kownDuoShareAnchor(shareAnchor)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                copySingleBtn
+                batchBtn
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SocialCarouselThemePalette.palette(for: deck.theme).accent)
-            .disabled(isExporting || deck.slides.isEmpty)
+            VStack(alignment: .leading, spacing: 6) {
+                batchBtn
+                copySingleBtn
+            }
         }
         .kownEraseToAnyView()
     }
@@ -1801,7 +1847,12 @@ struct SocialCarouselStudioView: View {
                 if !captionText.isEmpty {
                     items.append(captionText)
                 }
-                shareActivityItems = SocialCarouselSharePayload(items: items)
+                DuoAnchoredSharePresenter.present(
+                    items: items,
+                    from: shareAnchor,
+                    hingeRectInWindow: duoViewport.hingeRectInViewport,
+                    cleanupURLs: artifact.imageURLs
+                )
                 showFeedback("已渲染 \(artifact.imageURLs.count) 张 3× 高清 PNG，可批量保存相册或分享", isError: false)
             } catch {
                 isExporting = false
@@ -1842,8 +1893,10 @@ private struct SocialCarouselPreviewStageView: View {
 
     private var previewScale: CGFloat {
         let pointSize = displayDeck.aspectRatio.pointSize
-        let maxDisplayWidth = max(220, min(stageWidth - (compactMode ? 32 : 84), compactMode ? 330 : 410))
-        let maxDisplayHeight: CGFloat = compactMode ? 390 : 510
+        let navAndPaddingAllowance: CGFloat = compactMode ? 28 : 112
+        let availableW = max(180, stageWidth - navAndPaddingAllowance)
+        let maxDisplayWidth = min(availableW, compactMode ? 330 : 410)
+        let maxDisplayHeight: CGFloat = compactMode ? 340 : 510
         let scaleW = maxDisplayWidth / max(1, pointSize.width)
         let scaleH = maxDisplayHeight / max(1, pointSize.height)
         return min(1.0, scaleW, scaleH)
@@ -1958,11 +2011,14 @@ private struct SocialCarouselPreviewStageView: View {
     }
 
     private func pageNavButton(symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let hitSide = iPhoneDuoChromeMetrics.headerButtonSide
+        return Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .bold))
                 .frame(width: 30, height: 30)
                 .background(Color.platformControlBackground, in: Circle())
+                .frame(width: hitSide, height: hitSide)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -2005,45 +2061,54 @@ private struct SocialCarouselPreviewStageView: View {
                 .padding(.vertical, 2)
             }
 
-            HStack(spacing: 6) {
-                Button { onMoveSlide(-1) } label: {
-                    Image(systemName: "arrow.left")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(safeIndex <= 0)
+            ScrollView(.horizontal, showsIndicators: false) {
+                let minTouch = iPhoneDuoChromeMetrics.findControlButtonSide
+                HStack(spacing: 6) {
+                    Button { onMoveSlide(-1) } label: {
+                        Image(systemName: "arrow.left")
+                            .frame(minWidth: minTouch - 12, minHeight: minTouch - 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(safeIndex <= 0)
+                    .accessibilityLabel("向前移动当前页")
 
-                Button { onMoveSlide(1) } label: {
-                    Image(systemName: "arrow.right")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(safeIndex >= displayDeck.slides.count - 1)
+                    Button { onMoveSlide(1) } label: {
+                        Image(systemName: "arrow.right")
+                            .frame(minWidth: minTouch - 12, minHeight: minTouch - 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(safeIndex >= displayDeck.slides.count - 1)
+                    .accessibilityLabel("向后移动当前页")
 
-                Spacer(minLength: 4)
+                    Button { onDuplicateSlide() } label: {
+                        Label("复制页", systemImage: "plus.square.on.square")
+                            .font(.caption2.weight(.semibold))
+                            .frame(minHeight: minTouch - 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(displayDeck.slides.count >= SocialCarouselDeck.maximumAutoSlideCount)
 
-                Button { onDuplicateSlide() } label: {
-                    Label("复制页", systemImage: "plus.square.on.square")
-                        .font(.caption2.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(displayDeck.slides.count >= SocialCarouselDeck.maximumAutoSlideCount)
+                    Button { onAddSlide() } label: {
+                        Label("加一页", systemImage: "plus")
+                            .font(.caption2.weight(.semibold))
+                            .frame(minHeight: minTouch - 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(displayDeck.slides.count >= SocialCarouselDeck.maximumAutoSlideCount)
 
-                Button { onAddSlide() } label: {
-                    Label("加一页", systemImage: "plus")
-                        .font(.caption2.weight(.semibold))
+                    Button(role: .destructive) { onDeleteSlide() } label: {
+                        Image(systemName: "trash")
+                            .frame(minWidth: minTouch - 12, minHeight: minTouch - 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(displayDeck.slides.count <= 1)
+                    .accessibilityLabel("删除当前页")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(displayDeck.slides.count >= SocialCarouselDeck.maximumAutoSlideCount)
-
-                Button(role: .destructive) { onDeleteSlide() } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(displayDeck.slides.count <= 1)
             }
         }
         .kownEraseToAnyView()
@@ -2581,24 +2646,6 @@ private struct SocialCarouselCaptionEditorPanel: View {
         newHashtagInput = ""
     }
 }
-
-#if os(iOS)
-private struct SocialCarouselSharePayload: Identifiable {
-    let id = UUID()
-    let items: [Any]
-}
-
-private struct SocialCarouselActivitySheet: UIViewControllerRepresentable {
-    let activityItems: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-#endif
-
 
 // MARK: - 3× 批量高清 PNG 渲染与跨平台导出器 (SocialCarouselExporter)
 

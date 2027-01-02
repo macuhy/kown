@@ -7,6 +7,17 @@ enum MarkdownLayoutMetrics {
     /// Duo 外屏（~466pt 扣边距）或内屏双列并排单卡（~280–360pt）低于此阈值走窄列排版。
     static let narrowColumnMaximumWidth: CGFloat = 420
 
+    /// 解析有效列宽：优先采用网格注入的 `panelColumnWidth`（多模型双列单卡），回退到 `chatColumnWidth`。
+    static func effectiveColumnWidth(
+        panelColumnWidth: CGFloat,
+        chatColumnWidth: CGFloat
+    ) -> CGFloat {
+        if panelColumnWidth.isFinite, panelColumnWidth > 0 {
+            return panelColumnWidth
+        }
+        return chatColumnWidth
+    }
+
     static func isNarrowColumn(
         columnWidth: CGFloat,
         horizontalSizeClass: UserInterfaceSizeClass?
@@ -16,6 +27,29 @@ enum MarkdownLayoutMetrics {
             return true
         }
         return false
+    }
+
+    static func isNarrowColumn(
+        panelColumnWidth: CGFloat,
+        chatColumnWidth: CGFloat,
+        horizontalSizeClass: UserInterfaceSizeClass?
+    ) -> Bool {
+        isNarrowColumn(
+            columnWidth: effectiveColumnWidth(panelColumnWidth: panelColumnWidth, chatColumnWidth: chatColumnWidth),
+            horizontalSizeClass: horizontalSizeClass
+        )
+    }
+
+    /// 窄卡代码块顶栏多操作按钮时，次要按钮（源码/预览）自动图标化以防爆行。
+    static func usesCompactCodeHeaderButtons(isNarrow: Bool, actionButtonCount: Int) -> Bool {
+        isNarrow && actionButtonCount >= 2
+    }
+
+    /// 代码块/公式块复制按钮文案：窄卡多按钮时缩短为「复制」，避免与语言标签冲突。
+    static func codeCopyTitle(copied: Bool, isFormula: Bool, isCompact: Bool) -> String {
+        if copied { return "已复制" }
+        if isFormula && !isCompact { return "复制公式" }
+        return "复制"
     }
 
     static func paragraphLineSpacingScale(isNarrow: Bool) -> CGFloat {
@@ -275,11 +309,19 @@ struct MarkdownText: View {
     var selectable: Bool = true
 
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.panelColumnWidth) private var panelColumnWidth
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var effectiveColumnWidth: CGFloat {
+        MarkdownLayoutMetrics.effectiveColumnWidth(
+            panelColumnWidth: panelColumnWidth,
+            chatColumnWidth: chatColumnWidth
+        )
+    }
 
     private var isNarrow: Bool {
         MarkdownLayoutMetrics.isNarrowColumn(
-            columnWidth: chatColumnWidth,
+            columnWidth: effectiveColumnWidth,
             horizontalSizeClass: horizontalSizeClass
         )
     }
@@ -314,8 +356,12 @@ private struct StreamingMarkdownText: View {
     let isNarrow: Bool
     /// 节流快照:每 ~200ms 取一次 text,把"每 chunk 重 parse 整段"(O(N²))降为按时间节流。
     @State private var snapshot: String = ""
-    /// 对 snapshot 做完 stylizeMathForDisplay+balancedFences 的结果,**只在快照更新时**(onAppear/onReceive)算一次。
-    @State private var styledSnapshot: String = ""
+    /// 已闭合且遇到 `\n\n` 的稳定前缀：仅在段落完结时更新一次，避免每次 200ms 整文重解析。
+    @State private var frozenPrefix: String = ""
+    @State private var styledFrozenPrefix: String = ""
+    /// 当前仍在增长的尾部活跃块：每 ~200ms 仅增量重解析此小段。
+    @State private var activeTail: String = ""
+    @State private var styledActiveTail: String = ""
     private let tick = Timer.publish(every: 0.20, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -325,25 +371,77 @@ private struct StreamingMarkdownText: View {
                 MarkdownRawTextView(source: src, selectable: false, isNarrow: isNarrow)
                     .equatable()
             } else {
-                // 节流快照 + 数学样式 + 补全未闭合代码围栏;不开 textSelection 更轻。
-                MarkdownRenderView(
-                    source: styledSnapshot.isEmpty ? MD.balancedFences(MD.stylizeMathForDisplay(src)) : styledSnapshot,
-                    selectable: false,
-                    isNarrow: isNarrow
-                )
-                .equatable()
+                streamingBlocksView(fallbackSource: src)
             }
         }
         .onAppear { commitSnapshot(text) }
         .onReceive(tick) { _ in if snapshot != text { commitSnapshot(text) } }
     }
 
-    /// 推进快照并同步重算转换结果(仅在事件回调里,不在 body 内改 @State)。
+    @ViewBuilder
+    private func streamingBlocksView(fallbackSource: String) -> some View {
+        if !styledFrozenPrefix.isEmpty && !styledActiveTail.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                MarkdownRenderView(
+                    source: styledFrozenPrefix,
+                    selectable: false,
+                    isNarrow: isNarrow,
+                    isStreaming: true
+                )
+                .equatable()
+                MarkdownRenderView(
+                    source: styledActiveTail,
+                    selectable: false,
+                    isNarrow: isNarrow,
+                    isStreaming: true
+                )
+                .equatable()
+            }
+        } else if !styledFrozenPrefix.isEmpty {
+            MarkdownRenderView(
+                source: styledFrozenPrefix,
+                selectable: false,
+                isNarrow: isNarrow,
+                isStreaming: true
+            )
+            .equatable()
+        } else {
+            let tailSource = styledActiveTail.isEmpty
+                ? MD.balancedFences(MD.stylizeMathForDisplay(fallbackSource))
+                : styledActiveTail
+            MarkdownRenderView(
+                source: tailSource,
+                selectable: false,
+                isNarrow: isNarrow,
+                isStreaming: true
+            )
+            .equatable()
+        }
+    }
+
+    /// 推进快照并增量更新稳定前缀与活跃尾部(仅在事件回调里,不在 body 内改 @State)。
     private func commitSnapshot(_ newText: String) {
         snapshot = newText
-        styledSnapshot = MD.isLonger(newText, than: MD.maxLiveChars)
-            ? ""    // 超长走 rawText,不需要 styled
-            : MD.balancedFences(MD.stylizeMathForDisplay(newText))
+        if MD.isLonger(newText, than: MD.maxLiveChars) {
+            frozenPrefix = ""
+            styledFrozenPrefix = ""
+            activeTail = ""
+            styledActiveTail = ""
+            return
+        }
+        let split = MD.splitStreamingPrefix(newText)
+        if split.frozenPrefix != frozenPrefix {
+            frozenPrefix = split.frozenPrefix
+            styledFrozenPrefix = split.frozenPrefix.isEmpty
+                ? ""
+                : MD.stylizeMathForDisplay(split.frozenPrefix)
+        }
+        if split.activeTail != activeTail || (styledActiveTail.isEmpty && !split.activeTail.isEmpty) {
+            activeTail = split.activeTail
+            styledActiveTail = split.activeTail.isEmpty
+                ? ""
+                : MD.balancedFences(MD.stylizeMathForDisplay(split.activeTail))
+        }
     }
 }
 
@@ -353,9 +451,10 @@ private struct MarkdownRenderView: View, Equatable {
     let source: String
     let selectable: Bool
     let isNarrow: Bool
+    var isStreaming: Bool = false
 
     var body: some View {
-        MD.rendered(for: source, selectable: selectable, isNarrow: isNarrow)
+        MD.rendered(for: source, selectable: selectable, isNarrow: isNarrow, isStreaming: isStreaming)
     }
 }
 
@@ -379,6 +478,80 @@ enum MD {
     static let maxSelectableChars = 12_000
     /// 防失控:超长回答即使已完成也只渲 raw,绝不进 anchor/布局重路径(历史上撑出无限布局循环 + 14GB)。
     static let maxFinishedChars = 40000
+
+    /// 流式前缀块切分：找到最后一个「围栏与块级公式均已闭合，且遇到 `\n\n`」的安全边界，
+    /// 拆分为稳定 `frozenPrefix` 与增长中 `activeTail`，避免每次 200ms 整文重建 AST。
+    nonisolated static func splitStreamingPrefix(_ text: String) -> (frozenPrefix: String, activeTail: String) {
+        guard text.contains("\n\n") else { return ("", text) }
+
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 3
+        var inDollarMath = false
+        var inBracketMath = false
+
+        var lastSafePrefixEnd: String.Index?
+        var lastSafeTailStart: String.Index?
+
+        var lineStart = text.startIndex
+        var previousLineWasBlank = false
+        var previousNonBlankEnd = text.startIndex
+
+        while lineStart < text.endIndex {
+            let lineBreak = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex
+            let rawLine = text[lineStart..<lineBreak]
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let nextLineStart = lineBreak < text.endIndex ? text.index(after: lineBreak) : text.endIndex
+
+            if trimmed.isEmpty {
+                if !inFence && !inDollarMath && !inBracketMath && !previousLineWasBlank && previousNonBlankEnd > text.startIndex {
+                    lastSafePrefixEnd = previousNonBlankEnd
+                    lastSafeTailStart = nextLineStart
+                }
+                previousLineWasBlank = true
+            } else {
+                previousLineWasBlank = false
+                if !inFence {
+                    if let first = trimmed.first, first == "`" || first == "~" {
+                        let count = trimmed.prefix(while: { $0 == first }).count
+                        if count >= 3 {
+                            inFence = true
+                            fenceChar = first
+                            fenceLen = count
+                        }
+                    } else {
+                        if trimmed == "$$" {
+                            inDollarMath.toggle()
+                        } else if trimmed.hasPrefix("$$"), !trimmed.dropFirst(2).contains("$$") {
+                            inDollarMath = true
+                        } else if inDollarMath, trimmed.hasSuffix("$$") {
+                            inDollarMath = false
+                        }
+                        if trimmed == "\\[" || (trimmed.hasPrefix("\\[") && !trimmed.contains("\\]")) {
+                            inBracketMath = true
+                        } else if inBracketMath, trimmed.contains("\\]") {
+                            inBracketMath = false
+                        }
+                    }
+                } else {
+                    let count = trimmed.prefix(while: { $0 == fenceChar }).count
+                    if count >= fenceLen && trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty {
+                        inFence = false
+                    }
+                }
+                previousNonBlankEnd = lineBreak
+            }
+
+            lineStart = nextLineStart
+        }
+
+        guard let prefixEnd = lastSafePrefixEnd, let tailStart = lastSafeTailStart else {
+            return ("", text)
+        }
+        let prefix = String(text[..<prefixEnd])
+        let tail = tailStart < text.endIndex ? String(text[tailStart...]) : ""
+        return (prefix, tail)
+    }
 
     static func isLonger(_ text: String, than limit: Int) -> Bool {
         guard let idx = text.index(text.startIndex, offsetBy: limit, limitedBy: text.endIndex) else {
@@ -460,16 +633,19 @@ enum MD {
     }
 
     /// `selectable` 只在完成态开启;流式期间关闭,避免高频刷新时选择层反复重布局。
+    /// `isStreaming == true` 时跳过写入全局静态缓存表，防止流式瞬态前缀驱逐历史卡缓存。
     @ViewBuilder
-    static func rendered(for src: String, selectable: Bool, isNarrow: Bool = false) -> some View {
-        let prepared = linkifiedMarkdownCached(src)
+    static func rendered(for src: String, selectable: Bool, isNarrow: Bool = false, isStreaming: Bool = false) -> some View {
+        let prepared = linkifiedMarkdownCached(src, cacheResult: !isStreaming)
         let fencedBlocks = extractFencedBlocks(from: prepared)
-        let view = StructuredText(markdown: prepared)
+        let base = StructuredText(markdown: prepared)
             .textual.structuredTextStyle(.gitHub)
             .textual.inlineStyle(kownInlineStyle)
             .textual.paragraphStyle(KownParagraphStyle(isNarrow: isNarrow))
             .textual.codeBlockStyle(KownTextualCodeBlockStyle(isNarrow: isNarrow, interactive: true))
             .textual.blockQuoteStyle(KownBlockQuoteStyle(isNarrow: isNarrow))
+            .kownEraseToAnyView()
+        let styled = base
             .textual.tableStyle(KownTableStyle(isNarrow: isNarrow))
             .textual.tableCellStyle(KownTableCellStyle(isNarrow: isNarrow))
             .textual.mathProperties(
@@ -480,12 +656,14 @@ enum MD {
             )
             .textual.overflowMode(.scroll)
             .environment(\.markdownFencedBlocks, fencedBlocks)
+            .kownEraseToAnyView()
+        let sized = styled
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         if selectable {
-            view.textual.textSelection(.enabled)
+            sized.textual.textSelection(.enabled)
         } else {
-            view
+            sized
         }
     }
 
@@ -541,12 +719,22 @@ enum MD {
     /// 只处理无代码块/表格/任务列表的轻量正文,避免误改代码块里的 URL。
     private static var linkifiedMarkdownMemo: [String: String] = [:]
 
-    private static func linkifiedMarkdownCached(_ s: String) -> String {
-        if hasBlockLevelExtras(s) { return s }
+    static var linkifiedMarkdownMemoCountForTesting: Int { linkifiedMarkdownMemo.count }
+    static var blockExtrasMemoCountForTesting: Int { blockExtrasMemo.count }
+
+    static func resetMemoCachesForTesting() {
+        linkifiedMarkdownMemo.removeAll(keepingCapacity: false)
+        blockExtrasMemo.removeAll(keepingCapacity: false)
+    }
+
+    static func linkifiedMarkdownCached(_ s: String, cacheResult: Bool = true) -> String {
+        if hasBlockLevelExtras(s, cacheResult: cacheResult) { return s }
         if let cached = linkifiedMarkdownMemo[s] { return cached }
         let result = linkify(s)
-        if linkifiedMarkdownMemo.count >= 128 { linkifiedMarkdownMemo.removeAll(keepingCapacity: true) }
-        linkifiedMarkdownMemo[s] = result
+        if cacheResult {
+            if linkifiedMarkdownMemo.count >= 128 { linkifiedMarkdownMemo.removeAll(keepingCapacity: true) }
+            linkifiedMarkdownMemo[s] = result
+        }
         return result
     }
 
@@ -608,12 +796,14 @@ enum MD {
     private static var blockExtrasMemo: [Int: Bool] = [:]
 
     /// 含代码块 / 表格 / 任务列表时不做裸 URL linkify,避免误改 block 内源码。
-    static func hasBlockLevelExtras(_ text: String) -> Bool {
+    static func hasBlockLevelExtras(_ text: String, cacheResult: Bool = true) -> Bool {
         let key = text.hashValue
         if let cached = blockExtrasMemo[key] { return cached }
         let result = computeHasBlockLevelExtras(text)
-        if blockExtrasMemo.count >= 128 { blockExtrasMemo.removeAll(keepingCapacity: true) }
-        blockExtrasMemo[key] = result
+        if cacheResult {
+            if blockExtrasMemo.count >= 128 { blockExtrasMemo.removeAll(keepingCapacity: true) }
+            blockExtrasMemo[key] = result
+        }
         return result
     }
 
@@ -890,8 +1080,27 @@ private struct KownTextualCodeBlock: View {
         .textual.blockSpacing(.fontScaled(top: 0.55, bottom: 0.65))
     }
 
+    private var actionButtonCount: Int {
+        guard interactive else { return 0 }
+        var count = 1 // copyButton
+        if (isFormula && resolvedCode != nil) || extendedDataKind != nil {
+            count += 1
+        }
+        if runnableLang != nil && resolvedCode != nil {
+            count += 1
+        }
+        return count
+    }
+
+    private var usesCompactActionButtons: Bool {
+        MarkdownLayoutMetrics.usesCompactCodeHeaderButtons(
+            isNarrow: isNarrow,
+            actionButtonCount: actionButtonCount
+        )
+    }
+
     private var headerBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: isNarrow ? 4 : 6) {
             Image(systemName: isFormula ? "function" : (extendedDataKind?.symbol ?? "chevron.left.forwardslash.chevron.right"))
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(isFormula ? Color.accentColor : Color.secondary)
@@ -900,37 +1109,48 @@ private struct KownTextualCodeBlock: View {
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(isFormula ? Color.accentColor : Color.secondary)
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(0)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
-            if interactive, isFormula, resolvedCode != nil {
-                togglePillButton(
-                    title: showFormulaSource ? "渲染" : "源码",
-                    icon: showFormulaSource ? "function" : "curlybraces"
-                ) {
-                    withAnimation(.easeInOut(duration: 0.14)) { showFormulaSource.toggle() }
+            HStack(spacing: isNarrow ? 2 : 6) {
+                if interactive, isFormula, resolvedCode != nil {
+                    togglePillButton(
+                        title: showFormulaSource ? "渲染" : "源码",
+                        icon: showFormulaSource ? "function" : "curlybraces",
+                        iconOnly: usesCompactActionButtons
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.14)) { showFormulaSource.toggle() }
+                    }
+                }
+
+                if interactive, extendedDataKind != nil {
+                    togglePillButton(
+                        title: showDataPreview ? "源码" : "预览",
+                        icon: showDataPreview ? "doc.plaintext" : "chart.bar.xaxis",
+                        iconOnly: usesCompactActionButtons
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.14)) { showDataPreview.toggle() }
+                    }
+                }
+
+                if interactive, let lang = runnableLang, let code = resolvedCode {
+                    runButton(language: lang, code: code)
+                }
+
+                if interactive {
+                    copyButton
                 }
             }
-
-            if interactive, extendedDataKind != nil {
-                togglePillButton(
-                    title: showDataPreview ? "源码" : "预览",
-                    icon: showDataPreview ? "doc.plaintext" : "chart.bar.xaxis"
-                ) {
-                    withAnimation(.easeInOut(duration: 0.14)) { showDataPreview.toggle() }
-                }
-            }
-
-            if interactive, let lang = runnableLang, let code = resolvedCode {
-                runButton(language: lang, code: code)
-            }
-
-            if interactive {
-                copyButton
-            }
+            .layoutPriority(1)
         }
         .padding(.horizontal, isNarrow ? 10 : 12)
+        #if os(iOS)
+        .padding(.vertical, 0)
+        #else
         .padding(.vertical, 6)
+        #endif
         .background(
             isFormula
                 ? Color.accentColor.opacity(isDark ? 0.12 : 0.07)
@@ -938,22 +1158,33 @@ private struct KownTextualCodeBlock: View {
         )
     }
 
-    private func togglePillButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func togglePillButton(title: String, icon: String, iconOnly: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 3) {
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 10.5, weight: .semibold))
+                if !iconOnly {
+                    Text(title)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
             .foregroundStyle(Color.secondary)
-            .padding(.horizontal, 7)
+            .padding(.horizontal, iconOnly ? 8 : 7)
             .padding(.vertical, 4)
-            .frame(minHeight: isNarrow ? 30 : 24)
+            .frame(minHeight: isNarrow ? 28 : 24)
             .background(Color.secondary.opacity(isDark ? 0.16 : 0.09), in: Capsule())
+            #if os(iOS)
+            .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.chipHeight ?? 44)
+            .contentShape(Rectangle())
+            #else
             .contentShape(Capsule())
+            #endif
         }
         .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
     }
 
     private func runButton(language: String, code: String) -> some View {
@@ -970,16 +1201,23 @@ private struct KownTextualCodeBlock: View {
                     .font(.system(size: 9.5, weight: .bold))
                 Text(isRunning ? "停止" : "运行")
                     .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize()
             }
             .foregroundStyle(isRunning ? Color.orange : Color.accentColor)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .frame(minHeight: isNarrow ? 30 : 24)
+            .frame(minHeight: isNarrow ? 28 : 24)
             .background(
                 (isRunning ? Color.orange : Color.accentColor).opacity(isDark ? 0.20 : 0.12),
                 in: Capsule()
             )
+            #if os(iOS)
+            .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.chipHeight ?? 44)
+            .contentShape(Rectangle())
+            #else
             .contentShape(Capsule())
+            #endif
         }
         .buttonStyle(.plain)
         .help(isRunning ? "停止运行" : "在本地沙箱运行代码")
@@ -1001,7 +1239,11 @@ private struct KownTextualCodeBlock: View {
     }
 
     private var copyButton: some View {
-        let copyTitle = copied ? "已复制" : (isFormula ? "复制公式" : "复制")
+        let copyTitle = MarkdownLayoutMetrics.codeCopyTitle(
+            copied: copied,
+            isFormula: isFormula,
+            isCompact: usesCompactActionButtons
+        )
         return Button {
             if isFormula, let rawLatex = resolvedCode {
                 Platform.copyText(rawLatex)
@@ -1019,16 +1261,23 @@ private struct KownTextualCodeBlock: View {
                     .font(.system(size: 10.5, weight: .semibold))
                 Text(copyTitle)
                     .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize()
             }
             .foregroundStyle(copied ? Color.green : Color.secondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .frame(minHeight: isNarrow ? 30 : 24)
+            .frame(minHeight: isNarrow ? 28 : 24)
             .background(
                 (copied ? Color.green : Color.secondary).opacity(isDark ? 0.18 : 0.10),
                 in: Capsule()
             )
+            #if os(iOS)
+            .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.chipHeight ?? 44)
+            .contentShape(Rectangle())
+            #else
             .contentShape(Capsule())
+            #endif
         }
         .buttonStyle(.plain)
         .help(copied ? "已复制" : (isFormula ? "复制公式" : "复制代码"))

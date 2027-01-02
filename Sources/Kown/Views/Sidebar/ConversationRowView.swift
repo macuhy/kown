@@ -27,9 +27,22 @@ struct ConversationRowView: View {
     var isStreaming: Bool = false
     /// 是否运行在 Duo 外屏抽屉弹窗中(提供更舒展的触控留白)。
     var isDrawerPresentation: Bool = false
+    /// 是否运行在 951×669 书本展开态 463pt 宽侧栏中（展示 2 行摘要、轮次徽章与最多 4 个标签，消除大面积留白）。
+    var isWideSidebar: Bool = false
 
     @State private var confirmPurge = false
     @FocusState private var renameFocused: Bool
+
+    private var summaryLineLimit: Int {
+        ConversationRowPresentationPolicy.summaryLineLimit(
+            isDrawerPresentation: isDrawerPresentation,
+            isWideSidebar: isWideSidebar
+        )
+    }
+
+    private var maxVisibleTagCount: Int {
+        ConversationRowPresentationPolicy.maxVisibleTags(isWideSidebar: isWideSidebar)
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -91,7 +104,7 @@ struct ConversationRowView: View {
                     Text(conversation.lastPromptPreview)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(isDrawerPresentation ? 2 : 1)
+                        .lineLimit(summaryLineLimit)
                 } else if !isRenaming {
                     Text(isStreaming ? "正在流式生成回答…" : "新会话")
                         .font(.caption)
@@ -292,11 +305,29 @@ struct ConversationRowView: View {
     private func metadataRow(showTags: Bool) -> some View {
         HStack(spacing: 6) {
             modePill
+            if ConversationRowPresentationPolicy.showsTurnCountBadge(
+                isWideSidebar: isWideSidebar,
+                turnCount: conversation.turns.count
+            ) {
+                turnCountPill
+            }
             datePill
             if showTags {
                 tagPills
             }
         }
+    }
+
+    private var turnCountPill: some View {
+        Text("\(conversation.turns.count) 轮")
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.06), in: Capsule())
     }
 
     private var modePill: some View {
@@ -321,7 +352,7 @@ struct ConversationRowView: View {
 
     @ViewBuilder
     private var tagPills: some View {
-        ForEach(conversation.tags.prefix(2), id: \.self) { tag in
+        ForEach(conversation.tags.prefix(maxVisibleTagCount), id: \.self) { tag in
             Text(tag)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -395,5 +426,20 @@ struct SidebarStreamingPill: View {
                 .strokeBorder(tint.opacity(0.24), lineWidth: 1)
         }
         .accessibilityLabel("正在后台流式生成")
+    }
+}
+
+/// 会话行在紧凑侧栏与 951×669 宽侧栏（463pt）下的展示策略（纯值逻辑，便于单元测试验证）。
+enum ConversationRowPresentationPolicy {
+    static func summaryLineLimit(isDrawerPresentation: Bool, isWideSidebar: Bool) -> Int {
+        (isDrawerPresentation || isWideSidebar) ? 2 : 1
+    }
+
+    static func maxVisibleTags(isWideSidebar: Bool) -> Int {
+        isWideSidebar ? 4 : 2
+    }
+
+    static func showsTurnCountBadge(isWideSidebar: Bool, turnCount: Int) -> Bool {
+        isWideSidebar && turnCount > 0
     }
 }

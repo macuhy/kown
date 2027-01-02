@@ -22,8 +22,12 @@ struct MainContentView: View {
     var onLandscapeTrailingMargin: ((CGFloat) -> Void)? = nil
     /// 紧凑壳打开会话列表。系统导航栏藏起来后，入口改画在和卡片对齐的顶栏里。
     var onOpenConversations: () -> Void = {}
+    /// 将空会话页的向导/预览舞台/小程序表单上收到最外层稳定宿主，避免新轮次到达或折展时闪退。
+    var onPresentEmptyStateModal: ((EmptyStateModalRoute) -> Void)? = nil
     /// 正在编辑/重发的历史轮(nil = 未打开)。
     @State private var editRequest: EditTurnRequest?
+    /// macOS / 独立预览降级兜底的空会话页弹窗路由（挂在 MainContentView 根部而非条件分支内）。
+    @State private var localEmptyStateModalRoute: EmptyStateModalRoute? = nil
     /// 会话内查找状态。
     @State private var findQuery: String = ""
     @State private var findIndex: Int = 0
@@ -39,6 +43,8 @@ struct MainContentView: View {
     @Environment(\.duoLayoutContext) private var duoContext
     /// 当前是否激活 7.6" 内屏折痕双栏 Studio 工作台（由 RootView 注入，激活时自动收起左对话列右侧悬浮模式轨）。
     @Environment(\.isDuoWorkbenchSplitActive) private var isDuoWorkbenchSplitActive
+    /// 当前 7.6" 内屏工作台分屏形态（`.none` / `.sideBySide` / `.clamshellTopBottom`），由 RootView 注入。
+    @Environment(\.duoWorkbenchSplitLayout) private var duoWorkbenchSplitLayout
     /// 由 DuoPreviewStage / RootView 注入的视口实时度量（配合 `kown.duoViewport` 命名坐标空间使用）。
     @Environment(\.duoViewportMetrics) private var viewportMetrics
     /// iPhone Duo 折痕双栏 Studio 工作台与外屏展开一键升舱协调器。
@@ -145,17 +151,22 @@ struct MainContentView: View {
                 }
                 // 右侧状态轨够宽时，模式选择改放到轨上。
                 // 紧凑壳从标题下面直接开始。分栏仍留一行和搜索框同高的当前模式，会话卡片才能和介绍卡齐平。
-                if !usesTrailingModeRail {
-                    // 键盘弹起后模式栏和标题行一起让位，键盘收起再回来。
-                    if !collapsesChromeForKeyboard {
-                        mobileModeBar.kownEraseToAnyView()
+                // 键盘弹起且需要折叠顶栏（外屏横屏或 669×951 笔记本下半屏）时一并收起，释放 124pt 给对话。
+                if !collapsesChromeForKeyboard {
+                    if !usesTrailingModeRail {
+                        mobileModeBar
+                            .padding(.trailing, splitModeRailTrailingPadding)
+                            .kownEraseToAnyView()
+                    } else if !usesCompactPhoneChrome {
+                        splitModeStatusRow.kownEraseToAnyView()
                     }
-                } else if !usesCompactPhoneChrome {
-                    splitModeStatusRow.kownEraseToAnyView()
                 }
-                workspacePathBar.kownEraseToAnyView()
+                workspacePathBar
+                    .padding(.trailing, splitModeRailTrailingPadding)
+                    .kownEraseToAnyView()
                 if viewModel.showFind {
                     findBar
+                        .padding(.trailing, splitModeRailTrailingPadding)
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .zIndex(2)
                         .kownEraseToAnyView()
@@ -173,8 +184,17 @@ struct MainContentView: View {
                             chatColumnWidth = width
                         }
                     }
+                    .padding(.trailing, splitModeRailTrailingPadding)
                     .kownEraseToAnyView()
-                mobileComposerDock.kownEraseToAnyView()
+                MainPodcastPlayerDockSlot(
+                    collapsesChrome: collapsesChromeForKeyboard,
+                    horizontalInset: phoneContentInset
+                )
+                .padding(.trailing, splitModeRailTrailingPadding)
+                .kownEraseToAnyView()
+                mobileComposerDock
+                    .padding(.trailing, splitModeRailTrailingPadding)
+                    .kownEraseToAnyView()
             }
             // 列底量在键盘留白之前（命名坐标空间 kown.duoViewport），避免外框底边循环累加。
             .onGeometryChange(for: CGRect.self) { proxy in
@@ -236,8 +256,6 @@ struct MainContentView: View {
             }
             .padding(.leading, leadingMarginBalance)
             .padding(.trailing, trailingMarginBalance)
-            // 分栏右侧空位不够时，对话列再让开模式轨。已经够宽的横屏空位或双栏工作台激活时返回 0。
-            .padding(.trailing, splitModeRailTrailingPadding)
             .kownEraseToAnyView()
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
                 let frame = keyboardFrame(from: notification)
@@ -348,6 +366,7 @@ struct MainContentView: View {
                 .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
                 .presentationContentInteraction(.scrolls)
                 #endif
         }
@@ -364,6 +383,7 @@ struct MainContentView: View {
                 .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
                 .presentationContentInteraction(.scrolls)
                 #endif
         }
@@ -374,6 +394,7 @@ struct MainContentView: View {
                 .presentationSizing(.page)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
                 .presentationContentInteraction(.scrolls)
                 #endif
         }
@@ -392,8 +413,27 @@ struct MainContentView: View {
             .presentationSizing(.page)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(28)
+            .presentationBackground(.regularMaterial)
             .presentationContentInteraction(.scrolls)
             #endif
+        }
+        #if os(iOS)
+        // 移出 usesScrollableSessionActions 条件分支，挂在稳定根部，防止旋转/折展/弹键盘静默销毁操作表。
+        .sheet(isPresented: $showSessionActionsSheet) {
+            sessionActionsSheet
+        }
+        #endif
+        .kownEraseToAnyView()
+        .sheet(item: $localEmptyStateModalRoute) { route in
+            localEmptyStateModalContent(route)
+                #if os(iOS)
+                .presentationDetents([.large])
+                .presentationSizing(.page)
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
+                .presentationContentInteraction(.scrolls)
+                #endif
         }
         .kownEraseToAnyView()
         .alert(viewModel.budgetGate?.isHardLimit == true ? "已超出本月预算上限" : "成本预算提醒", isPresented: Binding( // pragma: allowlist secret
@@ -446,6 +486,17 @@ struct MainContentView: View {
                 duoWorkbench.clearEscalationBanner()
             }
         }
+        .onChange(of: viewModel.dismissAllOverlaysRequest) { _, _ in
+            showBatch = false
+            editRequest = nil
+            glancePosterRequest = nil
+            socialStudioRequest = nil
+            localEmptyStateModalRoute = nil
+            #if os(iOS)
+            showSessionActionsSheet = false
+            #endif
+        }
+        .kownEraseToAnyView()
         // 草稿接力广播下沉到独立叶子视图：每次按键只重算这个无 UI 叶子，不再重算整棵对话页。
         .background { HandoffDraftBroadcasterView(viewModel: viewModel) }
         // 左栏对话里的 `kown-pdf://open?page=N` 引用链接：一键展开 / 恢复 PDF 工作台并跳到第 N 页。
@@ -909,9 +960,6 @@ struct MainContentView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("更多操作")
-                .sheet(isPresented: $showSessionActionsSheet) {
-                    sessionActionsSheet
-                }
             } else {
                 Menu {
                     sessionActionButtons
@@ -938,11 +986,13 @@ struct MainContentView: View {
             }
     }
 
-    /// 先关掉矮窗口的操作列表，再打开下一层，避免两个 sheet 叠在一起。
+    /// 先关掉矮窗口的操作列表，等待退场动画落定再打开下一层，杜绝 0ms 竞态吞弹窗。
     private func runSessionAction(_ action: @escaping () -> Void) {
         if showSessionActionsSheet {
-            showSessionActionsSheet = false
-            DispatchQueue.main.async(execute: action)
+            SheetTransitionCoordinator.dismissThenRun(
+                dismiss: { showSessionActionsSheet = false },
+                followUp: action
+            )
         } else {
             action()
         }
@@ -1059,9 +1109,60 @@ struct MainContentView: View {
         }
         // 外屏横屏这类矮窗口直接拉到最高，导出项少滚一段就能看到。
         .presentationDetents([.large])
+        .presentationSizing(.page)
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(28)
+        .presentationBackground(.regularMaterial)
+        .presentationContentInteraction(.scrolls)
     }
     #endif
+
+    private func presentEmptyStateModal(_ route: EmptyStateModalRoute) {
+        if let onPresentEmptyStateModal {
+            onPresentEmptyStateModal(route)
+        } else {
+            localEmptyStateModalRoute = route
+        }
+    }
+
+    @ViewBuilder
+    private func localEmptyStateModalContent(_ route: EmptyStateModalRoute) -> some View {
+        switch route {
+        case .onboardingWizard:
+            OnboardingWizardView(
+                viewModel: viewModel,
+                onOpenSettings: { showSettings = true },
+                onCompleted: {
+                    let latest = ProviderConfigStore.load()
+                    if viewModel.providers != latest {
+                        viewModel.providers = latest
+                    }
+                }
+            )
+        case .storePreviewStage:
+            StorePreviewStageView(
+                onAskQuestion: { question in
+                    viewModel.prompt = question
+                    focusComposerAfterSample()
+                }
+            )
+        case .miniAppForm(let bot):
+            MiniAppFormLauncherView(persona: bot) { assembled in
+                let scenario = ScenarioTemplate(
+                    id: bot.id.uuidString,
+                    name: bot.name,
+                    icon: bot.iconIsSystemSymbol ? bot.icon : "sparkles",
+                    mode: bot.preferredMode ?? viewModel.currentMode,
+                    systemPrompt: bot.systemPrompt
+                )
+                viewModel.startScenario(mode: scenario.mode, systemPrompt: scenario.systemPrompt)
+                if !assembled.isEmpty {
+                    viewModel.prompt = assembled
+                    focusComposerAfterSample()
+                }
+            }
+        }
+    }
 
     @ViewBuilder
     private func exportMenuItems(conversation conv: Conversation?) -> some View {
@@ -1434,7 +1535,10 @@ struct MainContentView: View {
                     },
                     availableHeight: emptyStateHeightForLayout,
                     personas: viewModel.personaStore.personas,
-                    viewModel: viewModel
+                    viewModel: viewModel,
+                    onPresentOnboardingWizard: { presentEmptyStateModal(.onboardingWizard) },
+                    onPresentStorePreviewStage: { presentEmptyStateModal(.storePreviewStage) },
+                    onPresentMiniAppForm: { bot in presentEmptyStateModal(.miniAppForm(bot)) }
                 )
                 .kownEraseToAnyView()
             }
@@ -1609,25 +1713,14 @@ struct MainContentView: View {
                     Color.clear.frame(height: 12).id(Self.conversationBottomAnchorID)
                 }
                 .scrollPosition(id: $scrolledTurnID, anchor: .top)
-                // 外屏单列 ⇄ 内屏双列切换时锚定既有阅读轮次，避免文本重排导致位置大幅跳偏。
+                // 外屏单列 ⇄ 内屏双列折展与列宽跨档位共享同一去抖恢复函数，杜绝先硬跳再动画重跳的双重跳动。
                 .onChange(of: duoContext.posture) { oldPosture, newPosture in
-                    guard oldPosture != newPosture, let anchorID = scrolledTurnID else { return }
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(anchorID, anchor: .top)
-                    }
+                    guard oldPosture != newPosture else { return }
+                    scheduleReadingAnchorRestore(proxy: proxy)
                 }
-                // 开关侧栏 / 工作台或旋转导致列宽跨档位时，去抖后平滑回到当前阅读轮次。
                 .onChange(of: ChatColumnWidthBucket(width: chatColumnWidth)) { oldBucket, newBucket in
-                    guard ChatColumnWidthBucket.shouldRestoreReadingAnchor(from: oldBucket, to: newBucket),
-                          let anchorID = scrolledTurnID else { return }
-                    widthAnchorRestoreToken &+= 1
-                    let token = widthAnchorRestoreToken
-                    DispatchQueue.main.asyncAfter(deadline: .now() + ChatColumnWidthBucket.anchorRestoreDebounce) {
-                        guard token == widthAnchorRestoreToken else { return }
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            proxy.scrollTo(anchorID, anchor: .top)
-                        }
-                    }
+                    guard ChatColumnWidthBucket.shouldRestoreReadingAnchor(from: oldBucket, to: newBucket) else { return }
+                    scheduleReadingAnchorRestore(proxy: proxy)
                 }
                 // 滚动用明确的短动画:默认 withAnimation(0.35s easeInOut)会把整个可见子树
                 // 拉进隐式动画事务,流式输出时切回会话会明显卡顿。
@@ -1648,6 +1741,15 @@ struct MainContentView: View {
                         viewModel.pendingScrollTurnID = nil
                     }
                 }
+                // 深链打开运行中或最新会话时平滑滚动至底部会话锚点。
+                .onChange(of: viewModel.pendingScrollToBottomRequest) { _, _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom)
+                        }
+                    }
+                }
+                .kownEraseToAnyView()
                 #if os(iOS)
                 .scrollDismissesKeyboard(.interactively)
                 .contentMargins(.bottom, 18, for: .scrollContent)
@@ -1669,8 +1771,24 @@ struct MainContentView: View {
         }
     }
 
+    /// 合并折展姿态与列宽跨档的阅读锚点恢复去抖，避免折展时触发双重跳动。
+    private func scheduleReadingAnchorRestore(proxy: ScrollViewProxy) {
+        guard let anchorID = scrolledTurnID else { return }
+        widthAnchorRestoreToken &+= 1
+        let token = widthAnchorRestoreToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + ChatColumnWidthBucket.anchorRestoreDebounce) {
+            guard token == widthAnchorRestoreToken else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                proxy.scrollTo(anchorID, anchor: .top)
+            }
+        }
+    }
+
     private func shouldOfferJumpToBottom(conversation: Conversation?, hasLive: Bool) -> Bool {
-        (conversation?.turns.count ?? 0) >= 3 || hasLive
+        #if os(iOS)
+        guard !collapsesChromeForKeyboard else { return false }
+        #endif
+        return (conversation?.turns.count ?? 0) >= 3 || hasLive
     }
 
     private func jumpToBottomButton(action: @escaping () -> Void) -> some View {
@@ -1991,6 +2109,8 @@ struct MainContentView: View {
             }
         }
         .padding(.horizontal, phoneContentInset)
+        // 仅内部内容避让右侧 72pt 模式轨，顶栏毛玻璃背景与底部分割线连续铺满全宽，消除右上角 72pt 断层。
+        .padding(.trailing, splitModeRailTrailingPadding)
         .frame(height: AdaptiveLayoutPolicy.splitHeaderHeight)
         .frame(maxWidth: .infinity)
         .background {
@@ -2002,11 +2122,13 @@ struct MainContentView: View {
                     endPoint: .bottomTrailing
                 )
             }
+            .ignoresSafeArea(.container, edges: .horizontal)
         }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
+                .ignoresSafeArea(.container, edges: .horizontal)
         }
         .accessibilityIdentifier("kown.splitTitle")
     }
@@ -2139,24 +2261,31 @@ struct MainContentView: View {
         return compactWindowSize
     }
 
+    /// 951×669 书本展开且侧栏可见时，右半屏仅 464pt：必须收起右侧 72pt 模式轨，避免被挤到 392pt 导致双列对比瘫痪。
+    private var isVerticalHingeSidebarActive: Bool {
+        sidebarVisible && duoContext.hasVerticalHinge && !usesCompactPhoneChrome
+    }
+
     /// 竖屏紧凑窗口或分栏大屏把模式、更多和新建放到右侧轨上。
-    /// 7.6" 内屏激活 Duo 双栏工作台时立即收起右侧悬浮模式轨并回退到左栏顶部模式条，避免压死左对话列。
+    /// 7.6" 内屏激活 Duo 双栏工作台或竖直折痕展开侧栏时立即收起右侧悬浮模式轨并回退到对话列顶部模式条。
     private var usesTrailingModeRail: Bool {
         AdaptiveLayoutPolicy.usesTrailingModeRail(
             compactChrome: usesCompactPhoneChrome,
             windowSize: effectiveViewportSize,
             trailingReservedWidth: compactTrailingReserved,
-            isWorkbenchSplitActive: isDuoWorkbenchSplitActive
+            isWorkbenchSplitActive: isDuoWorkbenchSplitActive,
+            isVerticalHingeSidebarActive: isVerticalHingeSidebarActive
         )
     }
 
-    /// 分栏对话列还要再让开多少，模式轨才不会盖住介绍卡和输入坞。双栏工作台激活时归零。
+    /// 分栏对话列还要再让开多少，模式轨才不会盖住介绍卡和输入坞。双栏工作台或竖直折痕侧栏激活时归零。
     private var splitModeRailTrailingPadding: CGFloat {
         guard !usesCompactPhoneChrome else { return 0 }
         return AdaptiveLayoutPolicy.splitModeRailTrailingPadding(
             windowSize: effectiveViewportSize,
             currentTrailingReserved: splitContentTrailingGap,
-            isWorkbenchSplitActive: isDuoWorkbenchSplitActive
+            isWorkbenchSplitActive: isDuoWorkbenchSplitActive,
+            isVerticalHingeSidebarActive: isVerticalHingeSidebarActive
         )
     }
 
@@ -2194,6 +2323,8 @@ struct MainContentView: View {
         .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
         .accessibilityIdentifier("kown.splitModeStatus")
         .padding(.horizontal, phoneContentInset)
+        // 内部文字避让右侧模式轨，底色毛玻璃与分割线连续铺满全宽。
+        .padding(.trailing, splitModeRailTrailingPadding)
         .frame(height: AdaptiveLayoutPolicy.splitControlHeight)
         .background {
             ZStack {
@@ -2208,11 +2339,13 @@ struct MainContentView: View {
                     endPoint: .bottomTrailing
                 )
             }
+            .ignoresSafeArea(.container, edges: .horizontal)
         }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
+                .ignoresSafeArea(.container, edges: .horizontal)
         }
         // 上下留白和搜索框相同，整行仍是 60 点。
         .padding(.vertical, AdaptiveLayoutPolicy.splitControlVerticalPadding)
@@ -2229,12 +2362,13 @@ struct MainContentView: View {
         return min(lastKeyboardFrame.minY, composerMaxY)
     }
 
-    /// 矮窗口弹出键盘时，先收起标题行和模式栏。
+    /// 矮窗口或 669×951 笔记本下半屏弹出键盘时，先收起标题行和模式栏。
     private var collapsesChromeForKeyboard: Bool {
         AdaptiveLayoutPolicy.collapsesChromeForKeyboard(
             compactChrome: usesCompactPhoneChrome,
             windowSize: effectiveViewportSize,
-            keyboardMinY: keyboardTopInWindow
+            keyboardMinY: keyboardTopInWindow,
+            isClamshellBottomPane: duoWorkbenchSplitLayout == .clamshellTopBottom
         )
     }
 
@@ -2387,8 +2521,8 @@ struct MainContentView: View {
             if trailingMarginBalance != 0 { trailingMarginBalance = 0 }
             if size.width > 1, contentFrame.width > 1 {
                 let local = viewportMetrics.fullViewportRect(from: contentFrame)
-                // 外层已经加上模式轨留白时，内容右缘会跟着左移。先减掉当前留白，量到的才是补白前的空位，留白不会在 0 和轨宽之间来回跳。
-                let gap = max(0, size.width - local.maxX - splitModeRailTrailingPadding)
+                // 外层已不再施加模式轨留白，直接量出内容列右缘离视口右边的真实空位，无反馈震荡。
+                let gap = max(0, size.width - local.maxX)
                 if abs(splitContentTrailingGap - gap) >= 0.5 {
                     splitContentTrailingGap = gap
                 }
@@ -2570,6 +2704,17 @@ struct EditTurnRequest: Identifiable {
     let text: String
 }
 
+/// 主输入坞上方全局悬浮紧凑播客条显隐策略（双端共用、全单测覆盖）。
+enum DuoPodcastDockPolicy {
+    static func shouldDisplayCompactFloatingBar(
+        hasEpisode: Bool,
+        isGenerating: Bool,
+        collapsesChrome: Bool
+    ) -> Bool {
+        (hasEpisode || isGenerating) && !collapsesChrome
+    }
+}
+
 #if os(iOS)
 /// iOS 导出分享用的载荷 — 包一个临时文件 URL,Identifiable 以驱动 .sheet(item:)。
 private struct ShareSheetPayload: Identifiable {
@@ -2578,14 +2723,47 @@ private struct ShareSheetPayload: Identifiable {
 }
 
 /// UIActivityViewController 的 SwiftUI 封装(iOS 系统分享面板)。
+/// 在 regular SizeClass（iPhone Duo 内屏 / iPad）下补齐 popoverPresentationController 安全锚点，
+/// 锚定右下安全区并避开中央 24pt 竖直物理折痕，防止无锚点崩溃或弹窗压折痕。
 private struct ShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        configureDuoSharePopover(for: controller, hingeRect: viewportMetrics.hingeRectInViewport)
+        return controller
     }
 
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {
+        configureDuoSharePopover(for: controller, hingeRect: viewportMetrics.hingeRectInViewport)
+    }
+}
+
+/// 独立观察 `PodcastPlayerController.shared` 的轻量叶子槽：
+/// 在存在当前播客单集或生成中且未因键盘折叠顶栏时渲染 `compactFloating: true` 单行悬浮播客条，
+/// 点击主体展开播客文稿/工作室弹窗，关闭按钮直接调用 `dismissPlayer()`；
+/// 避免播客进度高频更新触发整棵 `MainContentView.body` 重绘。
+private struct MainPodcastPlayerDockSlot: View {
+    @ObservedObject var controller: PodcastPlayerController = .shared
+    let collapsesChrome: Bool
+    let horizontalInset: CGFloat
+
+    var body: some View {
+        if DuoPodcastDockPolicy.shouldDisplayCompactFloatingBar(
+            hasEpisode: controller.currentEpisode != nil,
+            isGenerating: controller.isGenerating,
+            collapsesChrome: collapsesChrome
+        ) {
+            PodcastPlayerBarView(
+                controller: controller,
+                compactFloating: true,
+                onDismiss: { controller.dismissPlayer() }
+            )
+            .padding(.horizontal, horizontalInset)
+            .padding(.bottom, 6)
+        }
+    }
 }
 #endif
 

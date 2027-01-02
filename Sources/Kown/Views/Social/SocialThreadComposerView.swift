@@ -18,6 +18,8 @@ import UIKit
 struct SocialThreadComposerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.duoLayoutContext) private var duoLayout
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
 
     @State private var draft: SocialThreadDraft
     @State private var rawSourceText: String
@@ -28,9 +30,8 @@ struct SocialThreadComposerView: View {
     @State private var activePolishTask: Task<Void, Never>?
     @State private var isRenderingImage = false
     @State private var containerWidth: CGFloat = 0
-    #if os(iOS)
-    @State private var shareActivityPayload: SocialThreadActivityPayload?
-    #endif
+    @State private var bodyFrameInGlobal: CGRect = .zero
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     /// 可选流式 LLM 润色配置（提供时解锁单楼「AI 润色瘦身」流式交互）。
     let polishConfig: ProviderConfig?
@@ -104,10 +105,16 @@ struct SocialThreadComposerView: View {
         draft.resolvedForExport().report
     }
 
-    private var usesSideBySideLayout: Bool {
-        SocialStudioSheetChromeSpec.usesDualPane(
-            posture: duoLayout.posture,
-            containerWidth: containerWidth
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoLayout
+        )
+        return SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: duoLayout,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame,
+            desktopInspectorWidth: 332
         )
     }
 
@@ -122,19 +129,26 @@ struct SocialThreadComposerView: View {
         let base = VStack(spacing: 0) {
             headerBar.kownEraseToAnyView()
             Divider()
-            mainAdaptiveContent.kownEraseToAnyView()
+            mainAdaptiveContent
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 120, abs(containerWidth - frame.width) > 2 {
+                        containerWidth = frame.width
+                    }
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
             Divider()
             statusFooterBar.kownEraseToAnyView()
         }
-        .background(Color.platformWindowBackground)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if width > 120, abs(containerWidth - width) > 2 {
-                containerWidth = width
-            }
-        }
-        .kownEraseToAnyView()
+        .kownSocialFullBleedWindowBackground()
 
         let sized: AnyView = {
             #if os(macOS)
@@ -156,62 +170,63 @@ struct SocialThreadComposerView: View {
                 activePolishTask?.cancel()
                 activePolishTask = nil
             }
-            #if os(iOS)
-            .sheet(item: $shareActivityPayload) { payload in
-                SocialThreadActivitySheet(activityItems: payload.items)
-            }
-            #endif
             .kownEraseToAnyView()
     }
 
     // MARK: - 顶部标题与平台快切栏
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        let embeddedHost = chromeHost.isEmbedded
+        return HStack(spacing: 10) {
             headerBrandIcon.kownEraseToAnyView()
             headerTitleBlock.kownEraseToAnyView()
             Spacer(minLength: 6)
             headerActionButtons.kownEraseToAnyView()
         }
         .padding(.horizontal, duoLayout.contentHorizontalInset)
-        .padding(.vertical, 10)
+        .padding(.vertical, embeddedHost ? 6 : 10)
         .background(.bar)
         .kownEraseToAnyView()
     }
 
     private var headerBrandIcon: some View {
-        ZStack {
+        let embeddedHost = chromeHost.isEmbedded
+        return ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(platformTint(for: draft.platform).gradient)
             Image(systemName: draft.platform.systemImage)
-                .font(.system(size: 14, weight: .bold))
+                .font(.system(size: embeddedHost ? 12 : 14, weight: .bold))
                 .foregroundStyle(.white)
         }
-        .frame(width: 34, height: 34)
+        .frame(width: embeddedHost ? 28 : 34, height: embeddedHost ? 28 : 34)
         .kownEraseToAnyView()
     }
 
     private var headerTitleBlock: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("\(isCompactHeader ? "拆楼工坊" : "裂变拆楼工坊") · \(draft.platform.shortLabel)")
-                .font(.system(.headline, design: .rounded).weight(.bold))
+        let embeddedHost = chromeHost.isEmbedded
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("\(isCompactHeader || embeddedHost ? "拆楼工坊" : "裂变拆楼工坊") · \(draft.platform.shortLabel)")
+                .font(.system(embeddedHost ? .subheadline : .headline, design: .rounded).weight(.bold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.84)
-            Text("\(draft.posts.count) 楼 · 上限 \(draft.platform.maxCharacterLimit) \(draft.platform.unitLabel)\(draft.hasOverLimitPosts ? " · \(draft.overLimitPostIndices.count) 楼超限" : " · 全部合规")")
-                .font(.caption)
-                .foregroundStyle(draft.hasOverLimitPosts ? Color.red : Color.secondary)
-                .lineLimit(1)
+            if !embeddedHost {
+                Text("\(draft.posts.count) 楼 · 上限 \(draft.platform.maxCharacterLimit) \(draft.platform.unitLabel)\(draft.hasOverLimitPosts ? " · \(draft.overLimitPostIndices.count) 楼超限" : " · 全部合规")")
+                    .font(.caption)
+                    .foregroundStyle(draft.hasOverLimitPosts ? Color.red : Color.secondary)
+                    .lineLimit(1)
+            }
         }
         .kownEraseToAnyView()
     }
 
     private var headerActionButtons: some View {
         let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        let embeddedHost = chromeHost.isEmbedded
         return HStack(spacing: 8) {
             Button {
                 appendNewPost()
             } label: {
-                Label(isCompactHeader ? "加楼" : "加一楼", systemImage: "plus")
+                Label(isCompactHeader || embeddedHost ? "加楼" : "加一楼", systemImage: "plus")
                     .font(.caption.weight(.semibold))
                     .frame(minHeight: btnHeight)
             }
@@ -219,82 +234,102 @@ struct SocialThreadComposerView: View {
             .controlSize(.small)
             .fixedSize()
 
-            Button {
-                activePolishTask?.cancel()
-                SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
-            } label: {
-                Text("完成")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: btnHeight)
+            if !embeddedHost {
+                Button {
+                    activePolishTask?.cancel()
+                    SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
+                } label: {
+                    Text("完成")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: btnHeight)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("完成并关闭裂变拆楼工坊")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .fixedSize()
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("完成并关闭裂变拆楼工坊")
         }
         .kownEraseToAnyView()
     }
 
-    // MARK: - Duo 外屏单列 / 内屏折痕安全双栏主体
+    // MARK: - Duo 外屏单列 / 内屏折痕轴向双栏主体
 
     private var mainAdaptiveContent: some View {
-        Group {
-            if usesSideBySideLayout {
-                sideBySideBody.kownEraseToAnyView()
-            } else {
-                compactSingleColumnBody.kownEraseToAnyView()
-            }
+        let mode = resolvedSplitMode
+        if mode.isSingleColumn {
+            return compactSingleColumnBody.kownEraseToAnyView()
         }
-        .kownEraseToAnyView()
+        return multiPaneBody(splitMode: mode)
     }
 
-    private var sideBySideBody: some View {
+    private func multiPaneBody(splitMode: SocialWorkshopSplitMode) -> AnyView {
         let inset = duoLayout.contentHorizontalInset
-        let gutter = duoLayout.isInnerUnfolded ? iPhoneDuoSpec.innerHingeSafeGutter : max(16, duoLayout.hingeGutter)
+        let isHorizontalCrease = splitMode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
 
-        if duoLayout.isInnerUnfolded {
-            let effectiveWidth = containerWidth > 0 ? containerWidth : duoLayout.containerSize.width
-            let usableTotal = max(560, effectiveWidth - inset * 2)
-            let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
-                totalWidth: usableTotal,
-                hingeGutter: gutter
-            )
-            return HStack(alignment: .top, spacing: gutter) {
-                timelineEditorScrollView
-                    .frame(width: max(250, panes.chatWidth))
-                    .frame(maxHeight: .infinity)
-                    .kownEraseToAnyView()
-
-                ScrollView {
-                    inspectorColumn
-                        .padding(.vertical, 14)
-                }
-                .kownSocialScrollKeyboardDismiss()
-                .frame(width: max(250, panes.workbenchWidth))
-                .kownEraseToAnyView()
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = splitMode { return w }
+            return nil
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = splitMode { return h }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
             }
-            .padding(.horizontal, inset)
-            .kownEraseToAnyView()
-        }
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = splitMode { return h }
+            return nil
+        }()
 
-        let inspectorWidth: CGFloat = 332
-        return HStack(alignment: .top, spacing: gutter) {
-            timelineEditorScrollView
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .kownEraseToAnyView()
+        return stackLayout {
+            ScrollView {
+                timelineCardsStack
+                    .padding(.horizontal, inset)
+                    .padding(.vertical, 14)
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .frame(width: leftW, height: upperH)
+            .frame(
+                maxWidth: leftW == nil ? .infinity : nil,
+                maxHeight: upperH == nil ? .infinity : nil
+            )
+            .kownEraseToAnyView()
+
+            switch splitMode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
+                Divider()
+            case .singleColumn:
+                EmptyView()
+            }
 
             ScrollView {
                 inspectorColumn
+                    .padding(.horizontal, inset)
                     .padding(.vertical, 14)
-                    .padding(.trailing, inset)
             }
             .kownSocialScrollKeyboardDismiss()
-            .frame(width: inspectorWidth)
+            .frame(width: rightW, height: lowerH)
+            .frame(
+                maxWidth: rightW == nil ? .infinity : nil,
+                maxHeight: lowerH == nil ? .infinity : nil
+            )
             .kownEraseToAnyView()
         }
-        .padding(.leading, inset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
     }
 
@@ -308,6 +343,7 @@ struct SocialThreadComposerView: View {
             .padding(.vertical, 12)
         }
         .kownSocialScrollKeyboardDismiss()
+        .kownSocialReclaimOuterStatusColumn()
     }
 
     private var timelineEditorScrollView: some View {
@@ -458,7 +494,48 @@ struct SocialThreadComposerView: View {
     }
 
     private func postReorderButtons(index: Int, total: Int) -> some View {
-        HStack(spacing: 4) {
+        #if os(iOS)
+        return Menu {
+            Button {
+                movePost(from: index, offset: -1)
+            } label: {
+                Label("上移一楼", systemImage: "chevron.up")
+            }
+            .disabled(index == 0)
+
+            Button {
+                movePost(from: index, offset: 1)
+            } label: {
+                Label("下移一楼", systemImage: "chevron.down")
+            }
+            .disabled(index >= total - 1)
+
+            Button {
+                insertPost(after: index)
+            } label: {
+                Label("在此楼后插入新楼", systemImage: "plus.circle")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                deletePost(at: index)
+            } label: {
+                Label("删除此楼", systemImage: "trash")
+            }
+            .disabled(total <= 1)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: iPhoneDuoChromeMetrics.minimumTouchTarget, height: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("第 \(index + 1) 楼排序与管理操作")
+        .kownEraseToAnyView()
+        #else
+        return HStack(spacing: 4) {
             Button {
                 movePost(from: index, offset: -1)
             } label: {
@@ -499,6 +576,7 @@ struct SocialThreadComposerView: View {
             .help("删除此楼")
         }
         .kownEraseToAnyView()
+        #endif
     }
 
     private func postBodyEditor(index: Int, post: SocialThreadPost) -> some View {
@@ -629,6 +707,8 @@ struct SocialThreadComposerView: View {
             } label: {
                 Label("复制本楼", systemImage: "doc.on.doc")
                     .font(.caption2.weight(.medium))
+                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
 
@@ -638,6 +718,8 @@ struct SocialThreadComposerView: View {
                 } label: {
                     Label("发 X", systemImage: "arrow.up.right.square")
                         .font(.caption2.weight(.medium))
+                        .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
             }
@@ -939,6 +1021,7 @@ struct SocialThreadComposerView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isRenderingImage || draft.posts.isEmpty)
+                .kownDuoShareAnchor(shareAnchor)
 
                 Button {
                     launchXIntent(forPostAt: 0)
@@ -1186,7 +1269,12 @@ struct SocialThreadComposerView: View {
         if let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) {
             items = [image, fileURL]
         }
-        shareActivityPayload = SocialThreadActivityPayload(items: items)
+        DuoAnchoredSharePresenter.present(
+            items: items,
+            from: shareAnchor,
+            hingeRectInWindow: duoViewport.hingeRectInViewport,
+            cleanupURLs: [fileURL]
+        )
         #endif
     }
 
@@ -1548,20 +1636,3 @@ enum SocialThreadImageRenderer {
         return mutableData as Data
     }
 }
-
-#if os(iOS)
-private struct SocialThreadActivityPayload: Identifiable {
-    let id = UUID()
-    let items: [Any]
-}
-
-private struct SocialThreadActivitySheet: UIViewControllerRepresentable {
-    let activityItems: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-#endif

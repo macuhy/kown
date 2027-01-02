@@ -576,40 +576,52 @@ private struct QualityPatchFooterSection: View {
                 .frame(height: 1)
                 .padding(.top, 2)
 
-            HStack(spacing: 8) {
-                Button(action: onPatch) {
-                    HStack(spacing: 6) {
-                        if isPatching {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "wrench.and.screwdriver.fill")
-                                .font(.caption.weight(.bold))
-                        }
-                        Text(isPatching ? "正在定向修订终稿…" : (patch == nil ? "按上述结论一键修订终稿" : "重新按结论修订"))
+            let patchButton = Button(action: onPatch) {
+                HStack(spacing: 6) {
+                    if isPatching {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "wrench.and.screwdriver.fill")
                             .font(.caption.weight(.bold))
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .frame(minHeight: TapTarget.chipHeight)
-                    .background(
-                        LinearGradient(
-                            colors: [tint, tint.opacity(0.78)],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        ),
-                        in: Capsule()
-                    )
+                    Text(isPatching ? "正在定向修订终稿…" : (patch == nil ? "按上述结论一键修订终稿" : "重新按结论修订"))
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .disabled(isPatching)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: TapTarget.chipHeight)
+                .background(
+                    LinearGradient(
+                        colors: [tint, tint.opacity(0.78)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isPatching)
+            .fixedSize()
 
-                Text(issueDescription)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    patchButton
+                    Text(issueDescription)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    patchButton
+                    Text(issueDescription)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             }
 
             if let error {
@@ -656,35 +668,45 @@ private struct QualityPatchFooterSection: View {
                     .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            HStack(spacing: 8) {
-                HStack(spacing: 0) {
-                    modeTab("修订前后对比", mode: .diff)
-                    modeTab("修补后终稿", mode: .revised)
-                }
-                .padding(2.5)
-                .background(Color.secondary.opacity(0.10), in: Capsule())
+            let modeSwitcher = HStack(spacing: 0) {
+                modeTab("修订前后对比", mode: .diff)
+                modeTab("修补后终稿", mode: .revised)
+            }
+            .padding(2.5)
+            .background(Color.secondary.opacity(0.10), in: Capsule())
+            .fixedSize()
 
-                Spacer(minLength: 4)
-
-                Button {
-                    Platform.copyText(patch.revisedAnswer)
-                    withAnimation(.easeInOut(duration: 0.16)) { copied = true }
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        withAnimation(.easeInOut(duration: 0.16)) { copied = false }
-                    }
-                } label: {
-                    Label(copied ? "已复制" : "复制修订稿", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(copied ? .green : .secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .frame(minHeight: TapTarget.chipHeight)
-                        .background((copied ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
-                        .contentShape(Capsule())
+            let copyRevisedButton = Button {
+                Platform.copyText(patch.revisedAnswer)
+                withAnimation(.easeInOut(duration: 0.16)) { copied = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    withAnimation(.easeInOut(duration: 0.16)) { copied = false }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copied ? "已复制修订稿" : "复制修订稿")
+            } label: {
+                Label(copied ? "已复制" : "复制修订稿", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(copied ? .green : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background((copied ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(copied ? "已复制修订稿" : "复制修订稿")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    modeSwitcher
+                    Spacer(minLength: 4)
+                    copyRevisedButton
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    modeSwitcher
+                    copyRevisedButton
+                }
             }
 
             if displayMode == .diff {

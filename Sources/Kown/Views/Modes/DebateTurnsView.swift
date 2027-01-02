@@ -27,6 +27,7 @@ struct DebateTurnsView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.duoLayoutContext) private var duoContext
 
     private var stacksVertically: Bool {
         #if os(iOS)
@@ -76,7 +77,7 @@ struct DebateTurnsView: View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let rounds = (turn.debateRounds ?? []).sorted { $0.index < $1.index }
         let roundCount = max(rounds.count, 1)
-        let convergenceReports = DebateConvergenceAnalyzer.analyze(rounds: rounds)
+        let convergenceReports = DebateConvergenceAnalyzer.analyzeCached(rounds: rounds)
         let convergenceByRound = Dictionary(uniqueKeysWithValues: convergenceReports.map { ($0.currentRoundIndex, $0) })
         let latestConvergence = convergenceReports.last
         let summaryBadge = (latestConvergence?.isHighlyConverged == true)
@@ -215,7 +216,7 @@ struct DebateTurnsView: View {
 
     private func liveTurn(prompt: String) -> some View {
         let completed = liveDebateRounds.sorted { $0.index < $1.index }
-        let convergenceReports = DebateConvergenceAnalyzer.analyze(rounds: completed)
+        let convergenceReports = DebateConvergenceAnalyzer.analyzeCached(rounds: completed)
         let convergenceByRound = Dictionary(uniqueKeysWithValues: convergenceReports.map { ($0.currentRoundIndex, $0) })
         let latestConvergence = convergenceReports.last
         return ModeTurnCard(
@@ -481,16 +482,25 @@ struct DebateTurnsView: View {
         }
     }
 
+    /// 控场按钮标题：外屏窄列精简，避免 29 字中英混排在 326pt 卡片内爆行。
+    static func steeringHeaderTitle(isCompact: Bool) -> String {
+        isCompact ? "主持人引导下一轮" : "主持人追问 / 焦点引导"
+    }
+
     private var earlyStopButton: some View {
-        Button {
+        let pill = Label("提前收敛并总结", systemImage: "flag.checkered")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(convergenceGreen, in: Capsule())
+
+        return Button {
             viewModel.requestDebateEarlyStop(for: conversation.id)
         } label: {
-            Label("提前收敛并总结", systemImage: "flag.checkered")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(convergenceGreen, in: Capsule())
+            eraseView(pill)
+                .frame(minHeight: TapTarget.chipHeight)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -508,46 +518,60 @@ struct DebateTurnsView: View {
         )
         let trimmedDraft = (steeringDrafts[turn.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                        if expandedSteeringTurns.contains(turn.id) {
-                            expandedSteeringTurns.remove(turn.id)
-                        } else {
-                            expandedSteeringTurns.insert(turn.id)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "megaphone.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(debateTint)
-                        Text("主持人追问 / 焦点引导（Steer Next Round）")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.primary)
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(debateTint.opacity(0.10), in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
-                    }
-                }
-                .buttonStyle(.plain)
+        let togglePill = HStack(spacing: 6) {
+            Image(systemName: "megaphone.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(debateTint)
+            Text(Self.steeringHeaderTitle(isCompact: stacksVertically || duoContext.isOuterCompact))
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(debateTint.opacity(0.10), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
+        }
 
-                if !history.isEmpty {
-                    Text("已引导 \(history.count) 次")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.10), in: Capsule())
+        let toggleButton = Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                if expandedSteeringTurns.contains(turn.id) {
+                    expandedSteeringTurns.remove(turn.id)
+                } else {
+                    expandedSteeringTurns.insert(turn.id)
                 }
-                Spacer(minLength: 0)
+            }
+        } label: {
+            eraseView(togglePill)
+                .frame(minHeight: TapTarget.chipHeight)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+
+        let countBadge = Text("已引导 \(history.count) 次")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.secondary.opacity(0.10), in: Capsule())
+            .fixedSize()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    toggleButton
+                    if !history.isEmpty { countBadge }
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    toggleButton
+                    if !history.isEmpty { countBadge }
+                }
             }
 
             if !history.isEmpty {
@@ -585,15 +609,7 @@ struct DebateTurnsView: View {
                             Button {
                                 steeringDrafts[turn.id] = preset
                             } label: {
-                                Text(preset)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
-                                    .overlay {
-                                        Capsule().strokeBorder(Color.secondary.opacity(0.20), lineWidth: 1)
-                                    }
+                                debatePresetChip(preset)
                             }
                             .buttonStyle(.plain)
                             .disabled(isSteering)
@@ -607,7 +623,7 @@ struct DebateTurnsView: View {
                             steeringDrafts[turn.id] = ""
                             viewModel.steerDebateRound(turnID: turn.id, directive: directive)
                         } label: {
-                            HStack(spacing: 6) {
+                            let submitPill = HStack(spacing: 6) {
                                 if isSteering {
                                     ProgressView().controlSize(.small)
                                 } else {
@@ -616,6 +632,7 @@ struct DebateTurnsView: View {
                                 }
                                 Text(isSteering ? "正在推进引导轮…" : "追加引导轮并更新总结")
                                     .font(.caption.weight(.bold))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -624,6 +641,10 @@ struct DebateTurnsView: View {
                                 (trimmedDraft.isEmpty || isSteering) ? Color.secondary.opacity(0.45) : debateTint,
                                 in: Capsule()
                             )
+
+                            eraseView(submitPill)
+                                .frame(minHeight: TapTarget.chipHeight)
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(trimmedDraft.isEmpty || isSteering)
@@ -652,6 +673,20 @@ struct DebateTurnsView: View {
                 }
             }
         }
+    }
+
+    private func debatePresetChip(_ preset: String) -> some View {
+        let base = Text(preset)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
+
+        return eraseView(base)
+            .overlay { Capsule().strokeBorder(Color.secondary.opacity(0.20), lineWidth: 1) }
+            .frame(minHeight: TapTarget.chipHeight)
+            .contentShape(Capsule())
     }
 
     private func liveSteeringBar(completedCount: Int) -> some View {
@@ -684,15 +719,17 @@ struct DebateTurnsView: View {
                             showLiveSteeringComposer.toggle()
                         }
                     } label: {
-                        Label("中途插话 / 引导下一轮", systemImage: "hand.raised.fill")
+                        let pill = Label("中途插话 / 引导下一轮", systemImage: "hand.raised.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(debateTint)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(debateTint.opacity(0.10), in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(debateTint.opacity(0.24), lineWidth: 1)
-                            }
+
+                        eraseView(pill)
+                            .overlay { Capsule().strokeBorder(debateTint.opacity(0.24), lineWidth: 1) }
+                            .frame(minHeight: TapTarget.chipHeight)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     Spacer(minLength: 0)
@@ -719,12 +756,7 @@ struct DebateTurnsView: View {
                                 Button {
                                     liveSteeringDraft = preset
                                 } label: {
-                                    Text(preset)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(Color.platformControlBackground.opacity(0.65), in: Capsule())
+                                    debatePresetChip(preset)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -737,12 +769,16 @@ struct DebateTurnsView: View {
                                 liveSteeringDraft = ""
                                 showLiveSteeringComposer = false
                             } label: {
-                                Label("排队注入下一轮", systemImage: "text.badge.plus")
+                                let queuePill = Label("排队注入下一轮", systemImage: "text.badge.plus")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
                                     .background(trimmed.isEmpty ? Color.secondary.opacity(0.45) : debateTint, in: Capsule())
+
+                                eraseView(queuePill)
+                                    .frame(minHeight: TapTarget.chipHeight)
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .disabled(trimmed.isEmpty)
@@ -754,12 +790,16 @@ struct DebateTurnsView: View {
                                     liveSteeringDraft = ""
                                     showLiveSteeringComposer = false
                                 } label: {
-                                    Label("立即切入此焦点", systemImage: "bolt.fill")
+                                    let cutInPill = Label("立即切入此焦点", systemImage: "bolt.fill")
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(debateTint)
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 6)
                                         .background(debateTint.opacity(0.14), in: Capsule())
+
+                                    eraseView(cutInPill)
+                                        .frame(minHeight: TapTarget.chipHeight)
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(trimmed.isEmpty)
@@ -795,24 +835,32 @@ struct DebateTurnsView: View {
                 Button {
                     viewModel.interruptAndSteerLiveDebate(queued, for: conversation.id)
                 } label: {
-                    Text("立即切入")
+                    let pill = Text("立即切入")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                         .background(Color.orange, in: Capsule())
+
+                    eraseView(pill)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
             Button {
                 viewModel.clearQueuedLiveDebateSteering(for: conversation.id)
             } label: {
-                Text("取消")
+                let pill = Text("取消")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
                     .background(Color.secondary.opacity(0.12), in: Capsule())
+
+                eraseView(pill)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
         }
@@ -892,10 +940,16 @@ struct DebateTurnsView: View {
 
     private func phaseConnector(nextLabel: String, tint: Color) -> some View {
         HStack(spacing: 8) {
-            Rectangle()
-                .fill(tint.opacity(0.22))
-                .frame(height: 1)
-                .frame(maxWidth: .infinity)
+            if duoContext.hasVerticalHinge {
+                Rectangle()
+                    .fill(tint.opacity(0.22))
+                    .frame(width: 24, height: 1)
+            } else {
+                Rectangle()
+                    .fill(tint.opacity(0.22))
+                    .frame(height: 1)
+                    .frame(maxWidth: .infinity)
+            }
             HStack(spacing: 4) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 10, weight: .bold))
@@ -968,6 +1022,60 @@ struct DebateTurnsView: View {
 @inline(never)
 private func eraseView<V: View>(_ view: V) -> AnyView {
     AnyView(view)
+}
+
+/// 轻量指纹记忆化缓存：避免 `DebateTurnsView.body` 重算时对历史轮次重复切分中英文 bigram。
+@MainActor
+private enum DebateConvergenceMemo {
+    private static var cache: [String: [DebateConvergenceAnalyzer.RoundConvergenceReport]] = [:]
+
+    static func analyze(rounds: [DebateRound]) -> [DebateConvergenceAnalyzer.RoundConvergenceReport] {
+        guard rounds.count >= 2 else { return [] }
+        let key = fingerprint(for: rounds)
+        if let cached = cache[key] { return cached }
+        let result = DebateConvergenceAnalyzer.analyze(rounds: rounds)
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = result
+        return result
+    }
+
+    static func cacheCountForTesting() -> Int { cache.count }
+
+    static func resetForTesting() { cache.removeAll(keepingCapacity: false) }
+
+    static func fingerprint(for rounds: [DebateRound]) -> String {
+        var parts: [String] = []
+        parts.reserveCapacity(rounds.count)
+        for r in rounds {
+            var respHash = Hasher()
+            for key in r.responses.keys.sorted() {
+                respHash.combine(key)
+                if let val = r.responses[key] {
+                    respHash.combine(val.utf8.count)
+                    respHash.combine(val)
+                }
+            }
+            parts.append("\(r.id.uuidString):\(r.index):\(r.responses.count):\(respHash.finalize())")
+        }
+        return parts.joined(separator: "|")
+    }
+}
+
+extension DebateConvergenceAnalyzer {
+    @MainActor
+    static func analyzeCached(rounds: [DebateRound]) -> [RoundConvergenceReport] {
+        DebateConvergenceMemo.analyze(rounds: rounds)
+    }
+
+    @MainActor
+    static var convergenceCacheCountForTesting: Int {
+        DebateConvergenceMemo.cacheCountForTesting()
+    }
+
+    @MainActor
+    static func resetConvergenceCacheForTesting() {
+        DebateConvergenceMemo.resetForTesting()
+    }
 }
 
 private struct LiveDebateModeratorCard: View {

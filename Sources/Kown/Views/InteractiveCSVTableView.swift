@@ -412,6 +412,60 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
 /// - 点击列头切换升序/降序/还原；
 /// - 顶部搜索框实时过滤行；
 /// - 底部自动识别数值列并展示求和与均值统计栏（随过滤结果实时联动）；
+/// CSV 交互表容器感知列宽与首列冻结策略（纯函数，可直接单测）。
+enum InteractiveCSVTableLayoutPolicy {
+    struct ColumnLayout: Equatable, Sendable {
+        let freezesFirstColumn: Bool
+        let firstColumnWidth: CGFloat
+        let scrollableColumnWidth: CGFloat
+        let pageSize: Int
+    }
+
+    static let defaultPageSize = 40
+    static let minimumFitColumnWidth: CGFloat = 84
+    static let frozenFirstColumnMaxWidth: CGFloat = 132
+
+    /// ≤ 4 列按容器实测宽自适应等分铺满（下限 84pt），实现半屏零横滑；
+    /// > 4 列冻结第 0 列（宽 `min(132, availableWidth * 0.34)`），右侧其余列横向滚动。
+    static func resolve(columnCount: Int, availableWidth: CGFloat) -> ColumnLayout {
+        let safeCols = max(1, columnCount)
+        let safeWidth = (availableWidth.isFinite && availableWidth > 0) ? availableWidth : 411
+        if safeCols <= 4 {
+            let fitted = max(minimumFitColumnWidth, ((safeWidth - 2) / CGFloat(safeCols)).rounded(.down))
+            return ColumnLayout(
+                freezesFirstColumn: false,
+                firstColumnWidth: fitted,
+                scrollableColumnWidth: fitted,
+                pageSize: defaultPageSize
+            )
+        }
+        let firstW = min(frozenFirstColumnMaxWidth, max(88, (safeWidth * 0.34).rounded(.down)))
+        let remaining = max(140, safeWidth - firstW)
+        let scrollW = max(96, min(160, (remaining / 2.2).rounded(.down)))
+        return ColumnLayout(
+            freezesFirstColumn: true,
+            firstColumnWidth: firstW,
+            scrollableColumnWidth: scrollW,
+            pageSize: defaultPageSize
+        )
+    }
+}
+
+/// 供 iOS `ShareLink` 一步直出的 UTF-8 BOM CSV 可传输对象（消除「先生成再点分享图标」两步暗坑）。
+private struct CSVExportTransferable: Transferable {
+    let data: Data
+    let suggestedFilename: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .commaSeparatedText) { item in
+            item.data
+        }
+        .suggestedFileName { item in
+            item.suggestedFilename
+        }
+    }
+}
+
 /// - 一键导出 UTF-8 BOM CSV（Excel 中文零乱码）或复制 TSV。
 struct InteractiveCSVTableView: View {
     let model: InteractiveCSVTableModel
@@ -419,9 +473,8 @@ struct InteractiveCSVTableView: View {
     @State private var searchQuery = ""
     @State private var sortState: InteractiveCSVTableModel.SortState?
     @State private var feedbackMessage: String?
-    #if os(iOS)
-    @State private var exportedShareURL: URL?
-    #endif
+    @State private var containerWidth: CGFloat = 0
+    @State private var currentPage = 0
 
     init(model: InteractiveCSVTableModel) {
         self.model = model
@@ -452,11 +505,16 @@ struct InteractiveCSVTableView: View {
         let currentRows = displayedRows
         let currentStats = model.columnStats(for: currentRows)
         let numericCols = Set(currentStats.filter(\.isNumericColumn).map(\.columnIndex))
+        let innerWidth = max(0, containerWidth - 28)
+        let columnLayout = InteractiveCSVTableLayoutPolicy.resolve(
+            columnCount: model.columnCount,
+            availableWidth: innerWidth
+        )
 
         VStack(alignment: .leading, spacing: 10) {
             toolbarHeader(visibleCount: currentRows.count, currentRows: currentRows)
             searchBar
-            tableGrid(rows: currentRows, numericCols: numericCols)
+            tableGrid(rows: currentRows, numericCols: numericCols, layout: columnLayout)
             numericSummaryBar(stats: currentStats.filter(\.isNumericColumn))
         }
         .padding(14)
@@ -468,15 +526,44 @@ struct InteractiveCSVTableView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(containerWidth - newWidth) >= 1 {
+                containerWidth = newWidth
+            }
+        }
         .onChange(of: model) { _, _ in
             sortState = nil
             searchQuery = ""
+            currentPage = 0
+        }
+        .onChange(of: searchQuery) { _, _ in
+            currentPage = 0
+        }
+        .kownEraseToAnyView()
+    }
+
+    // MARK: 顶栏（ViewThatFits 窄宽双行 + iOS 一键 ShareLink 导出 UTF-8 BOM CSV）
+
+    private func toolbarHeader(visibleCount: Int, currentRows: [[String]]) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                headerTitleBlock(visibleCount: visibleCount)
+                Spacer(minLength: 6)
+                headerActionButtons(currentRows: currentRows)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                headerTitleBlock(visibleCount: visibleCount)
+                HStack(spacing: 8) {
+                    headerActionButtons(currentRows: currentRows)
+                    Spacer(minLength: 0)
+                }
+            }
         }
     }
 
-    // MARK: 顶栏（标题 + 统计徽章 + 导出 UTF-8 BOM CSV）
-
-    private func toolbarHeader(visibleCount: Int, currentRows: [[String]]) -> some View {
+    private func headerTitleBlock(visibleCount: Int) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "tablecells")
                 .foregroundStyle(Color.accentColor)
@@ -489,49 +576,67 @@ struct InteractiveCSVTableView: View {
                      : "筛选显示 \(visibleCount) / \(model.rowCount) 行 · \(model.columnCount) 列")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-
-            Spacer(minLength: 6)
-
-            if let feedback = feedbackMessage {
-                Text(feedback)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.green)
-                    .transition(.opacity)
-            }
-
-            Button {
-                Platform.copyText(model.exportTSV(rows: currentRows))
-                showFeedback("已复制 TSV")
-            } label: {
-                Image(systemName: "doc.on.doc")
-                    .font(.caption)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("复制 TSV（可直接粘贴到 Excel / Numbers）")
-
-            Button {
-                exportBOMCSV(rows: currentRows)
-            } label: {
-                Label("导出 CSV", systemImage: "square.and.arrow.down")
-                    .font(.caption.weight(.medium))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .help("导出 UTF-8 BOM CSV（Excel 直开中文不乱码）")
-
-            #if os(iOS)
-            if let shareURL = exportedShareURL {
-                ShareLink(item: shareURL) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            #endif
         }
+    }
+
+    @ViewBuilder
+    private func headerActionButtons(currentRows: [[String]]) -> some View {
+        let side = iPhoneDuoChromeMetrics.findControlButtonSide
+        if let feedback = feedbackMessage {
+            Text(feedback)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.green)
+                .lineLimit(1)
+                .transition(.opacity)
+        }
+
+        Button {
+            Platform.copyText(model.exportTSV(rows: currentRows))
+            showFeedback("已复制 TSV")
+        } label: {
+            Image(systemName: "doc.on.doc")
+                .font(.caption.weight(.semibold))
+                .frame(minWidth: side, minHeight: side)
+                .background(Color.platformControlBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("复制 TSV")
+        .help("复制 TSV（可直接粘贴到 Excel / Numbers）")
+
+        #if os(iOS)
+        let stem = InteractiveChartExporter.sanitizedExportStem(model.title ?? "kown-table")
+        let csvDoc = CSVExportTransferable(
+            data: model.exportCSVData(rows: currentRows, includeBOM: true),
+            suggestedFilename: "\(stem).csv"
+        )
+        ShareLink(
+            item: csvDoc,
+            preview: SharePreview("\(stem).csv")
+        ) {
+            Label("导出 CSV", systemImage: "square.and.arrow.up")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(minHeight: side)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("导出并分享 UTF-8 BOM CSV")
+        #else
+        Button {
+            exportBOMCSV(rows: currentRows)
+        } label: {
+            Label("导出 CSV", systemImage: "square.and.arrow.down")
+                .font(.caption.weight(.medium))
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .help("导出 UTF-8 BOM CSV（Excel 直开中文不乱码）")
+        #endif
     }
 
     // MARK: 关键词实时过滤输入框
@@ -574,87 +679,215 @@ struct InteractiveCSVTableView: View {
         )
     }
 
-    // MARK: 可横向/纵向滚动数据网格
+    // MARK: 容器感知数据网格（≤4 列铺满零横滑，>4 列冻结首列，移除内层 280pt 死高嵌套滚动）
 
-    private func tableGrid(rows: [[String]], numericCols: Set<Int>) -> some View {
-        let colWidth: CGFloat = max(108, min(180, 620 / CGFloat(max(model.columnCount, 1))))
+    private static let tableRowHeight: CGFloat = 34
+    private static let tableHeaderHeight: CGFloat = 36
 
-        return ScrollView(.horizontal, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 0) {
-                // 列头行（点击切换升序 → 降序 → 还原）
-                HStack(spacing: 0) {
-                    ForEach(0..<model.columnCount, id: \.self) { colIdx in
-                        let isSorted = sortState?.columnIndex == colIdx
-                        let isNumeric = numericCols.contains(colIdx)
-                        Button {
-                            toggleSort(columnIndex: colIdx)
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isNumeric {
-                                    Spacer(minLength: 0)
-                                }
-                                Text(model.headers[colIdx])
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                if isSorted, let dir = sortState?.direction {
-                                    Image(systemName: dir == .ascending ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(Color.accentColor)
-                                } else {
-                                    Image(systemName: "arrow.up.arrow.down")
-                                        .font(.system(size: 8))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                if !isNumeric {
-                                    Spacer(minLength: 0)
-                                }
+    private func tableGrid(
+        rows: [[String]],
+        numericCols: Set<Int>,
+        layout: InteractiveCSVTableLayoutPolicy.ColumnLayout
+    ) -> some View {
+        let pageSize = layout.pageSize
+        let totalPages = max(1, Int(ceil(Double(rows.count) / Double(pageSize))))
+        let safePage = min(max(0, currentPage), totalPages - 1)
+        let startIdx = safePage * pageSize
+        let endIdx = min(rows.count, startIdx + pageSize)
+        let pageRows = startIdx < endIdx ? Array(rows[startIdx..<endIdx]) : []
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if rows.isEmpty {
+                VStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            ForEach(0..<model.columnCount, id: \.self) { colIdx in
+                                columnHeaderCell(
+                                    colIdx: colIdx,
+                                    width: colIdx == 0 ? layout.firstColumnWidth : layout.scrollableColumnWidth,
+                                    isNumeric: numericCols.contains(colIdx)
+                                )
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .frame(width: colWidth, alignment: isNumeric ? .trailing : .leading)
-                            .background(isSorted ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.05))
                         }
-                        .buttonStyle(.plain)
                     }
-                }
-
-                Divider()
-
-                if rows.isEmpty {
+                    Divider()
                     Text("没有匹配当前筛选条件的数据行")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 72, alignment: .center)
-                } else {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                }
+            } else if layout.freezesFirstColumn && model.columnCount > 1 {
+                HStack(alignment: .top, spacing: 0) {
+                    // 左侧固定冻结首列
+                    VStack(alignment: .leading, spacing: 0) {
+                        columnHeaderCell(
+                            colIdx: 0,
+                            width: layout.firstColumnWidth,
+                            isNumeric: numericCols.contains(0)
+                        )
+                        Divider()
+                        ForEach(Array(pageRows.enumerated()), id: \.offset) { localIdx, row in
+                            let globalIdx = startIdx + localIdx
+                            let cell = row.isEmpty ? "" : row[0]
+                            dataCell(
+                                text: cell,
+                                width: layout.firstColumnWidth,
+                                isNumeric: numericCols.contains(0),
+                                isBold: true
+                            )
+                            .background(globalIdx.isMultiple(of: 2) ? Color.platformTextBackground.opacity(0.6) : Color.primary.opacity(0.035))
+                        }
+                    }
+                    .frame(width: layout.firstColumnWidth)
+                    .background(Color.platformTextBackground.opacity(0.92))
+                    .overlay(alignment: .trailing) {
+                        LinearGradient(
+                            colors: [Color.primary.opacity(0.12), Color.clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 6)
+                        .offset(x: 6)
+                        .allowsHitTesting(false)
+                    }
+                    .zIndex(1)
+
+                    // 右侧 1..<N 列独立水平滚动
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 0) {
+                                ForEach(1..<model.columnCount, id: \.self) { colIdx in
+                                    columnHeaderCell(
+                                        colIdx: colIdx,
+                                        width: layout.scrollableColumnWidth,
+                                        isNumeric: numericCols.contains(colIdx)
+                                    )
+                                }
+                            }
+                            Divider()
+                            ForEach(Array(pageRows.enumerated()), id: \.offset) { localIdx, row in
+                                let globalIdx = startIdx + localIdx
                                 HStack(spacing: 0) {
-                                    ForEach(0..<model.columnCount, id: \.self) { colIdx in
+                                    ForEach(1..<model.columnCount, id: \.self) { colIdx in
                                         let cell = colIdx < row.count ? row[colIdx] : ""
-                                        let isNumeric = numericCols.contains(colIdx)
-                                        Text(cell)
-                                            .font(isNumeric ? .caption.monospacedDigit() : .caption)
-                                            .lineLimit(2)
-                                            .textSelection(.enabled)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .frame(width: colWidth, alignment: isNumeric ? .trailing : .leading)
+                                        dataCell(
+                                            text: cell,
+                                            width: layout.scrollableColumnWidth,
+                                            isNumeric: numericCols.contains(colIdx),
+                                            isBold: false
+                                        )
                                     }
                                 }
-                                .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.028))
+                                .background(globalIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.028))
                             }
                         }
                     }
-                    .frame(maxHeight: 280)
                 }
+            } else {
+                // ≤ 4 列自适应容器宽平铺（窄屏仍保留水平滚动兜底不裁切）
+                ScrollView(.horizontal, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 0) {
+                            ForEach(0..<model.columnCount, id: \.self) { colIdx in
+                                columnHeaderCell(
+                                    colIdx: colIdx,
+                                    width: layout.scrollableColumnWidth,
+                                    isNumeric: numericCols.contains(colIdx)
+                                )
+                            }
+                        }
+                        Divider()
+                        ForEach(Array(pageRows.enumerated()), id: \.offset) { localIdx, row in
+                            let globalIdx = startIdx + localIdx
+                            HStack(spacing: 0) {
+                                ForEach(0..<model.columnCount, id: \.self) { colIdx in
+                                    let cell = colIdx < row.count ? row[colIdx] : ""
+                                    dataCell(
+                                        text: cell,
+                                        width: layout.scrollableColumnWidth,
+                                        isNumeric: numericCols.contains(colIdx),
+                                        isBold: colIdx == 0
+                                    )
+                                }
+                            }
+                            .background(globalIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.028))
+                        }
+                    }
+                }
+            }
+
+            if totalPages > 1 {
+                Divider()
+                HStack(spacing: 10) {
+                    Text("第 \(startIdx + 1)-\(endIdx) 行，共 \(rows.count) 行")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("上一页") {
+                        currentPage = max(0, safePage - 1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(safePage == 0)
+                    Text("\(safePage + 1)/\(totalPages)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("下一页") {
+                        currentPage = min(totalPages - 1, safePage + 1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(safePage >= totalPages - 1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
         }
         .background(Color.platformTextBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    private func columnHeaderCell(colIdx: Int, width: CGFloat, isNumeric: Bool) -> some View {
+        let isSorted = sortState?.columnIndex == colIdx
+        return Button {
+            toggleSort(columnIndex: colIdx)
+        } label: {
+            HStack(spacing: 4) {
+                if isNumeric { Spacer(minLength: 0) }
+                Text(model.headers[colIdx])
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                if isSorted, let dir = sortState?.direction {
+                    Image(systemName: dir == .ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.tertiary)
+                }
+                if !isNumeric { Spacer(minLength: 0) }
+            }
+            .padding(.horizontal, 10)
+            .frame(width: width, height: Self.tableHeaderHeight, alignment: isNumeric ? .trailing : .leading)
+            .background(isSorted ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.05))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func dataCell(text: String, width: CGFloat, isNumeric: Bool, isBold: Bool) -> some View {
+        Text(text)
+            .font(isNumeric ? .caption.monospacedDigit() : (isBold ? .caption.weight(.medium) : .caption))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .textSelection(.enabled)
+            .padding(.horizontal, 10)
+            .frame(width: width, height: Self.tableRowHeight, alignment: isNumeric ? .trailing : .leading)
     }
 
     // MARK: 数值列自动求和/均值统计栏
@@ -702,11 +935,11 @@ struct InteractiveCSVTableView: View {
         }
     }
 
+    #if os(macOS)
     private func exportBOMCSV(rows currentRows: [[String]]) {
         let data = model.exportCSVData(rows: currentRows, includeBOM: true)
         let stem = InteractiveChartExporter.sanitizedExportStem(model.title ?? "kown-table")
         let fileName = "\(stem).csv"
-        #if os(macOS)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = fileName
         panel.allowedContentTypes = [.commaSeparatedText]
@@ -716,13 +949,8 @@ struct InteractiveCSVTableView: View {
             try? data.write(to: url, options: .atomic)
             showFeedback("已导出 UTF-8 BOM CSV")
         }
-        #else
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-        try? data.write(to: url, options: .atomic)
-        exportedShareURL = url
-        showFeedback("已生成 CSV")
-        #endif
     }
+    #endif
 
     private func showFeedback(_ message: String) {
         feedbackMessage = message

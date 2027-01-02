@@ -123,11 +123,18 @@ struct KownApp: App {
                 NavigationStack {
                     ChangelogView(autoOpenedForVersion: ChangelogService.shared.currentVersion)
                 }
+                .presentationDetents([.large])
+                .presentationSizing(.page)
+                .presentationCornerRadius(28)
+                .presentationBackground(.regularMaterial)
                 #else
                 ChangelogView(autoOpenedForVersion: ChangelogService.shared.currentVersion)
                 #endif
             }
-            .onOpenURL { url in viewModel.handleDeepLink(url) }
+            .onOpenURL { url in
+                showLaunchSplash = false
+                viewModel.handleDeepLink(url)
+            }
             .onKownConversationHandoff { payload in
                 _ = viewModel.handleHandoff(payload)
             }
@@ -151,8 +158,10 @@ struct KownApp: App {
                 Self.cancelActiveRunIfMatched(pending, viewModel: viewModel)
             }
             #if os(iOS)
-            // 分享扩展 / 快捷指令送来的文字:取出预填到输入框并聚焦。
+            // 分享扩展 / 快捷指令送来的文字与多附件（图片/PDF/文件）:取出预填到输入框并聚焦。
+            var consumedSharedPayload = false
             if let shared = SharedInbox.takePending() {
+                consumedSharedPayload = true
                 // 「用指定模式问」会带模式 → 新建该模式会话再预填;否则预填到当前输入框。
                 if let raw = SharedInbox.takePendingMode(), let mode = ConversationMode(rawValue: raw) {
                     viewModel.newConversation(mode: mode)
@@ -162,6 +171,11 @@ struct KownApp: App {
                 } else {
                     viewModel.prompt += "\n\n" + shared
                 }
+            }
+            if Self.consumeSharedInboxFiles(into: viewModel) > 0 {
+                consumedSharedPayload = true
+            }
+            if consumedSharedPayload {
                 viewModel.focusInputRequest &+= 1
             }
             // 「开始语音对话」App Intent(快捷指令 / Siri / Action Button)送来的直达标记:
@@ -176,11 +190,7 @@ struct KownApp: App {
                 hasSeenInitialActive = true
                 return
             }
-            if viewModel.iCloudSync.isEnabled,
-               viewModel.iCloudSync.isAvailable,
-               !viewModel.iCloudMigrationInFlight {
-                viewModel.refreshFromICloud()
-            }
+            viewModel.refreshFromICloudOnForegroundIfNeeded()
         }
         #if os(macOS)
         // 不用 .windowResizability(.contentSize):复杂动态视图在 preferredContentSize 期间改状态会触发 AppKit 约束重入崩溃。
@@ -264,6 +274,71 @@ struct KownApp: App {
         vm.cancel()
         MultiModeActivityBridge.shared.clearPendingCancelSignal()
     }
+
+    #if os(iOS)
+    /// 消费分享扩展写入 App Group `SharedInbox/` 的图片 / PDF / 文件附件并导入当前输入框。
+    @MainActor
+    @discardableResult
+    static func consumeSharedInboxFiles(into viewModel: AppViewModel) -> Int {
+        let defaults = UserDefaults(suiteName: SharedInbox.appGroup)
+        let pendingFilesKey = "kown.share.pendingFiles.v1"
+        let queuedNames = defaults?.stringArray(forKey: pendingFilesKey) ?? []
+        guard let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: SharedInbox.appGroup
+        ) else {
+            return 0
+        }
+        let inboxDir = containerURL.appendingPathComponent("SharedInbox", isDirectory: true)
+        let fm = FileManager.default
+        var candidateURLs: [URL] = []
+        var seenPaths = Set<String>()
+
+        for name in queuedNames {
+            let safeName = (name as NSString).lastPathComponent
+            guard !safeName.isEmpty else { continue }
+            let url = inboxDir.appendingPathComponent(safeName)
+            if fm.fileExists(atPath: url.path), seenPaths.insert(url.path).inserted {
+                candidateURLs.append(url)
+            }
+        }
+        if let listed = try? fm.contentsOfDirectory(
+            at: inboxDir,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in listed.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if seenPaths.insert(url.path).inserted {
+                    candidateURLs.append(url)
+                }
+            }
+        }
+        defaults?.removeObject(forKey: pendingFilesKey)
+        guard !candidateURLs.isEmpty else { return 0 }
+
+        var imported = 0
+        let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "webp", "gif"]
+        for fileURL in candidateURLs {
+            defer { try? fm.removeItem(at: fileURL) }
+            let ext = fileURL.pathExtension.lowercased()
+            do {
+                if imageExtensions.contains(ext) {
+                    let data = try Data(contentsOf: fileURL)
+                    try viewModel.attachImageNormalized(data, name: fileURL.lastPathComponent)
+                    imported += 1
+                } else if ext == "pdf" {
+                    try viewModel.attachPDF(at: fileURL)
+                    imported += 1
+                } else {
+                    try viewModel.attachFile(at: fileURL)
+                    imported += 1
+                }
+            } catch {
+                continue
+            }
+        }
+        return imported
+    }
+    #endif
 }
 
 private struct LaunchSplashView: View {
@@ -421,7 +496,6 @@ private struct LaunchSplashView: View {
                 }
                 .scrollIndicators(.hidden)
             }
-            .ignoresSafeArea()
             .onAppear {
                 withAnimation(.spring(response: 0.72, dampingFraction: 0.84)) {
                     appeared = true
@@ -482,6 +556,7 @@ private struct SplashBackdrop: View {
                 .offset(y: -36)
                 .opacity(appeared ? 1 : 0)
         }
+        .ignoresSafeArea()
     }
 }
 

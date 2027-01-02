@@ -852,13 +852,16 @@ struct MathFormulaParser {
 // MARK: - 原生 SwiftUI 数学公式排版组件
 
 /// 原生 SwiftUI 数学公式渲染视图：支持分式、根号、上下标、求和/积分/极限、希腊字母、矩阵与分段函数优雅排版，
-/// 点击公式一键复制原始 LaTeX 源码。
+/// 双击公式复制原始 LaTeX 源码（避免水平横滑时误触复制），公式超宽时自动叠加边缘渐隐提示。
 struct MathFormulaView: View {
     let latex: String
     var isNarrow: Bool = false
     var interactive: Bool = true
 
     @State private var copiedToast = false
+    @State private var viewportWidth: CGFloat = 0
+    @State private var contentWidth: CGFloat = 0
+    @Environment(\.colorScheme) private var colorScheme
 
     private var rootNode: MathNode {
         MathFormulaParser.parse(latex)
@@ -868,16 +871,46 @@ struct MathFormulaView: View {
         isNarrow ? 15.5 : 17.5
     }
 
+    private var isOverflowing: Bool {
+        viewportWidth > 0 && contentWidth > viewportWidth + 2
+    }
+
+    private var edgeFadeColor: Color {
+        colorScheme == .dark
+            ? Color.accentColor.opacity(0.14)
+            : Color.accentColor.opacity(0.08)
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal, showsIndicators: isOverflowing) {
                 MathNodeView(node: rootNode, fontSize: baseFontSize)
                     .padding(.horizontal, isNarrow ? 12 : 16)
                     .padding(.vertical, isNarrow ? 12 : 14)
-                    .frame(minWidth: isNarrow ? 220 : 280, alignment: .center)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { width in
+                        guard width.isFinite, abs(contentWidth - width) >= 0.5 else { return }
+                        contentWidth = width
+                    }
+                    .frame(
+                        minWidth: viewportWidth > 0 ? viewportWidth : (isNarrow ? 180 : 260),
+                        alignment: .center
+                    )
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                guard width.isFinite, abs(viewportWidth - width) >= 0.5 else { return }
+                viewportWidth = width
+            }
+            .overlay {
+                if isOverflowing {
+                    overflowEdgeFadeOverlay
+                        .allowsHitTesting(false)
+                }
+            }
+            .onTapGesture(count: 2) {
                 guard interactive else { return }
                 Platform.copyText(latex)
                 withAnimation(.easeInOut(duration: 0.16)) { copiedToast = true }
@@ -886,7 +919,7 @@ struct MathFormulaView: View {
                     withAnimation(.easeInOut(duration: 0.16)) { copiedToast = false }
                 }
             }
-            .help(interactive ? "点击复制原始 LaTeX 公式" : "")
+            .help(interactive ? "双击复制原始 LaTeX 公式，超宽公式可左右滑动" : "")
 
             if copiedToast {
                 Label("已复制 LaTeX", systemImage: "checkmark")
@@ -901,6 +934,24 @@ struct MathFormulaView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("数学公式 \(latex)")
+    }
+
+    private var overflowEdgeFadeOverlay: some View {
+        HStack(spacing: 0) {
+            LinearGradient(
+                colors: [edgeFadeColor, edgeFadeColor.opacity(0)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 16)
+            Spacer(minLength: 0)
+            LinearGradient(
+                colors: [edgeFadeColor.opacity(0), edgeFadeColor],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 16)
+        }
     }
 }
 

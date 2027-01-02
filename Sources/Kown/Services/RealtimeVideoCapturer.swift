@@ -5,7 +5,27 @@ import CoreGraphics
 #if os(iOS)
 import AVFoundation
 import CoreImage
+import SwiftUI
+import UIKit
 #endif
+
+/// 实时视觉共享镜头朝向（跨平台值类型，便于 UI 状态与单测）。
+enum RealtimeCameraFacing: String, Equatable, Sendable {
+    case back
+    case front
+
+    var toggled: RealtimeCameraFacing {
+        self == .back ? .front : .back
+    }
+
+    var displayName: String {
+        self == .back ? "后置镜头" : "前置镜头"
+    }
+
+    var switchButtonTitle: String {
+        self == .back ? "切前置" : "切后置"
+    }
+}
 
 /// 低功耗节流器（默认 ~1fps）：限制画面帧上行速率，避免耗尽带宽与 token 预算。
 struct RealtimeFrameThrottle: Sendable, Equatable {
@@ -42,6 +62,7 @@ final class RealtimeVideoCapturer: NSObject, ObservableObject {
     @Published private(set) var framesSent = 0
     @Published private(set) var latestPreviewJPEG: Data?
     @Published private(set) var lastError: String?
+    @Published private(set) var cameraFacing: RealtimeCameraFacing = .back
 
     var onFrame: ((Data) -> Void)?
 
@@ -53,7 +74,25 @@ final class RealtimeVideoCapturer: NSObject, ObservableObject {
 
     #if os(iOS)
     private var cameraBridge: IOSCameraCaptureBridge?
+
+    /// 供 `RealtimeCameraPreviewView` 挂载的实时预览会话。
+    var captureSessionForPreview: AVCaptureSession? {
+        cameraBridge?.captureSession
+    }
+
+    /// 绑定实时取景层的 `AVCaptureDevice.RotationCoordinator`，保证预览与上行帧方向一致。
+    func attachPreviewLayer(_ previewLayer: AVCaptureVideoPreviewLayer?) {
+        cameraBridge?.attachPreviewLayer(previewLayer)
+    }
     #endif
+
+    /// 切换前置 / 后置摄像头（iOS 实时生效，自动更新旋转协调器与前置镜像）。
+    func switchCameraPosition() {
+        cameraFacing = cameraFacing.toggled
+        #if os(iOS)
+        cameraBridge?.switchPosition(to: cameraFacing == .front ? .front : .back)
+        #endif
+    }
 
     init(maxDimension: Int = RealtimeVideoCapturer.defaultMaxDimension,
          frameInterval: TimeInterval = RealtimeVideoCapturer.defaultFPSInterval,
@@ -101,7 +140,9 @@ final class RealtimeVideoCapturer: NSObject, ObservableObject {
             }
         }
         #else
+        let initialPosition: AVCaptureDevice.Position = (cameraFacing == .front) ? .front : .back
         let bridge = IOSCameraCaptureBridge(
+            initialPosition: initialPosition,
             maxDimension: maxDimension,
             minInterval: frameInterval,
             jpegQuality: jpegQuality
@@ -219,7 +260,55 @@ final class RealtimeVideoCapturer: NSObject, ObservableObject {
 }
 
 #if os(iOS)
-/// iOS 摄像头低帧率采帧桥接（运行在独立串行队列，避免阻塞主线程）。
+/// 承载 `AVCaptureVideoPreviewLayer` 的轻量 UIView（自动铺满并保持取景比例）。
+@MainActor
+final class RealtimeCameraPreviewUIView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+
+    var previewLayer: AVCaptureVideoPreviewLayer {
+        layer as! AVCaptureVideoPreviewLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        previewLayer.videoGravity = .resizeAspectFill
+        backgroundColor = .black
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        previewLayer.videoGravity = .resizeAspectFill
+        backgroundColor = .black
+    }
+}
+
+/// 供 `RealtimeVoiceView` 嵌入的实时相机取景框：
+/// 自动绑定 `AVCaptureSession` 与 `AVCaptureDevice.RotationCoordinator`，
+/// 在 `466×678`、`951×669` 与 `669×951` 任意 90° 旋转下保持正向水平取景。
+struct RealtimeCameraPreviewView: UIViewRepresentable {
+    @ObservedObject var capturer: RealtimeVideoCapturer
+
+    func makeUIView(context: Context) -> RealtimeCameraPreviewUIView {
+        let view = RealtimeCameraPreviewUIView()
+        view.previewLayer.session = capturer.captureSessionForPreview
+        capturer.attachPreviewLayer(view.previewLayer)
+        return view
+    }
+
+    func updateUIView(_ uiView: RealtimeCameraPreviewUIView, context: Context) {
+        if uiView.previewLayer.session !== capturer.captureSessionForPreview {
+            uiView.previewLayer.session = capturer.captureSessionForPreview
+        }
+        capturer.attachPreviewLayer(uiView.previewLayer)
+    }
+
+    static func dismantleUIView(_ uiView: RealtimeCameraPreviewUIView, coordinator: ()) {
+        uiView.previewLayer.session = nil
+    }
+}
+
+/// iOS 摄像头低帧率采帧桥接（运行在独立串行队列，接入 `AVCaptureDevice.RotationCoordinator`
+/// 实时校准竖屏/横屏/支架态视频帧方向，并支持前后摄无缝切换与前置镜像）。
 private final class IOSCameraCaptureBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "kown.realtime.video.capture")
@@ -230,11 +319,24 @@ private final class IOSCameraCaptureBridge: NSObject, AVCaptureVideoDataOutputSa
     private let onFrame: @Sendable (Data) -> Void
     private let onFailure: @Sendable (String) -> Void
 
-    init(maxDimension: Int,
+    private var videoOutput: AVCaptureVideoDataOutput?
+    private var currentInput: AVCaptureDeviceInput?
+    private var currentDevice: AVCaptureDevice?
+    private weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var captureRotationObservation: NSKeyValueObservation?
+    private var previewRotationObservation: NSKeyValueObservation?
+    private(set) var cameraPosition: AVCaptureDevice.Position
+
+    var captureSession: AVCaptureSession { session }
+
+    init(initialPosition: AVCaptureDevice.Position = .back,
+         maxDimension: Int,
          minInterval: TimeInterval,
          jpegQuality: CGFloat,
          onFrame: @escaping @Sendable (Data) -> Void,
          onFailure: @escaping @Sendable (String) -> Void) {
+        self.cameraPosition = initialPosition
         self.maxDimension = maxDimension
         self.jpegQuality = jpegQuality
         self.throttle = RealtimeFrameThrottle(minInterval: minInterval)
@@ -262,6 +364,10 @@ private final class IOSCameraCaptureBridge: NSObject, AVCaptureVideoDataOutputSa
     }
 
     func stop() {
+        DispatchQueue.main.async { [weak self] in
+            self?.clearRotationCoordinator()
+            self?.attachedPreviewLayer = nil
+        }
         queue.async { [weak self] in
             guard let self else { return }
             if self.session.isRunning {
@@ -270,13 +376,58 @@ private final class IOSCameraCaptureBridge: NSObject, AVCaptureVideoDataOutputSa
         }
     }
 
+    @MainActor
+    func attachPreviewLayer(_ previewLayer: AVCaptureVideoPreviewLayer?) {
+        guard attachedPreviewLayer !== previewLayer else { return }
+        attachedPreviewLayer = previewLayer
+        if let device = currentDevice {
+            bindRotationCoordinatorOnMain(for: device, previewLayer: previewLayer)
+        }
+    }
+
+    func switchPosition(to targetPosition: AVCaptureDevice.Position) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.cameraPosition = targetPosition
+            guard self.videoOutput != nil else { return }
+            guard let newDevice = Self.resolveCamera(position: targetPosition),
+                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else {
+                self.onFailure("无法切换至\(targetPosition == .front ? "前置" : "后置")摄像头。")
+                return
+            }
+
+            self.session.beginConfiguration()
+            if let existing = self.currentInput {
+                self.session.removeInput(existing)
+            }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.currentInput = newInput
+                self.currentDevice = newDevice
+            } else if let existing = self.currentInput, self.session.canAddInput(existing) {
+                self.session.addInput(existing)
+            }
+            self.session.commitConfiguration()
+
+            let resolvedDevice = self.currentDevice
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let device = resolvedDevice else { return }
+                self.bindRotationCoordinatorOnMain(for: device, previewLayer: self.attachedPreviewLayer)
+            }
+        }
+    }
+
+    private static func resolveCamera(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+            ?? AVCaptureDevice.default(for: .video)
+    }
+
     private func configureAndRun() {
         queue.async { [weak self] in
             guard let self else { return }
             self.session.beginConfiguration()
             self.session.sessionPreset = .medium
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-                ?? AVCaptureDevice.default(for: .video),
+            guard let device = Self.resolveCamera(position: self.cameraPosition),
                   let input = try? AVCaptureDeviceInput(device: device),
                   self.session.canAddInput(input) else {
                 self.session.commitConfiguration()
@@ -284,6 +435,8 @@ private final class IOSCameraCaptureBridge: NSObject, AVCaptureVideoDataOutputSa
                 return
             }
             self.session.addInput(input)
+            self.currentInput = input
+            self.currentDevice = device
 
             let output = AVCaptureVideoDataOutput()
             output.alwaysDiscardsLateVideoFrames = true
@@ -294,9 +447,73 @@ private final class IOSCameraCaptureBridge: NSObject, AVCaptureVideoDataOutputSa
                 return
             }
             self.session.addOutput(output)
+            self.videoOutput = output
             self.session.commitConfiguration()
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.bindRotationCoordinatorOnMain(for: device, previewLayer: self.attachedPreviewLayer)
+            }
             self.session.startRunning()
         }
+    }
+
+    private func clearRotationCoordinator() {
+        captureRotationObservation?.invalidate()
+        captureRotationObservation = nil
+        previewRotationObservation?.invalidate()
+        previewRotationObservation = nil
+        rotationCoordinator = nil
+    }
+
+    private func bindRotationCoordinatorOnMain(
+        for device: AVCaptureDevice,
+        previewLayer: AVCaptureVideoPreviewLayer?
+    ) {
+        clearRotationCoordinator()
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        self.rotationCoordinator = coordinator
+
+        let initialCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+        queue.async { [weak self] in
+            self?.applyCaptureRotationAngle(initialCaptureAngle)
+        }
+        applyPreviewRotationAngleOnMain(coordinator.videoRotationAngleForHorizonLevelPreview)
+
+        captureRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelCapture,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let self, let angle = change.newValue else { return }
+            self.queue.async {
+                self.applyCaptureRotationAngle(angle)
+            }
+        }
+
+        previewRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let self, let angle = change.newValue else { return }
+            DispatchQueue.main.async {
+                self.applyPreviewRotationAngleOnMain(angle)
+            }
+        }
+    }
+
+    private func applyCaptureRotationAngle(_ angle: CGFloat) {
+        guard let conn = videoOutput?.connection(with: .video),
+              conn.isVideoRotationAngleSupported(angle) else { return }
+        conn.videoRotationAngle = angle
+        if conn.isVideoMirroringSupported {
+            conn.isVideoMirrored = (cameraPosition == .front)
+        }
+    }
+
+    private func applyPreviewRotationAngleOnMain(_ angle: CGFloat) {
+        guard let conn = attachedPreviewLayer?.connection,
+              conn.isVideoRotationAngleSupported(angle) else { return }
+        conn.videoRotationAngle = angle
     }
 
     func captureOutput(_ output: AVCaptureOutput,

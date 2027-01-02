@@ -9,17 +9,30 @@ final class SidebarFilterState {
     var selectedTag: String?
     var collapsedFolders: Set<UUID> = []
     var isViewingTrash: Bool = false
+    /// 抽屉搜索框当前是否持有输入焦点（用于外屏抽屉展开为内嵌侧栏时无缝续接键盘焦点）。
+    var isSearchFieldFocused: Bool = false
+    /// 标记内嵌侧栏挂载后需要自动恢复搜索框焦点（消费一次后即清零）。
+    var pendingSearchFocusRestore: Bool = false
 
     init(
         searchText: String = "",
         selectedTag: String? = nil,
         collapsedFolders: Set<UUID> = [],
-        isViewingTrash: Bool = false
+        isViewingTrash: Bool = false,
+        pendingSearchFocusRestore: Bool = false
     ) {
         self.searchText = searchText
         self.selectedTag = selectedTag
         self.collapsedFolders = collapsedFolders
         self.isViewingTrash = isViewingTrash
+        self.pendingSearchFocusRestore = pendingSearchFocusRestore
+    }
+
+    /// 消费一次待恢复搜索焦点标记，避免重复弹键盘。
+    func consumePendingSearchFocusRestore() -> Bool {
+        guard pendingSearchFocusRestore else { return false }
+        pendingSearchFocusRestore = false
+        return true
     }
 
     /// 是否处于搜索态（去掉首尾空白后非空）。
@@ -76,6 +89,12 @@ struct SidebarView: View {
     @State private var botsSectionCollapsed = false
     /// [小程序表单启动器] 当前打开表单的助手（nil = 未打开）。
     @State private var formLaunchBot: Persona? = nil
+    /// 搜索框焦点：配合 `SidebarFilterState.pendingSearchFocusRestore` 在外屏抽屉展开为内嵌侧栏时续接输入心流。
+    @FocusState private var searchFieldFocused: Bool
+    @Environment(\.duoLayoutContext) private var duoContext
+    #if os(iOS)
+    @Environment(\.duoViewportMetrics) private var viewportMetrics
+    #endif
 
     init(
         viewModel: AppViewModel,
@@ -156,6 +175,11 @@ struct SidebarView: View {
         onClose != nil
     }
 
+    /// 951×669 竖直折痕展开态左半屏侧栏（463pt）：启用宽列摘要与更多标签/轮次徽章，消除大面积留白。
+    private var isWideSidebarPresentation: Bool {
+        !isDrawerPresentation && duoContext.hasVerticalHinge
+    }
+
     private func isConversationStreaming(_ id: UUID) -> Bool {
         viewModel.isRunning && viewModel.runningConvID == id
     }
@@ -164,11 +188,42 @@ struct SidebarView: View {
     /// 会话列表弹窗在窗口里的位置和右侧安全区。
     @State private var sheetFrame: CGRect = .zero
     @State private var sheetTrailingSafeArea: CGFloat = 0
+    /// 抽屉顶栏回收滞回态（156pt 打开 / 144pt 收回），消除拖动临界点闪烁。
+    @State private var sheetHeaderReclaiming = false
+
+    private var effectiveSheetTrailingSafeArea: CGFloat {
+        AdaptiveLayoutPolicy.resolvedStatusColumnTrailingInset(
+            windowSize: viewportMetrics.size,
+            windowSafeAreaTrailing: viewportMetrics.safeAreaTrailing,
+            previousLocal: sheetTrailingSafeArea,
+            measuredLocal: sheetTrailingSafeArea,
+            contentSize: sheetFrame.size
+        )
+    }
 
     /// Duo 外屏竖屏右侧留着状态列。状态图标下面的部分放宽到右边缘，不再空出一条。
     private var sheetReclaim: (header: Bool, list: Bool) {
         guard onClose != nil else { return (false, false) }
-        return AdaptiveLayoutPolicy.sheetStatusColumnReclaim(frame: sheetFrame, trailingSafeArea: sheetTrailingSafeArea)
+        return AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
+            frame: sheetFrame,
+            trailingSafeArea: effectiveSheetTrailingSafeArea,
+            previouslyReclaimingHeader: sheetHeaderReclaiming
+        )
+    }
+
+    private func refreshSheetHeaderReclaimHysteresis() {
+        guard onClose != nil else {
+            if sheetHeaderReclaiming { sheetHeaderReclaiming = false }
+            return
+        }
+        let next = AdaptiveLayoutPolicy.sheetStatusColumnReclaim(
+            frame: sheetFrame,
+            trailingSafeArea: effectiveSheetTrailingSafeArea,
+            previouslyReclaimingHeader: sheetHeaderReclaiming
+        ).header
+        if sheetHeaderReclaiming != next {
+            sheetHeaderReclaiming = next
+        }
     }
     #endif
 
@@ -261,6 +316,7 @@ struct SidebarView: View {
             // 补齐 >= 0.5pt 容差，折展动画期间不再每帧亚像素写回触发整列重算。
             if SidebarGeometryTolerance.rectChanged(sheetFrame, frame) {
                 sheetFrame = frame
+                refreshSheetHeaderReclaimHysteresis()
             }
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -268,7 +324,11 @@ struct SidebarView: View {
         } action: { inset in
             if abs(sheetTrailingSafeArea - inset) >= SidebarGeometryTolerance.epsilon {
                 sheetTrailingSafeArea = inset
+                refreshSheetHeaderReclaimHysteresis()
             }
+        }
+        .onChange(of: viewportMetrics) { _, _ in
+            refreshSheetHeaderReclaimHysteresis()
         }
         #endif
         .frame(minWidth: sidebarMinWidth)
@@ -283,6 +343,16 @@ struct SidebarView: View {
                     await searchIndex.rebuild(viewModel.conversations)
                     refreshSearchHits()
                 }
+            }
+            if !isDrawerPresentation && filters.consumePendingSearchFocusRestore() {
+                DispatchQueue.main.async {
+                    searchFieldFocused = true
+                }
+            }
+        }
+        .onChange(of: searchFieldFocused) { _, focused in
+            if isDrawerPresentation {
+                filters.isSearchFieldFocused = focused
             }
         }
         .onChange(of: searchText) { old, new in
@@ -406,8 +476,21 @@ struct SidebarView: View {
             #else
             .padding(.vertical, 10)
             #endif
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
+            .background {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    #if os(iOS)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                    #endif
+            }
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(height: 0.5)
+                    #if os(iOS)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                    #endif
+            }
         } else if trashCount > 0 {
             Button {
                 isViewingTrash = true // pragma: allowlist secret
@@ -443,8 +526,21 @@ struct SidebarView: View {
             #else
             .padding(.vertical, 10)
             #endif
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
+            .background {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    #if os(iOS)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                    #endif
+            }
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(height: 0.5)
+                    #if os(iOS)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                    #endif
+            }
         }
     }
 
@@ -497,6 +593,7 @@ struct SidebarView: View {
             TextField("搜索会话内容", text: searchTextBinding)
                 .textFieldStyle(.plain)
                 .font(.callout)
+                .focused($searchFieldFocused)
                 #if os(iOS)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -1111,7 +1208,8 @@ struct SidebarView: View {
                     onSelectConversation()
                 },
                 isStreaming: !isViewingTrash && isConversationStreaming(conv.id),
-                isDrawerPresentation: isDrawerPresentation
+                isDrawerPresentation: isDrawerPresentation,
+                isWideSidebar: isWideSidebarPresentation
             )
             if !isViewingTrash, let hit = cachedHitsByID[conv.id], let snippet = highlightedSnippet(hit) {
                 snippet
@@ -1595,7 +1693,8 @@ struct SidebarView: View {
 
     private var sidebarMinWidth: CGFloat {
         #if os(iOS)
-        return 280
+        // 下调至 248pt（≤ innerSplitSidebarWidth 下限 252pt），彻底消除 669×951 下 256pt 侧栏容器的 12pt 溢出冲突。
+        return 248
         #else
         return 260
         #endif

@@ -11,11 +11,17 @@ struct MiniAppFormLauncherView: View {
     var onSendDirectly: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var fieldValues: [String: String]
     @State private var validationError: String?
     @State private var exportNotice: String?
 
     private let tint = PersonaSettingsView.tint
+
+    /// 7.6" 书本展开态：左栏表单 + 24pt 折痕槽 + 右栏实时组装预览。
+    static func usesHingeSplitPreview(duoContext: iPhoneDuoLayoutContext) -> Bool {
+        duoContext.hasVerticalHinge
+    }
 
     init(
         persona: Persona,
@@ -41,47 +47,49 @@ struct MiniAppFormLauncherView: View {
     }
 
     var body: some View {
+        let splitPreview = Self.usesHingeSplitPreview(duoContext: duoContext)
+        let contentInset: CGFloat = duoContext.isOuterCompact ? 14 : 20
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    botHeaderCard
-
-                    if !persona.starterPrompts.isEmpty {
-                        starterPromptsSection
-                    }
-
-                    if !fields.isEmpty {
-                        formFieldsSection
+                Group {
+                    if splitPreview {
+                        PanelGridRowLayout(
+                            columnCount: 2,
+                            columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                            rowSpacing: 16,
+                            equalizesRowHeights: false
+                        ) {
+                            formColumn
+                            previewColumn
+                        }
+                        .padding(contentInset)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        Text("此助手尚未配置结构化变量字段，可直接点选上方示例开场词，或在下方导出 .kownbot 分享包。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        VStack(alignment: .leading, spacing: 16) {
+                            formColumn
+                            previewColumn
+                        }
+                        .padding(contentInset)
+                        .frame(maxWidth: 660, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                     }
-
-                    previewCard
-
-                    if let validationError {
-                        Label(validationError, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                    }
-
-                    if let exportNotice {
-                        Label(exportNotice, systemImage: "checkmark.seal.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
-                    }
-
-                    actionBar
                 }
-                .padding(20)
-                .frame(maxWidth: 660, alignment: .leading)
-                .frame(maxWidth: .infinity)
             }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
             .background(Color.platformWindowBackground)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    actionBar
+                        .padding(.horizontal, contentInset)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: splitPreview ? .infinity : 660)
+                        .frame(maxWidth: .infinity)
+                }
+                .background(.regularMaterial)
+            }
             .navigationTitle(persona.name.isEmpty ? "小程序助手" : persona.name)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -99,9 +107,52 @@ struct MiniAppFormLauncherView: View {
                 }
             }
         }
-        #if os(macOS)
+        #if os(iOS)
+        .reclaimsStatusColumn()
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #else
         .frame(minWidth: 520, minHeight: 500)
         #endif
+    }
+
+    private var formColumn: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            botHeaderCard
+
+            if !persona.starterPrompts.isEmpty {
+                starterPromptsSection
+            }
+
+            if !fields.isEmpty {
+                formFieldsSection
+            } else {
+                Text("此助手尚未配置结构化变量字段，可直接点选上方示例开场词，或在下方导出 .kownbot 分享包。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    private var previewColumn: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            previewCard
+
+            if let validationError {
+                Label(validationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+
+            if let exportNotice {
+                Label(exportNotice, systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
+            }
+        }
     }
 
     private var botHeaderCard: some View {
@@ -158,8 +209,10 @@ struct MiniAppFormLauncherView: View {
                             .lineLimit(1)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
+                            .frame(minHeight: TapTarget.chipHeight)
                             .background(tint.opacity(0.11), in: Capsule())
                             .foregroundStyle(tint)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -236,7 +289,9 @@ struct MiniAppFormLauncherView: View {
                                 .foregroundStyle(active ? .white : .primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
+                                .frame(minHeight: TapTarget.chipHeight)
                                 .background(active ? tint : Color.platformControlBackground.opacity(0.75), in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -277,8 +332,7 @@ struct MiniAppFormLauncherView: View {
                 submit(sendNow: false)
             } label: {
                 Label("填入输入框", systemImage: "square.and.pencil")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight ?? 32)
             }
             .buttonStyle(.borderedProminent)
             .tint(tint)
@@ -288,8 +342,7 @@ struct MiniAppFormLauncherView: View {
                     submit(sendNow: true)
                 } label: {
                     Label("立即发送", systemImage: "paperplane.fill")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, minHeight: TapTarget.chipHeight ?? 32)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.blue)

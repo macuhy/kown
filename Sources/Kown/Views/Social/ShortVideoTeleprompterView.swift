@@ -381,8 +381,12 @@ struct ShortVideoTeleprompterView: View {
 
     @Environment(\.duoLayoutContext) private var duoContext
     @Environment(\.duoViewportMetrics) private var viewportMetrics
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+
+    @State private var storyboardFrameInGlobal: CGRect = .zero
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     private let accentTint = Color(red: 0.93, green: 0.42, blue: 0.24)
 
@@ -463,7 +467,10 @@ struct ShortVideoTeleprompterView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(workbenchMode == .teleprompter ? settings.theme.backgroundColor : Color.platformWindowBackground)
+        .background(
+            workbenchMode == .teleprompter ? settings.theme.backgroundColor : Color.platformWindowBackground,
+            ignoresSafeAreaEdges: .all
+        )
         .kownEraseToAnyView()
     }
 
@@ -500,7 +507,9 @@ struct ShortVideoTeleprompterView: View {
             modeSwitcherControl
             Spacer(minLength: 4)
             durationBudgetBadge
-            closeButton(action: closeWorkshop)
+            if !chromeHost.isEmbedded {
+                closeButton(action: closeWorkshop)
+            }
         }
         .kownEraseToAnyView()
     }
@@ -661,7 +670,7 @@ struct ShortVideoTeleprompterView: View {
         } label: {
             toolbarChipLabel(title: "SRT/VTT 字幕", symbol: "captions.bubble.fill", tint: .teal)
         }
-        .kownEraseToAnyView()
+        .kownDuoShareAnchor(shareAnchor)
     }
 
     private var dualExportMenuButton: AnyView {
@@ -682,7 +691,7 @@ struct ShortVideoTeleprompterView: View {
         } label: {
             toolbarChipLabel(title: "双导出 MD+SRT", symbol: "square.and.arrow.up.on.square", tint: .orange)
         }
-        .kownEraseToAnyView()
+        .kownDuoShareAnchor(shareAnchor)
     }
 
     private var publishPackToggleButton: AnyView {
@@ -751,27 +760,141 @@ struct ShortVideoTeleprompterView: View {
         .kownEraseToAnyView()
     }
 
+    private var storyboardSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: storyboardFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        return SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: duoContext,
+            viewport: viewportMetrics,
+            containerFrameInGlobal: frame,
+            desktopInspectorWidth: 520
+        )
+    }
+
     private var storyboardScrollBody: AnyView {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if isRefining && !streamingPreviewText.isEmpty {
-                    streamingPreviewCard
+        let mode = storyboardSplitMode
+        let inset = duoContext.contentHorizontalInset
+        let bodyContent: AnyView = {
+            if mode.isSingleColumn {
+                return ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if isRefining && !streamingPreviewText.isEmpty {
+                            streamingPreviewCard
+                        }
+                        paceControlCard
+                        coverHeadlinesSection
+                        openingHookCard
+                        storyboardShotsSection
+                        if showPublishPack {
+                            publishPackSection
+                        }
+                        if showSubtitlePreview {
+                            subtitleTrackPreviewSection
+                        }
+                    }
+                    .padding(.horizontal, inset)
+                    .padding(.vertical, 14)
                 }
-                paceControlCard
-                coverHeadlinesSection
-                openingHookCard
-                storyboardShotsSection
-                if showPublishPack {
-                    publishPackSection
+                .kownSocialScrollKeyboardDismiss()
+                .kownSocialReclaimOuterStatusColumn()
+            }
+
+            let stackLayout = mode.isHorizontalHingeSplit
+                ? AnyLayout(VStackLayout(spacing: 0))
+                : AnyLayout(HStackLayout(spacing: 0))
+
+            let leftW: CGFloat? = {
+                if case .verticalHingeSideBySide(let w, _, _) = mode { return w }
+                return nil
+            }()
+            let rightW: CGFloat? = {
+                switch mode {
+                case .verticalHingeSideBySide(_, _, let w): return w
+                case .desktopAsymmetric(_, let inspectorW): return inspectorW
+                case .horizontalHingeTopBottom, .singleColumn: return nil
                 }
-                if showSubtitlePreview {
-                    subtitleTrackPreviewSection
+            }()
+            let upperH: CGFloat? = {
+                if case .horizontalHingeTopBottom(let h, _, _) = mode { return h }
+                return nil
+            }()
+            let lowerH: CGFloat? = {
+                if case .horizontalHingeTopBottom(_, _, let h) = mode { return h }
+                return nil
+            }()
+
+            return stackLayout {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if isRefining && !streamingPreviewText.isEmpty {
+                            streamingPreviewCard
+                        }
+                        paceControlCard
+                        coverHeadlinesSection
+                        openingHookCard
+                    }
+                    .padding(.horizontal, inset)
+                    .padding(.vertical, 14)
+                }
+                .kownSocialScrollKeyboardDismiss()
+                .frame(width: leftW, height: upperH)
+                .frame(
+                    maxWidth: leftW == nil ? .infinity : nil,
+                    maxHeight: upperH == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
+
+                switch mode {
+                case .verticalHingeSideBySide(_, let gutterWidth, _):
+                    DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+                case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                    DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+                case .desktopAsymmetric:
+                    Divider()
+                case .singleColumn:
+                    EmptyView()
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        storyboardShotsSection
+                        if showPublishPack {
+                            publishPackSection
+                        }
+                        if showSubtitlePreview {
+                            subtitleTrackPreviewSection
+                        }
+                    }
+                    .padding(.horizontal, inset)
+                    .padding(.vertical, 14)
+                }
+                .kownSocialScrollKeyboardDismiss()
+                .frame(width: rightW, height: lowerH)
+                .frame(
+                    maxWidth: rightW == nil ? .infinity : nil,
+                    maxHeight: lowerH == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownEraseToAnyView()
+        }()
+
+        return bodyContent
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                if frame.width > 100, frame.height > 100,
+                   abs(storyboardFrameInGlobal.width - frame.width) > 1
+                    || abs(storyboardFrameInGlobal.height - frame.height) > 1
+                    || abs(storyboardFrameInGlobal.minX - frame.minX) > 1
+                    || abs(storyboardFrameInGlobal.minY - frame.minY) > 1 {
+                    storyboardFrameInGlobal = frame
                 }
             }
-            .padding(.horizontal, duoContext.contentHorizontalInset)
-            .padding(.vertical, 14)
-        }
-        .kownSocialScrollKeyboardDismiss()
+            .kownEraseToAnyView()
     }
 
     private var streamingPreviewCard: AnyView {
@@ -1475,12 +1598,16 @@ struct ShortVideoTeleprompterView: View {
         }
         .kownEraseToAnyView()
 
+        let isTightHeight = height < 276
+        let primaryPadH: CGFloat = isTightHeight ? 54 : TeleprompterDuoLayout.blindPrimaryControlHeight
+        let secondaryPadH: CGFloat = isTightHeight ? 44 : TeleprompterDuoLayout.blindSecondaryControlHeight
+
         let primaryTransportRow = HStack(spacing: 12) {
             blindActionPad(
                 title: "上一镜",
                 symbol: "backward.end.fill",
                 tint: Color.white.opacity(0.14),
-                minHeight: TeleprompterDuoLayout.blindPrimaryControlHeight
+                minHeight: primaryPadH
             ) {
                 playback.jumpToPreviousShot(in: project.shots)
             }
@@ -1489,7 +1616,7 @@ struct ShortVideoTeleprompterView: View {
                 symbol: playback.isPlaying ? "pause.fill" : "play.fill",
                 tint: playback.isPlaying ? Color.orange : settings.theme.focusAccentColor,
                 foreground: .black,
-                minHeight: TeleprompterDuoLayout.blindPrimaryControlHeight
+                minHeight: primaryPadH
             ) {
                 togglePlayPause()
             }
@@ -1497,7 +1624,7 @@ struct ShortVideoTeleprompterView: View {
                 title: "下一镜",
                 symbol: "forward.end.fill",
                 tint: Color.white.opacity(0.14),
-                minHeight: TeleprompterDuoLayout.blindPrimaryControlHeight
+                minHeight: primaryPadH
             ) {
                 playback.jumpToNextShot(in: project.shots)
             }
@@ -1509,7 +1636,7 @@ struct ShortVideoTeleprompterView: View {
                 title: "减速 -15",
                 symbol: "tortoise.fill",
                 tint: Color.white.opacity(0.10),
-                minHeight: TeleprompterDuoLayout.blindSecondaryControlHeight
+                minHeight: secondaryPadH
             ) {
                 updateTeleprompterWPM(settings.wpm - 15)
             }
@@ -1517,7 +1644,7 @@ struct ShortVideoTeleprompterView: View {
                 title: "加速 +15",
                 symbol: "hare.fill",
                 tint: Color.white.opacity(0.10),
-                minHeight: TeleprompterDuoLayout.blindSecondaryControlHeight
+                minHeight: secondaryPadH
             ) {
                 updateTeleprompterWPM(settings.wpm + 15)
             }
@@ -1525,7 +1652,7 @@ struct ShortVideoTeleprompterView: View {
                 title: settings.isMirroredHorizontally ? "已镜像" : "水平镜像",
                 symbol: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill",
                 tint: settings.isMirroredHorizontally ? Color.blue.opacity(0.55) : Color.white.opacity(0.10),
-                minHeight: TeleprompterDuoLayout.blindSecondaryControlHeight
+                minHeight: secondaryPadH
             ) {
                 settings.isMirroredHorizontally.toggle()
             }
@@ -1533,7 +1660,7 @@ struct ShortVideoTeleprompterView: View {
                 title: "重头",
                 symbol: "arrow.counterclockwise",
                 tint: Color.white.opacity(0.10),
-                minHeight: TeleprompterDuoLayout.blindSecondaryControlHeight
+                minHeight: secondaryPadH
             ) {
                 stopPlayback()
                 playback.reset()
@@ -1541,14 +1668,16 @@ struct ShortVideoTeleprompterView: View {
         }
         .kownEraseToAnyView()
 
-        return VStack(spacing: 12) {
-            clockLine
-            primaryTransportRow
-            blindSpeedAndUtilityRow
-            teleprompterSlidersRow
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: isTightHeight ? 8 : 12) {
+                clockLine
+                primaryTransportRow
+                blindSpeedAndUtilityRow
+                teleprompterSlidersRow
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, isTightHeight ? 8 : 12)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .background(Color(red: 0.08, green: 0.09, blue: 0.12))
@@ -1586,31 +1715,47 @@ struct ShortVideoTeleprompterView: View {
     // MARK: - 标准全屏提词器顶栏与底栏（macOS / 外屏 5.4"）
 
     private var standardTeleprompterHeader: AnyView {
-        HStack(spacing: 10) {
-            Button {
-                requestExitToStoryboard()
-            } label: {
-                Label(exitButtonTitle, systemImage: "chevron.left")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(exitConfirmation.isArmed() ? Color.black : Color.white)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
-                    .background(exitConfirmation.isArmed() ? Color.orange : Color.white.opacity(0.14), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("返回分镜脚本")
-
-            Text("镜 \(playback.activeShotIndex(in: project.shots) + 1)/\(max(1, project.shots.count)) · \(ShortVideoShot.formatPreciseClock(playback.elapsedSeconds)) / \(ShortVideoShot.formatPreciseClock(project.totalDurationSeconds))")
-                .font(.system(.caption, design: .monospaced).weight(.semibold))
-                .foregroundStyle(.white.opacity(0.85))
-
-            Spacer()
-
-            standardHeaderRightToggles
+        let backBtn = Button {
+            requestExitToStoryboard()
+        } label: {
+            Label(exitButtonTitle, systemImage: "chevron.left")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(exitConfirmation.isArmed() ? Color.black : Color.white)
+                .padding(.horizontal, 12)
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+                .background(exitConfirmation.isArmed() ? Color.orange : Color.white.opacity(0.14), in: Capsule())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .buttonStyle(.plain)
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("返回分镜脚本")
+        .kownEraseToAnyView()
+
+        let clockText = Text("镜 \(playback.activeShotIndex(in: project.shots) + 1)/\(max(1, project.shots.count)) · \(ShortVideoShot.formatPreciseClock(playback.elapsedSeconds)) / \(ShortVideoShot.formatPreciseClock(project.totalDurationSeconds))")
+            .font(.system(.caption, design: .monospaced).weight(.semibold))
+            .foregroundStyle(.white.opacity(0.85))
+            .lineLimit(1)
+            .kownEraseToAnyView()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                backBtn
+                clockText
+                Spacer()
+                standardHeaderRightToggles
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    backBtn
+                    Spacer(minLength: 4)
+                    clockText
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    standardHeaderRightToggles
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .background(Color.black.opacity(0.85))
         .kownEraseToAnyView()
     }
@@ -1899,8 +2044,17 @@ struct ShortVideoTeleprompterView: View {
     private func saveSubtitle(format: ShortVideoSubtitleFormat) {
         do {
             let url = try ShortVideoScriptService.saveSubtitleFile(project: project, format: format)
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: [url],
+                from: shareAnchor,
+                hingeRectInWindow: viewportMetrics.hingeRectInViewport
+            )
+            statusBanner = "已保存并调起系统分享：\(url.lastPathComponent)"
+            #else
             statusBanner = "已保存字幕文件：\(url.lastPathComponent)"
             Platform.revealInExplorer(url)
+            #endif
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -1915,8 +2069,17 @@ struct ShortVideoTeleprompterView: View {
     private func saveMarkdownOnly() {
         do {
             let url = try ShortVideoScriptService.saveMarkdownFile(project: project, includePublishPack: true)
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: [url],
+                from: shareAnchor,
+                hingeRectInWindow: viewportMetrics.hingeRectInViewport
+            )
+            statusBanner = "已保存并调起系统分享：\(url.lastPathComponent)"
+            #else
             statusBanner = "已保存脚本文件：\(url.lastPathComponent)"
             Platform.revealInExplorer(url)
+            #endif
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -1926,8 +2089,17 @@ struct ShortVideoTeleprompterView: View {
         do {
             let bundle = try ShortVideoScriptService.exportDualBundle(project: project, subtitleFormat: format)
             project.publishPack = bundle.publishPack
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: [bundle.markdownURL, bundle.subtitleURL],
+                from: shareAnchor,
+                hingeRectInWindow: viewportMetrics.hingeRectInViewport
+            )
+            statusBanner = "已双导出并调起分享：\(bundle.markdownURL.lastPathComponent) + \(bundle.subtitleURL.lastPathComponent)"
+            #else
             statusBanner = "已双导出：\(bundle.markdownURL.lastPathComponent) + \(bundle.subtitleURL.lastPathComponent)"
             Platform.revealInExplorer(bundle.subtitleURL)
+            #endif
         } catch {
             errorBanner = error.localizedDescription
         }

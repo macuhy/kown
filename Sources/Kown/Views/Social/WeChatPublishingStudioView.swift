@@ -62,6 +62,20 @@ enum WeChatStudioLayoutMetrics {
     static func gridTileSpacing(for layout: MomentsGridLayout) -> CGFloat {
         layout == .grid2x2 ? 6 : 4
     }
+
+    /// 折痕轴向感知分屏：951×669 严格 50/50 避让 24pt 竖折痕，669×951 上下 24pt 横折痕分屏。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect
+    ) -> SocialWorkshopSplitMode {
+        SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: context,
+            viewport: viewport,
+            containerFrameInGlobal: containerFrameInGlobal,
+            desktopInspectorWidth: 410
+        )
+    }
 }
 
 // MARK: - 跨平台公众号手机仿真 WebView
@@ -151,6 +165,8 @@ private struct WeChatPhonePreviewWebView: UIViewRepresentable {
 struct WeChatPublishingStudioView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
 
     // MARK: - 双模式状态
 
@@ -175,11 +191,16 @@ struct WeChatPublishingStudioView: View {
     @State private var sliceResult: MomentsSliceResult?
     @State private var showImageImporter = false
     @State private var exportedFolderURL: URL?
+    @State private var lastExportedTileURLs: [URL] = []
 
-    // 统一状态反馈条
+    // 统一状态反馈条、折痕几何与外屏键盘迷你预览
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var containerWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
+    @State private var isSoftKeyboardVisible = false
+    @State private var userCollapsedPreview = false
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     private let sourceTurn: Turn?
     private let sourceMode: ConversationMode
@@ -292,24 +313,44 @@ struct WeChatPublishingStudioView: View {
 
     // MARK: - 主视图体（浅栈）
 
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        return WeChatStudioLayoutMetrics.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame
+        )
+    }
+
     var body: some View {
         let base = VStack(spacing: 0) {
             studioTopBar
             Divider()
             activeTabContent
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 120, abs(containerWidth - frame.width) > 2 {
+                        containerWidth = frame.width
+                    }
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
             if let statusMessage {
                 statusBanner(statusMessage, isError: statusIsError)
             }
         }
-        .background(Color.platformWindowBackground)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if width > 120, abs(containerWidth - width) > 2 {
-                containerWidth = width
-            }
-        }
-        .kownEraseToAnyView()
+        .kownSocialFullBleedWindowBackground()
+        .kownTrackSoftKeyboard(isVisible: $isSoftKeyboardVisible)
 
         let sized: AnyView = {
             #if os(macOS)
@@ -358,6 +399,7 @@ struct WeChatPublishingStudioView: View {
 
     private var studioTopBar: some View {
         let isCompact = isCompactHeader
+        let embeddedHost = chromeHost.isEmbedded
         return VStack(spacing: isCompact ? 8 : 0) {
             HStack(spacing: 10) {
                 titleCluster
@@ -365,30 +407,35 @@ struct WeChatPublishingStudioView: View {
                 if !isCompact {
                     tabPickerControl
                 }
-                closeButton
+                if !embeddedHost {
+                    closeButton
+                }
             }
             if isCompact {
                 tabPickerControl
             }
         }
         .padding(.horizontal, duoContext.contentHorizontalInset)
-        .padding(.vertical, 10)
+        .padding(.vertical, embeddedHost ? 6 : 10)
         .background(.bar)
         .kownEraseToAnyView()
     }
 
     private var titleCluster: some View {
-        HStack(spacing: 8) {
+        let embeddedHost = chromeHost.isEmbedded
+        return HStack(spacing: 8) {
             Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                .font(.system(size: 16, weight: .bold))
+                .font(.system(size: embeddedHost ? 14 : 16, weight: .bold))
                 .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
             VStack(alignment: .leading, spacing: 1) {
                 Text("微信生态发布工坊")
-                    .font(.headline.weight(.bold))
+                    .font(embeddedHost ? .subheadline.weight(.bold) : .headline.weight(.bold))
                     .lineLimit(1)
-                Text(duoContext.posture.shortLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if !embeddedHost {
+                    Text(duoContext.posture.shortLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .kownEraseToAnyView()
@@ -438,39 +485,131 @@ struct WeChatPublishingStudioView: View {
         .kownEraseToAnyView()
     }
 
-    // MARK: - Tab 1: 公众号排版仿真预览
+    // MARK: - Tab 1: 公众号排版仿真预览（AnyLayout 保活 WKWebView + 折痕轴向对齐 + 外屏键盘迷你条）
 
     private var officialAccountWorkspace: some View {
-        let usesSplit = usesSplitWorkspace
-        let gutter = WeChatStudioLayoutMetrics.hingeSafeGutter(for: duoContext)
+        let mode = resolvedSplitMode
+        let isCompact = mode.isSingleColumn
+        let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
+            usesCompactLayout: isCompact,
+            keyboardVisible: isSoftKeyboardVisible,
+            userCollapsed: userCollapsedPreview
+        )
+        let inset = duoContext.contentHorizontalInset
+        let stackLayout = mode.isSideBySide
+            ? AnyLayout(HStackLayout(spacing: 0))
+            : AnyLayout(VStackLayout(spacing: 0))
 
-        return Group {
-            if usesSplit {
-                HStack(alignment: .top, spacing: gutter) {
-                    ScrollView {
-                        officialAccountControlsColumn
-                    }
-                    .kownSocialScrollKeyboardDismiss()
-                    .frame(maxWidth: .infinity)
-                    .kownEraseToAnyView()
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = mode { return w }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch mode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
+            }
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = mode { return h }
+            return nil
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = mode { return h }
+            return nil
+        }()
+        let previewCompactH: CGFloat? = isCompact ? (collapsed ? 0 : 280) : upperH
 
-                    ScrollView {
-                        officialAccountPhonePreviewColumn
-                    }
-                    .frame(maxWidth: .infinity)
-                    .kownEraseToAnyView()
-                }
-                .padding(duoContext.contentHorizontalInset)
-            } else {
+        return VStack(spacing: 0) {
+            if collapsed {
+                wechatOfficialMiniPreviewStrip
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider()
+            }
+
+            stackLayout {
+                // 保持单一稳定结构树：外屏折叠/展开、951×669 ⇄ 669×951 旋转全程不销毁重建 WKWebView。
                 ScrollView {
-                    VStack(spacing: 16) {
-                        officialAccountControlsColumn
+                    VStack(spacing: 8) {
+                        if isCompact && !collapsed {
+                            SocialWorkshopCollapsePreviewButton(tint: colorFromHex(selectedTheme.accentHex)) {
+                                withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
+                            }
+                        }
                         officialAccountPhonePreviewColumn
                     }
-                    .padding(duoContext.contentHorizontalInset)
+                    .padding(inset)
+                }
+                .frame(width: rightW, height: previewCompactH)
+                .frame(
+                    maxWidth: rightW == nil ? .infinity : nil,
+                    maxHeight: previewCompactH == nil ? .infinity : nil
+                )
+                .opacity(collapsed ? 0 : 1)
+                .clipped()
+                .kownEraseToAnyView()
+
+                switch mode {
+                case .verticalHingeSideBySide(_, let gutterWidth, _):
+                    DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+                case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                    DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+                case .desktopAsymmetric:
+                    Divider()
+                case .singleColumn:
+                    if !collapsed { Divider() }
+                }
+
+                ScrollView {
+                    officialAccountControlsColumn
+                        .padding(inset)
                 }
                 .kownSocialScrollKeyboardDismiss()
+                .frame(width: leftW, height: lowerH)
+                .frame(
+                    maxWidth: leftW == nil ? .infinity : nil,
+                    maxHeight: lowerH == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownSocialReclaimOuterStatusColumn()
+        }
+        .animation(.easeInOut(duration: 0.22), value: collapsed)
+        .kownEraseToAnyView()
+    }
+
+    private var wechatOfficialMiniPreviewStrip: AnyView {
+        let article = formattedArticle
+        let accent = colorFromHex(selectedTheme.accentHex)
+        let thumb = VStack(alignment: .leading, spacing: 3) {
+            Text(articleTitle.isEmpty ? "公众号预览" : articleTitle)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.black)
+                .lineLimit(2)
+            Text("\(article.characterCount) 字 · \(selectedTheme.displayName)")
+                .font(.system(size: 8, weight: .medium))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+        }
+        .padding(6)
+        .frame(width: 96, height: SocialWorkshopPreviewStripSpec.thumbnailMaxHeight(keyboardVisible: isSoftKeyboardVisible), alignment: .topLeading)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(accent.opacity(0.35), lineWidth: 1)
+        }
+        .kownEraseToAnyView()
+
+        return SocialWorkshopMiniPreviewStrip(
+            thumbnail: thumb,
+            title: "公众号实时仿真 · \(selectedTheme.displayName)",
+            subtitle: isSoftKeyboardVisible ? "边改 Markdown 边看字数，收起键盘恢复手机预览" : "已收起手机预览，点右侧按钮恢复",
+            tint: accent,
+            isKeyboardCompact: isSoftKeyboardVisible
+        ) {
+            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
         }
         .kownEraseToAnyView()
     }
@@ -660,39 +799,127 @@ struct WeChatPublishingStudioView: View {
         .kownEraseToAnyView()
     }
 
-    // MARK: - Tab 2: 朋友圈防折叠文案 + 九宫格切图工坊
+    // MARK: - Tab 2: 朋友圈防折叠文案 + 九宫格切图工坊（AnyLayout + 折痕轴向 + 外屏键盘迷你条）
 
     private var momentsWorkshopWorkspace: some View {
-        let usesSplit = usesSplitWorkspace
-        let gutter = WeChatStudioLayoutMetrics.hingeSafeGutter(for: duoContext)
+        let mode = resolvedSplitMode
+        let isCompact = mode.isSingleColumn
+        let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
+            usesCompactLayout: isCompact,
+            keyboardVisible: isSoftKeyboardVisible,
+            userCollapsed: userCollapsedPreview
+        )
+        let inset = duoContext.contentHorizontalInset
+        let stackLayout = mode.isSideBySide
+            ? AnyLayout(HStackLayout(spacing: 0))
+            : AnyLayout(VStackLayout(spacing: 0))
 
-        return Group {
-            if usesSplit {
-                HStack(alignment: .top, spacing: gutter) {
-                    ScrollView {
-                        momentsCopyEditorColumn
-                    }
-                    .kownSocialScrollKeyboardDismiss()
-                    .frame(maxWidth: .infinity)
-                    .kownEraseToAnyView()
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = mode { return w }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch mode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
+            }
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = mode { return h }
+            return nil
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = mode { return h }
+            return nil
+        }()
+        let gridCompactH: CGFloat? = isCompact ? (collapsed ? 0 : 290) : upperH
 
-                    ScrollView {
-                        momentsGridWorkshopColumn
-                    }
-                    .frame(maxWidth: .infinity)
-                    .kownEraseToAnyView()
-                }
-                .padding(duoContext.contentHorizontalInset)
-            } else {
+        return VStack(spacing: 0) {
+            if collapsed {
+                momentsMiniPreviewStrip
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider()
+            }
+
+            stackLayout {
                 ScrollView {
-                    VStack(spacing: 16) {
-                        momentsCopyEditorColumn
+                    VStack(spacing: 8) {
+                        if isCompact && !collapsed {
+                            SocialWorkshopCollapsePreviewButton(tint: Color(red: 0.03, green: 0.76, blue: 0.38)) {
+                                withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
+                            }
+                        }
                         momentsGridWorkshopColumn
                     }
-                    .padding(duoContext.contentHorizontalInset)
+                    .padding(inset)
+                }
+                .frame(width: rightW, height: gridCompactH)
+                .frame(
+                    maxWidth: rightW == nil ? .infinity : nil,
+                    maxHeight: gridCompactH == nil ? .infinity : nil
+                )
+                .opacity(collapsed ? 0 : 1)
+                .clipped()
+                .kownEraseToAnyView()
+
+                switch mode {
+                case .verticalHingeSideBySide(_, let gutterWidth, _):
+                    DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+                case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                    DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+                case .desktopAsymmetric:
+                    Divider()
+                case .singleColumn:
+                    if !collapsed { Divider() }
+                }
+
+                ScrollView {
+                    momentsCopyEditorColumn
+                        .padding(inset)
                 }
                 .kownSocialScrollKeyboardDismiss()
+                .frame(width: leftW, height: lowerH)
+                .frame(
+                    maxWidth: leftW == nil ? .infinity : nil,
+                    maxHeight: lowerH == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownSocialReclaimOuterStatusColumn()
+        }
+        .animation(.easeInOut(duration: 0.22), value: collapsed)
+        .kownEraseToAnyView()
+    }
+
+    private var momentsMiniPreviewStrip: AnyView {
+        let accent = Color(red: 0.03, green: 0.76, blue: 0.38)
+        let thumbSide = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight(keyboardVisible: isSoftKeyboardVisible)
+        let thumb: AnyView = {
+            if let firstTile = sliceResult?.tiles.first {
+                return Image(decorative: firstTile.cgImage, scale: 1.0, orientation: .up)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: thumbSide, height: thumbSide)
+                    .clipped()
+                    .kownEraseToAnyView()
+            }
+            return Image(systemName: "square.grid.3x3.fill")
+                .font(.title2)
+                .foregroundStyle(accent)
+                .frame(width: thumbSide, height: thumbSide)
+                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .kownEraseToAnyView()
+        }()
+        return SocialWorkshopMiniPreviewStrip(
+            thumbnail: thumb,
+            title: "朋友圈 \(gridLayout.shortName) · \(momentsAnalysis.riskLevel.displayLabel)",
+            subtitle: isSoftKeyboardVisible ? "边精炼防折叠文案边保留九宫格，收起键盘恢复" : "已收起九宫格，点右侧按钮恢复",
+            tint: accent,
+            isKeyboardCompact: isSoftKeyboardVisible
+        ) {
+            withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
         }
         .kownEraseToAnyView()
     }
@@ -893,15 +1120,22 @@ struct WeChatPublishingStudioView: View {
             Button {
                 exportCurrentGridTiles()
             } label: {
+                #if os(iOS)
+                Label("一键分享/存相册（\(gridLayout.tileCount) 张 PNG）", systemImage: "square.and.arrow.up.on.square.fill")
+                    .font(.callout.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                #else
                 Label("导出 \(gridLayout.tileCount) 张无损 PNG 组图", systemImage: "square.and.arrow.down.on.square.fill")
                     .font(.callout.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 40)
+                #endif
             }
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 0.03, green: 0.76, blue: 0.38))
             .disabled(sliceResult == nil)
-            .kownEraseToAnyView()
+            .kownDuoShareAnchor(shareAnchor)
 
+            #if os(macOS)
             if let folder = exportedFolderURL {
                 Button {
                     Platform.revealInExplorer(folder)
@@ -913,6 +1147,23 @@ struct WeChatPublishingStudioView: View {
                 .buttonStyle(.bordered)
                 .kownEraseToAnyView()
             }
+            #else
+            if !lastExportedTileURLs.isEmpty {
+                Button {
+                    DuoAnchoredSharePresenter.present(
+                        items: lastExportedTileURLs,
+                        from: shareAnchor,
+                        hingeRectInWindow: duoViewport.hingeRectInViewport
+                    )
+                } label: {
+                    Label("再次分享", systemImage: "square.and.arrow.up")
+                        .font(.callout.weight(.semibold))
+                        .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                }
+                .buttonStyle(.bordered)
+                .kownEraseToAnyView()
+            }
+            #endif
         }
         .kownEraseToAnyView()
     }
@@ -1026,7 +1277,17 @@ struct WeChatPublishingStudioView: View {
         do {
             let urls = try MomentsNineGridSlicer.exportTiles(result, to: dir)
             exportedFolderURL = dir
+            lastExportedTileURLs = urls
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: urls,
+                from: shareAnchor,
+                hingeRectInWindow: duoViewport.hingeRectInViewport
+            )
+            statusMessage = "已导出 \(urls.count) 张高清 PNG 并调起系统分享（可直接存相册或发微信）"
+            #else
             statusMessage = "已导出 \(urls.count) 张高清 PNG 至 \(dir.lastPathComponent)"
+            #endif
             statusIsError = false
         } catch {
             statusMessage = "导出组图失败：\(error.localizedDescription)"

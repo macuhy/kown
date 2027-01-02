@@ -8,6 +8,7 @@ import PDFKit
 enum DuoWorkbenchTab: String, CaseIterable, Identifiable, Sendable {
     case canvas
     case pdf
+    case tool
 
     var id: String { rawValue }
 
@@ -15,6 +16,7 @@ enum DuoWorkbenchTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .canvas: return "画布"
         case .pdf: return "PDF 对照"
+        case .tool: return "交互工具"
         }
     }
 
@@ -22,6 +24,7 @@ enum DuoWorkbenchTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .canvas: return "rectangle.righthalf.inset.filled"
         case .pdf: return "doc.richtext"
+        case .tool: return "wand.and.stars"
         }
     }
 }
@@ -103,6 +106,24 @@ enum DuoPDFWorkbenchPolicy {
             }
         }
         return true
+    }
+
+    /// 笔记本上半屏（669×463.5pt）紧凑布局高度阈值（pt）。
+    static let clamshellCompactMaximumHeight: CGFloat = 500
+
+    /// 判断当前工作台是否应启用笔记本上半屏紧凑模式（收起冗余文档栏、仅在有选区时浮现引用栏，释放 ~140pt 可视高度）。
+    static func usesClamshellCompactLayout(
+        isExplicitClamshellTopPane: Bool,
+        isInnerUnfolded: Bool,
+        hingeAxis: DuoHingeAxis?,
+        containerHeight: CGFloat
+    ) -> Bool {
+        if isExplicitClamshellTopPane { return true }
+        if isInnerUnfolded && hingeAxis == .horizontal { return true }
+        if containerHeight.isFinite, containerHeight > 0, containerHeight < clamshellCompactMaximumHeight {
+            return true
+        }
+        return false
     }
 
     /// 判断 `PDFView` 视口是否已完成有效布局，可用于安全执行首次 `go(to: targetPage)` 并锁定页码。
@@ -517,6 +538,10 @@ final class DuoWorkbenchCoordinator {
     var pdfSelectedText: String = ""
     /// 最近在当前会话中打开过的 PDF 列表（便于快速切换）。
     var recentPDFs: [DuoPDFDocumentTarget] = []
+    /// 工作台内部是否存在已聚焦的文本输入框（Canvas 修改栏/源码编辑、交互工具修改栏、PDF 页码跳转框）。
+    /// 供外层 `RootView` 按焦点归属动态切换 `.ignoresSafeArea(.keyboard)`，避免软键盘盖住右栏/上半屏输入框。
+    var hasFocusedInputInWorkbench: Bool = false
+    @ObservationIgnored private var focusedInputSources: Set<String> = []
 
     /// 折叠回 5.4" 外屏时自动收纳为顶栏可恢复胶囊。
     var isCollapsedToPill: Bool = false
@@ -595,6 +620,33 @@ final class DuoWorkbenchCoordinator {
         activeTab = .canvas
         isCollapsedToPill = false
         viewModel.showArtifactPanel = true
+    }
+
+    func openToolWorkbench(on viewModel: AppViewModel) {
+        activeTab = .tool
+        isCollapsedToPill = false
+        viewModel.showArtifactPanel = true
+    }
+
+    /// 同步工作台内某个输入源的焦点状态（按 source 令牌引用计数，避免不同输入框切换焦点时误清空）。
+    func setWorkbenchInputFocused(_ focused: Bool, source: String) {
+        if focused {
+            focusedInputSources.insert(source)
+        } else {
+            focusedInputSources.remove(source)
+        }
+        let next = !focusedInputSources.isEmpty
+        if hasFocusedInputInWorkbench != next {
+            hasFocusedInputInWorkbench = next
+        }
+    }
+
+    /// 清空工作台全部输入焦点状态（工作台关闭或视图卸载时调用）。
+    func clearWorkbenchInputFocus() {
+        focusedInputSources.removeAll()
+        if hasFocusedInputInWorkbench {
+            hasFocusedInputInWorkbench = false
+        }
     }
 
     func openPDFWorkbench(on viewModel: AppViewModel) {
@@ -731,6 +783,8 @@ final class DuoWorkbenchCoordinator {
                 return "\(name) · P.\(rememberedPDFPageBeforeFold)"
             }
             return "PDF · P.\(rememberedPDFPageBeforeFold)"
+        case .tool:
+            return "恢复工具"
         }
     }
 

@@ -1,24 +1,163 @@
 import SwiftUI
 
-/// 底部停靠式「双人播客简报（Audio Overview）」迷你播放条：
-/// 支持播放/暂停、倍速切换、章节快速跳转、进度拖拽以及展开逐句同步文稿视图。
+/// 底部停靠式 / 全局悬浮式「双人播客简报（Audio Overview）」迷你播放条：
+/// 支持播放/暂停、倍速切换、章节快速跳转、进度拖拽以及展开逐句同步文稿视图；
+/// `compactFloating: true` 提供单行 48pt 高、全 44×44pt 触控热区的全局悬浮迷你条形态（350pt 外屏零挤压）。
 struct PodcastPlayerBarView: View {
     @ObservedObject var controller: PodcastPlayerController = .shared
+    var compactFloating: Bool = false
     var onOpenTranscript: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
 
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var showStudioSheet = false
+
+    private var buttonSide: CGFloat { iPhoneDuoChromeMetrics.headerButtonSide }
+
+    private var progressFraction: Double {
+        guard controller.duration > 0 else { return 0 }
+        return min(1, max(0, controller.currentTime / controller.duration))
+    }
 
     var body: some View {
         Group {
             if controller.isGenerating {
                 generatingBar
             } else if let episode = controller.currentEpisode {
-                activePlayerBar(episode)
+                if compactFloating {
+                    compactFloatingBar(episode)
+                } else {
+                    activePlayerBar(episode)
+                }
             }
         }
         .sheet(isPresented: $showStudioSheet) {
             PodcastStudioSheet(controller: controller)
         }
+    }
+
+    private func handleOpenTranscript() {
+        if let onOpenTranscript {
+            onOpenTranscript()
+        } else {
+            showStudioSheet = true
+        }
+    }
+
+    private func handleDismiss() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            controller.dismissPlayer()
+        }
+    }
+
+    /// 全局悬浮迷你播客条（单行 48pt 高 + 细进度条 + 全 44×44pt 热区，外屏 350pt 仅留播放/标题/关闭防挤压）。
+    private func compactFloatingBar(_ episode: PodcastEpisode) -> some View {
+        let isOuterNarrow = duoContext.isOuterCompact
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Button {
+                    controller.togglePlayPause()
+                } label: {
+                    Image(systemName: controller.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: buttonSide, height: buttonSide)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(controller.isPlaying ? "暂停播客" : "播放播客")
+                .accessibilityIdentifier("kown.podcastMiniPlayPause")
+
+                Button {
+                    handleOpenTranscript()
+                } label: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(episode.title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            if let ch = controller.currentChapter() {
+                                Text(ch.title)
+                                    .lineLimit(1)
+                            }
+                            Text("· \(formatTime(controller.currentTime))/\(formatTime(controller.duration))")
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: buttonSide, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("展开双人播客文稿：\(episode.title)")
+                .accessibilityIdentifier("kown.podcastMiniOpenTranscript")
+
+                if !isOuterNarrow {
+                    Button {
+                        controller.cyclePlaybackRate()
+                    } label: {
+                        Text(formatRate(controller.playbackRate))
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .padding(.horizontal, 8)
+                            .frame(minWidth: buttonSide, minHeight: buttonSide)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换播放倍速，当前 \(formatRate(controller.playbackRate))")
+
+                    Button {
+                        handleOpenTranscript()
+                    } label: {
+                        Image(systemName: "text.alignleft")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: buttonSide, height: buttonSide)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("展开文稿")
+                }
+
+                Button {
+                    handleDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: buttonSide, height: buttonSide)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭播客播放器")
+                .accessibilityIdentifier("kown.podcastMiniDismiss")
+            }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 48)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color.primary.opacity(0.08))
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: max(0, geo.size.width * progressFraction))
+                }
+            }
+            .frame(height: 2)
+        }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("kown.podcastFloatingMiniBar")
     }
 
     private var generatingBar: some View {
@@ -45,15 +184,18 @@ struct PodcastPlayerBarView: View {
 
     private func activePlayerBar(_ episode: PodcastEpisode) -> some View {
         VStack(spacing: 6) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     controller.togglePlayPause()
                 } label: {
                     Image(systemName: controller.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title2)
                         .foregroundStyle(Color.accentColor)
+                        .frame(minWidth: buttonSide, minHeight: buttonSide)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(controller.isPlaying ? "暂停播客" : "播放播客")
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(episode.title)
@@ -75,11 +217,13 @@ struct PodcastPlayerBarView: View {
                 } label: {
                     Text(formatRate(controller.playbackRate))
                         .font(.caption2.weight(.bold).monospacedDigit())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 8)
+                        .frame(minWidth: buttonSide, minHeight: buttonSide)
                         .background(Color.primary.opacity(0.08), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("切换倍速，当前 \(formatRate(controller.playbackRate))")
 
                 // 章节菜单
                 if episode.chapters.count > 1 {
@@ -94,24 +238,40 @@ struct PodcastPlayerBarView: View {
                     } label: {
                         Image(systemName: "list.bullet.indent")
                             .font(.callout)
+                            .frame(minWidth: buttonSide, minHeight: buttonSide)
+                            .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .accessibilityLabel("章节跳转")
                 }
 
                 // 展开逐句同步文稿
                 Button {
-                    if let onOpenTranscript {
-                        onOpenTranscript()
-                    } else {
-                        showStudioSheet = true
-                    }
+                    handleOpenTranscript()
                 } label: {
                     Label("文稿", systemImage: "text.alignleft")
                         .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: buttonSide)
+                        .background(Color.platformControlBackground.opacity(0.8), in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .buttonStyle(.plain)
+
+                if onDismiss != nil {
+                    Button {
+                        handleDismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: buttonSide, minHeight: buttonSide)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭播客播放器")
+                }
             }
 
             HStack(spacing: 8) {

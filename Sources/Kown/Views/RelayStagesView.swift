@@ -6,7 +6,21 @@ import SwiftUI
 struct RelayStagesView: View {
     let result: RelayResult
 
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.chatColumnWidth) private var chatColumnWidth
+
     private var tint: Color { Color(red: 0.28, green: 0.50, blue: 0.86) }
+
+    /// 7.6" 书本展开态：拆分为「左栏时间线与前序阶段 | 24pt 折痕槽 | 右栏定稿全文」。
+    static func usesHingeSplitLayout(
+        duoContext: iPhoneDuoLayoutContext,
+        stageCount: Int,
+        hasFinalStage: Bool,
+        availableWidth: CGFloat
+    ) -> Bool {
+        guard duoContext.hasVerticalHinge, stageCount >= 2, hasFinalStage else { return false }
+        return availableWidth <= 0 || availableWidth >= 600
+    }
 
     /// 最后一个有内容的阶段下标(= 定稿),没有则 nil。
     private var finalIndex: Int? {
@@ -28,8 +42,35 @@ struct RelayStagesView: View {
                     .background(tint.opacity(0.11), in: Capsule())
             }
 
-            ForEach(Array(result.stages.enumerated()), id: \.element.id) { idx, stage in
-                StageRow(stage: stage, isFinal: idx == finalIndex, tint: tint)
+            if let finalIdx = finalIndex,
+               Self.usesHingeSplitLayout(
+                   duoContext: duoContext,
+                   stageCount: result.stages.count,
+                   hasFinalStage: true,
+                   availableWidth: chatColumnWidth
+               ) {
+                let precedingStages = Array(result.stages.enumerated()).filter { $0.offset != finalIdx }
+                let finalStage = result.stages[finalIdx]
+                PanelGridRowLayout(
+                    columnCount: 2,
+                    columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                    rowSpacing: 10,
+                    equalizesRowHeights: false
+                ) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("前序阶段 · 时间线")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        ForEach(precedingStages, id: \.element.id) { _, stage in
+                            StageRow(stage: stage, isFinal: false, tint: tint)
+                        }
+                    }
+                    StageRow(stage: finalStage, isFinal: true, tint: tint)
+                }
+            } else {
+                ForEach(Array(result.stages.enumerated()), id: \.element.id) { idx, stage in
+                    StageRow(stage: stage, isFinal: idx == finalIndex, tint: tint)
+                }
             }
         }
         .padding(14)
@@ -98,6 +139,7 @@ struct RelayStagesView: View {
                                 .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                         }
                     }
+                    .frame(minHeight: TapTarget.chipHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

@@ -990,8 +990,11 @@ struct SettingsView: View {
             .sheet(isPresented: $showDirectorySheet) {
                 mobileDirectorySheet
                     .presentationDetents([.medium, .large])
+                    .presentationSizing(.page)
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
+                    .presentationBackground(.regularMaterial)
+                    .presentationContentInteraction(.scrolls)
             }
             .kownEraseToAnyView()
         }
@@ -1406,11 +1409,16 @@ struct SettingsView: View {
             .padding(.horizontal, 14)
             .padding(.top, 4)
             .padding(.bottom, 6)
-            .background(.ultraThinMaterial)
+            .background {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+            }
             .overlay(alignment: .bottom) {
                 Rectangle()
                     .fill(tab.tint.opacity(0.16))
                     .frame(height: 1)
+                    .ignoresSafeArea(.container, edges: .horizontal)
             }
             .onChange(of: tab) { _, newTab in
                 withAnimation(.easeInOut(duration: 0.18)) {
@@ -1739,6 +1747,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     settingsSearchField(slot: .directory)
+                        .avoidsStatusColumnTopBand()
 
                     if filteredTabSections.isEmpty {
                         settingsSearchEmptyState
@@ -1833,6 +1842,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
             }
+            .reclaimsStatusColumnBelowTopBand(topBandHeight: 96)
             .background(SettingsBackdrop())
             .navigationTitle("设置目录")
             .navigationBarTitleDisplayMode(.inline)

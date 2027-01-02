@@ -17,6 +17,7 @@ struct MeetingWorkflowView: View {
     private let autoRunLLM: Bool
 
     @Bindable private var workflowStore = MeetingWorkflowStore.shared
+    @Environment(\.duoLayoutContext) private var duoContext
     @State private var showingDeliverable = false
     @State private var isGeneratingLLM = false
     @State private var llmStatusBanner: String?
@@ -72,30 +73,57 @@ struct MeetingWorkflowView: View {
         self.autoRunLLM = autoRunLLM
     }
 
+    private var usesDuoHingeSplit: Bool {
+        !embeddedInSettings && duoContext.isInnerUnfolded && duoContext.hasVerticalHinge
+    }
+
     var body: some View {
-        let scrollStage = ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if isExample {
-                    eraseView(exampleNoticeCard)
+        let contentStage = Group {
+            if usesDuoHingeSplit {
+                GeometryReader { geo in
+                    let gutter = duoContext.hingeGutter
+                    let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                        totalWidth: geo.size.width,
+                        hingeGutter: gutter
+                    )
+                    HStack(alignment: .top, spacing: 0) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                eraseView(workflowTopBanners)
+                                eraseView(preMeetingSection)
+                                eraseView(inMeetingSection)
+                            }
+                            .padding(16)
+                        }
+                        .scrollIndicators(.hidden)
+                        .frame(width: panes.chatWidth)
+
+                        DuoHingeGutterDivider(width: gutter, axis: .verticalCrease)
+
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                eraseView(postMeetingSection)
+                            }
+                            .padding(16)
+                        }
+                        .scrollIndicators(.hidden)
+                        .frame(width: panes.workbenchWidth)
+                    }
                 }
-                if !workflowStore.workflows.isEmpty {
-                    eraseView(savedWorkflowsStrip)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        eraseView(workflowTopBanners)
+                        eraseView(preMeetingSection)
+                        eraseView(inMeetingSection)
+                        eraseView(postMeetingSection)
+                    }
+                    .padding(duoContext.isOuterCompact ? 14 : 20)
                 }
-                eraseView(heroCard)
-                if let llmStatusBanner {
-                    eraseView(feedbackBanner(llmStatusBanner, isError: !llmUsedRealModel && llmStatusBanner.contains("降级")))
-                }
-                if let eventKitFeedback {
-                    eraseView(feedbackBanner(eventKitFeedback, isError: eventKitIsError))
-                }
-                eraseView(phaseStrip)
-                eraseView(preMeetingSection)
-                eraseView(inMeetingSection)
-                eraseView(postMeetingSection)
+                .scrollIndicators(.hidden)
             }
-            .padding(20)
         }
-        .scrollIndicators(.hidden)
+        .background(Color.platformWindowBackground.ignoresSafeArea())
         .task {
             if autoRunLLM && !hasTriggeredAutoLLM {
                 hasTriggeredAutoLLM = true
@@ -103,7 +131,7 @@ struct MeetingWorkflowView: View {
             }
         }
 
-        eraseView(scrollStage)
+        let sheetStage = eraseView(contentStage)
             .sheet(isPresented: $showingDeliverable) {
                 DeliverableStudioView(request: DeliverableRequest(
                     title: "\(workflow.title) 会议交付物",
@@ -117,6 +145,34 @@ struct MeetingWorkflowView: View {
             #if os(macOS)
             .frame(minWidth: 580, minHeight: embeddedInSettings ? 0 : 680)
             #endif
+
+        #if os(iOS)
+        if !embeddedInSettings && duoContext.isOuterCompact {
+            eraseView(sheetStage).reclaimsStatusColumn()
+        } else {
+            eraseView(sheetStage)
+        }
+        #else
+        eraseView(sheetStage)
+        #endif
+    }
+
+    @ViewBuilder
+    private var workflowTopBanners: some View {
+        if isExample {
+            eraseView(exampleNoticeCard)
+        }
+        if !workflowStore.workflows.isEmpty {
+            eraseView(savedWorkflowsStrip)
+        }
+        eraseView(heroCard)
+        if let llmStatusBanner {
+            eraseView(feedbackBanner(llmStatusBanner, isError: !llmUsedRealModel && llmStatusBanner.contains("降级")))
+        }
+        if let eventKitFeedback {
+            eraseView(feedbackBanner(eventKitFeedback, isError: eventKitIsError))
+        }
+        eraseView(phaseStrip)
     }
 }
 
@@ -145,73 +201,14 @@ private extension MeetingWorkflowView {
 
     var heroCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(inTint)
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(isExample ? MeetingWorkflowExampleCopy.title : workflow.title)
-                        .font(.title3.weight(.bold))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(isExample ? "会议闭环 2.0 · 示例 · \(sourceLabel)" : "会议闭环 2.0 · \(sourceLabel)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 12) {
+                    heroTitleBlock
+                    heroActionButtons
                 }
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await runLLMUpgrade() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isGeneratingLLM {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "sparkles")
-                            }
-                            Text(isGeneratingLLM ? "AI 生成中…" : "AI 深度闭环")
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(
-                            LinearGradient(
-                                colors: [inTint.opacity(0.20), inTint.opacity(0.09)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            in: Capsule(style: .continuous)
-                        )
-                        .overlay {
-                            Capsule(style: .continuous)
-                                .strokeBorder(inTint.opacity(0.28), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(inTint)
-                    .disabled(isGeneratingLLM)
-
-                    Button {
-                        showingDeliverable = true
-                    } label: {
-                        Label("交付/发布", systemImage: "shippingbox.and.arrow.backward")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(
-                                LinearGradient(
-                                    colors: [postTint.opacity(0.18), postTint.opacity(0.08)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule(style: .continuous)
-                            )
-                            .overlay {
-                                Capsule(style: .continuous)
-                                    .strokeBorder(postTint.opacity(0.24), lineWidth: 1)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(postTint)
+                VStack(alignment: .leading, spacing: 10) {
+                    heroTitleBlock
+                    heroActionButtons
                 }
             }
 
@@ -235,13 +232,92 @@ private extension MeetingWorkflowView {
         )
     }
 
+    var heroTitleBlock: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 28))
+                .foregroundStyle(inTint)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(isExample ? MeetingWorkflowExampleCopy.title : workflow.title)
+                    .font(.title3.weight(.bold))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(isExample ? "会议闭环 2.0 · 示例 · \(sourceLabel)" : "会议闭环 2.0 · \(sourceLabel)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    var heroActionButtons: some View {
+        let minHeight = iPhoneDuoChromeMetrics.findControlButtonSide
+        let aiLabel = HStack(spacing: 5) {
+            if isGeneratingLLM {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: "sparkles")
+            }
+            Text(isGeneratingLLM ? "AI 生成中…" : "AI 深度闭环")
+                .lineLimit(1)
+        }
+        .font(.caption.weight(.bold))
+        .padding(.horizontal, 12)
+        .frame(minHeight: minHeight)
+        .background(inTint.opacity(0.15), in: Capsule(style: .continuous))
+        .contentShape(Capsule())
+
+        let delivLabel = Label("交付/发布", systemImage: "shippingbox.and.arrow.backward")
+            .font(.caption.weight(.bold))
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .frame(minHeight: minHeight)
+            .background(postTint.opacity(0.14), in: Capsule(style: .continuous))
+            .contentShape(Capsule())
+
+        return HStack(spacing: 8) {
+            Button {
+                Task { await runLLMUpgrade() }
+            } label: {
+                eraseView(aiLabel)
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(inTint.opacity(0.28), lineWidth: 1)
+                    }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(inTint)
+            .disabled(isGeneratingLLM)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button {
+                showingDeliverable = true
+            } label: {
+                eraseView(delivLabel)
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(postTint.opacity(0.24), lineWidth: 1)
+                    }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(postTint)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
     var phaseStrip: some View {
-        HStack(spacing: 8) {
-            phasePill(index: 1, title: "会前", subtitle: "\(workflow.preMeeting.agenda.count) 个议程", color: preTint)
-            connector
-            phasePill(index: 2, title: "会中", subtitle: "\(workflow.inMeeting.decisions.count) 个决策", color: inTint)
-            connector
-            phasePill(index: 3, title: "会后", subtitle: "\(workflow.postMeeting.reminderSuggestions.count) 个提醒", color: postTint)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                phasePill(index: 1, title: "会前", subtitle: "\(workflow.preMeeting.agenda.count) 个议程", color: preTint)
+                connector
+                phasePill(index: 2, title: "会中", subtitle: "\(workflow.inMeeting.decisions.count) 个决策", color: inTint)
+                connector
+                phasePill(index: 3, title: "会后", subtitle: "\(workflow.postMeeting.reminderSuggestions.count) 个提醒", color: postTint)
+            }
+            VStack(spacing: 6) {
+                phasePill(index: 1, title: "会前", subtitle: "\(workflow.preMeeting.agenda.count) 个议程", color: preTint)
+                phasePill(index: 2, title: "会中", subtitle: "\(workflow.inMeeting.decisions.count) 个决策", color: inTint)
+                phasePill(index: 3, title: "会后", subtitle: "\(workflow.postMeeting.reminderSuggestions.count) 个提醒", color: postTint)
+            }
         }
         .padding(.horizontal, 2)
     }

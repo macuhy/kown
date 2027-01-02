@@ -25,6 +25,7 @@ struct TournamentTurnsView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。Duo 内屏虽是 regular，侧栏占宽后聊天列可能不够并排两块回答。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.duoLayoutContext) private var duoContext
 
     private var stacksVertically: Bool {
         #if os(iOS)
@@ -202,9 +203,35 @@ struct TournamentTurnsView: View {
     // MARK: - 赛程渲染
 
     /// 判断对阵卡片在当前宽度下是否应采用 Duo 双列并排网格展示（每场对阵至少约 270pt，>= 2 场且宽度 >= 580pt）。
-    static func usesTwoColumnBracketGrid(matchCount: Int, availableWidth: CGFloat, stacksVertically: Bool) -> Bool {
+    /// 7.6" 内屏旋转态（669×951 横向折痕）不强拆双列堆叠，改走单列横向 A-VS-B。
+    static func usesTwoColumnBracketGrid(
+        matchCount: Int,
+        availableWidth: CGFloat,
+        stacksVertically: Bool,
+        duoContext: iPhoneDuoLayoutContext? = nil
+    ) -> Bool {
         guard !stacksVertically, matchCount >= 2 else { return false }
+        if let duoContext, duoContext.isInnerUnfolded && !duoContext.hasVerticalHinge {
+            return false
+        }
         return availableWidth >= 580
+    }
+
+    /// 7.6" 书本展开态单场决赛：左右选手沿 24pt 中央折痕分栏，避免 VS 徽章落于 x=475pt 铰链。
+    static func usesHingeSplitParticipants(
+        duoContext: iPhoneDuoLayoutContext,
+        availableWidth: CGFloat,
+        preferStacked: Bool
+    ) -> Bool {
+        !preferStacked && duoContext.hasVerticalHinge && availableWidth >= 600
+    }
+
+    /// 7.6" 书本展开态冠军横幅：拆分为左翼奖杯信息 + 24pt 折痕槽 + 右翼 2×2 操作区。
+    static func usesSplitChampionBanner(
+        duoContext: iPhoneDuoLayoutContext,
+        availableWidth: CGFloat
+    ) -> Bool {
+        duoContext.hasVerticalHinge && availableWidth >= 640
     }
 
     private func roundBracket(
@@ -217,7 +244,8 @@ struct TournamentTurnsView: View {
         let useTwoColMatches = Self.usesTwoColumnBracketGrid(
             matchCount: round.matches.count,
             availableWidth: chatColumnWidth,
-            stacksVertically: stacksVertically
+            stacksVertically: stacksVertically,
+            duoContext: duoContext
         )
         return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
             roundHeader(index: round.index, title: round.title, matchCount: round.matches.count, isFinal: isFinal)
@@ -275,8 +303,13 @@ struct TournamentTurnsView: View {
         let isBye = match.bProviderID == nil
         let hasError = !(match.error ?? "").isEmpty
         let accent = isFinal ? championGold : tournamentTint
+        let hingeSplit = Self.usesHingeSplitParticipants(
+            duoContext: duoContext,
+            availableWidth: chatColumnWidth,
+            preferStacked: preferStackedParticipants
+        )
         return VStack(alignment: .leading, spacing: 9) {
-            // 对阵序号 + 状态徽章（fixedSize 防止窄列断行）。
+            // 对阵序号 + 状态徽章（fixedSize 防止窄列断行）；折痕分栏时将 VS 徽章移至卡头避开 x=475pt 铰链。
             HStack(spacing: 8) {
                 Text(isFinal ? "FINAL" : "MATCH \(matchIndex + 1)")
                     .font(.system(.caption2, design: .monospaced).weight(.heavy))
@@ -285,6 +318,9 @@ struct TournamentTurnsView: View {
                     .padding(.vertical, 2.5)
                     .background(accent.opacity(0.12), in: Capsule())
                     .fixedSize()
+                if hingeSplit {
+                    vsMedallion
+                }
                 Spacer(minLength: 4)
                 matchStatusBadge(hasError: hasError, isBye: isBye, hasWinner: aWon || bWon, accent: accent)
             }
@@ -379,6 +415,7 @@ struct TournamentTurnsView: View {
         }
     }
 
+    @ViewBuilder
     private func wideMatchParticipants(
         _ match: TournamentRound.Match,
         snapshot: [String: ProviderConfig],
@@ -386,10 +423,26 @@ struct TournamentTurnsView: View {
         bWon: Bool,
         anonymousLabels: [String: String]
     ) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon, fullWidth: true, anonymousLabels: anonymousLabels)
-            vsMedallion
-            secondContender(match, snapshot: snapshot, bWon: bWon, fullWidth: true, anonymousLabels: anonymousLabels)
+        if Self.usesHingeSplitParticipants(
+            duoContext: duoContext,
+            availableWidth: chatColumnWidth,
+            preferStacked: false
+        ) {
+            PanelGridRowLayout(
+                columnCount: 2,
+                columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                rowSpacing: 8,
+                equalizesRowHeights: true
+            ) {
+                contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon, fullWidth: true, anonymousLabels: anonymousLabels)
+                secondContender(match, snapshot: snapshot, bWon: bWon, fullWidth: true, anonymousLabels: anonymousLabels)
+            }
+        } else {
+            HStack(alignment: .center, spacing: 10) {
+                contenderChip(providerID: match.aProviderID, snapshot: snapshot, won: aWon, fullWidth: true, anonymousLabels: anonymousLabels)
+                vsMedallion
+                secondContender(match, snapshot: snapshot, bWon: bWon, fullWidth: true, anonymousLabels: anonymousLabels)
+            }
         }
     }
 
@@ -522,8 +575,87 @@ struct TournamentTurnsView: View {
         let summaryText = TournamentRecapMapper.buildMatchSummaryText(turn: turn)
         let isCopied = copiedSummaryTurnID == turn.id
         let corner: CGFloat = stacksVertically ? 16 : 18
+        let splitBanner = Self.usesSplitChampionBanner(duoContext: duoContext, availableWidth: chatColumnWidth)
+        let compactTitles = stacksVertically || duoContext.isOuterCompact
 
-        return VStack(alignment: .leading, spacing: 0) {
+        let podiumInfo = VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [championGold, championGold.opacity(0.62)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Image(systemName: "trophy.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 38, height: 38)
+                .shadow(color: championGold.opacity(0.28), radius: 10, x: 0, y: 5)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("最终冠军")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(championGold, in: Capsule())
+                            .fixedSize()
+                        Text(isAnonymous ? "匿名盲测复盘" : cfg.kind.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(champName)
+                        .font(.system(.headline, design: .rounded).weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let runnerUpName {
+                        HStack(spacing: 5) {
+                            Text("亚军")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                            Text(runnerUpName)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let syncNotice, !syncNotice.isEmpty {
+                Label(syncNotice, systemImage: isSynced ? "checkmark.seal.fill" : "info.circle.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(isSynced ? Color(red: 0.10, green: 0.64, blue: 0.44) : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        let bannerActions = eraseView(
+            championBannerActions(
+                turn: turn,
+                podium: podium,
+                isSynced: isSynced,
+                isCopied: isCopied,
+                isAnonymous: isAnonymous,
+                summaryText: summaryText,
+                compactTitles: compactTitles,
+                asTwoByTwoGrid: splitBanner
+            )
+        )
+
+        let bodyContent = VStack(alignment: .leading, spacing: 0) {
             Rectangle()
                 .fill(
                     LinearGradient(
@@ -533,154 +665,22 @@ struct TournamentTurnsView: View {
                     )
                 )
                 .frame(height: 4)
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [championGold, championGold.opacity(0.62)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Image(systemName: "trophy.fill")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
+            Group {
+                if splitBanner {
+                    PanelGridRowLayout(
+                        columnCount: 2,
+                        columnSpacing: iPhoneDuoSpec.innerHingeSafeGutter,
+                        rowSpacing: 10,
+                        equalizesRowHeights: false
+                    ) {
+                        podiumInfo
+                        bannerActions
                     }
-                    .frame(width: 38, height: 38)
-                    .shadow(color: championGold.opacity(0.28), radius: 10, x: 0, y: 5)
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("最终冠军")
-                                .font(.caption2.weight(.heavy))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(championGold, in: Capsule())
-                                .fixedSize()
-                            Text(isAnonymous ? "匿名盲测复盘" : cfg.kind.displayName)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Text(champName)
-                            .font(.system(.headline, design: .rounded).weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let runnerUpName {
-                            HStack(spacing: 5) {
-                                Text("亚军")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color.secondary.opacity(0.12), in: Capsule())
-                                Text(runnerUpName)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                        }
+                } else {
+                    VStack(alignment: .leading, spacing: 11) {
+                        podiumInfo
+                        bannerActions
                     }
-                    Spacer(minLength: 0)
-                }
-
-                // 一键同步冠亚军入模型胜率榜 + 赛况摘要复制 / 分享 + 匿名复盘芯片
-                WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
-                    Button {
-                        _ = viewModel.syncTournamentPodiumToLeaderboard(turn: turn)
-                    } label: {
-                        Label(
-                            isSynced ? "已同步至胜率榜" : "同步冠亚军入胜率榜",
-                            systemImage: isSynced ? "checkmark.circle.fill" : "chart.bar.fill"
-                        )
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(isSynced ? Color(red: 0.10, green: 0.64, blue: 0.44) : .white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            isSynced
-                                ? Color(red: 0.10, green: 0.64, blue: 0.44).opacity(0.14)
-                                : (podium.runnerUp == nil ? Color.secondary.opacity(0.35) : championGold),
-                            in: Capsule()
-                        )
-                        .overlay {
-                            if isSynced {
-                                Capsule().strokeBorder(Color(red: 0.10, green: 0.64, blue: 0.44).opacity(0.32), lineWidth: 1)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isSynced || podium.runnerUp == nil)
-
-                    Button {
-                        copyMatchSummary(summaryText, turnID: turn.id)
-                    } label: {
-                        Label(
-                            isCopied ? "已复制赛况" : "复制赛况摘要",
-                            systemImage: isCopied ? "checkmark" : "doc.on.doc"
-                        )
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isCopied ? Color(red: 0.10, green: 0.64, blue: 0.44) : .primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.platformControlBackground.opacity(0.75), in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    ShareLink(item: summaryText) {
-                        Label("分享赛况", systemImage: "square.and.arrow.up")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.platformControlBackground.opacity(0.75), in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                            }
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            if anonymousRecapTurns.contains(turn.id) {
-                                anonymousRecapTurns.remove(turn.id)
-                            } else {
-                                anonymousRecapTurns.insert(turn.id)
-                            }
-                        }
-                    } label: {
-                        Label(
-                            isAnonymous ? "显示真实模型" : "匿名复盘",
-                            systemImage: isAnonymous ? "eye.fill" : "eye.slash.fill"
-                        )
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isAnonymous ? tournamentTint : .secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            isAnonymous ? tournamentTint.opacity(0.14) : Color.platformControlBackground.opacity(0.60),
-                            in: Capsule()
-                        )
-                        .overlay {
-                            Capsule().strokeBorder((isAnonymous ? tournamentTint : Color.secondary).opacity(0.22), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if let syncNotice, !syncNotice.isEmpty {
-                    Label(syncNotice, systemImage: isSynced ? "checkmark.seal.fill" : "info.circle.fill")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(isSynced ? Color(red: 0.10, green: 0.64, blue: 0.44) : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(stacksVertically ? 12 : 15)
@@ -695,12 +695,141 @@ struct TournamentTurnsView: View {
                                          startPoint: .leading, endPoint: .trailing))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .strokeBorder(championGold.opacity(0.42), lineWidth: 1.25)
+
+        return eraseView(bodyContent)
+            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .strokeBorder(championGold.opacity(0.42), lineWidth: 1.25)
+            }
+            .shadow(color: championGold.opacity(0.12), radius: 16, x: 0, y: 8)
+    }
+
+    @ViewBuilder
+    private func championBannerActions(
+        turn: Turn,
+        podium: TournamentRecapMapper.PodiumSummary,
+        isSynced: Bool,
+        isCopied: Bool,
+        isAnonymous: Bool,
+        summaryText: String,
+        compactTitles: Bool,
+        asTwoByTwoGrid: Bool
+    ) -> some View {
+        let syncButton = Button {
+            _ = viewModel.syncTournamentPodiumToLeaderboard(turn: turn)
+        } label: {
+            championChipLabel(
+                title: isSynced ? (compactTitles ? "已同步" : "已同步至胜率榜") : (compactTitles ? "同步胜率榜" : "同步冠亚军入胜率榜"),
+                systemImage: isSynced ? "checkmark.circle.fill" : "chart.bar.fill",
+                foreground: isSynced ? Color(red: 0.10, green: 0.64, blue: 0.44) : .white,
+                fill: isSynced
+                    ? Color(red: 0.10, green: 0.64, blue: 0.44).opacity(0.14)
+                    : (podium.runnerUp == nil ? Color.secondary.opacity(0.35) : championGold),
+                stroke: isSynced ? Color(red: 0.10, green: 0.64, blue: 0.44).opacity(0.32) : .clear,
+                bold: true,
+                fillWidth: asTwoByTwoGrid
+            )
         }
-        .shadow(color: championGold.opacity(0.12), radius: 16, x: 0, y: 8)
+        .buttonStyle(.plain)
+        .disabled(isSynced || podium.runnerUp == nil)
+
+        let copyButton = Button {
+            copyMatchSummary(summaryText, turnID: turn.id)
+        } label: {
+            championChipLabel(
+                title: isCopied ? "已复制" : (compactTitles ? "复制赛况" : "复制赛况摘要"),
+                systemImage: isCopied ? "checkmark" : "doc.on.doc",
+                foreground: isCopied ? Color(red: 0.10, green: 0.64, blue: 0.44) : .primary,
+                fill: Color.platformControlBackground.opacity(0.75),
+                stroke: Color.primary.opacity(0.12),
+                bold: false,
+                fillWidth: asTwoByTwoGrid
+            )
+        }
+        .buttonStyle(.plain)
+
+        let shareButton = ShareLink(item: summaryText) {
+            championChipLabel(
+                title: compactTitles ? "分享" : "分享赛况",
+                systemImage: "square.and.arrow.up",
+                foreground: .primary,
+                fill: Color.platformControlBackground.opacity(0.75),
+                stroke: Color.primary.opacity(0.12),
+                bold: false,
+                fillWidth: asTwoByTwoGrid
+            )
+        }
+        .buttonStyle(.plain)
+
+        let anonymousButton = Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if anonymousRecapTurns.contains(turn.id) {
+                    anonymousRecapTurns.remove(turn.id)
+                } else {
+                    anonymousRecapTurns.insert(turn.id)
+                }
+            }
+        } label: {
+            championChipLabel(
+                title: isAnonymous ? (compactTitles ? "显示模型" : "显示真实模型") : "匿名复盘",
+                systemImage: isAnonymous ? "eye.fill" : "eye.slash.fill",
+                foreground: isAnonymous ? tournamentTint : .secondary,
+                fill: isAnonymous ? tournamentTint.opacity(0.14) : Color.platformControlBackground.opacity(0.60),
+                stroke: (isAnonymous ? tournamentTint : Color.secondary).opacity(0.22),
+                bold: false,
+                fillWidth: asTwoByTwoGrid
+            )
+        }
+        .buttonStyle(.plain)
+
+        if asTwoByTwoGrid {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(minimum: 110), spacing: 8),
+                    GridItem(.flexible(minimum: 110), spacing: 8)
+                ],
+                spacing: 8
+            ) {
+                syncButton
+                copyButton
+                shareButton
+                anonymousButton
+            }
+        } else {
+            WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
+                syncButton
+                copyButton
+                shareButton
+                anonymousButton
+            }
+        }
+    }
+
+    private func championChipLabel(
+        title: String,
+        systemImage: String,
+        foreground: Color,
+        fill: Color,
+        stroke: Color,
+        bold: Bool,
+        fillWidth: Bool
+    ) -> some View {
+        let pill = Label(title, systemImage: systemImage)
+            .font(.caption2.weight(bold ? .bold : .semibold))
+            .lineLimit(1)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+        let styled = eraseView(pill)
+            .frame(maxWidth: fillWidth ? .infinity : nil)
+            .background(fill, in: Capsule())
+            .overlay { Capsule().strokeBorder(stroke, lineWidth: 1) }
+
+        return eraseView(styled)
+            .frame(minHeight: TapTarget.chipHeight)
+            .contentShape(Capsule())
     }
 
     private func copyMatchSummary(_ text: String, turnID: UUID) {
@@ -797,7 +926,11 @@ struct TournamentTurnsView: View {
 
     private func bracketConnector(label: String) -> some View {
         HStack(spacing: 8) {
-            Rectangle().fill(tournamentTint.opacity(0.20)).frame(height: 1)
+            if duoContext.hasVerticalHinge {
+                Rectangle().fill(tournamentTint.opacity(0.20)).frame(width: 24, height: 1)
+            } else {
+                Rectangle().fill(tournamentTint.opacity(0.20)).frame(height: 1)
+            }
             HStack(spacing: 4) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 10, weight: .bold))

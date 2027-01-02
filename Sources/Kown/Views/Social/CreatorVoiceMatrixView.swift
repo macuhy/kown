@@ -342,9 +342,12 @@ private enum SocialVoiceColorPalette {
 /// - 自适应 `iPhoneDuoLayoutContext`：外屏 5.4" 单列分段切换、内屏 7.6" 避开中央 24pt 折痕双栏对照、桌面宽屏 2 列矩阵画布。
 struct CreatorVoiceMatrixView: View {
     @Environment(\.duoLayoutContext) private var duoLayout
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
     @Environment(\.dismiss) private var dismiss
     @State private var vm: CreatorVoiceMatrixViewModel
     @State private var containerWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
 
     let currentConversation: Conversation?
     let availableProviders: [ProviderConfig]
@@ -387,12 +390,26 @@ struct CreatorVoiceMatrixView: View {
         }
     }
 
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoLayout
+        )
+        return SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: duoLayout,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame,
+            desktopInspectorWidth: max(380, (frame.width * 0.58).rounded())
+        )
+    }
+
     var body: some View {
         let content = VStack(spacing: 0) {
             CreatorVoiceHeaderBar(
                 vm: vm,
                 hasConversation: currentConversation != nil,
                 compactHeader: isCompactHeader,
+                embeddedHost: chromeHost.isEmbedded,
                 onLoadConversation: { vm.loadFromConversation(currentConversation) },
                 onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) },
                 onClose: closeWorkshop
@@ -403,16 +420,23 @@ struct CreatorVoiceMatrixView: View {
 
             statusBannerStrip
             adaptiveWorkspaceBody
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 120, abs(containerWidth - frame.width) > 2 {
+                        containerWidth = frame.width
+                    }
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
         }
-        .background(Color.platformWindowBackground)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            if width > 120, abs(containerWidth - width) > 2 {
-                containerWidth = width
-            }
-        }
-        .kownEraseToAnyView()
+        .kownSocialFullBleedWindowBackground()
 
         let sized: AnyView = {
             #if os(macOS)
@@ -463,68 +487,103 @@ struct CreatorVoiceMatrixView: View {
     }
 
     private var adaptiveWorkspaceBody: AnyView {
-        guard SocialStudioSheetChromeSpec.usesDualPane(
-            posture: duoLayout.posture,
-            containerWidth: containerWidth
-        ) else {
+        let mode = resolvedSplitMode
+        if mode.isSingleColumn {
             return outerCompactLayout
         }
-        switch duoLayout.posture {
-        case .outerCompact:
-            return outerCompactLayout
-        case .innerUnfolded:
-            return duoInnerCreaseSafeSplitLayout
-        case .desktopWide:
-            return duoSplitLayout(gutter: 18, matrixColumns: 2)
-        }
+        return multiPaneLayout(splitMode: mode)
     }
 
-    /// 7.6" 内屏展开态：严格对称 50/50 分栏，中央 24pt 折痕安全槽精准落于物理铰链之上。
-    private var duoInnerCreaseSafeSplitLayout: AnyView {
-        let gutter = iPhoneDuoSpec.innerHingeSafeGutter
+    /// 7.6" 内屏（951×669 竖折痕左右 / 669×951 横折痕上下）与桌面宽屏：AnyLayout 稳定结构保活，严格避让 24pt 折痕。
+    private func multiPaneLayout(splitMode: SocialWorkshopSplitMode) -> AnyView {
         let inset = duoLayout.contentHorizontalInset
-        let effectiveWidth = containerWidth > 0 ? containerWidth : duoLayout.containerSize.width
-        let innerUsable = max(560, effectiveWidth - inset * 2)
-        let panes = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
-            totalWidth: innerUsable,
-            hingeGutter: gutter
-        )
+        let isHorizontalCrease = splitMode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
+        let matrixCols: Int = {
+            if case .desktopAsymmetric = splitMode { return 2 }
+            return 1
+        }()
 
-        return HStack(alignment: .top, spacing: gutter) {
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = splitMode { return w }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
+            }
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = splitMode { return h }
+            return nil
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = splitMode { return h }
+            return nil
+        }()
+
+        return stackLayout {
             VoiceLabLeftPane(
                 vm: vm,
                 hasConversation: currentConversation != nil,
                 onLoadConversation: { vm.loadFromConversation(currentConversation) },
                 onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) }
             )
-            .frame(width: max(250, panes.chatWidth))
+            .padding(.horizontal, inset)
+            .padding(.vertical, 12)
+            .frame(width: leftW, height: upperH)
+            .frame(
+                maxWidth: leftW == nil ? .infinity : nil,
+                maxHeight: upperH == nil ? .infinity : nil
+            )
             .kownEraseToAnyView()
+
+            switch splitMode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
+                Divider()
+            case .singleColumn:
+                EmptyView()
+            }
 
             SixPlatformMatrixRightPane(
                 vm: vm,
-                columnsCount: 1,
+                columnsCount: matrixCols,
                 onRegenerate: { platform in
                     vm.regenerateSinglePlatform(platform, providers: availableProviders)
                 }
             )
-            .frame(width: max(250, panes.workbenchWidth))
+            .padding(.horizontal, inset)
+            .padding(.vertical, 12)
+            .frame(width: rightW, height: lowerH)
+            .frame(
+                maxWidth: rightW == nil ? .infinity : nil,
+                maxHeight: lowerH == nil ? .infinity : nil
+            )
             .kownEraseToAnyView()
         }
-        .padding(.horizontal, inset)
-        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
     }
 
-    /// 5.4" 外屏紧凑单列：顶部两段式切换「语感训练营」与「六平台矩阵」。
+    /// 5.4" 外屏紧凑单列：顶部两段式切换「语感训练营」与「六平台矩阵」，补齐水平边距并回收右侧 84pt 状态列。
     private var outerCompactLayout: AnyView {
-        VStack(spacing: 10) {
+        let inset = duoLayout.contentHorizontalInset
+        return VStack(spacing: 10) {
             Picker("工作区切换", selection: $vm.activeOuterTab) {
                 ForEach(CreatorVoiceMatrixViewModel.DuoPaneTab.allCases) { tab in
                     Label(tab.title, systemImage: tab.symbol).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, inset)
             .padding(.top, 10)
             .kownEraseToAnyView()
 
@@ -535,7 +594,8 @@ struct CreatorVoiceMatrixView: View {
                     onLoadConversation: { vm.loadFromConversation(currentConversation) },
                     onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) }
                 )
-                .kownEraseToAnyView()
+                .padding(.horizontal, inset)
+                .kownSocialReclaimOuterStatusColumn()
             } else {
                 SixPlatformMatrixRightPane(
                     vm: vm,
@@ -544,35 +604,10 @@ struct CreatorVoiceMatrixView: View {
                         vm.regenerateSinglePlatform(platform, providers: availableProviders)
                     }
                 )
-                .kownEraseToAnyView()
+                .padding(.horizontal, inset)
+                .kownSocialReclaimOuterStatusColumn()
             }
         }
-        .kownEraseToAnyView()
-    }
-
-    /// 7.6" 内屏展开 / 桌面宽屏双栏对照：左栏语感训练营 + 源文本净化，中央留出折痕安全间距，右栏六平台矩阵。
-    private func duoSplitLayout(gutter: CGFloat, matrixColumns: Int) -> AnyView {
-        HStack(alignment: .top, spacing: gutter) {
-            VoiceLabLeftPane(
-                vm: vm,
-                hasConversation: currentConversation != nil,
-                onLoadConversation: { vm.loadFromConversation(currentConversation) },
-                onGenerateAll: { vm.generateAllSixPlatforms(providers: availableProviders) }
-            )
-            .frame(minWidth: 280, maxWidth: matrixColumns == 1 ? 340 : 420)
-            .kownEraseToAnyView()
-
-            SixPlatformMatrixRightPane(
-                vm: vm,
-                columnsCount: matrixColumns,
-                onRegenerate: { platform in
-                    vm.regenerateSinglePlatform(platform, providers: availableProviders)
-                }
-            )
-            .frame(maxWidth: .infinity)
-            .kownEraseToAnyView()
-        }
-        .padding(14)
         .kownEraseToAnyView()
     }
 }
@@ -583,6 +618,7 @@ private struct CreatorVoiceHeaderBar: View {
     @Bindable var vm: CreatorVoiceMatrixViewModel
     let hasConversation: Bool
     let compactHeader: Bool
+    let embeddedHost: Bool
     let onLoadConversation: () -> Void
     let onGenerateAll: () -> Void
     let onClose: () -> Void
@@ -594,7 +630,9 @@ private struct CreatorVoiceHeaderBar: View {
                     HStack(spacing: 8) {
                         titleBlock
                         Spacer(minLength: 6)
-                        closeButton
+                        if !embeddedHost {
+                            closeButton
+                        }
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         actionButtons
@@ -606,7 +644,9 @@ private struct CreatorVoiceHeaderBar: View {
                     titleBlock
                     Spacer(minLength: 8)
                     actionButtons
-                    closeButton
+                    if !embeddedHost {
+                        closeButton
+                    }
                 }
                 .kownEraseToAnyView()
             }
@@ -614,7 +654,7 @@ private struct CreatorVoiceHeaderBar: View {
 
         return layout
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.vertical, embeddedHost ? 6 : 10)
             .background(Color.platformControlBackground.opacity(0.6))
             .kownEraseToAnyView()
     }
@@ -622,16 +662,18 @@ private struct CreatorVoiceHeaderBar: View {
     private var titleBlock: AnyView {
         HStack(spacing: 8) {
             Text(vm.selectedProfile.icon)
-                .font(.title3)
+                .font(embeddedHost ? .callout : .title3)
             VStack(alignment: .leading, spacing: 2) {
-                Text(compactHeader ? "IP 语感与一稿六改" : "个人 IP 语感与一稿六改矩阵")
-                    .font(.headline)
+                Text(compactHeader || embeddedHost ? "IP 语感与一稿六改" : "个人 IP 语感与一稿六改矩阵")
+                    .font(embeddedHost ? .subheadline.weight(.bold) : .headline)
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
-                Text("当前语感：\(vm.selectedProfile.name)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !embeddedHost {
+                    Text("当前语感：\(vm.selectedProfile.name)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .kownEraseToAnyView()
@@ -714,6 +756,8 @@ private struct VoiceLabLeftPane: View {
 
 private struct VoicePresetSelectorCard: View {
     @Bindable var vm: CreatorVoiceMatrixViewModel
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -730,18 +774,37 @@ private struct VoicePresetSelectorCard: View {
     }
 
     private var headerRow: AnyView {
-        HStack(spacing: 6) {
-            Label("创作者语感库", systemImage: "person.wave.2")
-                .font(.subheadline.weight(.semibold))
-            Spacer()
+        let titleLabel = Label("创作者语感库", systemImage: "person.wave.2")
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .kownEraseToAnyView()
+
+        let actionsCluster = HStack(spacing: 6) {
             Button {
-                _ = vm.exportSelectedProfileAsKownVoiceJSON()
+                let json = vm.exportSelectedProfileAsKownVoiceJSON()
+                #if os(iOS)
+                if let json, let data = json.data(using: .utf8) {
+                    let safeName = vm.selectedProfile.name.replacingOccurrences(of: "/", with: "-")
+                    let tempURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(safeName).kownvoice")
+                    if (try? data.write(to: tempURL, options: .atomic)) != nil {
+                        DuoAnchoredSharePresenter.present(
+                            items: [tempURL],
+                            from: shareAnchor,
+                            hingeRectInWindow: duoViewport.hingeRectInViewport,
+                            cleanupURLs: [tempURL]
+                        )
+                    }
+                }
+                #else
+                _ = json
+                #endif
             } label: {
                 Label("导出", systemImage: "square.and.arrow.up")
                     .font(.caption2.weight(.medium))
             }
             .buttonStyle(.bordered)
-            .kownEraseToAnyView()
+            .kownDuoShareAnchor(shareAnchor)
 
             Button {
                 vm.importVoiceError = nil
@@ -761,6 +824,19 @@ private struct VoicePresetSelectorCard: View {
             }
             .buttonStyle(.borderedProminent)
             .kownEraseToAnyView()
+        }
+        .kownEraseToAnyView()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                titleLabel
+                Spacer(minLength: 4)
+                actionsCluster
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                titleLabel
+                actionsCluster
+            }
         }
         .kownEraseToAnyView()
     }
