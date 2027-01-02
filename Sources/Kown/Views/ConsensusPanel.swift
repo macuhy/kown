@@ -6,9 +6,12 @@ struct ConsensusPanel: View {
     let analysis: ConsensusAnalysis
 
     @State private var collapsed = false
+    @State private var copiedSummary = false
+    @State private var prefilledPointIndex: Int? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.duoLayoutContext) private var duoContext
     @Environment(\.chatColumnWidth) private var chatColumnWidth
+    @Environment(\.disagreementFollowUpHandler) private var followUpHandler
 
     private var tint: Color { Color(red: 0.45, green: 0.4, blue: 0.85) }
     private var agreeColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
@@ -174,6 +177,24 @@ struct ConsensusPanel: View {
                     .foregroundStyle(color)
             }
             Spacer(minLength: 0)
+            Button {
+                Platform.copyText(ConsensusDifferenceHighlighter.fullReportMarkdown(for: analysis))
+                withAnimation(.easeInOut(duration: 0.16)) { copiedSummary = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    withAnimation(.easeInOut(duration: 0.16)) { copiedSummary = false }
+                }
+            } label: {
+                Label(copiedSummary ? "已复制" : "复制分析", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(copiedSummary ? agreeColor : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background((copiedSummary ? agreeColor : Color.secondary).opacity(0.11), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copiedSummary ? "已复制共识与分歧分析" : "复制共识与分歧分析")
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -195,14 +216,16 @@ struct ConsensusPanel: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(disagreeColor)
             }
-            ForEach(Array(points.enumerated()), id: \.offset) { _, point in
-                disagreementCard(point)
+            ForEach(Array(points.enumerated()), id: \.offset) { idx, point in
+                disagreementCard(point, index: idx)
             }
         }
     }
 
-    private func disagreementCard(_ point: ConsensusDisagreement) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func disagreementCard(_ point: ConsensusDisagreement, index: Int) -> some View {
+        let keyTerms = ConsensusDifferenceHighlighter.extractKeyTerms(for: point, maxTerms: 4)
+        let isPrefilled = prefilledPointIndex == index
+        return VStack(alignment: .leading, spacing: 8) {
             Text(point.point)
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.primary)
@@ -221,14 +244,45 @@ struct ConsensusPanel: View {
                                     .background(disagreeColor.opacity(0.12), in: Capsule())
                                     .fixedSize()
                             }
-                            Text(pos.stance)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                            Text(
+                                ConsensusDifferenceHighlighter.highlightedStance(
+                                    pos.stance,
+                                    terms: keyTerms,
+                                    highlightColor: disagreeColor
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
                         }
                     }
                 }
+            }
+            if let followUpHandler {
+                Button {
+                    followUpHandler(DisagreementRadarView.followUpPrompt(for: point))
+                    withAnimation(.easeInOut(duration: 0.16)) { prefilledPointIndex = index }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if prefilledPointIndex == index {
+                            withAnimation(.easeInOut(duration: 0.16)) { prefilledPointIndex = nil }
+                        }
+                    }
+                } label: {
+                    Label(
+                        isPrefilled ? "已填入追问" : "追问此分歧",
+                        systemImage: isPrefilled ? "checkmark.circle.fill" : "arrowshape.turn.up.left.fill"
+                    )
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(isPrefilled ? Color.white : disagreeColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background(isPrefilled ? disagreeColor : disagreeColor.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("就此分歧定向追问")
             }
         }
         .padding(10)
