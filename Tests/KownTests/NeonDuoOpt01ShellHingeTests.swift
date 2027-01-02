@@ -482,8 +482,9 @@ final class NeonDuoOpt01ShellHingeTests: XCTestCase {
 
         // runSessionAction 改走 SheetTransitionCoordinator.dismissThenRun，杜绝 0ms 竞态吞弹窗。
         XCTAssertTrue(main.contains("SheetTransitionCoordinator.dismissThenRun(\n                dismiss: { showSessionActionsSheet = false }"))
-        // 播客迷你播放条在 MainContentView 输入坞上方按需展示（无参构造保证跨路独立编译）。
-        XCTAssertTrue(main.contains("PodcastPlayerBarView()"))
+        // 播客迷你播放条在 MainContentView 输入坞上方按需展示（跨路胶水已接入 Track 03 紧凑悬浮迷你条参数）。
+        XCTAssertTrue(main.contains("PodcastPlayerBarView("))
+        XCTAssertTrue(main.contains("compactFloating: true"))
         // 阅读锚点恢复合并单一去抖函数，且键盘折叠时隐藏跳到底部按钮。
         XCTAssertTrue(main.contains("scheduleReadingAnchorRestore(proxy: proxy)"))
         XCTAssertTrue(main.contains("guard !collapsesChromeForKeyboard else { return false }"))
