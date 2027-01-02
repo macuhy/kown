@@ -1214,6 +1214,10 @@ final class AppViewModel {
     /// 软删除:移入回收站(可恢复)。bump updatedAt 保证跨 iCloud 同步以本次为准。
     func deleteConversation(_ id: UUID) {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        cancelResidualBackgroundTasks(for: id)
+        if runningConvID == id {
+            cancel()
+        }
         conversations[idx].deletedAt = Date()
         conversations[idx].updatedAt = Date()
         ConversationStore.save(conversations[idx])
@@ -1221,11 +1225,13 @@ final class AppViewModel {
         if selectedConversationID == id {
             selectedConversationID = activeConversations.first?.id
             prompt = selectedConversationID.flatMap { drafts[$0] } ?? ""
-            liveStates.removeAll()
-            liveChairState = nil
-            liveSummaryState = nil
-            liveDebateRounds.removeAll()
-            liveTournamentRounds.removeAll()
+            if !isRunning || runningConvID == nil || runningConvID == id {
+                liveStates.removeAll()
+                liveChairState = nil
+                liveSummaryState = nil
+                liveDebateRounds.removeAll()
+                liveTournamentRounds.removeAll()
+            }
         }
     }
 
@@ -1239,6 +1245,10 @@ final class AppViewModel {
 
     /// 永久删除(删文件 + 日志 + 内存),不可恢复。
     func permanentlyDeleteConversation(_ id: UUID) {
+        cancelResidualBackgroundTasks(for: id)
+        if runningConvID == id {
+            cancel()
+        }
         let title = conversations.first(where: { $0.id == id })?.title ?? ""
         conversations.removeAll { $0.id == id }
         ConversationStore.delete(id)
@@ -1247,12 +1257,23 @@ final class AppViewModel {
         if selectedConversationID == id {
             selectedConversationID = activeConversations.first?.id
             prompt = selectedConversationID.flatMap { drafts[$0] } ?? ""
-            liveStates.removeAll()
-            liveChairState = nil
-            liveSummaryState = nil
-            liveDebateRounds.removeAll()
-            liveTournamentRounds.removeAll()
+            if !isRunning || runningConvID == nil || runningConvID == id {
+                liveStates.removeAll()
+                liveChairState = nil
+                liveSummaryState = nil
+                liveDebateRounds.removeAll()
+                liveTournamentRounds.removeAll()
+            }
         }
+    }
+
+    /// 清理与指定会话绑定的残余后台任务（摘要、长期记忆抽取、辩论中途引导及排队指令）。
+    func cancelResidualBackgroundTasks(for conversationID: UUID) {
+        summarizingTasks.removeValue(forKey: conversationID)?.cancel()
+        memoryExtractionTasks.removeValue(forKey: conversationID)?.cancel()
+        autoTitleTasks.remove(conversationID)
+        autoTagTasks.remove(conversationID)
+        cancelDebateSteering(forConversationID: conversationID)
     }
 
     /// 清空回收站(永久删除所有已软删的会话)。

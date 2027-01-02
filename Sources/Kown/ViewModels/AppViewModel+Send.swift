@@ -455,26 +455,14 @@ extension AppViewModel {
         BackgroundCompanion.shared.ensureNotificationPermission()
         BackgroundAudioKeepalive.shared.start()
         BackgroundCompanion.shared.beginIfNeeded { [weak self] in
-            // 系统给的后台时间到了 — 取消流并让 UI 显示"被系统挂起"
+            // 系统给的后台时间到了 — 同步 flush 未落盘增量文本并安全保存已生成内容，再取消流并收尾。
             // 注意不按 myGeneration 过滤:后台 token 跨轮复用(beginIfNeeded 已有 token 时不重新登记),
-            // 到期回调针对的是「此刻正在跑的那一轮」,按当前代次收尾。
+            // 到期回调针对的是「此刻正在跑的那一轮」。
             guard let self else { return }
-            for state in self.liveStates.values where self.isStreaming(state) {
-                state.fail("iOS 后台时间已到,流被系统挂起 — 切回前台重发可继续")
-            }
-            self.liveChairState.map { if self.isStreaming($0) { $0.fail("已挂起") } }
-            self.liveSummaryState.map { if self.isStreaming($0) { $0.fail("已挂起") } }
-            self.runningTask?.cancel()
-            self.runningTask = nil
-            self.isRunning = false
-            self.runningConvID = nil
-            self.finishRunGeneration(self.activeRunGeneration)
-            BackgroundAudioKeepalive.shared.stop()
-            // 深入模式的 Live Activity(若有)同步收掉;没有时是 no-op。
-            DeepTaskEvents.postEnded(success: false)
-            if MultiModeActivityBridge.shared.currentProgress?.completed == false {
-                MultiModeActivityBridge.shared.end(success: false, cancelled: false, finalPhase: "后台时间已到，已挂起")
-            }
+            _ = self.flushAndPersistInFlightOnSuspend(
+                reason: "iOS 后台时间已到,流被系统挂起 — 切回前台重发可继续",
+                persistImmediately: !isRunningUnderXCTest
+            )
         }
 
         let roundDate = Date()
@@ -495,15 +483,39 @@ extension AppViewModel {
             nextLiveStates[cfg.id] = s
         }
         liveStates = nextLiveStates
+        let roundChairState: ResponseState?
         if let chair {
             let s = ResponseState(id: chair.id)
             // Chair 先空着,等 panel 完成再 reset
             liveChairState = s
+            roundChairState = s
+        } else {
+            roundChairState = nil
         }
+        let roundSummaryState: ResponseState?
         if let s = summarySnapshot {
             let st = ResponseState(id: s.id)
             liveSummaryState = st
+            roundSummaryState = st
+        } else {
+            roundSummaryState = nil
         }
+
+        setInFlightRunContext(SendRunGenerationRegistry.InFlightRunContext(
+            generation: myGeneration,
+            convID: convID,
+            mode: modeSnapshot,
+            prompt: promptSnapshot,
+            systemPrompt: systemPromptText,
+            roundDate: roundDate,
+            panel: panel,
+            chair: chair,
+            summary: summarySnapshot,
+            turnImages: turnImages,
+            panelOrder: panel.map { $0.id.uuidString },
+            routeNote: routeNote,
+            knowledgeSources: []
+        ))
 
         // 如果会话标题还是默认的，用首问截断作标题
         if let titleIdx = conversations.firstIndex(where: { $0.id == convID }),
@@ -530,13 +542,19 @@ extension AppViewModel {
             )
             let sysSnapshot = assembled.prompt
             let knowledgeSourcesSnapshot = assembled.knowledgeSources
-            if Task.isCancelled {
+            if self.isCurrentRunGeneration(myGeneration), var ctx = self.inFlightRunContext, ctx.generation == myGeneration {
+                ctx.systemPrompt = sysSnapshot
+                ctx.knowledgeSources = knowledgeSourcesSnapshot
+                self.setInFlightRunContext(ctx)
+            }
+            if Task.isCancelled || self.isRunGenerationCancelled(myGeneration) || !self.isCurrentRunGeneration(myGeneration) {
                 // 只收自己这一轮:已被新一轮顶替时 liveStates 属于新任务,不能 fail / 清空。
                 if self.isCurrentRunGeneration(myGeneration) {
                     self.liveStates.values.forEach { $0.fail("已取消") }
                     self.isRunning = false
                     self.runningConvID = nil
                     self.finishRunGeneration(myGeneration)
+                    self.setInFlightRunContext(nil)
                 }
                 return
             }
@@ -695,6 +713,7 @@ extension AppViewModel {
                         toolContext: effectiveToolContext,
                         conversationTitle: convTitleSnapshot,
                         conversationID: convIDString,
+                        runGeneration: myGeneration,
                         onModelCompleted: { completed, total in
                             MultiModeActivityBridge.shared.updateDebateProgress(
                                 completedModels: completed,
@@ -714,7 +733,12 @@ extension AppViewModel {
                         panelOrder: panelOrder
                     )
                     rounds.append(round)
-                    self.liveDebateRounds = rounds
+                    if self.isCurrentRunGeneration(myGeneration) {
+                        self.liveDebateRounds = rounds
+                    }
+                    if self.isRunGenerationCancelled(myGeneration) || !self.isCurrentRunGeneration(myGeneration) {
+                        break roundLoop
+                    }
                 }
 
                 debateRounds = rounds
@@ -752,6 +776,7 @@ extension AppViewModel {
                     roundDate: roundDate,
                     roundID: roundID,
                     images: imageSnapshot,
+                    nativeDocuments: nativeDocumentsSnapshot,
                     contextSummary: contextSummarySnapshot,
                     priorTurns: priorTurnsSnapshot,
                     tools: effectiveTools,
@@ -760,6 +785,7 @@ extension AppViewModel {
                     conversationID: convIDString,
                     maxToolRounds: agentMaxRounds,
                     agentInstruction: agentInstructionForSend,
+                    runGeneration: myGeneration,
                     onModelCompleted: { completed, total in
                         switch modeAtSend {
                         case .council:
@@ -790,21 +816,31 @@ extension AppViewModel {
                 errors = panelResult.errors
             }
 
-            // 采集 panel 各家的思考过程 + token(在 chair 清空 liveStates 之前)。
+            // 采集 panel 各家的思考过程 + token(仅在仍属于当前代次时读取 liveStates，防止跨代次污染)。
             // Debate 模式 liveStates 持有最后一轮的状态,与 top-level responses 语义一致。
-            for cfg in panel {
-                if let s = self.liveStates[cfg.id] {
-                    if !s.reasoning.isEmpty { reasoningByProvider[cfg.id.uuidString] = s.reasoning }
-                    if s.inputTokens > 0 || s.outputTokens > 0 {
-                        tokenUsage[cfg.id.uuidString] = TurnTokenUsage(input: s.inputTokens, output: s.outputTokens, cachedInput: s.cachedInputTokens)
+            let canContinuePipeline = !Task.isCancelled
+                && !self.isRunGenerationCancelled(myGeneration)
+                && self.isCurrentRunGeneration(myGeneration)
+            var capturedRoundSources: [SourceRef] = []
+            if self.isCurrentRunGeneration(myGeneration) {
+                capturedRoundSources = self.liveSources
+                for cfg in panel {
+                    if let s = self.liveStates[cfg.id] {
+                        if !s.reasoning.isEmpty { reasoningByProvider[cfg.id.uuidString] = s.reasoning }
+                        if s.inputTokens > 0 || s.outputTokens > 0 {
+                            tokenUsage[cfg.id.uuidString] = TurnTokenUsage(input: s.inputTokens, output: s.outputTokens, cachedInput: s.cachedInputTokens)
+                        }
+                        if !s.sources.isEmpty { sourcesByProvider[cfg.id.uuidString] = s.sources }
                     }
-                    if !s.sources.isEmpty { sourcesByProvider[cfg.id.uuidString] = s.sources }
                 }
             }
 
             // 工具调用步骤树:留主答案(panel 首家)的步骤,落盘进 Turn,刷新会话后仍可见 Agent 轨迹。
             var primaryToolSteps: [ToolStep]? = nil
-            if let firstCfg = panel.first, let s = self.liveStates[firstCfg.id], !s.toolSteps.isEmpty {
+            if self.isCurrentRunGeneration(myGeneration),
+               let firstCfg = panel.first,
+               let s = self.liveStates[firstCfg.id],
+               !s.toolSteps.isEmpty {
                 primaryToolSteps = s.toolSteps
             }
 
@@ -814,7 +850,7 @@ extension AppViewModel {
             //      打分失败 / 分数达标 / 取消时不升级,零行为差异。
             // 深度研究轮不参与级联:报告由多轮检索综合而来,旗舰「重答」拿不到研究上下文,只会更差。
             var autoEscalationResult: AutoEscalation? = nil
-            if let plan = cascadePlan, modeAtSend == .direct, researchSession == nil, !Task.isCancelled,
+            if canContinuePipeline, let plan = cascadePlan, modeAtSend == .direct, researchSession == nil,
                let firstKey = panelOrder.first, errors[firstKey] == nil,
                let firstAnswer = responses[firstKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !firstAnswer.isEmpty,
@@ -828,7 +864,7 @@ extension AppViewModel {
                 do {
                     let apiKey = fl.kind.isCLI ? "" : ((try? KeychainStore.load(id: fl.id)) ?? "")
                     let client = ProviderRegistry.client(for: fl.kind)
-                    var opts = self.optionsFor(config: fl, systemPromptOverride: sysSnapshot)
+                    var opts = self.optionsFor(config: fl, systemPromptOverride: sysSnapshot, conversationID: convID)
                     opts.contextSummary = contextSummarySnapshot
                     opts.priorTurns = priorTurnsSnapshot
                     // 升级重答同样走出站脱敏(云端 provider + 开关开时),流式还原占位符。
@@ -863,7 +899,7 @@ extension AppViewModel {
             // 1.5) Tournament(擂台 / 淘汰赛):panel 已各自回答,现在让裁判用单淘汰赛两两对决,
             //      逐轮裁定胜者晋级,直到决出冠军。逐对裁定(逐 await),用单独的 liveTournamentRounds 直播。
             var tournamentRounds: [TournamentRound]? = nil
-            if modeAtSend == .tournament {
+            if canContinuePipeline, modeAtSend == .tournament {
                 tournamentRounds = await self.runTournamentJudging(
                     panel: panel,
                     judge: chair,
@@ -884,15 +920,19 @@ extension AppViewModel {
             }
 
             // 2) 如果有 Chair,跑综合 / 裁判 / 主持总结
+            //    只要至少有 1 家产出有效非空白正文（即便其他模型失败/超时），主席仍照常综合。
+            let panelUsability = Self.usablePanelResponses(responses: responses, errors: errors)
+            let canRunSynthesis = !Task.isCancelled
+                && !self.isRunGenerationCancelled(myGeneration)
+                && self.isCurrentRunGeneration(myGeneration)
             var chairSummary: String? = nil
             var chairError: String? = nil
-            if let chair, modeAtSend == .council || modeAtSend == .compare || modeAtSend == .debate {
-                let nonEmpty = responses.filter { !$0.value.isEmpty }
-                if !nonEmpty.isEmpty {
+            if canRunSynthesis, let chair, modeAtSend == .council || modeAtSend == .compare || modeAtSend == .debate {
+                if !panelUsability.nonEmptyResponses.isEmpty {
                     // 不清 liveStates —— 否则综合/裁判阶段面板各家答案会从实时视图消失
                     // (CouncilTurnsView 靠 liveStates[cfg.id] 才渲染面板卡)。chair 用单独的
                     // liveChairState,不依赖 liveStates;turn 结束时(后面)会统一清空。
-                    self.liveChairState?.reset()
+                    roundChairState?.reset()
                     switch modeAtSend {
                     case .council:
                         MultiModeActivityBridge.shared.updateCouncilProgress(
@@ -949,11 +989,13 @@ extension AppViewModel {
                         tools: [],
                         toolContext: nil,
                         conversationTitle: convTitleSnapshot,
-                        conversationID: convIDString
+                        conversationID: convIDString,
+                        runGeneration: myGeneration,
+                        explicitState: roundChairState
                     )
                     chairSummary = result.1
                     chairError = result.2
-                    if let s = self.liveChairState {
+                    if let s = roundChairState {
                         if !s.reasoning.isEmpty { reasoningByProvider[chair.id.uuidString] = s.reasoning }
                         if s.inputTokens > 0 || s.outputTokens > 0 {
                             tokenUsage[chair.id.uuidString] = TurnTokenUsage(input: s.inputTokens, output: s.outputTokens, cachedInput: s.cachedInputTokens)
@@ -963,12 +1005,14 @@ extension AppViewModel {
             }
 
             // 2.5) Summary(总结员) — 只在 Council 模式跑;跑在 chair 之后,可以看到 chair 的产出
+            let canRunSummary = !Task.isCancelled
+                && !self.isRunGenerationCancelled(myGeneration)
+                && self.isCurrentRunGeneration(myGeneration)
             var summaryText: String? = nil
             var summaryError: String? = nil
-            if let summary = summarySnapshot, modeAtSend == .council {
-                let nonEmpty = responses.filter { !$0.value.isEmpty }
-                if !nonEmpty.isEmpty {
-                    self.liveSummaryState?.reset()
+            if canRunSummary, let summary = summarySnapshot, modeAtSend == .council {
+                if !panelUsability.nonEmptyResponses.isEmpty {
+                    roundSummaryState?.reset()
                     MultiModeActivityBridge.shared.updateCouncilProgress(
                         completedModels: panel.count,
                         totalModels: panel.count,
@@ -990,11 +1034,13 @@ extension AppViewModel {
                         tools: [],
                         toolContext: nil,
                         conversationTitle: convTitleSnapshot,
-                        conversationID: convIDString
+                        conversationID: convIDString,
+                        runGeneration: myGeneration,
+                        explicitState: roundSummaryState
                     )
                     summaryText = result.1
                     summaryError = result.2
-                    if let s = self.liveSummaryState {
+                    if let s = roundSummaryState {
                         if !s.reasoning.isEmpty { reasoningByProvider[summary.id.uuidString] = s.reasoning }
                         if s.inputTokens > 0 || s.outputTokens > 0 {
                             tokenUsage[summary.id.uuidString] = TurnTokenUsage(input: s.inputTokens, output: s.outputTokens, cachedInput: s.cachedInputTokens)
@@ -1004,9 +1050,11 @@ extension AppViewModel {
             }
 
             // 2.6) Council 投票打分(可选,开关在性能设置):chair 之后再跑一次,让评审给各家打分。
-            if modeAtSend == .council, self.councilVotingEnabled, panel.count >= 2 {
-                let nonEmpty = responses.filter { !$0.value.isEmpty }
-                if nonEmpty.count >= 2 {
+            let canRunPostSteps = !Task.isCancelled
+                && !self.isRunGenerationCancelled(myGeneration)
+                && self.isCurrentRunGeneration(myGeneration)
+            if canRunPostSteps, modeAtSend == .council, self.councilVotingEnabled, panel.count >= 2 {
+                if panelUsability.nonEmptyResponses.count >= 2 {
                     let voter = chair ?? summarySnapshot
                         ?? self.providers.first(where: { $0.enabled && !$0.kind.isCLI })
                     if let voter {
@@ -1018,7 +1066,7 @@ extension AppViewModel {
                         do {
                             let apiKey = voter.kind.isCLI ? "" : ((try? KeychainStore.load(id: voter.id)) ?? "")
                             let client = ProviderRegistry.client(for: voter.kind)
-                            var opts = self.optionsFor(config: voter, systemPromptOverride: "")
+                            var opts = self.optionsFor(config: voter, systemPromptOverride: "", conversationID: convID)
                             opts.temperature = 0.2
                             for try await chunk in client.stream(prompt: votePrompt, options: opts, config: voter, apiKey: apiKey) {
                                 if Task.isCancelled { break }
@@ -1044,7 +1092,7 @@ extension AppViewModel {
             //      的 ```kown:write 代码块,先暂存为待确认改动。用户点「应用」后才写盘。
             var appliedWrites: [AppliedWrite]? = nil
             let orderedResponseTexts: [String] = panelOrder.compactMap { responses[$0] }
-            if let workspaceURL = workspaceURLForSend {
+            if canRunPostSteps, let workspaceURL = workspaceURLForSend {
                 var allTexts = orderedResponseTexts
                 if let cs = chairSummary { allTexts.append(cs) }
                 if let st = summaryText { allTexts.append(st) }
@@ -1070,7 +1118,7 @@ extension AppViewModel {
                         )]
                     }
                 }
-            } else if let gh = gitHubTarget {
+            } else if canRunPostSteps, let gh = gitHubTarget {
                 // 2.7') GitHub 写文件:扫响应里的 kown:write 块,逐个提交到绑定仓库。
                 var allTexts = orderedResponseTexts
                 if let cs = chairSummary { allTexts.append(cs) }
@@ -1116,8 +1164,19 @@ extension AppViewModel {
                 escalationSuggestion = EscalationAdvisor.evaluate(answer: primary)
             }
 
-            // 3) 落盘
-            if let idx = self.conversations.firstIndex(where: { $0.id == convID }) {
+            // 3) 落盘（若已在后台挂起前由 flushAndPersistInFlightOnSuspend 落盘则跳过防重）
+            let alreadyPersistedOnSuspend = self.hasPersistedRunGeneration(myGeneration)
+            let explicitlyCancelled = self.isRunGenerationCancelled(myGeneration)
+            let hasAnyContentToPersist = !panelUsability.nonEmptyResponses.isEmpty
+                || !(chairSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !(summaryText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !(debateRounds ?? []).isEmpty
+                || !(tournamentRounds ?? []).isEmpty
+            let shouldPersistTurn = !alreadyPersistedOnSuspend && (!explicitlyCancelled || hasAnyContentToPersist)
+
+            if shouldPersistTurn,
+               let idx = self.conversations.firstIndex(where: { $0.id == convID }),
+               self.conversations[idx].deletedAt == nil {
                 if let summary = summarySnapshot {
                     snapshot[summary.id.uuidString] = summary
                 }
@@ -1139,7 +1198,7 @@ extension AppViewModel {
                     tournamentRounds: tournamentRounds,
                     appliedWrites: appliedWrites,
                     images: turnImages.isEmpty ? nil : turnImages,
-                    sources: self.liveSources.isEmpty ? nil : self.liveSources,
+                    sources: capturedRoundSources.isEmpty ? nil : capturedRoundSources,
                     reasoningByProvider: reasoningByProvider.isEmpty ? nil : reasoningByProvider,
                     tokenUsage: tokenUsage.isEmpty ? nil : tokenUsage,
                     councilVotes: councilVotes,
@@ -1152,10 +1211,11 @@ extension AppViewModel {
                 )
                 self.conversations[idx].turns.append(turn)
                 self.conversations[idx].updatedAt = Date()
+                self.markRunGenerationPersisted(myGeneration)
                 ConversationStore.save(self.conversations[idx])
                 // 回答完成后自动分析共识(opt-in,默认关):仅 Council / Compare 且 ≥2 家非空回答。
                 // 复用手动按钮同一条 analyzeConsensus 路径(独立后台 state,失败静默)。
-                if self.autoConsensusEnabled, mode == .council || mode == .compare {
+                if canRunPostSteps, self.autoConsensusEnabled, mode == .council || mode == .compare {
                     let nonEmpty = responses.values.filter {
                         !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     }.count
@@ -1170,14 +1230,16 @@ extension AppViewModel {
                 let moved = self.conversations.remove(at: idx)
                 self.conversations.insert(moved, at: 0)
 
-                // 触发增量摘要(后台跑,不阻塞 UI)
-                self.scheduleSummarization(for: convID)
-                // 触发跨会话长期记忆抽取(仅当开关开;后台跑,不阻塞 UI)
-                self.scheduleMemoryExtraction(for: convID)
-                // 首轮后自动起标题(后台跑,仅当标题还是首问截断)
-                self.scheduleAutoTitle(for: convID)
-                // 首轮后自动打标签(后台跑,仅当开关开且本会话还没有标签)
-                self.scheduleAutoTag(for: convID)
+                if canRunPostSteps {
+                    // 触发增量摘要(后台跑,不阻塞 UI)
+                    self.scheduleSummarization(for: convID)
+                    // 触发跨会话长期记忆抽取(仅当开关开;后台跑,不阻塞 UI)
+                    self.scheduleMemoryExtraction(for: convID)
+                    // 首轮后自动起标题(后台跑,仅当标题还是首问截断)
+                    self.scheduleAutoTitle(for: convID)
+                    // 首轮后自动打标签(后台跑,仅当开关开且本会话还没有标签)
+                    self.scheduleAutoTag(for: convID)
+                }
             }
 
             // 本轮已被取消且新一轮已开跑:落盘(上面)照常保留,但下面的全局收尾一律跳过,
@@ -1189,16 +1251,18 @@ extension AppViewModel {
                 BackgroundAudioKeepalive.shared.stop()
                 BackgroundCompanion.shared.end()
             }
-            let notifyBody = PromptBuilders.notificationPreview(
-                summaryText: summaryText,
-                chairSummary: chairSummary,
-                responses: responses,
-                panelOrder: panelOrder
-            )
-            BackgroundCompanion.shared.notifyIfBackgrounded(
-                title: "Kown 回答已完成",
-                body: notifyBody
-            )
+            if !explicitlyCancelled {
+                let notifyBody = PromptBuilders.notificationPreview(
+                    summaryText: summaryText,
+                    chairSummary: chairSummary,
+                    responses: responses,
+                    panelOrder: panelOrder
+                )
+                BackgroundCompanion.shared.notifyIfBackgrounded(
+                    title: "Kown 回答已完成",
+                    body: notifyBody
+                )
+            }
 
             // 释放 MCP 连接(stdio 子进程退出 / HTTP 会话丢弃)。
             await mcpSession?.closeAll()
@@ -1206,6 +1270,7 @@ extension AppViewModel {
             // closeAll 是挂起点,期间可能已开新一轮 → 再校验一次代次。
             guard ownsRunState, self.isCurrentRunGeneration(myGeneration) else { return }
             self.finishRunGeneration(myGeneration)
+            self.setInFlightRunContext(nil)
             self.liveStates.removeAll()
             self.liveChairState = nil
             self.liveSummaryState = nil
@@ -1213,11 +1278,12 @@ extension AppViewModel {
             self.liveTournamentRounds.removeAll()
             self.liveTurnPrompt = nil
             self.liveTurnImages = []
+            self.liveSources.removeAll()
             self.isRunning = false
             self.runningConvID = nil
             // 深入模式:收掉 Live Activity(灵动岛显示「已完成」后自动消失)。
             if deepAgent {
-                let wasCancelled = Task.isCancelled
+                let wasCancelled = Task.isCancelled || explicitlyCancelled
                 DeepTaskEvents.postEnded(success: !wasCancelled)
                 // 桥接层登记记录同步收尾(不广播,Activity 已由上面的 ended 事件收掉)。
                 if MultiModeActivityBridge.shared.currentProgress?.taskID == roundID {
@@ -1225,8 +1291,12 @@ extension AppViewModel {
                 }
             }
             if multiModeActivityKind != nil {
-                let wasCancelled = Task.isCancelled
+                let wasCancelled = Task.isCancelled || explicitlyCancelled
                 MultiModeActivityBridge.shared.end(success: !wasCancelled, cancelled: wasCancelled)
+            }
+            // 辩论模式落盘后自动消费排队的焦点引导或收敛早停主持总结请求。
+            if modeAtSend == .debate && !explicitlyCancelled {
+                self.consumePendingLiveDebateActionIfNeeded(for: convID)
             }
         }
     }
@@ -1564,6 +1634,10 @@ extension AppViewModel {
     }
 
     func cancel() {
+        let gen = activeRunGeneration
+        markRunGenerationCancelled(gen)
+        finishRunGeneration(gen)
+        setInFlightRunContext(nil)
         runningTask?.cancel()
         runningTask = nil
         isRunning = false
@@ -1586,6 +1660,170 @@ extension AppViewModel {
         }
         liveDebateRounds.removeAll()
         liveTournamentRounds.removeAll()
+        liveSources.removeAll()
+    }
+
+    /// 评估多模型面板产出：过滤纯空白回复并统计成功数，确保单模型失败/超时不影响其余成功模型落盘与主席综合。
+    nonisolated static func usablePanelResponses(
+        responses: [String: String],
+        errors: [String: String]
+    ) -> (succeededCount: Int, nonEmptyResponses: [String: String]) {
+        var usable: [String: String] = [:]
+        var succeeded = 0
+        for (key, value) in responses {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            usable[key] = value
+            let err = errors[key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if err.isEmpty {
+                succeeded += 1
+            }
+        }
+        return (succeeded, usable)
+    }
+
+    /// 后台挂起前零丢失保护：同步 flush 所有未提交的节流增量文本，并将已有有效输出立即原子落盘，
+    /// 同时标记当前发送代次已落盘，防止 App 恢复前台后重复写入同一轮。
+    @discardableResult
+    func flushAndPersistInFlightOnSuspend(
+        reason: String = "iOS 后台时间已到,流被系统挂起 — 切回前台重发可继续",
+        persistImmediately: Bool = true
+    ) -> Turn? {
+        let gen = activeRunGeneration
+        // 1) 同步把所有流式 ResponseState 的 pendingChunks / pendingReasoning 刷入 text / reasoning。
+        for state in liveStates.values where isStreaming(state) {
+            state.fail(reason)
+        }
+        if let chair = liveChairState, isStreaming(chair) {
+            chair.fail("已挂起")
+        }
+        if let summary = liveSummaryState, isStreaming(summary) {
+            summary.fail("已挂起")
+        }
+
+        // 2) 若当前代次尚未落盘且已收集到任意非空正文或已完成辩论/擂台轮次，立即拼装 Turn 同步落盘。
+        var persistedTurn: Turn? = nil
+        if let ctx = inFlightRunContext,
+           ctx.generation == gen,
+           !hasPersistedRunGeneration(gen),
+           let idx = conversations.firstIndex(where: { $0.id == ctx.convID }),
+           conversations[idx].deletedAt == nil {
+            var responses: [String: String] = [:]
+            var errors: [String: String] = [:]
+            var reasoningByProvider: [String: String] = [:]
+            var tokenUsage: [String: TurnTokenUsage] = [:]
+            var sourcesByProvider: [String: [SourceRef]] = [:]
+            var snapshot: [String: ProviderConfig] = [:]
+
+            for cfg in ctx.panel {
+                let key = cfg.id.uuidString
+                snapshot[key] = cfg
+                if let state = liveStates[cfg.id] {
+                    responses[key] = state.text
+                    if case .failed(let msg) = state.phase {
+                        errors[key] = msg
+                    }
+                    if !state.reasoning.isEmpty {
+                        reasoningByProvider[key] = state.reasoning
+                    }
+                    if state.inputTokens > 0 || state.outputTokens > 0 {
+                        tokenUsage[key] = TurnTokenUsage(
+                            input: state.inputTokens,
+                            output: state.outputTokens,
+                            cachedInput: state.cachedInputTokens
+                        )
+                    }
+                    if !state.sources.isEmpty {
+                        sourcesByProvider[key] = state.sources
+                    }
+                }
+            }
+            if let chair = ctx.chair {
+                snapshot[chair.id.uuidString] = chair
+            }
+            if let summary = ctx.summary {
+                snapshot[summary.id.uuidString] = summary
+            }
+
+            let chairText = liveChairState?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chairSummary = (chairText?.isEmpty == false) ? liveChairState?.text : nil
+            var chairError: String? = nil
+            if let chairState = liveChairState, case .failed(let msg) = chairState.phase {
+                chairError = msg
+            }
+            if let chair = ctx.chair, let s = liveChairState {
+                if !s.reasoning.isEmpty { reasoningByProvider[chair.id.uuidString] = s.reasoning }
+                if s.inputTokens > 0 || s.outputTokens > 0 {
+                    tokenUsage[chair.id.uuidString] = TurnTokenUsage(
+                        input: s.inputTokens, output: s.outputTokens, cachedInput: s.cachedInputTokens
+                    )
+                }
+            }
+
+            let sumText = liveSummaryState?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summaryText = (sumText?.isEmpty == false) ? liveSummaryState?.text : nil
+            var summaryError: String? = nil
+            if let summaryState = liveSummaryState, case .failed(let msg) = summaryState.phase {
+                summaryError = msg
+            }
+
+            let hasAnyContent = responses.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                || chairSummary != nil
+                || summaryText != nil
+                || !liveDebateRounds.isEmpty
+                || !liveTournamentRounds.isEmpty
+
+            if hasAnyContent {
+                let turn = Turn(
+                    timestamp: ctx.roundDate,
+                    prompt: ctx.prompt,
+                    systemPrompt: ctx.systemPrompt,
+                    responses: responses,
+                    errors: errors,
+                    chairProviderID: ctx.chair?.id.uuidString,
+                    chairSummary: chairSummary,
+                    chairError: chairError,
+                    summaryProviderID: ctx.summary?.id.uuidString,
+                    summaryText: summaryText,
+                    summaryError: summaryError,
+                    providerSnapshot: snapshot,
+                    panelOrder: ctx.panelOrder,
+                    debateRounds: liveDebateRounds.isEmpty ? nil : liveDebateRounds,
+                    tournamentRounds: liveTournamentRounds.isEmpty ? nil : liveTournamentRounds,
+                    images: ctx.turnImages.isEmpty ? nil : ctx.turnImages,
+                    sources: liveSources.isEmpty ? nil : liveSources,
+                    reasoningByProvider: reasoningByProvider.isEmpty ? nil : reasoningByProvider,
+                    tokenUsage: tokenUsage.isEmpty ? nil : tokenUsage,
+                    sourcesByProvider: sourcesByProvider.isEmpty ? nil : sourcesByProvider,
+                    knowledgeSources: ctx.knowledgeSources.isEmpty ? nil : ctx.knowledgeSources,
+                    routeNote: ctx.routeNote
+                )
+                conversations[idx].turns.append(turn)
+                conversations[idx].updatedAt = Date()
+                let moved = conversations.remove(at: idx)
+                conversations.insert(moved, at: 0)
+                markRunGenerationPersisted(gen)
+                if persistImmediately {
+                    ConversationStore.saveImmediately(moved)
+                }
+                persistedTurn = turn
+            }
+        }
+
+        // 3) 确定性终止任务并释放后台保活资源。
+        markRunGenerationCancelled(gen)
+        finishRunGeneration(gen)
+        setInFlightRunContext(nil)
+        runningTask?.cancel()
+        runningTask = nil
+        isRunning = false
+        runningConvID = nil
+        BackgroundAudioKeepalive.shared.stop()
+        DeepTaskEvents.postEnded(success: false)
+        if MultiModeActivityBridge.shared.currentProgress?.completed == false {
+            MultiModeActivityBridge.shared.end(success: false, cancelled: false, finalPhase: "后台时间已到，已挂起")
+        }
+        return persistedTurn
     }
 
     private func isStreaming(_ state: ResponseState) -> Bool {
@@ -1681,7 +1919,7 @@ extension AppViewModel {
             do {
                 let apiKey = cfg.kind.needsAPIKey ? (try KeychainStore.load(id: cfg.id)) : ""
                 let client = ProviderRegistry.client(for: cfg.kind)
-                var options = self.optionsFor(config: cfg, systemPromptOverride: sysPrompt)
+                var options = self.optionsFor(config: cfg, systemPromptOverride: sysPrompt, conversationID: convID)
                 options.contextSummary = contextSummary
                 options.priorTurns = priorTurns
                 // 注:retry 不带 images / tools — 失败的原 turn 已经过初次尝试,简化为干跑文本。
@@ -1886,7 +2124,7 @@ extension AppViewModel {
             do {
                 let apiKey = cfg.kind.needsAPIKey ? (try KeychainStore.load(id: cfg.id)) : ""
                 let client = ProviderRegistry.client(for: cfg.kind)
-                var options = self.optionsFor(config: cfg, systemPromptOverride: sysPrompt)
+                var options = self.optionsFor(config: cfg, systemPromptOverride: sysPrompt, conversationID: convID)
                 options.contextSummary = contextSummary
                 options.priorTurns = priorTurns
                 for try await chunk in client.stream(prompt: prompt, options: options, config: cfg, apiKey: apiKey) {
@@ -1959,13 +2197,18 @@ extension AppViewModel {
         }
     }
 
-    private func startLivePanelRound(_ panel: [ProviderConfig]) {
-        liveStates.removeAll()
+    private func startLivePanelRound(_ panel: [ProviderConfig], runGeneration: UInt64? = nil) -> [UUID: ResponseState] {
+        var nextStates: [UUID: ResponseState] = [:]
+        nextStates.reserveCapacity(panel.count)
         for cfg in panel {
             let state = ResponseState(id: cfg.id)
             state.reset()
-            liveStates[cfg.id] = state
+            nextStates[cfg.id] = state
         }
+        if runGeneration == nil || isCurrentRunGeneration(runGeneration!) {
+            liveStates = nextStates
+        }
+        return nextStates
     }
 
     private func runPanelRound(
@@ -1985,9 +2228,10 @@ extension AppViewModel {
         conversationID: String,
         maxToolRounds: Int = 6,
         agentInstruction: String? = nil,
+        runGeneration: UInt64? = nil,
         onModelCompleted: ((Int, Int) -> Void)? = nil
     ) async -> (responses: [String: String], errors: [String: String]) {
-        startLivePanelRound(panel)
+        let roundStates = startLivePanelRound(panel, runGeneration: runGeneration)
 
         var responses: [String: String] = [:]
         var errors: [String: String] = [:]
@@ -2001,6 +2245,7 @@ extension AppViewModel {
                 let promptForProvider = prompts[cfg.id] ?? defaultPrompt
                 let imagesForProvider = cfg.kind == .openAICompatible ? images : []
                 let docsForProvider = Self.supportsNativePDF(cfg) ? nativeDocuments : []
+                let providerState = roundStates[cfg.id]
                 group.addTask { [weak self] in
                     guard let self else { return (index, cfg.id, "", "释放") }
                     let result = await self.runOne(
@@ -2019,7 +2264,9 @@ extension AppViewModel {
                         conversationTitle: conversationTitle,
                         conversationID: conversationID,
                         maxToolRounds: maxToolRounds,
-                        agentInstruction: agentInstruction
+                        agentInstruction: agentInstruction,
+                        runGeneration: runGeneration,
+                        explicitState: providerState
                     )
                     return (index, result.0, result.1, result.2)
                 }
@@ -2031,7 +2278,13 @@ extension AppViewModel {
             while let (index, id, text, err) = await group.next() {
                 orderedResults[index] = (id, text, err)
                 completedCount += 1
-                onModelCompleted?(completedCount, panel.count)
+                if runGeneration == nil || isCurrentRunGeneration(runGeneration!) {
+                    onModelCompleted?(completedCount, panel.count)
+                }
+                if Task.isCancelled { continue }
+                if let gen = runGeneration, (isRunGenerationCancelled(gen) || !isCurrentRunGeneration(gen)) {
+                    continue
+                }
                 if let nextIndex = limiter.reserveNextIndex() {
                     enqueue(nextIndex)
                 }
@@ -2401,25 +2654,33 @@ extension AppViewModel {
         conversationTitle: String,
         conversationID: String,
         maxToolRounds: Int = 6,
-        agentInstruction: String? = nil
+        agentInstruction: String? = nil,
+        runGeneration: UInt64? = nil,
+        explicitState: ResponseState? = nil
     ) async -> (UUID, String, String?) {
         let state: ResponseState
-        switch target {
-        case .panel:
-            guard let s = liveStates[config.id] else { return (config.id, "", "状态丢失") }
-            state = s
-        case .chair:
-            guard let s = liveChairState else { return (config.id, "", "状态丢失") }
-            state = s
-        case .summary:
-            guard let s = liveSummaryState else { return (config.id, "", "状态丢失") }
-            state = s
+        if let explicitState {
+            state = explicitState
+        } else {
+            switch target {
+            case .panel:
+                guard let s = liveStates[config.id] else { return (config.id, "", "状态丢失") }
+                state = s
+            case .chair:
+                guard let s = liveChairState else { return (config.id, "", "状态丢失") }
+                state = s
+            case .summary:
+                guard let s = liveSummaryState else { return (config.id, "", "状态丢失") }
+                state = s
+            }
         }
+        let targetConvID = UUID(uuidString: conversationID)
         var failure: String? = nil
+        var activeRestorer: PIIRedactor.StreamingRestorer? = nil
         do {
             let key = config.kind.needsAPIKey ? (try KeychainStore.load(id: config.id)) : ""
             let client = ProviderRegistry.client(for: config.kind)
-            var options = optionsFor(config: config, systemPromptOverride: systemPrompt)
+            var options = optionsFor(config: config, systemPromptOverride: systemPrompt, conversationID: targetConvID)
             options.images = images
             options.nativeDocuments = nativeDocuments
             options.contextSummary = contextSummary
@@ -2432,9 +2693,13 @@ extension AppViewModel {
             // 替换成占位符发送;本地 provider(Ollama/localhost/CLI)跳过。返回的 restorer 在下方流式还原占位符。
             var outboundPrompt = prompt
             let restorer = self.applyPIIRedaction(config: config, prompt: &outboundPrompt, options: &options)
+            activeRestorer = restorer
             // MARK: - [PII] end
             for try await chunk in client.stream(prompt: outboundPrompt, options: options, config: config, apiKey: key) {
                 if Task.isCancelled { break }
+                if let gen = runGeneration, (self.isRunGenerationCancelled(gen) || !self.isCurrentRunGeneration(gen)) {
+                    break
+                }
                 switch chunk {
                 case .text(let t):       state.append(restorer?.push(t) ?? t)
                 case .reasoning(let r):  state.appendReasoning(r)
@@ -2442,15 +2707,17 @@ extension AppViewModel {
                 case .toolStep(let s):
                     state.upsertToolStep(s)
                     // 深入模式(agentInstruction 非空)→ 同步推给 Live Activity(灵动岛)。
-                    if agentInstruction != nil {
+                    if agentInstruction != nil, runGeneration == nil || self.isCurrentRunGeneration(runGeneration!) {
                         DeepTaskEvents.postToolStep(round: s.round + 1, displayName: s.displayName,
                                                     status: s.status.rawValue)
                     }
                 case .sources(let refs):
-                    // web_search 命中的来源:累积到本轮 liveSources(全轮合并,落盘进 Turn.sources),
-                    // 同时按本卡 state 单独留一份(各 panel 小卡显示自己引用的地址),都按 url 去重。
-                    let known = Set(self.liveSources.map(\.url))
-                    self.liveSources.append(contentsOf: refs.filter { !known.contains($0.url) })
+                    // web_search 命中的来源:仅在仍属当前代次时累积到全轮 liveSources，防跨代次污染；
+                    // 本卡 state.sources 始终记录。
+                    if runGeneration == nil || self.isCurrentRunGeneration(runGeneration!) {
+                        let known = Set(self.liveSources.map(\.url))
+                        self.liveSources.append(contentsOf: refs.filter { !known.contains($0.url) })
+                    }
                     let stateKnown = Set(state.sources.map(\.url))
                     state.sources.append(contentsOf: refs.filter { !stateKnown.contains($0.url) })
                 case .usage(let input, let output, let cached):
@@ -2467,30 +2734,36 @@ extension AppViewModel {
                     )
                 }
             }
-            if Task.isCancelled {
+            let wasCancelled = Task.isCancelled
+                || (runGeneration.map { self.isRunGenerationCancelled($0) || !self.isCurrentRunGeneration($0) } ?? false)
+            // 流末/取消前先把还原器残留尾巴吐出，避免末尾占位符丢失。
+            if let rest = activeRestorer?.flush(), !rest.isEmpty { state.append(rest) }
+            activeRestorer = nil
+            if wasCancelled {
                 state.fail("已取消")
                 failure = "已取消"
             } else {
-                // MARK: - [PII] 流末把还原器缓冲里残留的尾巴(可能是半截占位符)吐出,避免末尾占位符丢失。
-                if let restorer, case let rest = restorer.flush(), !rest.isEmpty { state.append(rest) }
-                // MARK: - [PII] end
                 state.finish()
             }
         } catch is CancellationError {
+            if let rest = activeRestorer?.flush(), !rest.isEmpty { state.append(rest) }
             state.fail("已取消")
             failure = "已取消"
         } catch {
+            if let rest = activeRestorer?.flush(), !rest.isEmpty { state.append(rest) }
             state.fail(error.localizedDescription)
             failure = error.localizedDescription
         }
 
         // 自动容错:panel provider 真失败(非取消)且开关开 → 换另一家 enabled provider 重试一次(纯文本)。
-        if target == .panel, let f = failure, f != "已取消", autoFailoverEnabled,
+        let generationStillActive = runGeneration.map { !self.isRunGenerationCancelled($0) && self.isCurrentRunGeneration($0) } ?? true
+        if target == .panel, generationStillActive, !Task.isCancelled,
+           let f = failure, f != "已取消", autoFailoverEnabled,
            let alt = providers.first(where: { $0.enabled && !$0.kind.isCLI && $0.id != config.id && KeychainStore.hasKey(id: $0.id) }) {
             do {
                 let altKey = try KeychainStore.load(id: alt.id)
                 let altClient = ProviderRegistry.client(for: alt.kind)
-                var opts = optionsFor(config: alt, systemPromptOverride: systemPrompt)
+                var opts = optionsFor(config: alt, systemPromptOverride: systemPrompt, conversationID: targetConvID)
                 opts.contextSummary = contextSummary
                 opts.priorTurns = priorTurns
                 state.reset()
@@ -2611,10 +2884,16 @@ extension AppViewModel {
         }
     }
 
-    func optionsFor(config: ProviderConfig, systemPromptOverride: String) -> ChatOptions {
+    func optionsFor(
+        config: ProviderConfig,
+        systemPromptOverride: String,
+        conversationID: UUID? = nil
+    ) -> ChatOptions {
         let sys = systemPromptOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 会话级生成参数覆盖优先(设置入口:会话参数面板);未设则回退 provider 配置。
-        let conv = selectedConversation
+        // 会话级生成参数覆盖优先(设置入口:会话参数面板);指定 conversationID 时精准读取目标会话，
+        // 避免流式期间用户切换会话后读取到新会话的生成参数。
+        let conv = conversationID.flatMap { id in conversations.first(where: { $0.id == id }) }
+            ?? selectedConversation
         return ChatOptions(
             systemPrompt: sys.isEmpty ? nil : sys,
             temperature: conv?.conversationTemperature ?? config.temperature,
@@ -2628,12 +2907,31 @@ extension AppViewModel {
 // MARK: - 发送重入代次令牌
 
 /// 发送代次 side-table。Swift 扩展不能加存储属性,而 `AppViewModel` 的存储属性定义在主文件里,
-/// 这里按实例 `ObjectIdentifier` 记录「当前轮代次 + 当前轮 taskID」,全部在 MainActor 上读写。
+/// 这里按实例 `ObjectIdentifier` 记录「当前轮代次 + 当前轮 taskID + 取消/落盘代次 + 在途快照」,全部在 MainActor 上读写。
 @MainActor
 final class SendRunGenerationRegistry {
+    struct InFlightRunContext: Equatable, Sendable {
+        var generation: UInt64
+        var convID: UUID
+        var mode: ConversationMode
+        var prompt: String
+        var systemPrompt: String
+        var roundDate: Date
+        var panel: [ProviderConfig]
+        var chair: ProviderConfig?
+        var summary: ProviderConfig?
+        var turnImages: [TurnImage]
+        var panelOrder: [String]
+        var routeNote: String?
+        var knowledgeSources: [KnowledgeSourceRef]
+    }
+
     struct Entry: Equatable {
         var generation: UInt64 = 0
         var taskID: String?
+        var cancelledGeneration: UInt64 = 0
+        var persistedGeneration: UInt64 = 0
+        var inFlightContext: InFlightRunContext?
     }
 
     static let shared = SendRunGenerationRegistry()
@@ -2665,6 +2963,17 @@ extension AppViewModel {
         SendRunGenerationRegistry.shared.entry(for: self).taskID
     }
 
+    /// 当前在途运行的元数据快照（用于后台挂起前零丢失落盘）。
+    var inFlightRunContext: SendRunGenerationRegistry.InFlightRunContext? {
+        SendRunGenerationRegistry.shared.entry(for: self).inFlightContext
+    }
+
+    func setInFlightRunContext(_ context: SendRunGenerationRegistry.InFlightRunContext?) {
+        var entry = SendRunGenerationRegistry.shared.entry(for: self)
+        entry.inFlightContext = context
+        SendRunGenerationRegistry.shared.setEntry(entry, for: self)
+    }
+
     /// 开启新一轮:代次 +1 并记录 taskID,返回本轮专属代次 `myGeneration`。
     @discardableResult
     func beginRunGeneration(taskID: String?) -> UInt64 {
@@ -2678,6 +2987,38 @@ extension AppViewModel {
     /// 该代次是否仍是当前轮(收尾清理前必须校验)。
     func isCurrentRunGeneration(_ generation: UInt64) -> Bool {
         activeRunGeneration == generation
+    }
+
+    /// 标记指定代次已被主动取消或挂起（不回退/递增代次号，保持 `isCurrentRunGeneration` 契约）。
+    func markRunGenerationCancelled(_ generation: UInt64) {
+        guard generation > 0 else { return }
+        var entry = SendRunGenerationRegistry.shared.entry(for: self)
+        if generation > entry.cancelledGeneration {
+            entry.cancelledGeneration = generation
+            SendRunGenerationRegistry.shared.setEntry(entry, for: self)
+        }
+    }
+
+    /// 判断指定代次是否已被标记取消。
+    func isRunGenerationCancelled(_ generation: UInt64) -> Bool {
+        guard generation > 0 else { return false }
+        return SendRunGenerationRegistry.shared.entry(for: self).cancelledGeneration >= generation
+    }
+
+    /// 标记指定代次已完成 Turn 落盘（防止后台挂起预落盘与主任务尾部重复写同一轮）。
+    func markRunGenerationPersisted(_ generation: UInt64) {
+        guard generation > 0 else { return }
+        var entry = SendRunGenerationRegistry.shared.entry(for: self)
+        if generation > entry.persistedGeneration {
+            entry.persistedGeneration = generation
+            SendRunGenerationRegistry.shared.setEntry(entry, for: self)
+        }
+    }
+
+    /// 判断指定代次是否已落盘。
+    func hasPersistedRunGeneration(_ generation: UInt64) -> Bool {
+        guard generation > 0 else { return false }
+        return SendRunGenerationRegistry.shared.entry(for: self).persistedGeneration >= generation
     }
 
     /// 本轮收尾:仅当代次仍匹配时清掉 taskID(代次本身不回退)。
