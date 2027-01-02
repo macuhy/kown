@@ -560,9 +560,14 @@ enum AdaptiveLayoutPolicy {
         guard availableWidth.isFinite, availableWidth > 0 else {
             return hasRestorePill ? 128 : 164
         }
-        let sideAllowance: CGFloat = hasRestorePill ? 180 : 124
+        let sideAllowance: CGFloat = hasRestorePill ? 220 : 124
         let rawBudget = availableWidth - sideAllowance
-        let upperCap: CGFloat = dynamicTypeSize >= .xxLarge ? 216 : 188
+        let upperCap: CGFloat
+        if hasRestorePill {
+            upperCap = dynamicTypeSize >= .xxLarge ? 160 : 148
+        } else {
+            upperCap = dynamicTypeSize >= .xxLarge ? 216 : 188
+        }
         let lowerCap: CGFloat = hasRestorePill ? 104 : 120
         guard rawBudget > lowerCap else { return lowerCap }
         return min(upperCap, rawBudget.rounded(.down))
