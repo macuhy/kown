@@ -50,8 +50,10 @@ private enum QuickAskLinks {
 private struct QuickAskView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
 
     private var isDark: Bool { colorScheme == .dark }
+    private var isAccented: Bool { renderingMode == .accented }
 
     var body: some View {
         Group {
@@ -103,19 +105,24 @@ private struct QuickAskView: View {
     }
 
     private var primaryText: Color {
-        isDark ? .white : Color(red: 0.09, green: 0.12, blue: 0.18)
+        if isAccented { return .primary }
+        return isDark ? .white : Color(red: 0.09, green: 0.12, blue: 0.18)
     }
 
     private var secondaryText: Color {
-        isDark ? Color.white.opacity(0.76) : Color(red: 0.30, green: 0.35, blue: 0.44)
+        if isAccented { return .secondary }
+        return isDark ? Color.white.opacity(0.76) : Color(red: 0.30, green: 0.35, blue: 0.44)
     }
 
     private var tileSurface: Color {
-        isDark ? Color.white.opacity(0.09) : Color.white.opacity(0.86)
+        // 着色（Tinted/Accented）模式下把卡片底色降至 0.08，避免 0.86 实心蒙版糊死文字。
+        if isAccented { return Color.white.opacity(0.08) }
+        return isDark ? Color.white.opacity(0.09) : Color.white.opacity(0.86)
     }
 
     private var tileStroke: Color {
-        isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.07)
+        if isAccented { return Color.white.opacity(0.22) }
+        return isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.07)
     }
 
     // MARK: - 小尺寸：高密度主卡 + 能力速览
@@ -131,7 +138,8 @@ private struct QuickAskView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(heroAccent)
                     .frame(width: 22, height: 22)
-                    .background(heroAccent.opacity(isDark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 6))
+                    .background(heroAccent.opacity(isAccented ? 0.16 : (isDark ? 0.22 : 0.14)), in: RoundedRectangle(cornerRadius: 6))
+                    .widgetAccentable()
 
                 Text("Kown")
                     .font(.caption.weight(.bold))
@@ -174,6 +182,7 @@ private struct QuickAskView: View {
             Image(systemName: icon)
                 .font(.system(size: 8.5, weight: .bold))
                 .foregroundStyle(tint)
+                .widgetAccentable()
             Text(text)
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(primaryText)
@@ -242,7 +251,8 @@ private struct QuickAskView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(accent)
                     .frame(width: 32, height: 32)
-                    .background(accent.opacity(isDark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 9))
+                    .background(accent.opacity(isAccented ? 0.16 : (isDark ? 0.22 : 0.14)), in: RoundedRectangle(cornerRadius: 9))
+                    .widgetAccentable()
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(title)

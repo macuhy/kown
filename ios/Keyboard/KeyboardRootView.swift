@@ -9,25 +9,220 @@ struct KeyboardRootView: View {
 
     /// 宽屏阈值（覆盖 iPhone Duo 展开内屏 / 横屏 / iPad），启用更舒展的双层/宽距排版。
     private static let wideScreenWidthThreshold: CGFloat = 500
+    /// 7.6" 内屏展开横屏阈值：启用「左动作 + 中央 24pt 折痕留白槽 + 右结果/发送」对称双栏布局。
+    private static let dualPaneWidthThreshold: CGFloat = 760
+    /// iPhone Duo 物理折痕留白槽宽度（零文字/零按钮压线）。
+    private static let hingeGutterWidth: CGFloat = 24
+    /// 流式滚底节流间隔（120ms），将 50-80Hz 滚动重排压回 ≤10Hz。
+    private static let scrollThrottleInterval: TimeInterval = 0.12
+
+    @State private var lastScrollAt: Date = .distantPast
+    @State private var trailingScrollTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geo in
+            let isDualPane = geo.size.width >= Self.dualPaneWidthThreshold
             let isWide = geo.size.width >= Self.wideScreenWidthThreshold
-            VStack(spacing: isWide ? 10 : 8) {
+            let isCompactLandscape = isWide && !isDualPane && geo.size.height < 200
+            Group {
                 if !model.hasFullAccess {
-                    fullAccessGuide
+                    singleColumnShell(isWide: isWide, isCompactLandscape: isCompactLandscape) {
+                        fullAccessGuide
+                    }
                 } else if model.config == nil {
-                    configGuide
+                    singleColumnShell(isWide: isWide, isCompactLandscape: isCompactLandscape) {
+                        configGuide
+                    }
+                } else if isDualPane {
+                    hingeSymmetricDualPane(totalWidth: geo.size.width)
                 } else {
-                    actionsArea(isWide: isWide)
-                    resultArea
+                    singleColumnShell(isWide: isWide, isCompactLandscape: isCompactLandscape) {
+                        actionsArea(isWide: isWide && !isCompactLandscape)
+                        resultArea
+                    }
                 }
-                bottomBar(isWide: isWide)
             }
-            .padding(.horizontal, isWide ? 16 : 10)
-            .padding(.top, isWide ? 10 : 8)
-            .padding(.bottom, isWide ? 8 : 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onDisappear {
+            trailingScrollTask?.cancel()
+            trailingScrollTask = nil
+        }
+    }
+
+    private func singleColumnShell<Content: View>(
+        isWide: Bool,
+        isCompactLandscape: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(spacing: isCompactLandscape ? 6 : (isWide ? 10 : 8)) {
+            content()
+            bottomBar(isWide: isWide)
+        }
+        .padding(.horizontal, isWide ? 16 : 10)
+        .padding(.top, isCompactLandscape ? 6 : (isWide ? 10 : 8))
+        .padding(.bottom, isCompactLandscape ? 5 : (isWide ? 8 : 6))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 7.6" 内屏展开横屏对称双栏键盘：
+    /// 左半屏 2 列快捷动作+地球/退格键 | 中央 24pt 折痕留白槽 | 右半屏结果区+插入/复制/发送键。
+    private func hingeSymmetricDualPane(totalWidth: CGFloat) -> some View {
+        let horizontalInset: CGFloat = 14
+        let usableWidth = max(0, totalWidth - horizontalInset * 2 - Self.hingeGutterWidth)
+        let paneWidth = usableWidth * 0.5
+        let gridColumns = [
+            GridItem(.flexible(), spacing: 8),
+            GridItem(.flexible(), spacing: 8)
+        ]
+
+        return HStack(spacing: Self.hingeGutterWidth) {
+            VStack(spacing: 8) {
+                ScrollView(showsIndicators: false) {
+                    LazyVGrid(columns: gridColumns, spacing: 7) {
+                        dualPaneScreenshotTile
+                        ForEach(KeyboardAction.allCases) { action in
+                            dualPaneActionTile(action)
+                        }
+                        ForEach(model.customSkills) { skill in
+                            dualPaneSkillTile(skill)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                dualPaneLeadingControls
+            }
+            .frame(width: paneWidth, alignment: .leading)
+
+            VStack(spacing: 8) {
+                resultArea
+                dualPaneTrailingControls
+            }
+            .frame(width: paneWidth, alignment: .leading)
+        }
+        .padding(.horizontal, horizontalInset)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var dualPaneScreenshotTile: some View {
+        Button {
+            model.replyFromLatestScreenshot()
+        } label: {
+            HStack(spacing: 5) {
+                if model.isPreparingShot {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "photo.on.rectangle.angled").font(.caption)
+                }
+                Text(model.isPreparingShot ? "读取截图" : "截屏回复")
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                model.isPreparingShot ? Color.accentColor.opacity(0.18) : Color(uiColor: .secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isStreaming || model.isPreparingShot)
+    }
+
+    private func dualPaneActionTile(_ action: KeyboardAction) -> some View {
+        let isRunning = model.runningAction == action
+        return Button {
+            model.run(action)
+        } label: {
+            HStack(spacing: 5) {
+                if isRunning {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: action.icon).font(.caption)
+                }
+                Text(isRunning ? "停止" : action.label)
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isRunning ? Color.accentColor.opacity(0.18) : Color(uiColor: .secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isStreaming && !isRunning)
+    }
+
+    private func dualPaneSkillTile(_ skill: KeyboardSkillItem) -> some View {
+        let isRunning = model.runningSkillID == skill.id
+        return Button {
+            model.run(skill: skill)
+        } label: {
+            HStack(spacing: 5) {
+                if isRunning {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: skill.icon).font(.caption).foregroundStyle(.teal)
+                }
+                Text(isRunning ? "停止" : skill.name)
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isRunning ? Color.teal.opacity(0.24) : Color.teal.opacity(0.11),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.teal.opacity(isRunning ? 0.55 : 0.25), lineWidth: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isStreaming && !isRunning)
+    }
+
+    private var dualPaneLeadingControls: some View {
+        HStack(spacing: 8) {
+            if model.needsGlobe {
+                GlobeKey(controller: controller)
+                    .frame(width: 42, height: 32)
+                    .background(Color(uiColor: .secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            Button {
+                model.deleteBackward()
+            } label: {
+                Image(systemName: "delete.left")
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .frame(width: 42, height: 32)
+                    .background(Color(uiColor: .secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            if !model.sourceNote.isEmpty {
+                Text(model.sourceNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var dualPaneTrailingControls: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            resultActionButtons
         }
     }
 
@@ -241,7 +436,7 @@ struct KeyboardRootView: View {
                             .id("kown.keyboard.result")
                     }
                     .onChange(of: model.result) { _, _ in
-                        scroll.scrollTo("kown.keyboard.result", anchor: .bottom)
+                        scheduleThrottledScrollToBottom(using: scroll)
                     }
                 }
             } else {
@@ -254,7 +449,63 @@ struct KeyboardRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func scheduleThrottledScrollToBottom(using scroll: ScrollViewProxy) {
+        let now = Date()
+        if now.timeIntervalSince(lastScrollAt) >= Self.scrollThrottleInterval {
+            trailingScrollTask?.cancel()
+            trailingScrollTask = nil
+            lastScrollAt = now
+            scroll.scrollTo("kown.keyboard.result", anchor: .bottom)
+            return
+        }
+        guard trailingScrollTask == nil else { return }
+        trailingScrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            lastScrollAt = Date()
+            trailingScrollTask = nil
+            scroll.scrollTo("kown.keyboard.result", anchor: .bottom)
+        }
+    }
+
     // MARK: 底部栏
+
+    @ViewBuilder
+    private var resultActionButtons: some View {
+        Button {
+            model.insertResult()
+        } label: {
+            Label(model.inserted ? "已插入" : "插入",
+                  systemImage: model.inserted ? "checkmark" : "text.insert")
+                .font(.footnote.weight(.semibold))
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(model.result.isEmpty || model.isStreaming)
+
+        Button {
+            model.copyResult()
+        } label: {
+            Label(model.copied ? "已替换" : "替换剪贴板",
+                  systemImage: model.copied ? "checkmark" : "doc.on.clipboard")
+                .font(.footnote.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(model.result.isEmpty || model.isStreaming)
+
+        Button {
+            model.sendResult()
+        } label: {
+            Label(model.returnKeyLabel,
+                  systemImage: "paperplane.fill")
+                .font(.footnote.weight(.semibold))
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .tint(.green)
+        .disabled(model.result.isEmpty || model.isStreaming)
+    }
 
     private func bottomBar(isWide: Bool) -> some View {
         HStack(spacing: isWide ? 10 : 8) {
@@ -291,39 +542,7 @@ struct KeyboardRootView: View {
             Spacer(minLength: 4)
 
             if model.hasFullAccess && model.config != nil {
-                Button {
-                    model.insertResult()
-                } label: {
-                    Label(model.inserted ? "已插入" : "插入",
-                          systemImage: model.inserted ? "checkmark" : "text.insert")
-                        .font(.footnote.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.result.isEmpty || model.isStreaming)
-
-                Button {
-                    model.copyResult()
-                } label: {
-                    Label(model.copied ? "已替换" : "替换剪贴板",
-                          systemImage: model.copied ? "checkmark" : "doc.on.clipboard")
-                        .font(.footnote.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.result.isEmpty || model.isStreaming)
-
-                Button {
-                    model.sendResult()
-                } label: {
-                    Label(model.returnKeyLabel,
-                          systemImage: "paperplane.fill")
-                        .font(.footnote.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(.green)
-                .disabled(model.result.isEmpty || model.isStreaming)
+                resultActionButtons
             }
         }
     }

@@ -165,12 +165,17 @@ private func activityAccentColor(
 }
 
 private struct LockScreenActivityView: View {
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     let context: ActivityViewContext<DeepTaskActivityAttributes>
 
     var body: some View {
         let mode = context.state.resolvedMode(fallback: context.attributes.mode)
         let accent = activityAccentColor(mode: mode, state: context.state)
         let icon = activitySymbolName(mode: mode, state: context.state)
+        let titleOpacity: Double = isLuminanceReduced ? 0.78 : 1.0
+        let subtitleOpacity: Double = isLuminanceReduced ? 0.68 : 0.92
+        let phaseOpacity: Double = isLuminanceReduced ? 0.56 : 0.72
+        let badgeFillOpacity: Double = isLuminanceReduced ? 0.10 : 0.18
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -181,43 +186,43 @@ private struct LockScreenActivityView: View {
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
                 }
-                .foregroundStyle(accent)
+                .foregroundStyle(accent.opacity(isLuminanceReduced ? 0.80 : 1.0))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3.5)
-                .background(accent.opacity(0.18), in: Capsule())
+                .background(accent.opacity(badgeFillOpacity), in: Capsule())
 
                 Spacer(minLength: 4)
 
                 Text(context.state.compactTrailingText)
                     .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.88))
+                    .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.70 : 0.88))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                    .background(Color.white.opacity(isLuminanceReduced ? 0.08 : 0.12), in: Capsule())
             }
 
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(context.attributes.title)
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.white.opacity(titleOpacity))
                         .lineLimit(1)
 
                     Text(context.state.statusSummaryText)
                         .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(subtitleOpacity))
                         .lineLimit(1)
 
                     if activityIsPausedInBackground(state: context.state, isStale: context.isStale) {
                         // staleDate 已过仍未收到新帧:App 多半被系统挂起,温和提示用户回 App 继续。
                         Label(activityStalePhaseText, systemImage: "pause.circle.fill")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.orange.opacity(0.92))
+                            .foregroundStyle(Color.orange.opacity(isLuminanceReduced ? 0.72 : 0.92))
                             .lineLimit(1)
                     } else if context.state.phase != context.state.statusSummaryText {
                         Text(context.state.phase)
                             .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.72))
+                            .foregroundStyle(.white.opacity(phaseOpacity))
                             .lineLimit(1)
                     }
                 }
@@ -237,13 +242,19 @@ private struct LockScreenActivityView: View {
                             Text("停止任务")
                                 .font(.caption2.weight(.bold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.80 : 1.0))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
-                        .background(Color.red.opacity(0.84), in: Capsule())
+                        .background(
+                            Color.red.opacity(isLuminanceReduced ? 0.28 : 0.84),
+                            in: Capsule()
+                        )
                         .overlay {
                             Capsule()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+                                .strokeBorder(
+                                    isLuminanceReduced ? Color.red.opacity(0.55) : Color.white.opacity(0.18),
+                                    lineWidth: isLuminanceReduced ? 1.0 : 0.75
+                                )
                         }
                     }
                     .buttonStyle(.plain)
@@ -254,16 +265,16 @@ private struct LockScreenActivityView: View {
                         Text(context.state.cancelled ? "已停止" : "打开会话")
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(accent)
+                    .foregroundStyle(accent.opacity(isLuminanceReduced ? 0.80 : 1.0))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 6)
-                    .background(accent.opacity(0.18), in: Capsule())
+                    .background(accent.opacity(badgeFillOpacity), in: Capsule())
                 }
             }
 
             if context.state.totalModels > 0 || context.state.totalRounds > 0 || context.state.completed {
                 ProgressView(value: context.state.progressFraction)
-                    .tint(accent)
+                    .tint(accent.opacity(isLuminanceReduced ? 0.72 : 1.0))
             }
         }
         .padding(.horizontal, 14)

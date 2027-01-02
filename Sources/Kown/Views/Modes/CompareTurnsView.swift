@@ -96,7 +96,7 @@ struct CompareTurnsView: View {
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
         let panelCount = min(2, turn.orderedPanelConfigs.count)
-        let glanceData = InlineGlanceBuilder.build(turn: turn, maxPanels: 2)
+        let glanceData = InlineGlanceBuilder.buildCached(turn: turn, maxPanels: 2)
         let showsGlance = !isCollapsed && InlineGlanceTogglePolicy.showsGlancePreview(
             for: turn.id,
             eligible: glanceData != nil,

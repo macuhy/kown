@@ -6,7 +6,9 @@ import Observation
 final class AppViewModel {
     // MARK: - 持久化的数据
     var providers: [ProviderConfig]
-    var conversations: [Conversation]
+    var conversations: [Conversation] {
+        didSet { syncActiveConversationHeaderCache() }
+    }
     var webSearchConfig: WebSearchConfig
     /// 知识库资料夹(本地 RAG)。
     var knowledgeFolders: [KnowledgeFolder] = []
@@ -14,9 +16,38 @@ final class AppViewModel {
     var conversationFolders: [ConversationFolder] = []
 
     // MARK: - UI 选择 / 输入
-    var selectedConversationID: UUID?
+    var selectedConversationID: UUID? {
+        didSet { syncActiveConversationHeaderCache() }
+    }
     /// 没选会话时新建会话使用的默认模式
-    var activeMode: ConversationMode = .council
+    var activeMode: ConversationMode = .council {
+        didSet { syncActiveConversationHeaderCache() }
+    }
+    /// 当前选中会话的模式标量镜像（切断顶层壳视图对整个 `conversations` 数组的隐式 `@Observable` 订阅）。
+    private(set) var activeConversationMode: ConversationMode = .council
+    /// 当前选中会话的标题标量镜像。
+    private(set) var activeConversationTitle: String = ""
+    /// 当前选中会话是否已有问答轮次的标量镜像。
+    private(set) var activeConversationHasTurns: Bool = false
+
+    /// 按需同步当前选中会话的标量头部缓存（仅在值确实变更时写入，避免多余的 `@Observable` 通知）。
+    func syncActiveConversationHeaderCache() {
+        let conv = selectedConversationID.flatMap { id in
+            conversations.first(where: { $0.id == id })
+        }
+        let nextMode = conv?.mode ?? activeMode
+        if activeConversationMode != nextMode {
+            activeConversationMode = nextMode
+        }
+        let nextTitle = conv?.title ?? ""
+        if activeConversationTitle != nextTitle {
+            activeConversationTitle = nextTitle
+        }
+        let nextHasTurns = !(conv?.turns.isEmpty ?? true)
+        if activeConversationHasTurns != nextHasTurns {
+            activeConversationHasTurns = nextHasTurns
+        }
+    }
     var prompt: String = "" {
         didSet { refreshPromptDerived() }
     }
@@ -36,7 +67,7 @@ final class AppViewModel {
         promptIsLarge = prompt.utf8.count > promptLargeThresholdBytes
     }
     /// 各会话未发送的输入草稿(切走暂存、切回还原)。会话级,内存留存。
-    private var drafts: [UUID: String] = [:]
+    @ObservationIgnored private var drafts: [UUID: String] = [:]
     /// 当前轮的「追问建议」(点「追问建议」按需生成);发送/切换会话清空。
     var followUpSuggestions: [String] = []
     /// 正在生成追问建议。
@@ -134,6 +165,20 @@ final class AppViewModel {
     /// 冷启动时深链可能先于 InputBarView 挂载到达,onChange 收不到 ——
     /// 仿 MacServicesProvider 的 pending 模式暂存一份,InputBarView onAppear 时消费。
     var pendingVoiceConversation = false
+    /// 深链 / Handoff 到达时通知顶层壳层关闭遮挡中的弹窗（设置 / 侧栏抽屉 / 工作台等）。
+    var dismissAllOverlaysRequest = 0
+    /// 深链 `kown://workspace` 到达时通知顶层壳层打开 AI 工作台中心。
+    var openWorkspaceHubRequest = 0
+    /// 深链打开运行中或最新会话时通知对话列表滚动至底部锚点。
+    var pendingScrollToBottomRequest = 0
+    /// 冷启动异步 `ConversationStore.loadAllAsync()` 是否已完成（用于深链冷启动缓冲重放）。
+    private(set) var hasCompletedInitialConversationLoad = false
+    /// 冷启动完成前收到的 `kown://open` 深链缓冲槽（加载完成后自动重放）。
+    @ObservationIgnored var pendingDeepLinkURL: URL?
+    /// Handoff 接力目标会话尚在云端拉取时暂存载荷，待 iCloud 增量/全量同步落地后自动打开。
+    @ObservationIgnored var pendingHandoffPayload: KownHandoff.ConversationPayload?
+    /// 上次切回前台触发全量 iCloud 刷新的时间（用于在 metadata 实时监听已开启时节流前台全量重读）。
+    @ObservationIgnored var lastICloudForegroundRefreshAt: Date?
 
     /// 请求直达语音对话界面(深链 / App Intent 共用入口)。
     func requestVoiceConversation() {
@@ -332,14 +377,14 @@ final class AppViewModel {
     private static let skillAutoTriggerKey = "kown.skill.autoTrigger.v1"
     private static let autoTagKey = "kown.autoTag.v1"
     // 发送编排已移到 AppViewModel+Send.swift,以下原 private 状态降为 internal 供其访问。
-    var runningTask: Task<Void, Never>?
-    var summarizingTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var runningTask: Task<Void, Never>?
+    @ObservationIgnored var summarizingTasks: [UUID: Task<Void, Never>] = [:]
     /// 跨会话长期记忆抽取任务(防同一会话重复抽取),key = convID。
-    var memoryExtractionTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var memoryExtractionTasks: [UUID: Task<Void, Never>] = [:]
     /// 正在自动起标题的会话(防重复触发)。
-    var autoTitleTasks: Set<UUID> = []
+    @ObservationIgnored var autoTitleTasks: Set<UUID> = []
     /// 正在自动打标签的会话(防重复触发)。
-    var autoTagTasks: Set<UUID> = []
+    @ObservationIgnored var autoTagTasks: Set<UUID> = []
 
     // MARK: - Init
 
@@ -384,13 +429,13 @@ final class AppViewModel {
         Task { @MainActor [weak self] in
             let loaded = await ConversationStore.loadAllAsync()
             guard let self else { return }
-            if self.conversations.isEmpty {
-                self.conversations = loaded
-            } else {
-                let knownIDs = Set(self.conversations.map(\.id))
-                self.conversations.append(contentsOf: loaded.filter { !knownIDs.contains($0.id) })
-            }
-            self.purgeExpiredTrash()
+            self.completeInitialConversationLoad(with: loaded)
+        }
+
+        // 订阅 iCloud NSMetadataQuery 实时增量变更：按 changedConversationIDs 单文件后台合并，
+        // 避免切前台无脑全量重载覆盖流式会话。
+        iCloudSync.onRemoteChangesDetected = { [weak self] summary in
+            self?.applyRemoteICloudChanges(summary)
         }
 
         // iCloud 容器探测是异步后台进行的(ICloudSync.init 里 Task.detached)。
@@ -451,6 +496,34 @@ final class AppViewModel {
             }
         }
         #endif
+        syncActiveConversationHeaderCache()
+    }
+
+    /// 完成冷启动首批会话加载：合并磁盘会话、清理过期回收站，并重放加载窗口内到达的深链与 Handoff 接力。
+    func completeInitialConversationLoad(with loaded: [Conversation]) {
+        if conversations.isEmpty {
+            conversations = loaded
+        } else {
+            let knownIDs = Set(conversations.map(\.id))
+            let additions = loaded.filter { !knownIDs.contains($0.id) }
+            if !additions.isEmpty {
+                conversations.append(contentsOf: additions)
+            }
+        }
+        purgeExpiredTrash()
+        syncActiveConversationHeaderCache()
+        hasCompletedInitialConversationLoad = true
+        consumePendingDeepLinkIfNeeded()
+        consumePendingHandoffIfNeeded()
+    }
+
+    /// 重放冷启动或云端同步前暂存的深链（只消费一次，防止无效 UUID 循环入队）。
+    @discardableResult
+    func consumePendingDeepLinkIfNeeded() -> Bool {
+        guard let pending = pendingDeepLinkURL else { return false }
+        pendingDeepLinkURL = nil
+        handleDeepLink(pending)
+        return true
     }
 
     // MARK: - 会话管理
@@ -461,7 +534,7 @@ final class AppViewModel {
     }
 
     var currentMode: ConversationMode {
-        selectedConversation?.mode ?? activeMode
+        activeConversationMode
     }
 
     func newConversation(mode: ConversationMode, inFolder folderID: UUID? = nil) {
@@ -573,9 +646,9 @@ final class AppViewModel {
     struct BudgetGate: Identifiable { let id = UUID(); let message: String; var isHardLimit: Bool = false }
     var budgetGate: BudgetGate?
     /// 确认「仍要发送」后置 true,让紧接着的 send() 跳过预算闸(发完即复位)。
-    var bypassBudgetOnce = false
+    @ObservationIgnored var bypassBudgetOnce = false
     /// 「换更强模型重答」置 true,让紧接着的 send() 把 Direct panel[0] 强制路由到旗舰档(发完即复位)。
-    var forceFlagshipOnce = false
+    @ObservationIgnored var forceFlagshipOnce = false
 
     /// 自动升级建议开关(建议式)。默认开;在「设置 ▸ 性能」里可关。
     static let escalationSuggestionsKey = "kown.escalation.enabled"
@@ -738,9 +811,10 @@ final class AppViewModel {
 
     /// 处理 kown:// 深链:
     /// - `kown://ask?q=问题&mode=direct&send=1`:新建/复用空会话,填入问题(send=1 直接发)。
-    /// - `kown://new?mode=council`:新建该模式会话。
-    /// - `kown://open?id=<UUID>`:打开指定会话。
+    /// - `kown://new?mode=council`:新建该模式会话(支持全部 7 种模式)。
+    /// - `kown://open?id=<UUID>`:按需加载并打开指定会话(冷启动未加载完先入队,命中后定位最新轮次)。
     /// - `kown://voice`:直达语音对话界面(控制中心控件 / Action Button)。
+    /// - `kown://workspace`:打开 AI 工作台中心。
     func handleDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "kown" else { return }
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -752,9 +826,16 @@ final class AppViewModel {
             case "compare": return .compare
             case "council": return .council
             case "debate": return .debate
+            case "tournament", "arena": return .tournament
+            case "structured": return .structured
+            case "translate": return .translate
             default: return nil
             }
         }
+        let supportedHosts: Set<String> = ["ask", "new", "open", "voice", "workspace"]
+        guard supportedHosts.contains(host) else { return }
+        dismissAllOverlaysRequest &+= 1
+
         switch host {
         case "ask":
             let m = mode(q("mode")) ?? activeMode
@@ -775,12 +856,30 @@ final class AppViewModel {
             newConversation(mode: mode(q("mode")) ?? activeMode)
             focusInputRequest &+= 1
         case "open":
-            if let idStr = q("id") ?? q("convId"), let uuid = UUID(uuidString: idStr),
-               conversations.contains(where: { $0.id == uuid && $0.deletedAt == nil }) {
-                selectConversation(uuid)
+            guard let idStr = q("id") ?? q("convId"),
+                  let uuid = UUID(uuidString: idStr.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return
+            }
+            if let target = loadConversationOnDemand(id: uuid), target.deletedAt == nil {
+                pendingDeepLinkURL = nil
+                if isRunning && runningConvID == uuid {
+                    selectConversation(uuid)
+                    pendingScrollToBottomRequest &+= 1
+                } else if let lastTurnID = target.turns.last?.id {
+                    selectConversationAndTurn(uuid, lastTurnID)
+                    pendingScrollToBottomRequest &+= 1
+                } else {
+                    selectConversation(uuid)
+                    pendingScrollToBottomRequest &+= 1
+                }
+            } else if !hasCompletedInitialConversationLoad {
+                // 冷启动 `ConversationStore.loadAllAsync()` 尚未完成：先缓冲，加载完毕后自动重放。
+                pendingDeepLinkURL = url
             }
         case "voice":
             requestVoiceConversation()
+        case "workspace":
+            openWorkspaceHubRequest &+= 1
         default:
             break
         }
@@ -1084,7 +1183,7 @@ final class AppViewModel {
 
     #if os(iOS)
     /// iOS 文件夹书签不是 security-scoped。选完后本会话内保持访问,重启后仍可能读失败。
-    private var iosWorkspaceScopedURL: URL?
+    @ObservationIgnored private var iosWorkspaceScopedURL: URL?
 
     /// 记住这次挑选的 workspace 安全作用域,供本会话内扫描/写入。
     /// `alreadyStarted` 为真时选择器回调已经 `startAccessing`,这里只接手,避免重复 start 把计数抬高。
@@ -1522,6 +1621,7 @@ final class AppViewModel {
         guard iCloudSync.isEnabled, iCloudSync.isAvailable else { return }
         guard !iCloudMigrationInFlight else { return }
         iCloudMigrationInFlight = true
+        lastICloudForegroundRefreshAt = Date()
         Task { @MainActor in
             defer { self.iCloudMigrationInFlight = false }
             _ = await self.iCloudSync.triggerDownloadsAndWait(in: Platform.syncedDataDir)
@@ -1529,7 +1629,16 @@ final class AppViewModel {
             self.webSearchConfig = WebSearchConfigStore.load()
             KeychainStore.reload()
             self.refreshSecretStoreStatus()
-            self.conversations = await ConversationStore.loadAllAsync()
+            let diskConversations = await ConversationStore.loadAllAsync()
+            // 保护当前正在流式输出的会话，避免磁盘快照整组替换造成流式状态竞态覆盖。
+            if self.isRunning, let protectedID = self.runningConvID,
+               let liveConv = self.conversations.first(where: { $0.id == protectedID }) {
+                var merged = diskConversations.filter { $0.id != protectedID }
+                merged.insert(liveConv, at: 0)
+                self.conversations = merged
+            } else {
+                self.conversations = diskConversations
+            }
             self.conversationFolders = ConversationFolderStore.load()
             // Firecrawl key 固定在本地敏感目录；reload 后重算 UI 缓存的 hasWebSearchKey 标志。
             self.refreshHasWebSearchKey()
@@ -1547,6 +1656,124 @@ final class AppViewModel {
                !self.conversations.contains(where: { $0.id == id }) {
                 self.selectedConversationID = self.conversations.first?.id
             }
+            self.consumePendingDeepLinkIfNeeded()
+            self.consumePendingHandoffIfNeeded()
+        }
+    }
+
+    /// 响应 `ICloudSync` 的防抖增量变更信号：后台按 `changedConversationIDs` 单文件加载并原地合并。
+    func applyRemoteICloudChanges(_ summary: ICloudChangeSummary, from dir: URL? = nil) {
+        guard summary.hasAnyChange, !iCloudMigrationInFlight else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.mergeRemoteICloudChanges(summary, from: dir)
+        }
+    }
+
+    /// 按 `ICloudChangeSummary` 执行增量单文件合并：
+    /// - 严格跳过正在流式输出的会话（`isRunning ? runningConvID : nil`），防止覆盖内存流式态；
+    /// - 仅在云端版本 `updatedAt` 更新或内容发生真实变化时原地替换，避免多余的 `@Observable` 全屏重绘；
+    /// - 仅在 `configChanged` / `knowledgeChanged` 为真时按需重读对应 Store。
+    /// 返回本次实际合并或新增的会话条数。
+    @discardableResult
+    func mergeRemoteICloudChanges(_ summary: ICloudChangeSummary, from dir: URL? = nil) async -> Int {
+        guard summary.hasAnyChange, !iCloudMigrationInFlight else { return 0 }
+        let protectedBeforeLoad: UUID? = isRunning ? runningConvID : nil
+        let targetIDs = summary.changedConversationIDs.filter { $0 != protectedBeforeLoad }
+        let targetDir = dir ?? ConversationStore.conversationsDirectory
+
+        let loadedConvs: [Conversation]
+        if targetIDs.isEmpty {
+            loadedConvs = []
+        } else {
+            loadedConvs = await Task.detached(priority: .utility) {
+                var results: [Conversation] = []
+                results.reserveCapacity(targetIDs.count)
+                for id in targetIDs {
+                    if let loaded = ConversationStore.loadOne(id: id, from: targetDir) {
+                        results.append(loaded)
+                    }
+                }
+                return results
+            }.value
+        }
+
+        let protectedNow: UUID? = isRunning ? runningConvID : nil
+        var nextConversations = conversations
+        var mergedCount = 0
+        for remote in loadedConvs {
+            if remote.id == protectedNow { continue }
+            if let idx = nextConversations.firstIndex(where: { $0.id == remote.id }) {
+                let existing = nextConversations[idx]
+                let isNewer = remote.updatedAt > existing.updatedAt
+                let hasContentDiffAtSameTime = remote.updatedAt == existing.updatedAt && (
+                    remote.turns.count != existing.turns.count
+                    || remote.title != existing.title
+                    || remote.deletedAt != existing.deletedAt
+                    || remote.mode != existing.mode
+                )
+                if isNewer || hasContentDiffAtSameTime {
+                    nextConversations[idx] = remote
+                    mergedCount += 1
+                }
+            } else {
+                nextConversations.append(remote)
+                mergedCount += 1
+            }
+        }
+        if mergedCount > 0 {
+            nextConversations.sort { $0.updatedAt > $1.updatedAt }
+            conversations = nextConversations
+        }
+
+        if summary.configChanged {
+            providers = ProviderConfigStore.load()
+            webSearchConfig = WebSearchConfigStore.load()
+            conversationFolders = ConversationFolderStore.load()
+            refreshHasWebSearchKey()
+            refreshGitHubConnected()
+        }
+        if summary.knowledgeChanged {
+            knowledgeFolders = KnowledgeStore.loadAll()
+        }
+        consumePendingHandoffIfNeeded(from: dir)
+        consumePendingDeepLinkIfNeeded()
+        return mergedCount
+    }
+
+    /// 判断切回前台（`.active`）时是否应触发全量 iCloud 刷新：
+    /// - 正在流式输出时绝不触发全量重载；
+    /// - 当 `NSMetadataQuery` 实时监听运行中时，仅在存在未下载占位文件或距上次同步超过 `minIntervalSeconds`（默认 60s）时才补刷。
+    func shouldRefreshICloudOnForeground(
+        now: Date = Date(),
+        minIntervalSeconds: TimeInterval = 60,
+        hasPendingPlaceholders: Bool = false
+    ) -> Bool {
+        guard iCloudSync.isEnabled, iCloudSync.isAvailable, !iCloudMigrationInFlight else { return false }
+        guard !isRunning else { return false }
+        guard iCloudSync.isObservingMetadata else { return true }
+        if hasPendingPlaceholders || (iCloudSync.lastChangeSummary?.pendingDownloadCount ?? 0) > 0 {
+            return true
+        }
+        guard let last = lastICloudForegroundRefreshAt else { return true }
+        return now.timeIntervalSince(last) >= minIntervalSeconds
+    }
+
+    /// App 切回前台时的轻量化 iCloud 同步入口。
+    func refreshFromICloudOnForegroundIfNeeded(now: Date = Date()) {
+        guard iCloudSync.isEnabled, iCloudSync.isAvailable, !iCloudMigrationInFlight, !isRunning else { return }
+        if shouldRefreshICloudOnForeground(now: now) {
+            refreshFromICloud()
+            return
+        }
+        // 元数据实时监听在线且在 60s 冷却期内：仅后台检查是否有未下载占位文件，有则再补一次轻量刷新。
+        let syncedDir = Platform.syncedDataDir
+        Task { @MainActor [weak self] in
+            let pendingCount = await Task.detached(priority: .utility) {
+                ICloudSync.pendingDownloadCount(in: syncedDir)
+            }.value
+            guard let self, pendingCount > 0 else { return }
+            guard self.shouldRefreshICloudOnForeground(now: Date(), hasPendingPlaceholders: true) else { return }
+            self.refreshFromICloud()
         }
     }
 
@@ -1843,7 +2070,7 @@ final class AppViewModel {
 
     // MARK: - Prompt Enhancer
 
-    private var enhancerTask: Task<Void, Never>?
+    @ObservationIgnored private var enhancerTask: Task<Void, Never>?
 
     func enhancePrompt() {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1929,7 +2156,7 @@ final class AppViewModel {
     var improvingPrompt: Bool = false
     /// 润色失败原因(给用户看;成功或重置时清空)。
     var promptImproveError: String?
-    private var promptImproveTask: Task<Void, Never>?
+    @ObservationIgnored private var promptImproveTask: Task<Void, Never>?
 
     /// 用小模型把当前 `prompt` 润色成更清晰、具体、结构化的提问,结果存进 `promptImprovement`。
     /// 仿 suggestFollowUps 的写法,但独立 state/方法,不碰 follow-up / enhancer。

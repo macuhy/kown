@@ -52,21 +52,26 @@ private enum BriefingLinks {
 private struct BriefingView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: BriefingEntry
 
     private var isDark: Bool { colorScheme == .dark }
+    private var isAccented: Bool { renderingMode == .accented }
     private var maxPoints: Int { family == .systemLarge ? 5 : 3 }
 
     private var primaryText: Color {
-        isDark ? .white : Color(red: 0.10, green: 0.12, blue: 0.18)
+        if isAccented { return .primary }
+        return isDark ? .white : Color(red: 0.10, green: 0.12, blue: 0.18)
     }
 
     private var secondaryText: Color {
-        isDark ? Color.white.opacity(0.75) : Color(red: 0.34, green: 0.39, blue: 0.48)
+        if isAccented { return .secondary }
+        return isDark ? Color.white.opacity(0.75) : Color(red: 0.34, green: 0.39, blue: 0.48)
     }
 
     private var pillBackground: Color {
-        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.06)
+        if isAccented { return Color.white.opacity(0.08) }
+        return isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.06)
     }
 
     var body: some View {
@@ -103,6 +108,7 @@ private struct BriefingView: View {
                 Image(systemName: "sun.max.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(accent)
+                    .widgetAccentable()
                 Text(snap.title)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(primaryText)
@@ -124,6 +130,7 @@ private struct BriefingView: View {
                             .fill(accent)
                             .frame(width: 4.5, height: 4.5)
                             .padding(.top, 5)
+                            .widgetAccentable()
                         Text(point)
                             .font(.caption)
                             .foregroundStyle(primaryText.opacity(0.94))
@@ -167,6 +174,7 @@ private struct BriefingView: View {
             Image(systemName: "sun.haze.fill")
                 .font(.title2)
                 .foregroundStyle(isDark ? Color(red: 1.0, green: 0.72, blue: 0.30) : .orange)
+                .widgetAccentable()
             Text("还没有晨间简报")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(primaryText)

@@ -83,15 +83,17 @@ extension AppViewModel {
     }
 
     /// 打开指定会话(若未在内存中,自动通过 `ConversationStore.loadOne` 按需拉回并选中)。
-    /// 指定 `scrollToTurnID` 时还会自动定位滚动到对应 Turn。
+    /// 指定 `scrollToTurnID` 时还会自动定位滚动到对应 Turn；若 `scrollToLatestWhenUnspecified` 为真且未指定 `scrollToTurnID`，自动定位最新轮次。
     @discardableResult
     func openConversationByID(
         _ id: UUID,
         scrollToTurnID: UUID? = nil,
+        scrollToLatestWhenUnspecified: Bool = false,
         from dir: URL? = nil
     ) -> Bool {
-        guard loadConversationOnDemand(id: id, from: dir) != nil else { return false }
-        if let turnID = scrollToTurnID {
+        guard let loaded = loadConversationOnDemand(id: id, from: dir) else { return false }
+        let resolvedTurnID = scrollToTurnID ?? (scrollToLatestWhenUnspecified ? loaded.turns.last?.id : nil)
+        if let turnID = resolvedTurnID {
             selectConversationAndTurn(id, turnID)
         } else {
             selectConversation(id)

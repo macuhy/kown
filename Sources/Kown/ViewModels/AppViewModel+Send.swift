@@ -273,7 +273,7 @@ extension AppViewModel {
         let researchSessionForSend: WebSearchSession? = (currentMode == .direct && deepResearchEnabledForNextSend)
             ? WebSearchSession.makeIfReady(userToggle: true) : nil
         // 深入模式(仅 Direct):抬高工具循环上限 + 注入 Agent 规划/自检指令。深度研究激活时让位
-        // (研究引擎自己编排循环,不走工具 Agent 链,也不起 Live Activity)。
+        // (研究引擎自己编排循环,通过 MultiModeActivityBridge 同步阶段进度到灵动岛)。
         let deepAgentForSend = (currentMode == .direct && deepAgentEnabledForNextSend && researchSessionForSend == nil)
         let modeSnapshot = currentMode
         let debateRoundsSnapshot = debateRoundsForNextSend
@@ -479,8 +479,7 @@ extension AppViewModel {
 
         let roundDate = Date()
 
-        // 初始化 live 状态
-        liveStates.removeAll()
+        // 初始化 live 状态：先在局部字典组装完毕再一次性赋值给 `liveStates`（4 模型从 5 次通知降为 1 次）。
         liveChairState = nil
         liveSummaryState = nil
         liveDebateRounds.removeAll()
@@ -488,11 +487,14 @@ extension AppViewModel {
         liveTurnPrompt = promptSnapshot
         liveTurnImages = turnImages
         liveSources.removeAll()
+        var nextLiveStates: [UUID: ResponseState] = [:]
+        nextLiveStates.reserveCapacity(panel.count)
         for cfg in panel {
             let s = ResponseState(id: cfg.id)
             s.reset()
-            liveStates[cfg.id] = s
+            nextLiveStates[cfg.id] = s
         }
+        liveStates = nextLiveStates
         if let chair {
             let s = ResponseState(id: chair.id)
             // Chair 先空着,等 panel 完成再 reset
@@ -572,16 +574,19 @@ extension AppViewModel {
                     totalRounds: agentMaxRounds
                 )
             }
-            // 全模式并发实时活动（议会 / 多轮辩论 / 擂台淘汰赛）：经 MultiModeActivityBridge 同步至灵动岛/锁屏。
+            // 全模式并发实时活动（议会 / 模型对比 / 多轮辩论 / 擂台淘汰赛 / 深度研究）：经 MultiModeActivityBridge 同步至灵动岛/锁屏。
+            let isDeepResearchActivity = (researchSession != nil && modeSnapshot == .direct)
             let multiModeActivityKind: MultiModeActivityKind? = {
+                if isDeepResearchActivity { return .deepResearch }
                 switch modeSnapshot {
-                case .council: return .council
+                case .council, .compare: return .council
                 case .debate: return .debate
                 case .tournament: return .tournament
                 default: return nil
                 }
             }()
             let multiModeTotalRounds: Int = {
+                if isDeepResearchActivity { return 6 }
                 switch modeSnapshot {
                 case .debate:
                     return panel.count > 1 ? max(1, min(4, debateRoundsSnapshot)) : 1
@@ -592,12 +597,16 @@ extension AppViewModel {
                 }
             }()
             if let activityKind = multiModeActivityKind {
+                let initialPhase: String? = isDeepResearchActivity
+                    ? "规划研究大纲…"
+                    : (modeSnapshot == .compare ? "双模型并排对比中…" : nil)
                 MultiModeActivityBridge.shared.start(
                     mode: activityKind,
                     title: String(promptSnapshot.prefix(40)),
                     conversationID: convID,
-                    totalModels: panel.count,
+                    totalModels: isDeepResearchActivity ? 0 : panel.count,
                     totalRounds: multiModeTotalRounds,
+                    phase: initialPhase,
                     taskID: roundID
                 )
             }
@@ -758,6 +767,12 @@ extension AppViewModel {
                                 completedModels: completed,
                                 totalModels: total
                             )
+                        case .compare:
+                            MultiModeActivityBridge.shared.updateCouncilProgress(
+                                completedModels: completed,
+                                totalModels: total,
+                                phase: completed >= total ? "对比回答已齐，准备裁判结论…" : "双模型并排对比中…"
+                            )
                         case .tournament:
                             MultiModeActivityBridge.shared.updateTournamentProgress(
                                 completedModels: completed,
@@ -884,6 +899,12 @@ extension AppViewModel {
                             completedModels: panel.count,
                             totalModels: panel.count,
                             phase: "正在汇总主席结论…"
+                        )
+                    case .compare:
+                        MultiModeActivityBridge.shared.updateCouncilProgress(
+                            completedModels: panel.count,
+                            totalModels: panel.count,
+                            phase: "裁判正在评判优劣…"
                         )
                     case .debate:
                         MultiModeActivityBridge.shared.updateDebateProgress(
@@ -2103,6 +2124,18 @@ extension AppViewModel {
                 ) {
                     agentStepIDs[step.id] = appended.id
                 }
+                // 深度研究阶段进度同步到灵动岛 / 锁屏 Live Activity。
+                let activityPhase: String
+                switch step.status {
+                case .running: activityPhase = "\(step.displayName)…"
+                case .error:   activityPhase = "\(step.displayName) 失败，继续研究"
+                case .done:    activityPhase = "\(step.displayName) ✓"
+                }
+                MultiModeActivityBridge.shared.update(
+                    currentRound: max(1, step.round + 1),
+                    phase: activityPhase,
+                    mode: .deepResearch
+                )
             },
             redactor: { [weak self] config, prompt, options in
                 guard let self else { return nil }

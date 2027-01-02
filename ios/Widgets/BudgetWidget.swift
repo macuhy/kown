@@ -49,24 +49,29 @@ private enum BudgetLinks {
 private struct BudgetView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: BudgetEntry
 
     private var isDark: Bool { colorScheme == .dark }
+    private var isAccented: Bool { renderingMode == .accented }
 
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular
     }
 
     private var primaryText: Color {
-        isDark ? .white : Color(red: 0.09, green: 0.12, blue: 0.18)
+        if isAccented { return .primary }
+        return isDark ? .white : Color(red: 0.09, green: 0.12, blue: 0.18)
     }
 
     private var secondaryText: Color {
-        isDark ? Color.white.opacity(0.76) : Color(red: 0.34, green: 0.39, blue: 0.48)
+        if isAccented { return .secondary }
+        return isDark ? Color.white.opacity(0.76) : Color(red: 0.34, green: 0.39, blue: 0.48)
     }
 
     private var pillSurface: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
+        if isAccented { return Color.white.opacity(0.08) }
+        return isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
     }
 
     var body: some View {
@@ -113,6 +118,7 @@ private struct BudgetView: View {
             let spend = max(0, snap.monthSpendUSD)
             let cap = max(0, snap.monthlyCapUSD)
             let tint = gaugeColor(spend: spend, cap: cap)
+            let isOverBudget = cap > 0 && spend >= cap
 
             VStack(spacing: 6) {
                 HStack(spacing: 4) {
@@ -120,9 +126,10 @@ private struct BudgetView: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(secondaryText)
                     Spacer(minLength: 0)
-                    Image(systemName: "chart.bar.fill")
+                    Image(systemName: isOverBudget ? "exclamationmark.triangle.fill" : "chart.bar.fill")
                         .font(.caption2)
                         .foregroundStyle(tint)
+                        .widgetAccentable()
                 }
 
                 Spacer(minLength: 0)
@@ -137,17 +144,26 @@ private struct BudgetView: View {
                     }
                     .gaugeStyle(.accessoryCircular)
                     .tint(tint)
+                    .widgetAccentable()
 
                     Text(verbatim: String(format: "$%.2f / $%.0f", spend, cap))
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(primaryText)
-                    Text(verbatim: String(format: "剩余 $%.2f", max(0, cap - spend)))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(secondaryText)
+                    if isOverBudget {
+                        Label("已超预算", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tint)
+                            .widgetAccentable()
+                    } else {
+                        Text(verbatim: String(format: "剩余 $%.2f", max(0, cap - spend)))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(secondaryText)
+                    }
                 } else {
                     Image(systemName: "dollarsign.circle.fill")
                         .font(.title2)
                         .foregroundStyle(tint)
+                        .widgetAccentable()
                     Text(verbatim: String(format: "$%.2f", spend))
                         .font(.system(.title3, design: .rounded).bold().monospacedDigit())
                         .foregroundStyle(primaryText)
@@ -172,6 +188,7 @@ private struct BudgetView: View {
             let spend = max(0, snap.monthSpendUSD)
             let cap = max(0, snap.monthlyCapUSD)
             let tint = gaugeColor(spend: spend, cap: cap)
+            let isOverBudget = cap > 0 && spend >= cap
 
             HStack(spacing: 14) {
                 VStack(spacing: 6) {
@@ -186,21 +203,32 @@ private struct BudgetView: View {
                         .gaugeStyle(.accessoryCircular)
                         .scaleEffect(1.12)
                         .tint(tint)
+                        .widgetAccentable()
                     } else {
                         Image(systemName: "dollarsign.circle.fill")
                             .font(.largeTitle)
                             .foregroundStyle(tint)
+                            .widgetAccentable()
                     }
-                    Text("本月预算")
+                    Text(isOverBudget ? "超出预算" : "本月预算")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(secondaryText)
+                        .foregroundStyle(isOverBudget ? tint : secondaryText)
+                        .widgetAccentable(isOverBudget)
                 }
                 .frame(width: 84)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: String(format: "$%.2f", spend))
-                        .font(.system(.title2, design: .rounded).bold().monospacedDigit())
-                        .foregroundStyle(primaryText)
+                    HStack(spacing: 6) {
+                        Text(verbatim: String(format: "$%.2f", spend))
+                            .font(.system(.title2, design: .rounded).bold().monospacedDigit())
+                            .foregroundStyle(primaryText)
+                        if isOverBudget {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(tint)
+                                .widgetAccentable()
+                        }
+                    }
                     Text(cap > 0
                          ? String(format: "上限 $%.0f · 剩余 $%.2f", cap, max(0, cap - spend))
                          : "尚未设置月度预算上限")

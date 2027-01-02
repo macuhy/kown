@@ -100,7 +100,7 @@ struct CouncilTurnsView: View {
 
     private func historicalTurn(_ turn: Turn) -> some View {
         let isCollapsed = collapsedTurns.contains(turn.id)
-        let glanceData = InlineGlanceBuilder.build(turn: turn, maxPanels: nil)
+        let glanceData = InlineGlanceBuilder.buildCached(turn: turn, maxPanels: nil)
         let showsGlance = !isCollapsed && InlineGlanceTogglePolicy.showsGlancePreview(
             for: turn.id,
             eligible: glanceData != nil,

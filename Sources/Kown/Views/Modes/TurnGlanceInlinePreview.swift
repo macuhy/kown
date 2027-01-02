@@ -286,6 +286,166 @@ enum InlineGlanceBuilder {
         let stanceKey: String
     }
 
+    // MARK: - 预编译正则与 64 容量主线程 LRU 缓存
+
+    private nonisolated static let thinkTagRegex = try! NSRegularExpression(
+        pattern: #"(?s)<think(?:ing)?>.*?</think(?:ing)?>"#,
+        options: []
+    )
+    private nonisolated static let closedFenceRegex = try! NSRegularExpression(
+        pattern: #"(?s)```[^\n]*\n?[\s\S]*?```"#,
+        options: []
+    )
+    private nonisolated static let unclosedFenceRegex = try! NSRegularExpression(
+        pattern: #"(?s)```[\s\S]*$"#,
+        options: []
+    )
+    private nonisolated static let markdownLinkRegex = try! NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\([^\)]+\)"#,
+        options: []
+    )
+    private nonisolated static let citationTagRegex = try! NSRegularExpression(
+        pattern: #"\[\d+\]"#,
+        options: []
+    )
+
+    private struct CacheKey: Hashable {
+        let turnID: UUID
+        let maxPanels: Int
+        let prompt: String
+        let panelSignature: Int
+        let synthesisSignature: Int
+        let consensusSignature: Int
+    }
+
+    private struct CacheEntry {
+        let data: InlineGlanceData?
+    }
+
+    @MainActor private final class GlanceLRUCache {
+        let capacity: Int
+        private var storage: [CacheKey: CacheEntry] = [:]
+        private var order: [CacheKey] = []
+        private(set) var hitCount: Int = 0
+        private(set) var missCount: Int = 0
+
+        init(capacity: Int = 64) {
+            self.capacity = max(1, capacity)
+        }
+
+        var count: Int { storage.count }
+
+        func get(_ key: CacheKey) -> InlineGlanceData?? {
+            guard let entry = storage[key] else {
+                missCount += 1
+                return nil
+            }
+            hitCount += 1
+            if let idx = order.firstIndex(of: key), idx != order.count - 1 {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return .some(entry.data)
+        }
+
+        func set(_ value: InlineGlanceData?, for key: CacheKey) {
+            if storage[key] != nil {
+                storage[key] = CacheEntry(data: value)
+                if let idx = order.firstIndex(of: key), idx != order.count - 1 {
+                    order.remove(at: idx)
+                    order.append(key)
+                }
+                return
+            }
+            if order.count >= capacity {
+                let oldest = order.removeFirst()
+                storage.removeValue(forKey: oldest)
+            }
+            storage[key] = CacheEntry(data: value)
+            order.append(key)
+        }
+
+        func removeAll() {
+            storage.removeAll()
+            order.removeAll()
+            hitCount = 0
+            missCount = 0
+        }
+    }
+
+    @MainActor static let cacheCapacity = 64
+    @MainActor private static let lruCache = GlanceLRUCache(capacity: 64)
+
+    /// 缓存统计快照（供单测核验 LRU 命中与驱逐行为）。
+    @MainActor static var cacheStats: (count: Int, hits: Int, misses: Int) {
+        (lruCache.count, lruCache.hitCount, lruCache.missCount)
+    }
+
+    @MainActor static func clearCache() {
+        lruCache.removeAll()
+    }
+
+    private nonisolated static func makeCacheKey(turn: Turn, maxPanels: Int?) -> CacheKey {
+        let orderedConfigs: [ProviderConfig]
+        if let maxPanels {
+            orderedConfigs = Array(turn.orderedPanelConfigs.prefix(maxPanels))
+        } else {
+            orderedConfigs = turn.orderedPanelConfigs
+        }
+
+        var panelHasher = Hasher()
+        panelHasher.combine(orderedConfigs.count)
+        for cfg in orderedConfigs {
+            let key = cfg.id.uuidString
+            panelHasher.combine(key)
+            panelHasher.combine(cfg.displayName)
+            panelHasher.combine(cfg.model)
+            let response = turn.responses[key] ?? ""
+            panelHasher.combine(response.utf8.count)
+            panelHasher.combine(response)
+        }
+
+        var synthHasher = Hasher()
+        synthHasher.combine(turn.compareVerdict != nil)
+        synthHasher.combine(turn.chairConfig?.id)
+        synthHasher.combine(turn.chairSummary?.utf8.count ?? -1)
+        synthHasher.combine(turn.chairSummary ?? "")
+        synthHasher.combine(turn.summaryConfig?.id)
+        synthHasher.combine(turn.summaryText?.utf8.count ?? -1)
+        synthHasher.combine(turn.summaryText ?? "")
+        synthHasher.combine(turn.synthesizedConclusion != nil)
+
+        var consensusHasher = Hasher()
+        if let consensus = turn.consensusAnalysis {
+            consensusHasher.combine(true)
+            consensusHasher.combine(consensus)
+        } else {
+            consensusHasher.combine(false)
+        }
+
+        return CacheKey(
+            turnID: turn.id,
+            maxPanels: maxPanels ?? -1,
+            prompt: turn.prompt,
+            panelSignature: panelHasher.finalize(),
+            synthesisSignature: synthHasher.finalize(),
+            consensusSignature: consensusHasher.finalize()
+        )
+    }
+
+    /// 带 64 容量主线程 LRU 缓存的速览构建入口：
+    /// 折展动画或相邻轮次重绘时，未发生内容变更的历史轮次直接 0 正则开销命中缓存；
+    /// 任意模型回复、`chairSummary`、`summaryText` 或 `consensusAnalysis` 变化都会立即失效重算。
+    @MainActor static func buildCached(turn: Turn, maxPanels: Int? = nil) -> InlineGlanceData? {
+        let key = makeCacheKey(turn: turn, maxPanels: maxPanels)
+        if let cached = lruCache.get(key) {
+            return cached
+        }
+        let built = build(turn: turn, maxPanels: maxPanels)
+        lruCache.set(built, for: key)
+        return built
+    }
+
     /// 从 `Turn` 构建速览预览数据；有效非空回答不足 2 家时返回 `nil`（保持标准展开视图）。
     nonisolated static func build(turn: Turn, maxPanels: Int? = nil) -> InlineGlanceData? {
         let orderedConfigs: [ProviderConfig]
@@ -1409,17 +1569,26 @@ enum InlineGlanceBuilder {
         }
     }
 
+    private nonisolated static func replacingMatches(
+        in string: String,
+        regex: NSRegularExpression,
+        template: String
+    ) -> String {
+        let range = NSRange(string.startIndex..<string.endIndex, in: string)
+        return regex.stringByReplacingMatches(in: string, options: [], range: range, withTemplate: template)
+    }
+
     private nonisolated static func stripMarkdown(_ text: String) -> String {
         var s = text.replacingOccurrences(of: "\r\n", with: "\n")
         // 移除思考标签 <think>...</think> / <thinking>...</thinking>
-        s = s.replacingOccurrences(of: #"(?s)<think(?:ing)?>.*?</think(?:ing)?>"#, with: " ", options: .regularExpression)
+        s = replacingMatches(in: s, regex: thinkTagRegex, template: " ")
         // 完整移除围栏代码块 ```...```（含未闭合尾部围栏），避免源码关键字误判为结论极性
-        s = s.replacingOccurrences(of: #"(?s)```[^\n]*\n?[\s\S]*?```"#, with: " ", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"(?s)```[\s\S]*$"#, with: " ", options: .regularExpression)
+        s = replacingMatches(in: s, regex: closedFenceRegex, template: " ")
+        s = replacingMatches(in: s, regex: unclosedFenceRegex, template: " ")
         // 去掉 Markdown 链接，仅保留文本：[label](url) -> label
-        s = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^\)]+\)"#, with: "$1", options: .regularExpression)
+        s = replacingMatches(in: s, regex: markdownLinkRegex, template: "$1")
         // 去掉句级引用角标 [1] [2]
-        s = s.replacingOccurrences(of: #"\[\d+\]"#, with: "", options: .regularExpression)
+        s = replacingMatches(in: s, regex: citationTagRegex, template: "")
         // 去掉强调符号与行内代码反引号
         s = s.replacingOccurrences(of: "**", with: "")
         s = s.replacingOccurrences(of: "__", with: "")

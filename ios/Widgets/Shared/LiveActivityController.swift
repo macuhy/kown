@@ -42,6 +42,10 @@ final class LiveActivityController: NSObject {
     /// 运行中内容的 staleDate 窗口:超过该时间没有新帧(App 被挂起 / 被杀),系统把卡片标成 stale,
     /// UI 显示「后台已暂停 · 轻点返回继续」温和提示,而不是永远停在一个假的进行中进度。
     nonisolated static let staleInterval: TimeInterval = 120
+    /// 正常完成态的驻留时长（10 分钟），让用户合盖稍后看外屏仍能从容点击回 App 查看结果。
+    nonisolated static let completedDismissAfterSeconds: Double = 600
+    /// 手动取消/停止态的驻留时长（5 秒）。
+    nonisolated static let cancelledDismissAfterSeconds: Double = 5
 
     nonisolated static func runningStaleDate(now: Date = Date()) -> Date {
         now.addingTimeInterval(staleInterval)
@@ -324,7 +328,10 @@ final class LiveActivityController: NSObject {
             cancelled: cancelled || !success,
             modeRawValue: self.activeMode.rawValue
         )
-        enqueueEnd(id: activityID, state: state, dismissAfterSeconds: cancelled ? 5 : 10)
+        let dismissAfter = (cancelled || !success)
+            ? Self.cancelledDismissAfterSeconds
+            : Self.completedDismissAfterSeconds
+        enqueueEnd(id: activityID, state: state, dismissAfterSeconds: dismissAfter)
     }
 
     private func handleExternalCancel(taskID: String?, conversationID: String?) {
