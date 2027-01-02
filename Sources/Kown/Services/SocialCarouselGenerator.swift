@@ -1,5 +1,498 @@
 import Foundation
 
+// MARK: - 社媒内容残留清洗与金句打分共享引擎
+
+/// 跨工坊复用的社媒文本净化器：
+/// 彻底清除 AI 回答中残留的 Markdown 表格管道符、LaTeX 公式定界符与命令、HTML 注释/标签、
+/// 引用脚注与冗余装饰符号，避免直接裸露在小红书轮播卡片、海报、串推与口播稿上。
+enum SocialTextSanitizer: Sendable {
+
+    /// 检测是否为 Markdown 表格对齐分隔行（如 `|---|:---:|---:|` 或 `--- | ---`）。
+    static func isMarkdownTableSeparator(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("-"), trimmed.contains("|") else { return false }
+        let stripped = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "|"))
+            .trimmingCharacters(in: .whitespaces)
+        guard !stripped.isEmpty else { return false }
+        let cells = stripped.components(separatedBy: "|")
+        return !cells.isEmpty && cells.allSatisfy { cell in
+            let c = cell.trimmingCharacters(in: .whitespaces)
+            guard c.count >= 2 else { return false }
+            return c.allSatisfy { $0 == "-" || $0 == ":" }
+                && c.filter({ $0 == "-" }).count >= 2
+        }
+    }
+
+    /// 检测是否为 Markdown 分隔线（`---` / `***` / `___`）。
+    static func isHorizontalRule(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 3 else { return false }
+        let noSpaces = trimmed.filter { !$0.isWhitespace }
+        guard noSpaces.count >= 3, let first = noSpaces.first else { return false }
+        return (first == "-" || first == "*" || first == "_") && noSpaces.allSatisfy { $0 == first }
+    }
+
+    /// 检测是否为 Markdown 脚注定义行（如 `[^1]: https://...` 或 `[1]: 参考来源`）。
+    static func isFootnoteDefinitionLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed.range(of: #"^\[\^?[^\]]{1,24}\]:\s*.+"#, options: .regularExpression) != nil
+    }
+
+    /// 将 Markdown 表格转换为可读列表行（彻底消除 `|---|---|` 与裸管道符泄露）。
+    static func convertMarkdownTables(
+        _ raw: String,
+        bulletPrefix: String = "- "
+    ) -> String {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var output: [String] = []
+        var idx = 0
+
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // 识别标准 Markdown 表格：header 行 + separator 行 + 至少 0 行 data
+            if trimmed.contains("|"),
+               idx + 1 < lines.count,
+               isMarkdownTableSeparator(lines[idx + 1]) {
+                let headers = splitTableCells(trimmed)
+                idx += 2
+                var emittedRows = 0
+                while idx < lines.count {
+                    let rowTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if rowTrimmed.isEmpty || !rowTrimmed.contains("|") {
+                        break
+                    }
+                    if isMarkdownTableSeparator(rowTrimmed) {
+                        idx += 1
+                        continue
+                    }
+                    let cells = splitTableCells(rowTrimmed)
+                    if !cells.isEmpty {
+                        let readable = formatTableRow(headers: headers, cells: cells)
+                        if !readable.isEmpty {
+                            output.append("\(bulletPrefix)\(readable)")
+                            emittedRows += 1
+                        }
+                    }
+                    idx += 1
+                }
+                if emittedRows == 0 && !headers.isEmpty {
+                    output.append("\(bulletPrefix)\(headers.joined(separator: " · "))")
+                }
+                continue
+            }
+
+            // 独立残余表格分隔线直接丢弃
+            if isMarkdownTableSeparator(trimmed) {
+                idx += 1
+                continue
+            }
+
+            // 残余无表头的单行管道表格（形如 `| 项A | 项B |`）
+            if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.filter({ $0 == "|" }).count >= 2 {
+                let cells = splitTableCells(trimmed)
+                if !cells.isEmpty {
+                    output.append("\(bulletPrefix)\(cells.joined(separator: "："))")
+                    idx += 1
+                    continue
+                }
+            }
+
+            output.append(line)
+            idx += 1
+        }
+
+        return output.joined(separator: "\n")
+    }
+
+    private static func splitTableCells(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") { s.removeLast() }
+        // 保护转义管道符 \|
+        let placeholder = "\u{E000}"
+        let safe = s.replacingOccurrences(of: "\\|", with: placeholder)
+        return safe
+            .components(separatedBy: "|")
+            .map {
+                $0.replacingOccurrences(of: placeholder, with: "/")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func formatTableRow(headers: [String], cells: [String]) -> String {
+        guard let first = cells.first else { return "" }
+        if cells.count == 1 { return first }
+        if cells.count == 2 {
+            return "\(first)：\(cells[1])"
+        }
+        var details: [String] = []
+        for col in 1..<cells.count {
+            let value = cells[col]
+            if col < headers.count, !headers[col].isEmpty, headers[col].count <= 8 {
+                details.append("\(headers[col]) \(value)")
+            } else {
+                details.append(value)
+            }
+        }
+        return "\(first)：\(details.joined(separator: "，"))"
+    }
+
+    /// 清除 HTML 注释、常见内联标签并解码 HTML 实体。
+    static func stripHTMLCommentsAndTags(_ raw: String, preserveLineBreaks: Bool = false) -> String {
+        var text = raw
+        // 1. 移除 HTML 注释 <!-- ... -->
+        text = text.replacingOccurrences(
+            of: #"<!--[\s\S]*?-->"#,
+            with: "",
+            options: .regularExpression
+        )
+        // 2. 移除 script/style 块
+        text = text.replacingOccurrences(
+            of: #"<(script|style)\b[^>]*>[\s\S]*?</\1>"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        // 3. <br> / </p> / </div> / </li> 转为换行或空格
+        let breakReplacement = preserveLineBreaks ? "\n" : " "
+        text = text.replacingOccurrences(
+            of: #"<br\s*/?>|</(?:p|div|li|tr|h[1-6])>"#,
+            with: breakReplacement,
+            options: [.regularExpression, .caseInsensitive]
+        )
+        // 4. 剥离成对或自闭合 HTML 标签（保留数学小于号如 `a < b`：标签名需以字母或 / 开头）
+        text = text.replacingOccurrences(
+            of: #"</?[A-Za-z][A-Za-z0-9:-]*(?:\s+[^<>]*?)?/?>"#,
+            with: "",
+            options: .regularExpression
+        )
+        // 5. 解码高频 HTML 实体
+        let entities: [(String, String)] = [
+            ("&nbsp;", " "),
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&#x27;", "'"),
+            ("&apos;", "'"),
+            ("&mdash;", "—"),
+            ("&ndash;", "–"),
+            ("&hellip;", "…")
+        ]
+        for (entity, decoded) in entities {
+            if text.contains(entity) {
+                text = text.replacingOccurrences(of: entity, with: decoded)
+            }
+        }
+        return text
+    }
+
+    /// 将 LaTeX 数学公式（`$$...$$` / `$...$` / `\[...\]` / `\(...\)`）转为清爽可读的 Unicode 文本，
+    /// 同时保护常规货币金额（如 `$20`、`$19.99`）不被误删。
+    static func humanizeLaTeX(_ raw: String) -> String {
+        guard raw.contains("$") || raw.contains("\\(") || raw.contains("\\[") || raw.contains("\\frac") else {
+            return raw
+        }
+        var text = raw
+
+        // 1. 块级公式 $$...$$ 与 \[...\]
+        text = replaceMatches(pattern: #"\$\$([\s\S]*?)\$\$"#, in: text) { inner in
+            simplifyLaTeXExpression(inner)
+        }
+        text = replaceMatches(pattern: #"\\\[([\s\S]*?)\\\]"#, in: text) { inner in
+            simplifyLaTeXExpression(inner)
+        }
+        // 2. 行内公式 \(...\)
+        text = replaceMatches(pattern: #"\\\(([^\n]*?)\\\)"#, in: text) { inner in
+            simplifyLaTeXExpression(inner)
+        }
+        // 3. 行内公式 $...$（排除前后空白的货币写法，且内部不能仅为纯数字/逗号/小数点）
+        text = replaceMatches(pattern: #"(?<!\\)\$(?!\s)([^\$\n]{1,120}?)(?<!\s)\$"#, in: text) { inner in
+            let trimmed = inner.trimmingCharacters(in: .whitespaces)
+            // 若像是货币跨度（如 "$20 到 $50" 被错误匹配为 "20 到 "），跳过不误伤
+            let looksLikeCurrencyBridge = trimmed.range(of: #"^\d+(?:\.\d+)?\s*[\p{Han}a-zA-Z]"#, options: .regularExpression) != nil
+                && !trimmed.contains("\\")
+                && !trimmed.contains("=")
+                && !trimmed.contains("^")
+                && !trimmed.contains("_")
+            if looksLikeCurrencyBridge {
+                return "$\(inner)$"
+            }
+            return simplifyLaTeXExpression(trimmed)
+        }
+        return text
+    }
+
+    private static func simplifyLaTeXExpression(_ expr: String) -> String {
+        var s = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+
+        // \frac{a}{b} -> a/b
+        for _ in 0..<3 {
+            let next = s.replacingOccurrences(
+                of: #"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#,
+                with: "($1/$2)",
+                options: .regularExpression
+            )
+            if next == s { break }
+            s = next
+        }
+        // \sqrt{x} -> √(x)
+        s = s.replacingOccurrences(of: #"\\sqrt\{([^{}]+)\}"#, with: "√($1)", options: .regularExpression)
+        // \text{...} / \mathrm{...} / \mathbf{...} / \textit{...} / \operatorname{...}
+        s = s.replacingOccurrences(
+            of: #"\\(?:text|mathrm|mathbf|mathit|textit|textbf|operatorname|mathbb)\{([^{}]*)\}"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        // \left / \right 修饰符
+        s = s.replacingOccurrences(of: #"\\(?:left|right)\b"#, with: "", options: .regularExpression)
+
+        let symbolMap: [(String, String)] = [
+            ("\\rightarrow", "→"), ("\\leftarrow", "←"), ("\\Rightarrow", "⇒"),
+            ("\\leftrightarrow", "↔"), ("\\to", "→"),
+            ("\\approx", "≈"), ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"),
+            ("\\leq", "≤"), ("\\le", "≤"), ("\\geq", "≥"), ("\\ge", "≥"),
+            ("\\neq", "≠"), ("\\ne", "≠"), ("\\pm", "±"), ("\\infty", "∞"),
+            ("\\sum", "∑"), ("\\prod", "∏"), ("\\int", "∫"), ("\\partial", "∂"),
+            ("\\in", "∈"), ("\\subset", "⊂"), ("\\cup", "∪"), ("\\cap", "∩"),
+            ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"),
+            ("\\Delta", "Δ"), ("\\epsilon", "ε"), ("\\theta", "θ"), ("\\lambda", "λ"),
+            ("\\mu", "μ"), ("\\pi", "π"), ("\\sigma", "σ"), ("\\omega", "ω"), ("\\Omega", "Ω"),
+            ("\\%", "%"), ("\\_", "_"), ("\\,", " "), ("\\;", " "), ("\\quad", " ")
+        ]
+        for (cmd, uni) in symbolMap {
+            if s.contains(cmd) {
+                s = s.replacingOccurrences(of: cmd, with: uni)
+            }
+        }
+        // 清理残余单层花括号与反斜杠命令前缀
+        s = s.replacingOccurrences(of: #"\\([A-Za-z]+)"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: "{", with: "")
+        s = s.replacingOccurrences(of: "}", with: "")
+        // 去掉多余最外层括号如 (a/b) -> a/b（仅当整串被单对括号包裹时）
+        if s.hasPrefix("(") && s.hasSuffix(")") && s.filter({ $0 == "(" }).count == 1 {
+            s = String(s.dropFirst().dropLast())
+        }
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 剥离脚注定义行与行内脚注标记（`[^1]`、`[^note]`、孤立文献上标 `[1]` / `[2, 3]`）。
+    static func stripFootnotes(_ raw: String) -> String {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .filter { !isFootnoteDefinitionLine($0) }
+        var text = lines.joined(separator: "\n")
+        // 行内 [^1] / [^ref]
+        text = text.replacingOccurrences(
+            of: #"\[\^[^\]]{1,24}\]"#,
+            with: "",
+            options: .regularExpression
+        )
+        // 行内学术数字引用 [1] / [1, 2] / [1-3]（不匹配紧跟 "(" 的 Markdown 链接）
+        text = text.replacingOccurrences(
+            of: #"(?<!\])\[(\d{1,3}(?:\s*[,，\-–]\s*\d{1,3})*)\](?!\()"#,
+            with: "",
+            options: .regularExpression
+        )
+        return text
+    }
+
+    /// 面向卡片/海报/社媒短文案的行内全量清洗（清 HTML/LaTeX/脚注/图片/链接/强调/多余空白）。
+    static func cleanInlineForCard(_ raw: String, preserveURLs: Bool = false) -> String {
+        var text = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        text = stripHTMLCommentsAndTags(text, preserveLineBreaks: false)
+        text = stripFootnotes(text)
+        text = humanizeLaTeX(text)
+        // 先处理图片 ![alt](url)，避免残留感叹号 `!`
+        text = text.replacingOccurrences(
+            of: #"!\[([^\]]*)\]\([^\)]+\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        // 再处理 Markdown 链接 [text](url)
+        if preserveURLs {
+            text = text.replacingOccurrences(
+                of: #"\[([^\]]+)\]\((https?://[^\)\s]+)\)"#,
+                with: "$1 $2",
+                options: .regularExpression
+            )
+            text = text.replacingOccurrences(
+                of: #"\[([^\]]+)\]\([^\)]+\)"#,
+                with: "$1",
+                options: .regularExpression
+            )
+        } else {
+            text = text.replacingOccurrences(
+                of: #"\[([^\]]+)\]\([^\)]+\)"#,
+                with: "$1",
+                options: .regularExpression
+            )
+        }
+        // 清理 Markdown 标题前缀与引用符（单行或内嵌）
+        text = text.replacingOccurrences(
+            of: #"(?m)^\s{0,3}(?:#{1,6}\s+|>\s*)"#,
+            with: "",
+            options: .regularExpression
+        )
+        // 清理粗体/删除线/反引号
+        text = text.replacingOccurrences(of: "**", with: "")
+        text = text.replacingOccurrences(of: "__", with: "")
+        text = text.replacingOccurrences(of: "~~", with: "")
+        text = text.replacingOccurrences(of: "`", with: "")
+        // 清理单星号斜体 *word*（不影响数学乘号 2 * 3）
+        text = text.replacingOccurrences(
+            of: #"(?<!\*)\*([^\s\*][^\*\n]{0,60}?[^\s\*]|[^\s\*])\*(?!\*)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        // 清理单下划线斜体 _word_（保护 snake_case 变量名）
+        text = text.replacingOccurrences(
+            of: #"(?<![A-Za-z0-9_])_([^\s_][^_\n]{0,60}?[^\s_]|[^\s_])_(?![A-Za-z0-9_])"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        // 清理残留独立表格管道符
+        text = text.replacingOccurrences(
+            of: #"\s*\|\s*"#,
+            with: " · ",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"\s+"#,
+            with: " ",
+            options: .regularExpression
+        )
+        return text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·|")))
+    }
+
+    /// 面向多行段落的社媒净化（保留段落换行与裸 URL，清除表格管道、HTML、LaTeX 与脚注）。
+    static func cleanMultilineForSocial(_ raw: String, preserveURLs: Bool = true) -> String {
+        var text = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        text = stripHTMLCommentsAndTags(text, preserveLineBreaks: true)
+        text = stripFootnotes(text)
+        text = convertMarkdownTables(text, bulletPrefix: "• ")
+        text = humanizeLaTeX(text)
+
+        let cleanedLines = text
+            .components(separatedBy: "\n")
+            .compactMap { line -> String? in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty { return "" }
+                if isHorizontalRule(trimmed) || isMarkdownTableSeparator(trimmed) { return nil }
+                var s = trimmed
+                s = s.replacingOccurrences(of: #"!\[([^\]]*)\]\([^\)]+\)"#, with: "$1", options: .regularExpression)
+                if preserveURLs {
+                    s = s.replacingOccurrences(
+                        of: #"\[([^\]]+)\]\((https?://[^\)\s]+)\)"#,
+                        with: "$1 $2",
+                        options: .regularExpression
+                    )
+                }
+                s = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^\)]+\)"#, with: "$1", options: .regularExpression)
+                s = s.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+                s = s.replacingOccurrences(of: "**", with: "")
+                s = s.replacingOccurrences(of: "__", with: "")
+                s = s.replacingOccurrences(of: "~~", with: "")
+                s = s.replacingOccurrences(
+                    of: #"(?<!\*)\*([^\s\*][^\*\n]{0,60}?[^\s\*]|[^\s\*])\*(?!\*)"#,
+                    with: "$1",
+                    options: .regularExpression
+                )
+                return s.trimmingCharacters(in: .whitespaces)
+            }
+
+        var merged = cleanedLines.joined(separator: "\n")
+        while merged.contains("\n\n\n") {
+            merged = merged.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return merged.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 识别低信息量的 AI 套话垫句或代码占位符，避免被选为封面金句或核心观点。
+    static func isAIPreambleOrPlaceholder(_ sentence: String) -> Bool {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count < 5 { return true }
+        let boilerplatePrefixes = [
+            "好的，", "好的,", "当然，", "当然,", "没问题，", "以下为您", "下面为您",
+            "下面我将", "以下是", "下面我们来", "作为一名AI", "作为一个人工智能",
+            "作为大语言模型", "希望以上内容", "希望这对您", "希望以上回答",
+            "如果你还有其他问题", "欢迎随时向我提问", "完整代码片段见原文", "（完整代码片段"
+        ]
+        if boilerplatePrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            return true
+        }
+        return trimmed.contains("完整代码片段见原文")
+            || trimmed.contains("希望以上内容对您有所帮助")
+            || trimmed.contains("作为一名AI")
+            || trimmed.contains("作为大语言模型")
+    }
+
+    /// 评估一句候选金句在社媒卡片/海报中的传播穿透力（分值越高越适合作为荧光金句）。
+    static func scoreQuotePunchiness(_ sentence: String) -> Int {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isAIPreambleOrPlaceholder(trimmed) else { return -100 }
+        var score = 40
+        let len = trimmed.count
+        if (12...34).contains(len) {
+            score += 28
+        } else if (8...46).contains(len) {
+            score += 14
+        } else {
+            score -= 10
+        }
+        // 含具体数字或百分比更具说服力
+        if trimmed.range(of: #"\d+(?:\.\d+)?%?"#, options: .regularExpression) != nil {
+            score += 14
+        }
+        // 含反转/判断/核心洞察锚点词
+        let punchMarkers = [
+            "但", "反而", "真正", "核心", "关键", "本质", "不是", "而是", "千万别",
+            "不要", "不能", "必须", "差距", "翻倍", "避坑", "底线", "分水岭", "优先", "直接"
+        ]
+        let markerHits = punchMarkers.filter { trimmed.contains($0) }.count
+        score += min(24, markerHits * 8)
+        // 轻度惩罚残留官腔套话
+        let clichePenalties = ["总而言之", "综上所述", "值得注意的是", "赋能", "抓手", "颗粒度"]
+        for cliche in clichePenalties where trimmed.contains(cliche) {
+            score -= 18
+        }
+        return score
+    }
+
+    private static func replaceMatches(
+        pattern: String,
+        in text: String,
+        transform: (String) -> String
+    ) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 2 else { continue }
+            let inner = ns.substring(with: match.range(at: 1))
+            let replacement = transform(inner)
+            mutable.replaceCharacters(in: match.range(at: 0), with: replacement)
+        }
+        return mutable as String
+    }
+}
+
 /// 社媒轮播图双引擎生成器：
 /// 1. 零延迟本地语义拆页引擎：毫秒级将任意长回答或多模型议会结果按语义边界与单页 ≤110 字阅读预算
 ///    自动拆分为 4～9 张高信息密度轮播卡片，并即时生成配套种草文案与 10 个 `#话题标签`；
@@ -284,12 +777,20 @@ enum SocialCarouselGenerator {
         }
 
         // Slide 1: 封面爆款钩子页
+        let cleanBannerSummary = cleanInlineText(glance.bannerSummary)
+        let cleanBannerDivergence = cleanInlineText(glance.bannerDivergence)
+        let multiModelLeadQuote: String = {
+            if let dissentSummary = aiPoints.first(where: \.isHighlighted)?.summary, !dissentSummary.isEmpty {
+                return clampText(dissentSummary, maxChars: 34)
+            }
+            return clampText(cleanBannerSummary, maxChars: 34)
+        }()
         let coverSlide = SocialCarouselSlide(
             kind: .coverHook,
             kicker: "\(entries.count) 大 AI 同题实测",
             title: craftCoverHookTitle(from: effectiveTitle, isMultiModel: true),
-            subtitle: clampText("\(glance.bannerSummary)｜\(glance.bannerDivergence)", maxChars: 44),
-            highlightQuote: clampText(glance.bannerSummary, maxChars: 34),
+            subtitle: clampText("\(cleanBannerSummary)｜\(cleanBannerDivergence)", maxChars: 44),
+            highlightQuote: multiModelLeadQuote,
             showsSwipeHint: true
         )
 
@@ -300,20 +801,22 @@ enum SocialCarouselGenerator {
             ?? ""
         let chairParsed = parseMarkdownBlocks(chairRaw)
         let overviewBody: String
-        if let firstChair = chairParsed.paragraphs.first, !firstChair.isEmpty {
+        if let firstChair = chairParsed.paragraphs.first(where: { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) })
+            ?? chairParsed.paragraphs.first,
+           !firstChair.isEmpty {
             overviewBody = clampText(firstChair, maxChars: maxBodyCharsPerSlide)
         } else {
-            let joined = "\(glance.bannerSummary)。\(glance.bannerDivergence)。"
-                + (turn.consensusAnalysis?.agreements.first.map { "共识：\($0)。" } ?? "")
+            let joined = "\(cleanBannerSummary)。\(cleanBannerDivergence)。"
+                + (turn.consensusAnalysis?.agreements.first.map { "共识：\(cleanInlineText($0))。" } ?? "")
             overviewBody = clampText(joined, maxChars: maxBodyCharsPerSlide)
         }
         let verdictSlide = SocialCarouselSlide(
             kind: .verdictOverview,
             kicker: "核心结论速览",
-            title: clampText(glance.bannerSummary, maxChars: 24),
-            subtitle: clampText(glance.bannerDivergence, maxChars: 36),
+            title: clampText(cleanBannerSummary, maxChars: 24),
+            subtitle: clampText(cleanBannerDivergence, maxChars: 36),
             body: overviewBody,
-            highlightQuote: clampText(glance.bannerDivergence, maxChars: 34),
+            highlightQuote: clampText(cleanBannerDivergence, maxChars: 34),
             showsSwipeHint: true
         )
 
@@ -704,13 +1207,24 @@ enum SocialCarouselGenerator {
     }
 
     private static func parseMarkdownBlocks(_ raw: String) -> ParsedMarkdown {
-        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        // 清理 fenced code blocks，避免大段代码污染图文卡片
-        text = text.replacingOccurrences(
-            of: "```[\\s\\S]*?```",
-            with: "\n（完整代码片段见原文）\n",
-            options: .regularExpression
-        )
+        var text = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        // 清理 fenced code blocks，避免大段代码污染图文卡片与金句摘录
+        var hadCodeBlock = false
+        if text.contains("```") {
+            hadCodeBlock = true
+            text = text.replacingOccurrences(
+                of: "```[\\s\\S]*?```",
+                with: "\n",
+                options: .regularExpression
+            )
+        }
+        // 先去除 HTML 注释/块标签与脚注定义，再把 Markdown 表格转为结构化要点行
+        text = SocialTextSanitizer.stripHTMLCommentsAndTags(text, preserveLineBreaks: true)
+        text = SocialTextSanitizer.stripFootnotes(text)
+        text = SocialTextSanitizer.convertMarkdownTables(text, bulletPrefix: "- ")
+        text = SocialTextSanitizer.humanizeLaTeX(text)
 
         var sections: [ParsedMarkdown.Section] = []
         var currentHeading = ""
@@ -750,6 +1264,13 @@ enum SocialCarouselGenerator {
         for rawLine in lines {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            if SocialTextSanitizer.isHorizontalRule(trimmed)
+                || SocialTextSanitizer.isMarkdownTableSeparator(trimmed)
+                || SocialTextSanitizer.isFootnoteDefinitionLine(trimmed) {
                 flushParagraph()
                 continue
             }
@@ -801,6 +1322,11 @@ enum SocialCarouselGenerator {
         }
         flushParagraph()
         flushSection()
+
+        // 仅当整段输入只有代码块而无正文/要点时，才补充轻量提示，不污染常规正文金句池
+        if allParagraphs.isEmpty && allBullets.isEmpty && hadCodeBlock {
+            allParagraphs.append("核心实现代码已整理至原文，建议结合业务场景对照调试。")
+        }
 
         let sentences = (allParagraphs + allBullets).flatMap { splitIntoSentences($0) }
         return ParsedMarkdown(
@@ -1161,8 +1687,11 @@ enum SocialCarouselGenerator {
     }
 
     private static func extractHighlightQuote(from sentences: [String], fallback: String) -> String {
-        if let crisp = sentences.first(where: { $0.count >= 10 && $0.count <= 34 }) {
-            return crisp
+        let ranked = sentences
+            .filter { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }
+            .sorted { SocialTextSanitizer.scoreQuotePunchiness($0) > SocialTextSanitizer.scoreQuotePunchiness($1) }
+        if let best = ranked.first {
+            return clampText(best, maxChars: 34)
         }
         if let first = sentences.first {
             return clampText(first, maxChars: 34)
@@ -1171,8 +1700,11 @@ enum SocialCarouselGenerator {
     }
 
     private static func extractSecondaryQuote(from sentences: [String], excluding first: String) -> String? {
-        if let crisp = sentences.first(where: { $0 != first && $0.count >= 10 && $0.count <= 34 }) {
-            return crisp
+        let ranked = sentences
+            .filter { $0 != first && !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }
+            .sorted { SocialTextSanitizer.scoreQuotePunchiness($0) > SocialTextSanitizer.scoreQuotePunchiness($1) }
+        if let best = ranked.first {
+            return clampText(best, maxChars: 34)
         }
         return nil
     }
@@ -1272,22 +1804,7 @@ enum SocialCarouselGenerator {
     }
 
     private static func cleanInlineText(_ raw: String) -> String {
-        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        text = text.replacingOccurrences(
-            of: "\\[([^\\]]+)\\]\\([^\\)]+\\)",
-            with: "$1",
-            options: .regularExpression
-        )
-        text = text.replacingOccurrences(of: "**", with: "")
-        text = text.replacingOccurrences(of: "__", with: "")
-        text = text.replacingOccurrences(of: "~~", with: "")
-        text = text.replacingOccurrences(of: "`", with: "")
-        text = text.replacingOccurrences(
-            of: "\\s+",
-            with: " ",
-            options: .regularExpression
-        )
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        SocialTextSanitizer.cleanInlineForCard(raw, preserveURLs: false)
     }
 
     private static func splitIntoSentences(_ text: String) -> [String] {

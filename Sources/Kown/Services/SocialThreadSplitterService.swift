@@ -436,11 +436,13 @@ enum SocialThreadSplitterService {
         var codeLines: [String] = []
 
         func flushParagraph() {
-            let joined = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                blocks.append(.paragraph(joined))
-            }
+            let rawJoined = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             paragraphLines.removeAll()
+            guard !rawJoined.isEmpty else { return }
+            let cleaned = SocialTextSanitizer.cleanMultilineForSocial(rawJoined, preserveURLs: true)
+            if !cleaned.isEmpty {
+                blocks.append(.paragraph(cleaned))
+            }
         }
 
         for line in lines {
@@ -874,11 +876,15 @@ enum SocialThreadSplitterService {
     }
 
     static func stripRedundantFillers(_ text: String) -> String {
-        var result = normalizeLineEndings(text)
+        var result = SocialTextSanitizer.cleanMultilineForSocial(normalizeLineEndings(text), preserveURLs: true)
         let fillers = [
             "值得注意的是，", "值得注意的是,", "需要注意的是，", "需要注意的是,",
-            "总而言之，", "综上所述，", "其实说白了，", "事实上，",
-            "简单来说，", "换句话说，", "毫无疑问，"
+            "需要指出的是，", "需要指出的是,", "不可否认的是，", "不可否认的是,",
+            "值得一提的是，", "值得一提的是,", "不得不说，", "不得不说,",
+            "总而言之，", "综上所述，", "总的来说，", "其实说白了，", "事实上，",
+            "简单来说，", "换句话说，", "毫无疑问，",
+            "作为人工智能，", "作为一名AI，", "作为大语言模型，",
+            "希望以上内容对您有所帮助！", "希望以上内容对您有所帮助。", "希望以上内容对您有所帮助"
         ]
         for filler in fillers {
             result = result.replacingOccurrences(of: filler, with: "")
@@ -1427,10 +1433,14 @@ enum SocialThreadSplitterService {
 
     private static func extractSharpArgument(from rawText: String) -> String {
         let cleaned = stripRedundantFillers(rawText)
-        let sentences = splitIntoSentences(cleaned)
+        let allSentences = splitIntoSentences(cleaned)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !sentences.isEmpty else { return cleaned }
+        guard !allSentences.isEmpty else { return cleaned }
+
+        // 跳过「好的，以下为您分析：」等低信息量 AI 垫句，直取最有锋芒的观点句
+        let substantive = allSentences.filter { !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }
+        let sentences = substantive.isEmpty ? allSentences : substantive
 
         // 优先保留前 2 句核心论断与依据，保持观点犀利不拖沓
         if sentences.count == 1 {
