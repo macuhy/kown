@@ -651,9 +651,14 @@ struct StageGlanceCard: View {
                     .underline(true, color: StageGlancePalette.inkPrimary.opacity(0.85))
                     .padding(.horizontal, 6 * s)
                     .padding(.vertical, 6 * s)
+                    #if os(iOS)
+                    .frame(minWidth: 44, minHeight: 44)
+                    #endif
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(showComparison ? "返回 2×2 结论宫格" : "查看四模型详细对比")
+            .accessibilityHint("在简洁结论卡片与详细分歧分析之间切换")
             .accessibilityIdentifier("kown.stageGlance.toggleComparison")
         }
         .padding(.horizontal, 16 * s)
@@ -719,6 +724,8 @@ struct StageGlanceCard: View {
                     lineWidth: 1
                 )
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(cell.modelLabel)，\(cell.isDissenter ? "少数异议" : "多数共识")，结论\(cell.verdict)，\(cell.summary)")
     }
 
     private var comparisonDetailBody: some View {
@@ -810,12 +817,18 @@ struct StageGlanceCard: View {
                     .foregroundStyle(StageGlancePalette.inkPrimary)
                     .padding(.horizontal, 16 * s)
                     .padding(.vertical, 10 * s)
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
                     .background(
                         Color.white,
                         in: RoundedRectangle(cornerRadius: 12 * s, style: .continuous)
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 12 * s, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("用此问题\(slide.askAgainButtonTitle)")
+            .accessibilityHint("带入此示例问题并关闭预览舞台")
             .accessibilityIdentifier("kown.stageGlance.askAgain")
         }
         .padding(.leading, 18 * s)
@@ -1172,9 +1185,15 @@ struct StorePreviewStageView: View {
                             .foregroundStyle(StageGlancePalette.inkPrimary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #endif
                             .background(StageGlancePalette.divergenceAmber, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("切换到 App Store 宣传图导出")
+                    .accessibilityHint("预览并导出四套 App Store 高清 PNG 宣传图")
                 }
                 .padding(.horizontal, 20)
 
@@ -1240,6 +1259,9 @@ struct StorePreviewStageView: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #endif
                             .background(
                                 selected ? Color.white : StageGlancePalette.glassFill,
                                 in: Capsule()
@@ -1250,8 +1272,12 @@ struct StorePreviewStageView: View {
                                     lineWidth: 1
                                 )
                             }
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("样板 \(index + 1)：\(slide.shortTitle)，\(slide.categoryTag)")
+                        .accessibilityValue(selected ? "当前样板" : "未选中")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
@@ -1325,9 +1351,14 @@ struct StorePreviewStageView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #endif
                             .background(StageGlancePalette.glassFill, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("返回全画幅互动舞台")
                 }
                 .padding(.horizontal, 20)
 
@@ -1355,6 +1386,9 @@ struct StorePreviewStageView: View {
                                 .foregroundStyle(active ? StageGlancePalette.inkPrimary : .white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
+                                #if os(iOS)
+                                .frame(minHeight: 44)
+                                #endif
                                 .background(
                                     active ? StageGlancePalette.divergenceAmber : StageGlancePalette.glassFill,
                                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1363,8 +1397,12 @@ struct StorePreviewStageView: View {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .strokeBorder(active ? Color.clear : StageGlancePalette.glassStroke, lineWidth: 1)
                                 }
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("\(preset.displayName)，分辨率 \(preset.resolutionLabel)")
+                            .accessibilityValue(active ? "当前选中" : "未选中")
+                            .accessibilityAddTraits(active ? .isSelected : [])
                         }
                     }
                     .padding(.horizontal, 20)
@@ -1619,9 +1657,15 @@ struct StageGlanceMiniPreviewCard: View {
                         .foregroundStyle(StageGlancePalette.inkPrimary)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
                         .background(Color.white, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("全屏体验四模型结论预览舞台")
+                .accessibilityHint("打开可交互的四模型分歧对比舞台与宣传图导出")
             }
 
             // 微缩版黑框 + 琥珀横幅 + 2×2 宫格（3 白 + 1 鹅黄异议）
@@ -1707,10 +1751,19 @@ struct StageGlanceMiniPreviewCard: View {
                         .foregroundStyle(.white.opacity(0.74))
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Button("商店宣传图导出", action: onOpenStoreExport)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(StageGlancePalette.divergenceAmber)
-                        .buttonStyle(.plain)
+                    Button {
+                        onOpenStoreExport()
+                    } label: {
+                        Text("商店宣传图导出")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(StageGlancePalette.divergenceAmber)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            #endif
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开 App Store 宣传图导出")
                 }
             }
         }
@@ -1753,6 +1806,9 @@ struct StageGlanceCompactEntryButton: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
             .background(
                 LinearGradient(
                     colors: [StageGlancePalette.stageNavy, StageGlancePalette.questionBarNavy],
@@ -1765,8 +1821,11 @@ struct StageGlanceCompactEntryButton: View {
                 Capsule()
                     .strokeBorder(StageGlancePalette.divergenceAmber.opacity(0.55), lineWidth: 1)
             }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("预览：四个 AI，一眼看结论")
+        .accessibilityHint("打开多模型结论分歧互动预览舞台")
         .accessibilityIdentifier("kown.emptyState.stageGlancePreview")
     }
 }

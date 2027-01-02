@@ -370,6 +370,60 @@ enum OnboardingStageLaunchPolicy {
     }
 }
 
+/// 60 秒快配向导的 API Key 输入净化校验与首问快捷模板（纯逻辑，双端可测）。
+enum OnboardingKeyValidationPolicy {
+    struct NormalizedInput: Equatable, Sendable {
+        let cleanedKey: String
+        let strippedBearer: Bool
+        let warningMessage: String?
+        let canSubmit: Bool
+    }
+
+    /// 冷启动完成后的 1 拍首问推荐（让用户从配好 Key 到收到第一条 AI 回答仅需一次轻点）。
+    static let quickStarterPrompts: [String] = [
+        "对比 SQLite 和 PostgreSQL 在独立项目里的取舍",
+        "帮我把一个新想法拆成 3 步可执行计划",
+        "用通俗类比讲清楚 Swift 的 async/await"
+    ]
+
+    /// 自动去除首尾空白/换行与误粘贴的 `Bearer ` 前缀，并对空格污染或过短密钥给出温和提醒。
+    static func normalize(_ raw: String) -> NormalizedInput {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let strippedBearer = lower.hasPrefix("bearer ")
+        let cleaned = strippedBearer
+            ? String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmed
+
+        guard !cleaned.isEmpty else {
+            return NormalizedInput(cleanedKey: "", strippedBearer: false, warningMessage: nil, canSubmit: false)
+        }
+        if cleaned.contains(where: \.isWhitespace) {
+            return NormalizedInput(
+                cleanedKey: cleaned,
+                strippedBearer: strippedBearer,
+                warningMessage: "密钥中似乎包含多余空格或换行，请检查是否误粘贴了说明文字",
+                canSubmit: false
+            )
+        }
+        if cleaned.count < 8 {
+            return NormalizedInput(
+                cleanedKey: cleaned,
+                strippedBearer: strippedBearer,
+                warningMessage: "密钥长度偏短（\(cleaned.count) 位），请确认已复制完整 API Key",
+                canSubmit: true
+            )
+        }
+        let notice = strippedBearer ? "已自动去除开头的 Bearer 前缀，可直接测试连通" : nil
+        return NormalizedInput(
+            cleanedKey: cleaned,
+            strippedBearer: strippedBearer,
+            warningMessage: notice,
+            canSubmit: true
+        )
+    }
+}
+
 /// iOS Sheet 跨弹窗安全衔接调度器：先关闭当前 Sheet，待转场动画完成后再执行后续弹窗跳转，防止冲突被系统吞掉。
 @MainActor
 enum SheetTransitionCoordinator {
@@ -406,6 +460,8 @@ struct OnboardingWizardView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var apiKeyInput: String = ""
+    @State private var revealApiKey: Bool = false
+    @State private var manualVendorSelected: Bool = false
     @State private var selectedCandidate: APIKeySmartDetector.ProviderCandidate = APIKeySmartDetector.openAICandidate
     @State private var customDisplayName: String = APIKeySmartDetector.openAICandidate.displayName
     @State private var customBaseURL: String = APIKeySmartDetector.openAICandidate.baseURL
@@ -424,8 +480,12 @@ struct OnboardingWizardView: View {
     private var positiveColor: Color { KownSemanticContrast.positiveGreenForeground(for: colorScheme) }
     private var warningColor: Color { KownSemanticContrast.warningOrangeForeground(for: colorScheme) }
 
+    private var normalizedKey: OnboardingKeyValidationPolicy.NormalizedInput {
+        OnboardingKeyValidationPolicy.normalize(apiKeyInput)
+    }
+
     private var detection: APIKeySmartDetector.DetectionResult? {
-        APIKeySmartDetector.detect(apiKey: apiKeyInput)
+        APIKeySmartDetector.detect(apiKey: normalizedKey.cleanedKey)
     }
 
     private var appleFMNotice: String? {
@@ -457,7 +517,7 @@ struct OnboardingWizardView: View {
                     #endif
                     heroBanner
                     apiKeyInputCard
-                    if detection != nil {
+                    if detection != nil || manualVendorSelected {
                         detectedConfigCard
                     } else {
                         quickVendorPickerCard
@@ -501,7 +561,8 @@ struct OnboardingWizardView: View {
             refreshEnabledProvidersCount()
         }
         .onChange(of: apiKeyInput) { _, newValue in
-            if let result = APIKeySmartDetector.detect(apiKey: newValue) {
+            let norm = OnboardingKeyValidationPolicy.normalize(newValue)
+            if let result = APIKeySmartDetector.detect(apiKey: norm.cleanedKey) {
                 applyCandidate(result.matched)
             }
         }
@@ -582,6 +643,9 @@ struct OnboardingWizardView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
             .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("多模型配置进度")
+            .accessibilityValue("\(progressText)，\(milestoneHint)")
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -611,12 +675,65 @@ struct OnboardingWizardView: View {
                 .accessibilityLabel("从剪贴板粘贴 API Key")
             }
 
-            SecureField("支持 sk-ant- / AIza / sk-or- / sk- / 智谱密钥…", text: $apiKeyInput)
+            HStack(spacing: 8) {
+                Group {
+                    if revealApiKey {
+                        TextField("支持 sk-ant- / AIza / sk-or- / sk- / 智谱密钥…", text: $apiKeyInput)
+                    } else {
+                        SecureField("支持 sk-ant- / AIza / sk-or- / sk- / 智谱密钥…", text: $apiKeyInput)
+                    }
+                }
                 .textFieldStyle(.roundedBorder)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 #endif
+                .accessibilityLabel("API Key 输入框")
+                .accessibilityHint("粘贴或输入厂商 API Key，系统将自动识别厂商与默认模型")
+
+                if !apiKeyInput.isEmpty {
+                    Button {
+                        apiKeyInput = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(
+                                width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                                height: iPhoneDuoChromeMetrics.findControlButtonSide
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空 API Key 输入")
+                }
+
+                Button {
+                    revealApiKey.toggle()
+                } label: {
+                    Image(systemName: revealApiKey ? "eye.slash" : "eye")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                            height: iPhoneDuoChromeMetrics.findControlButtonSide
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(revealApiKey ? "隐藏密钥明文" : "显示密钥明文")
+            }
+
+            if let warn = normalizedKey.warningMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: normalizedKey.canSubmit ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(warningColor)
+                    Text(warn)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(warningColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             if let det = detection {
                 HStack(spacing: 8) {
@@ -689,30 +806,47 @@ struct OnboardingWizardView: View {
     }
 
     private var quickVendorPickerCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("支持的常见密钥前缀")
+        let quickPresets: [(label: String, candidate: APIKeySmartDetector.ProviderCandidate)] = [
+            ("sk-ant- · Anthropic", APIKeySmartDetector.anthropicCandidate),
+            ("AIza · Gemini", APIKeySmartDetector.geminiCandidate),
+            ("sk-or- · OpenRouter", APIKeySmartDetector.openRouterCandidate),
+            ("sk- · DeepSeek", APIKeySmartDetector.deepSeekCandidate),
+            ("sk- · OpenAI", APIKeySmartDetector.openAICandidate),
+            ("hex.secret · 智谱 GLM", APIKeySmartDetector.glmCandidate)
+        ]
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("也可先点选常用厂商预设，再粘贴对应密钥")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
             WrappingHStack(horizontalSpacing: 8, verticalSpacing: 8) {
-                prefixChip("sk-ant- → Anthropic")
-                prefixChip("AIza → Gemini")
-                prefixChip("sk-or- → OpenRouter")
-                prefixChip("sk- → OpenAI / DeepSeek / 通义 / Kimi")
-                prefixChip("hex.secret → 智谱 GLM")
+                ForEach(quickPresets, id: \.candidate.id) { item in
+                    Button {
+                        applyCandidate(item.candidate)
+                        manualVendorSelected = true
+                    } label: {
+                        Text(item.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #endif
+                            .background(Color.platformControlBackground.opacity(0.85), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 1)
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("预选厂商：\(item.candidate.displayName)")
+                    .accessibilityHint("预填 \(item.candidate.displayName) 的接口地址与推荐模型")
+                }
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.platformControlBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func prefixChip(_ text: String) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Color.platformControlBackground.opacity(0.8), in: Capsule())
     }
 
     private var appleOnDeviceCard: some View {
@@ -832,6 +966,47 @@ struct OnboardingWizardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+                .accessibilityHint("关闭配置向导并返回对话页")
+
+                if viewModel != nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("或直接一拍发出首问")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(OnboardingKeyValidationPolicy.quickStarterPrompts, id: \.self) { prompt in
+                                    Button {
+                                        launchStageQuestion(prompt)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "sparkles")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(tint)
+                                            Text(prompt)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        #if os(iOS)
+                                        .frame(minHeight: 44)
+                                        #endif
+                                        .background(tint.opacity(0.10), in: Capsule())
+                                        .overlay {
+                                            Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("发送推荐首问：\(prompt)")
+                                    .accessibilityHint("关闭向导并立即向已启用模型提问")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
 
                 Button {
                     prepareForNextProvider()
@@ -869,7 +1044,7 @@ struct OnboardingWizardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(tint)
-                .disabled(isTesting || apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isTesting || !normalizedKey.canSubmit)
             }
         }
     }
@@ -900,11 +1075,11 @@ struct OnboardingWizardView: View {
     private func pasteFromClipboard() {
         #if os(macOS)
         if let str = NSPasteboard.general.string(forType: .string) {
-            apiKeyInput = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            apiKeyInput = OnboardingKeyValidationPolicy.normalize(str).cleanedKey
         }
         #else
         if let str = UIPasteboard.general.string {
-            apiKeyInput = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            apiKeyInput = OnboardingKeyValidationPolicy.normalize(str).cleanedKey
         }
         #endif
     }
@@ -940,8 +1115,8 @@ struct OnboardingWizardView: View {
     }
 
     private func saveTestAndEnable() {
-        let trimmedKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { return }
+        let trimmedKey = normalizedKey.cleanedKey
+        guard normalizedKey.canSubmit, !trimmedKey.isEmpty else { return }
 
         errorMessage = nil
         statusMessage = nil

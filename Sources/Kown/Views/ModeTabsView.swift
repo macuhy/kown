@@ -109,6 +109,34 @@ enum DuoModeTabPagination {
     }
 }
 
+/// 模式切换标签的 VoiceOver 无障碍语义与切换确认文案构造器（纯函数，便于单元测试覆盖）。
+enum DuoModeTabAccessibility {
+    static func label(for mode: ConversationMode) -> String {
+        mode.localizedDisplayName
+    }
+
+    static func value(isActive: Bool) -> String {
+        isActive ? "当前模式" : "未选中"
+    }
+
+    static func hint(for mode: ConversationMode, isActive: Bool, hasActiveTurns: Bool) -> String {
+        if isActive {
+            return "当前正在使用\(mode.localizedDisplayName)模式，\(mode.kownModeDescription)"
+        }
+        if hasActiveTurns {
+            return "切换到\(mode.localizedDisplayName)模式将新建会话，\(mode.kownModeDescription)"
+        }
+        return "切换到\(mode.localizedDisplayName)模式，\(mode.kownModeDescription)"
+    }
+
+    static func switchConfirmationMessage(for target: ConversationMode?) -> String {
+        guard let target else {
+            return "当前会话已有问答记录，切换模式会新建一个会话。"
+        }
+        return "当前会话已有问答记录，切到 \(target.localizedDisplayName) 模式会新建一个会话（\(target.kownModeDescription)）。"
+    }
+}
+
 struct ModeTabsView: View {
     @Bindable var viewModel: AppViewModel
     /// 父视图量到的模式条可用宽度。大于 0 时以它为准，避免只量到图标内容宽度后一直不显示文字。
@@ -206,7 +234,7 @@ struct ModeTabsView: View {
             }
             Button("取消", role: .cancel) { pendingMode = nil }
         } message: {
-            Text("当前会话已有问答记录，切到 \(pendingMode?.localizedDisplayName ?? "") 模式会新建一个会话。")
+            Text(DuoModeTabAccessibility.switchConfirmationMessage(for: pendingMode))
         }
         .kownEraseToAnyView()
     }
@@ -475,10 +503,17 @@ struct ModeTabsView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(mode.localizedDisplayName)
-        .accessibilityLabel(mode.localizedDisplayName)
-        .accessibilityValue(isActive ? "当前模式" : "未选中")
-        .accessibilityHint(isActive ? "已选择" : "切换到此模式")
+        .help("\(mode.localizedDisplayName) · \(mode.kownModeDescription)")
+        .accessibilityLabel(DuoModeTabAccessibility.label(for: mode))
+        .accessibilityValue(DuoModeTabAccessibility.value(isActive: isActive))
+        .accessibilityHint(
+            DuoModeTabAccessibility.hint(
+                for: mode,
+                isActive: isActive,
+                hasActiveTurns: viewModel.activeConversationHasTurns
+            )
+        )
+        .kownEraseToAnyView()
     }
 
     private var tabFont: Font {
