@@ -56,12 +56,20 @@ enum Platform {
         #endif
     }
 
-    /// 在系统资源管理器里展示 URL(macOS = Finder;iOS 无对应,降级为 open url)。
+    /// 在系统资源管理器里展示 URL(macOS = Finder;iOS 文件 URL 走锚点系统分享面板，网页 URL 走系统打开)。
     static func revealInExplorer(_ url: URL) {
         #if os(macOS)
         NSWorkspace.shared.activateFileViewerSelecting([url])
         #else
-        UIApplication.shared.open(url)
+        if url.isFileURL {
+            Task { @MainActor in
+                DuoAnchoredSharePresenter.present(items: [url], from: nil as UIView?)
+            }
+        } else {
+            Task { @MainActor in
+                UIApplication.shared.open(url)
+            }
+        }
         #endif
     }
 

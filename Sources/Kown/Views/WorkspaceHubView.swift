@@ -395,6 +395,19 @@ enum WorkspaceHubTool: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
+    /// 快捷社媒工坊对应的 `SocialWorkshopSlot`（`socialMediaHub` 为总控台本身，返回 nil）。
+    var mappedSocialWorkshopSlot: SocialWorkshopSlot? {
+        switch self {
+        case .socialXhsCarousel:       return .xhsCarousel
+        case .socialWechatStudio:      return .wechatMoments
+        case .socialThreadComposer:    return .xThreadWeibo
+        case .socialVideoTeleprompter: return .videoTeleprompter
+        case .socialAudiogramQuote:    return .podcastAudiogram
+        case .socialHotTopicRadar:     return .hotTopicRadar
+        default:                       return nil
+        }
+    }
+
     /// 关键词检索匹配（支持中英文标题、分类与社媒别名）。
     func matches(query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -441,6 +454,15 @@ enum WorkspaceHubChromePolicy {
         guard let slot else { return "hub-social-\(conv)" }
         return "hub-social-slot-\(slot.rawValue)-\(conv)"
     }
+
+    /// 7.6" 内屏书本展开态（951×669 纵向物理折痕）且未选中社媒子工坊时，启用「左目录 + 24pt 折痕槽 + 右工具」50/50 双栏；
+    /// 选中社媒子工坊时自动交还整幅 951pt 双屏给子工坊的 50/50 预览+编辑双栏。
+    static func usesDuoInnerSplitLayout(
+        context: iPhoneDuoLayoutContext,
+        selectedTool: WorkspaceHubTool
+    ) -> Bool {
+        context.posture == .innerUnfolded && context.hasVerticalHinge && !selectedTool.isSocialStudioTool
+    }
 }
 
 /// 独立一级「AI 工作台中心（Workspace Hub）」。
@@ -453,6 +475,8 @@ struct WorkspaceHubView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
     @State private var selectedSection: WorkspaceHubSection
     @State private var selectedTool: WorkspaceHubTool
     @State private var toolSearchQuery: String = ""
@@ -465,6 +489,8 @@ struct WorkspaceHubView: View {
     @State private var safeShareSanitizeEnabled: Bool = ExportSanitizer.isDefaultEnabled
     @State private var battleBlindDefault: Bool = true
     @State private var expandsSocialHubChrome = false
+    @State private var hubBodyFrameInGlobal: CGRect = .zero
+    @State private var podcastShareAnchor = DuoShareAnchorBox()
     @ObservedObject private var podcastController = PodcastPlayerController.shared
 
     init(
@@ -495,6 +521,7 @@ struct WorkspaceHubView: View {
             mobileLayout
                 .navigationTitle("AI 工作台中心")
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbar(usesCompactSocialChrome ? .hidden : .visible, for: .navigationBar)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("完成") { dismiss() }
@@ -753,26 +780,181 @@ struct WorkspaceHubView: View {
 
     #if os(iOS)
     private var mobileLayout: some View {
-        VStack(spacing: 0) {
-            if usesCompactSocialChrome {
-                compactSocialChromeBar
+        let usesInnerSplit = WorkspaceHubChromePolicy.usesDuoInnerSplitLayout(
+            context: duoContext,
+            selectedTool: selectedTool
+        )
+        return Group {
+            if usesInnerSplit {
+                duoInnerVerticalHingeSplitLayout
             } else {
-                mobileFullChrome
-            }
+                VStack(spacing: 0) {
+                    if usesCompactSocialChrome {
+                        compactSocialChromeBar
+                    } else {
+                        mobileFullChrome
+                    }
 
-            Divider()
+                    Divider()
+
+                    toolContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .kownSocialReclaimOuterStatusColumn()
+                }
+                .kownEraseToAnyView()
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
+            if frame.width > 100, frame.height > 100,
+               abs(hubBodyFrameInGlobal.width - frame.width) > 1
+                || abs(hubBodyFrameInGlobal.height - frame.height) > 1
+                || abs(hubBodyFrameInGlobal.minX - frame.minX) > 1 {
+                hubBodyFrameInGlobal = frame
+            }
+        }
+        .kownSocialFullBleedWindowBackground()
+    }
+
+    /// 7.6" 内屏书本展开态（951×669 竖折痕）：左目录列表 + 24pt 物理折痕安全槽 + 右工具内容，零卡片压折痕。
+    private var duoInnerVerticalHingeSplitLayout: some View {
+        let effectiveFrame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: hubBodyFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        let splitMode = SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: effectiveFrame
+        )
+        let panes: (left: CGFloat, gutter: CGFloat, right: CGFloat) = {
+            if case .verticalHingeSideBySide(let l, let g, let r) = splitMode {
+                return (l, g, r)
+            }
+            let fallback = iPhoneDuoLayoutContext.duoWorkbenchPaneWidths(
+                totalWidth: max(600, effectiveFrame.width),
+                hingeGutter: iPhoneDuoSpec.innerHingeSafeGutter
+            )
+            return (fallback.chatWidth, iPhoneDuoSpec.innerHingeSafeGutter, fallback.workbenchWidth)
+        }()
+
+        return HStack(spacing: 0) {
+            duoInnerDirectoryPane
+                .frame(width: panes.left)
+                .background(.ultraThinMaterial)
+                .kownEraseToAnyView()
+
+            DuoHingeGutterDivider(width: panes.gutter, axis: .verticalCrease)
 
             toolContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: panes.right)
+                .frame(maxHeight: .infinity)
+                .background(Color.platformWindowBackground)
+                .kownEraseToAnyView()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
     }
 
-    /// 选中内嵌社媒工坊时的紧凑单行工具栏：展开按钮 + 社媒工坊快切胶囊，释放 200pt+ 编辑空间。
+    private var duoInnerDirectoryPane: some View {
+        let visibleSections = WorkspaceHubSection.allCases.compactMap { section -> (WorkspaceHubSection, [WorkspaceHubTool])? in
+            let tools = WorkspaceHubTool.filteredTools(in: section, query: toolSearchQuery)
+            return tools.isEmpty ? nil : (section, tools)
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            contextBanner
+            hubSearchField
+            flagshipQuickLaunchStrip
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if visibleSections.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("未找到匹配的工作台工具")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Button("清空搜索") { toolSearchQuery = "" }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                    } else {
+                        ForEach(visibleSections, id: \.0.id) { section, tools in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: section.symbol)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(section.tint)
+                                    Text(section.title)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 4)
+                                    Text("\(tools.count)")
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 6)
+
+                                ForEach(tools) { tool in
+                                    let active = selectedTool == tool
+                                    Button {
+                                        selectedSection = section
+                                        selectedTool = tool
+                                        if tool.isSocialStudioTool {
+                                            expandsSocialHubChrome = false
+                                        }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: tool.symbol)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(active ? .white : section.tint)
+                                                .frame(width: 24, height: 24)
+                                                .background(active ? section.tint : section.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            Text(tool.title)
+                                                .font(.callout.weight(active ? .semibold : .regular))
+                                                .foregroundStyle(active ? .primary : .secondary)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .frame(minHeight: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                                        .background(active ? section.tint.opacity(colorScheme == .dark ? 0.22 : 0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("切换到\(tool.title)")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .kownEraseToAnyView()
+    }
+
+    /// 选中内嵌社媒工坊时的紧凑单行工具栏：关闭工作台 + 展开目录 + 社媒工坊快切胶囊 + 独立弹窗入口，消除 3~4 层叠栈 Chrome。
     private var compactSocialChromeBar: some View {
         let socialTools = WorkspaceHubTool.allCases.filter(\.isSocialStudioTool)
         return HStack(spacing: 6) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: iPhoneDuoChromeMetrics.minimumTouchTarget, height: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                    .background(Color.platformControlBackground.opacity(0.75), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭 AI 工作台中心")
+
             socialChromeToggleButton(compact: true)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(socialTools) { tool in
@@ -791,6 +973,32 @@ struct WorkspaceHubView: View {
                         .accessibilityLabel("切换到\(tool.title)")
                     }
                 }
+            }
+
+            if let slot = selectedTool.mappedSocialWorkshopSlot {
+                Menu {
+                    Button {
+                        activeSocialRequest = SocialStudioTurnRequest(
+                            conversation: viewModel.selectedConversation,
+                            initialWorkshop: slot
+                        )
+                    } label: {
+                        Label("独立弹窗打开", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    Button {
+                        selectedTool = .socialMediaHub
+                    } label: {
+                        Label("返回全部 9 大工坊", systemImage: "megaphone.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: iPhoneDuoChromeMetrics.minimumTouchTarget, height: iPhoneDuoChromeMetrics.minimumTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更多工坊视图选项")
             }
         }
         .padding(.horizontal, 10)
@@ -1470,13 +1678,28 @@ struct WorkspaceHubView: View {
                                 }
                                 Spacer(minLength: 0)
                                 Button {
-                                    Platform.revealInExplorer(PodcastStudioService.audioURL(for: ep))
+                                    let audioURL = PodcastStudioService.audioURL(for: ep)
+                                    #if os(iOS)
+                                    DuoAnchoredSharePresenter.present(
+                                        items: [audioURL],
+                                        from: podcastShareAnchor,
+                                        hingeRectInWindow: duoViewport.hingeRectInViewport
+                                    )
+                                    #else
+                                    Platform.revealInExplorer(audioURL)
+                                    #endif
                                 } label: {
+                                    #if os(iOS)
+                                    Label("分享 .m4a", systemImage: "square.and.arrow.up")
+                                        .font(.caption.weight(.semibold))
+                                    #else
                                     Label("导出 .m4a", systemImage: "folder")
                                         .font(.caption.weight(.semibold))
+                                    #endif
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                                .kownDuoShareAnchor(podcastShareAnchor)
                             }
                             .padding(10)
                             .background(Color.platformControlBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1653,6 +1876,21 @@ struct WorkspaceHubView: View {
 
     private func socialShortcutToolView(slot: SocialWorkshopSlot, ctx: WorkspaceHubContext) -> AnyView {
         let snapshot = SocialStudioContextSnapshot.build(from: viewModel)
+        #if os(iOS)
+        return SocialStudioWorkshopContainer(
+            slot: slot,
+            context: snapshot,
+            onLaunchInCouncil: { prompt in
+                launchStageQuestion(prompt)
+            },
+            onDismiss: {
+                selectedTool = .socialMediaHub
+            }
+        )
+        .environment(\.socialWorkshopChromeHost, .workspaceHubEmbedded)
+        .id(WorkspaceHubChromePolicy.embeddedSocialWorkshopIdentity(slot: slot, conversationID: ctx.conversationID))
+        .kownEraseToAnyView()
+        #else
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Label(slot.title, systemImage: slot.symbol)
@@ -1696,9 +1934,11 @@ struct WorkspaceHubView: View {
                     selectedTool = .socialMediaHub
                 }
             )
+            .environment(\.socialWorkshopChromeHost, .workspaceHubEmbedded)
             .id(WorkspaceHubChromePolicy.embeddedSocialWorkshopIdentity(slot: slot, conversationID: ctx.conversationID))
         }
         .kownEraseToAnyView()
+        #endif
     }
 
     private func launchStageQuestion(_ question: String) {

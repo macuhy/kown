@@ -1071,6 +1071,20 @@ struct SocialQuoteStudioLayoutPolicy: Equatable, Sendable {
             )
         }
     }
+
+    /// 折痕轴向感知分屏：951×669 严格 50/50 避让 24pt 竖折痕，669×951 上下 24pt 横折痕分屏。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect
+    ) -> SocialWorkshopSplitMode {
+        SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: context,
+            viewport: viewport,
+            containerFrameInGlobal: containerFrameInGlobal,
+            desktopInspectorWidth: 388
+        )
+    }
 }
 
 /// 金句画报与 1080p MP4 动态声波短视频工坊主视图。
@@ -1083,6 +1097,8 @@ struct SocialQuoteAndAudiogramView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.duoLayoutContext) private var duoLayout
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
 
     @State private var activeTab: SocialQuoteStudioTab = .quotePoster
     @State private var highlights: [SocialQuoteHighlight]
@@ -1112,16 +1128,14 @@ struct SocialQuoteAndAudiogramView: View {
     @State private var showNotesPlatform: SocialShowNotesPlatform = .xiaoyuzhou
 
     // 预览舞台自适应与反馈
-    @State private var previewStageWidth: CGFloat = 400
+    @State private var previewStageWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
     // 外屏紧凑单列「看预览也能打字」：软键盘弹起或手动收起时预览缩为顶部迷你横条
     @State private var isSoftKeyboardVisible = false
     @State private var userCollapsedPreview = false
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
-
-    #if os(iOS)
-    @State private var shareSheetPayload: SocialShareActivityPayload?
-    #endif
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     // MARK: - 多种便捷初始化入口
 
@@ -1280,14 +1294,46 @@ struct SocialQuoteAndAudiogramView: View {
             .kownEraseToAnyView()
     }
 
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoLayout
+        )
+        return SocialQuoteStudioLayoutPolicy.resolveSplitMode(
+            context: duoLayout,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame
+        )
+    }
+
     private var rootContainer: AnyView {
         let base = VStack(spacing: 0) {
             studioHeader
             Divider()
             mainContentBody
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
+            if isExportingMP4, let progress = exportProgress {
+                Divider()
+                mp4ExportProgressCard(progress)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+            }
             Divider()
             studioFooterBar
         }
+        .kownSocialFullBleedWindowBackground()
         .kownTrackSoftKeyboard(isVisible: $isSoftKeyboardVisible)
 
         #if os(macOS)
@@ -1303,9 +1349,6 @@ struct SocialQuoteAndAudiogramView: View {
         return base
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
-            .sheet(item: $shareSheetPayload) { item in
-                SocialShareActivitySheet(activityItems: item.items)
-            }
             .kownEraseToAnyView()
         #endif
     }
@@ -1314,39 +1357,44 @@ struct SocialQuoteAndAudiogramView: View {
 
     private var studioHeader: AnyView {
         let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
+        let embeddedHost = chromeHost.isEmbedded
+        let showHeaderTabs = !resolvedSplitMode.isSingleColumn
         return HStack(spacing: 10) {
             headerIconBadge
             headerTitleStack
             Spacer(minLength: 6)
-            if layoutPolicy.isSplitLayout {
+            if showHeaderTabs {
                 studioTabPicker
                     .frame(maxWidth: 320)
                     .kownEraseToAnyView()
             }
-            Button {
-                exportTask?.cancel()
-                SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
-            } label: {
-                Text("完成")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: btnHeight)
+            if !embeddedHost {
+                Button {
+                    exportTask?.cancel()
+                    SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
+                } label: {
+                    Text("完成")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: btnHeight)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("完成并关闭金句画报与声波短视频工坊")
+                .kownEraseToAnyView()
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .fixedSize()
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("完成并关闭金句画报与声波短视频工坊")
-            .kownEraseToAnyView()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, embeddedHost ? 6 : 10)
         .background(.bar)
         .kownEraseToAnyView()
     }
 
     private var headerIconBadge: AnyView {
-        ZStack {
+        let embeddedHost = chromeHost.isEmbedded
+        return ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
                     LinearGradient(
@@ -1356,23 +1404,26 @@ struct SocialQuoteAndAudiogramView: View {
                     )
                 )
             Image(systemName: "waveform.and.magnifyingglass")
-                .font(.system(size: 14, weight: .bold))
+                .font(.system(size: embeddedHost ? 12 : 14, weight: .bold))
                 .foregroundStyle(.white)
         }
-        .frame(width: 34, height: 34)
+        .frame(width: embeddedHost ? 28 : 34, height: embeddedHost ? 28 : 34)
         .kownEraseToAnyView()
     }
 
     private var headerTitleStack: AnyView {
-        VStack(alignment: .leading, spacing: 2) {
+        let embeddedHost = chromeHost.isEmbedded
+        return VStack(alignment: .leading, spacing: 2) {
             Text("金句画报 & 声波短视频工坊")
-                .font(.system(.headline, design: .rounded).weight(.bold))
+                .font(.system(embeddedHost ? .subheadline : .headline, design: .rounded).weight(.bold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.84)
-            Text("5 款画报模板 · 3× PNG · 1080p MP4 · 播客 Show Notes")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if !embeddedHost {
+                Text("5 款画报模板 · 3× PNG · 1080p MP4 · 播客 Show Notes")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .kownEraseToAnyView()
     }
@@ -1388,64 +1439,85 @@ struct SocialQuoteAndAudiogramView: View {
         .kownEraseToAnyView()
     }
 
-    // MARK: - 主体区域（Duo 7.6" 双栏避让折痕 / 桌面双栏 / 5.4" 外屏单列）
+    // MARK: - 主体区域（Duo 7.6" 折痕轴向双栏 / 桌面双栏 / 5.4" 外屏单列）
 
     private var mainContentBody: AnyView {
-        let policy = layoutPolicy
         if activeTab == .showNotes {
             return showNotesWorkbench.kownEraseToAnyView()
         }
-        if policy.isSplitLayout {
-            return splitWorkbench(policy: policy).kownEraseToAnyView()
+        let mode = resolvedSplitMode
+        if mode.isSingleColumn {
+            return compactSingleColumnWorkbench.kownEraseToAnyView()
         }
-        return compactSingleColumnWorkbench.kownEraseToAnyView()
+        return multiPaneWorkbench(splitMode: mode)
     }
 
-    private func splitWorkbench(policy: SocialQuoteStudioLayoutPolicy) -> AnyView {
-        HStack(spacing: 0) {
+    private func multiPaneWorkbench(splitMode: SocialWorkshopSplitMode) -> AnyView {
+        let isHorizontalCrease = splitMode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
+
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = splitMode { return w }
+            return nil
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = splitMode { return h }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
+            }
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = splitMode { return h }
+            return nil
+        }()
+
+        return stackLayout {
             previewStagePane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: leftW, height: upperH)
+                .frame(
+                    maxWidth: leftW == nil ? .infinity : nil,
+                    maxHeight: upperH == nil ? .infinity : nil
+                )
                 .kownEraseToAnyView()
 
-            if policy.posture == .innerUnfolded {
-                hingeGutterSpacer(width: policy.hingeGutter)
-            } else {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
                 Divider()
+            case .singleColumn:
+                EmptyView()
             }
 
-            inspectorScrollPane(width: policy.inspectorWidth)
+            ScrollView {
+                inspectorControlsContent
+                    .padding(16)
+                    .kownEraseToAnyView()
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .frame(width: rightW, height: lowerH)
+            .frame(
+                maxWidth: rightW == nil ? .infinity : nil,
+                maxHeight: lowerH == nil ? .infinity : nil
+            )
+            .background(Color.platformWindowBackground)
+            .kownEraseToAnyView()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
     }
 
-    private func hingeGutterSpacer(width: CGFloat) -> AnyView {
-        ZStack {
-            Color.platformWindowBackground
-            Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(width: 1)
-        }
-        .frame(width: width)
-        .kownEraseToAnyView()
-    }
-
-    private func inspectorScrollPane(width: CGFloat?) -> AnyView {
-        let scroll = ScrollView {
-            inspectorControlsContent
-                .padding(16)
-                .kownEraseToAnyView()
-        }
-        .kownSocialScrollKeyboardDismiss()
-        .background(Color.platformWindowBackground)
-        .kownEraseToAnyView()
-
-        if let fixedWidth = width {
-            return scroll.frame(width: fixedWidth).kownEraseToAnyView()
-        }
-        return scroll.frame(maxWidth: .infinity, maxHeight: .infinity).kownEraseToAnyView()
-    }
-
-    /// 外屏紧凑单列：预览条 / 大预览均为可选分支，键盘弹起切换时调参区身份稳定、不丢输入焦点。
+    /// 外屏紧凑单列：预览条 / 大预览均为可选分支，键盘弹起切换时调参区身份稳定、不丢输入焦点；
+    /// 补齐 `.onGeometryChange` 实时测量舞台宽度 + `.reclaimsStatusColumn()` 回收右侧 84pt 状态列。
     private var compactSingleColumnWorkbench: AnyView {
         let collapsed = SocialWorkshopPreviewStripSpec.isCollapsed(
             usesCompactLayout: true,
@@ -1478,7 +1550,15 @@ struct SocialQuoteAndAudiogramView: View {
                 .kownEraseToAnyView()
             }
             .kownSocialScrollKeyboardDismiss()
-            .background(Color.platformWindowBackground)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                if newWidth > 120, abs(previewStageWidth - newWidth) > 1 {
+                    previewStageWidth = newWidth
+                }
+            }
+            .kownSocialReclaimOuterStatusColumn()
+            .background(Color.platformWindowBackground, ignoresSafeAreaEdges: .all)
         }
         .animation(.easeInOut(duration: 0.22), value: collapsed)
         .kownEraseToAnyView()
@@ -1488,7 +1568,8 @@ struct SocialQuoteAndAudiogramView: View {
     private var quoteMiniPreviewStrip: AnyView {
         let payload = currentPosterPayload
         let canvas = payload.aspectRatio.canvasPointSize
-        let scale = SocialWorkshopPreviewStripSpec.thumbnailScale(canvasSize: canvas)
+        let thumbMaxH = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight(keyboardVisible: isSoftKeyboardVisible)
+        let scale = SocialWorkshopPreviewStripSpec.thumbnailScale(canvasSize: canvas, maxHeight: thumbMaxH)
         let thumbnail = SocialQuotePosterCanvasView(
             payload: payload,
             animationPhase: 0,
@@ -1501,7 +1582,8 @@ struct SocialQuoteAndAudiogramView: View {
             thumbnail: thumbnail,
             title: "实时预览 · \(selectedStyle.displayName)",
             subtitle: isSoftKeyboardVisible ? "边打字边看效果，收起键盘恢复大图" : "已收起预览，点右侧按钮恢复大图",
-            tint: Color(red: 0.90, green: 0.44, blue: 0.24)
+            tint: Color(red: 0.90, green: 0.44, blue: 0.24),
+            isKeyboardCompact: isSoftKeyboardVisible
         ) {
             withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
         }
@@ -1537,6 +1619,7 @@ struct SocialQuoteAndAudiogramView: View {
             startPoint: .top,
             endPoint: .bottom
         )
+        .ignoresSafeArea()
         .kownEraseToAnyView()
     }
 
@@ -1575,8 +1658,10 @@ struct SocialQuoteAndAudiogramView: View {
     private var liveFittedPosterPreview: AnyView {
         let payload = currentPosterPayload
         let canvasSize = payload.aspectRatio.canvasPointSize
-        let maxW = max(240, min(420, previewStageWidth - 36))
-        let maxH: CGFloat = duoLayout.isOuterCompact ? 420 : 540
+        let effectiveStageW = previewStageWidth > 120 ? previewStageWidth : duoLayout.containerSize.width
+        let horizontalReserve = layoutPolicy.stageHorizontalPadding * 2 + 8
+        let maxW = max(200, min(420, effectiveStageW - horizontalReserve))
+        let maxH: CGFloat = duoLayout.isOuterCompact ? 420 : (resolvedSplitMode.isHorizontalHingeSplit ? 340 : 540)
         let scale = min(1.0, min(maxW / canvasSize.width, maxH / canvasSize.height))
         let isAnimated = activeTab == .audiogramVideo && isAnimatingPreview
 
@@ -1607,28 +1692,39 @@ struct SocialQuoteAndAudiogramView: View {
     }
 
     private var audiogramPreviewTransportBar: AnyView {
-        HStack(spacing: 10) {
-            Button {
-                isAnimatingPreview.toggle()
-            } label: {
-                Label(
-                    isAnimatingPreview ? "暂停声波动画" : "播放声波动画",
-                    systemImage: isAnimatingPreview ? "pause.circle.fill" : "play.circle.fill"
-                )
-                .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .kownEraseToAnyView()
-
-            Spacer()
-
+        let playBtn = Button {
+            isAnimatingPreview.toggle()
+        } label: {
             Label(
-                sourceAudioURL != nil ? "已挂载播客本地音轨" : "静音演示轨（可直接出片）",
-                systemImage: sourceAudioURL != nil ? "waveform" : "speaker.slash"
+                isAnimatingPreview ? "暂停声波动画" : "播放声波动画",
+                systemImage: isAnimatingPreview ? "pause.circle.fill" : "play.circle.fill"
             )
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
+            .font(.caption.weight(.semibold))
+            .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .kownEraseToAnyView()
+
+        let audioLabel = Label(
+            sourceAudioURL != nil ? "已挂载播客本地音轨" : "静音演示轨（可直接出片）",
+            systemImage: sourceAudioURL != nil ? "waveform" : "speaker.slash"
+        )
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .kownEraseToAnyView()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                playBtn
+                Spacer()
+                audioLabel
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                playBtn
+                audioLabel
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -1892,10 +1988,6 @@ struct SocialQuoteAndAudiogramView: View {
                     .disabled(isExportingMP4)
             }
             .kownEraseToAnyView()
-
-            if isExportingMP4, let progress = exportProgress {
-                mp4ExportProgressCard(progress)
-            }
         }
         .padding(12)
         .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1919,12 +2011,15 @@ struct SocialQuoteAndAudiogramView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("取消导出", role: .destructive) {
+                Button(role: .destructive) {
                     cancelMP4Export()
+                } label: {
+                    Text("取消导出")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
                 }
-                .font(.caption.weight(.semibold))
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
             }
         }
         .padding(10)
@@ -1948,12 +2043,19 @@ struct SocialQuoteAndAudiogramView: View {
         let doc = currentShowNotesDocument
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !layoutPolicy.isSplitLayout {
+                if resolvedSplitMode.isSingleColumn {
                     studioTabPicker
                 }
-                HStack(spacing: 10) {
-                    ForEach(SocialShowNotesPlatform.allCases) { platform in
-                        showNotesPlatformButton(platform)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        ForEach(SocialShowNotesPlatform.allCases) { platform in
+                            showNotesPlatformButton(platform)
+                        }
+                    }
+                    VStack(spacing: 8) {
+                        ForEach(SocialShowNotesPlatform.allCases) { platform in
+                            showNotesPlatformButton(platform)
+                        }
                     }
                 }
                 .kownEraseToAnyView()
@@ -1991,7 +2093,8 @@ struct SocialQuoteAndAudiogramView: View {
             .padding(16)
             .kownEraseToAnyView()
         }
-        .background(Color.platformWindowBackground)
+        .kownSocialReclaimOuterStatusColumn()
+        .background(Color.platformWindowBackground, ignoresSafeAreaEdges: .all)
         .kownEraseToAnyView()
     }
 
@@ -2082,6 +2185,7 @@ struct SocialQuoteAndAudiogramView: View {
                         .font(.subheadline.weight(.bold))
                 }
                 .buttonStyle(.borderedProminent)
+                .kownDuoShareAnchor(shareAnchor)
             }
             .kownEraseToAnyView()
 
@@ -2101,6 +2205,7 @@ struct SocialQuoteAndAudiogramView: View {
                                 .font(.subheadline.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
+                        .kownDuoShareAnchor(shareAnchor)
                     }
                     Button {
                         startMP4Export()
@@ -2109,6 +2214,7 @@ struct SocialQuoteAndAudiogramView: View {
                             .font(.subheadline.weight(.bold))
                     }
                     .buttonStyle(.borderedProminent)
+                    .kownDuoShareAnchor(shareAnchor)
                 }
             }
             .kownEraseToAnyView()
@@ -2189,7 +2295,12 @@ struct SocialQuoteAndAudiogramView: View {
         if let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) {
             items = [image, fileURL]
         }
-        shareSheetPayload = SocialShareActivityPayload(items: items)
+        DuoAnchoredSharePresenter.present(
+            items: items,
+            from: shareAnchor,
+            hingeRectInWindow: duoViewport.hingeRectInViewport,
+            cleanupURLs: [fileURL]
+        )
         #endif
     }
 
@@ -2239,7 +2350,11 @@ struct SocialQuoteAndAudiogramView: View {
                         isError: false
                     )
                     #if os(iOS)
-                    self.shareSheetPayload = SocialShareActivityPayload(items: [result.outputURL])
+                    DuoAnchoredSharePresenter.present(
+                        items: [result.outputURL],
+                        from: self.shareAnchor,
+                        hingeRectInWindow: self.duoViewport.hingeRectInViewport
+                    )
                     #endif
                 }
             } catch is CancellationError {
@@ -2267,7 +2382,11 @@ struct SocialQuoteAndAudiogramView: View {
         #if os(macOS)
         Platform.revealInExplorer(url)
         #else
-        shareSheetPayload = SocialShareActivityPayload(items: [url])
+        DuoAnchoredSharePresenter.present(
+            items: [url],
+            from: shareAnchor,
+            hingeRectInWindow: duoViewport.hingeRectInViewport
+        )
         #endif
     }
 
@@ -2283,20 +2402,3 @@ struct SocialQuoteAndAudiogramView: View {
             .kownEraseToAnyView()
     }
 }
-
-#if os(iOS)
-private struct SocialShareActivityPayload: Identifiable {
-    let id = UUID()
-    let items: [Any]
-}
-
-private struct SocialShareActivitySheet: UIViewControllerRepresentable {
-    let activityItems: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-#endif

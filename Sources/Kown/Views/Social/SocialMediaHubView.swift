@@ -205,6 +205,20 @@ enum SocialMediaHubLayoutPolicy {
             return (left, gutter, right)
         }
     }
+
+    /// 统一折痕轴向决策：951×669 左右双栏避让 24pt 竖折痕，669×951 上下分屏避让 24pt 横折痕，外屏单列。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect
+    ) -> SocialWorkshopSplitMode {
+        SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: context,
+            viewport: viewport,
+            containerFrameInGlobal: containerFrameInGlobal,
+            desktopInspectorWidth: 420
+        )
+    }
 }
 
 /// 社媒总控台左侧/外屏分区导航页签。
@@ -284,6 +298,8 @@ struct SocialMediaHubView: View {
     var onClose: (() -> Void)? = nil
 
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
 
     @State private var activeSection: SocialMediaHubSection = .kanban
     @State private var filter: SocialPublishDraftFilter = .all
@@ -298,6 +314,8 @@ struct SocialMediaHubView: View {
     @State private var feedbackBanner: String?
     @State private var isSyncingReminders: Bool = false
     @State private var containerWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     private let hubAccent = Color(red: 0.88, green: 0.36, blue: 0.30)
 
@@ -308,18 +326,46 @@ struct SocialMediaHubView: View {
         return store.drafts.first
     }
 
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        return SocialMediaHubLayoutPolicy.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame
+        )
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let isMultiPane = !resolvedSplitMode.isSingleColumn
+        return VStack(spacing: 0) {
             topHeaderBar
             Divider()
             contentBody
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 100, abs(containerWidth - frame.width) > 1 {
+                        containerWidth = frame.width
+                    }
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
+                }
+                .kownEraseToAnyView()
         }
-        .background(Color.platformWindowBackground)
+        .kownSocialFullBleedWindowBackground()
         .onAppear(perform: bootstrapInitialState)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            containerWidth = newWidth
+        .onChange(of: isMultiPane) { _, expandedToMultiPane in
+            if expandedToMultiPane && showingCompactEditorSheet {
+                showingCompactEditorSheet = false
+            }
         }
         .sheet(isPresented: $showingCompactEditorSheet) {
             compactEditorSheetContent
@@ -350,8 +396,9 @@ struct SocialMediaHubView: View {
         .fixedSize()
         .kownEraseToAnyView()
 
+        let embeddedHost = chromeHost.isEmbedded
         let closeBtn: AnyView = {
-            guard let onClose else { return EmptyView().kownEraseToAnyView() }
+            guard !embeddedHost, let onClose else { return EmptyView().kownEraseToAnyView() }
             return Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.bold))
@@ -411,9 +458,15 @@ struct SocialMediaHubView: View {
                 exportArchiveToClipboard(format: .json)
             }
             Divider()
+            #if os(iOS)
+            Button("导出并系统分享归档包") {
+                exportArchiveBundleToDisk()
+            }
+            #else
             Button("保存 Markdown + JSON 到文档目录") {
                 exportArchiveBundleToDisk()
             }
+            #endif
         } label: {
             Label(duoContext.isOuterCompact ? "导出" : "归档导出", systemImage: "square.and.arrow.up")
                 .font(.caption.weight(.semibold))
@@ -422,26 +475,29 @@ struct SocialMediaHubView: View {
         }
         .buttonStyle(.bordered)
         .disabled(store.drafts.isEmpty)
-        .kownEraseToAnyView()
+        .kownDuoShareAnchor(shareAnchor)
     }
 
     private var headerIdentity: AnyView {
-        HStack(spacing: 10) {
+        let embeddedHost = chromeHost.isEmbedded
+        return HStack(spacing: 10) {
             Image(systemName: "megaphone.fill")
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
-                .background(hubAccent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(width: embeddedHost ? 28 : 34, height: embeddedHost ? 28 : 34)
+                .background(hubAccent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("社媒创作与排期中心")
-                    .font(.headline.weight(.bold))
+                    .font(embeddedHost ? .subheadline.weight(.bold) : .headline.weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
-                Text(headerSubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !embeddedHost {
+                    Text(headerSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .kownEraseToAnyView()
@@ -479,14 +535,11 @@ struct SocialMediaHubView: View {
     // MARK: - 形态自适应主体
 
     private var contentBody: AnyView {
-        let dualPane = SocialMediaHubLayoutPolicy.usesDualPane(
-            for: duoContext,
-            availableWidth: containerWidth
-        )
-        if dualPane {
-            return dualPaneBody
+        let mode = resolvedSplitMode
+        if mode.isSingleColumn {
+            return outerCompactBody
         }
-        return outerCompactBody
+        return multiPaneBody(splitMode: mode)
     }
 
     private var outerCompactBody: AnyView {
@@ -501,17 +554,36 @@ struct SocialMediaHubView: View {
             }
             .padding(duoContext.contentHorizontalInset)
         }
-        .kownEraseToAnyView()
+        .kownSocialReclaimOuterStatusColumn()
     }
 
-    private var dualPaneBody: AnyView {
-        let effectiveWidth = containerWidth > 0 ? containerWidth : duoContext.containerSize.width
-        let widths = SocialMediaHubLayoutPolicy.dualPaneWidths(
-            totalWidth: max(SocialMediaHubLayoutPolicy.minimumDualPaneWidth, effectiveWidth),
-            context: duoContext
-        )
+    private func multiPaneBody(splitMode: SocialWorkshopSplitMode) -> AnyView {
+        let isHorizontalCrease = splitMode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
 
-        return HStack(spacing: 0) {
+        let leftW: CGFloat? = {
+            if case .verticalHingeSideBySide(let w, _, _) = splitMode { return w }
+            return nil
+        }()
+        let upperH: CGFloat? = {
+            if case .horizontalHingeTopBottom(let h, _, _) = splitMode { return h }
+            return nil
+        }()
+        let rightW: CGFloat? = {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, _, let w): return w
+            case .desktopAsymmetric(_, let inspectorW): return inspectorW
+            case .horizontalHingeTopBottom, .singleColumn: return nil
+            }
+        }()
+        let lowerH: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let h) = splitMode { return h }
+            return nil
+        }()
+
+        return stackLayout {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     sourceContextBannerIfNeeded
@@ -520,16 +592,35 @@ struct SocialMediaHubView: View {
                 }
                 .padding(duoContext.contentHorizontalInset)
             }
-            .frame(width: widths.leftWidth)
+            .frame(width: leftW, height: upperH)
+            .frame(
+                maxWidth: leftW == nil ? .infinity : nil,
+                maxHeight: upperH == nil ? .infinity : nil
+            )
+            .kownEraseToAnyView()
 
-            centralCreaseGutter(width: widths.gutterWidth)
+            switch splitMode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
+                Divider()
+            case .singleColumn:
+                EmptyView()
+            }
 
             ScrollView {
                 rightInspectorPane
                     .padding(duoContext.contentHorizontalInset)
             }
             .kownSocialScrollKeyboardDismiss()
-            .frame(width: widths.rightWidth)
+            .frame(width: rightW, height: lowerH)
+            .frame(
+                maxWidth: rightW == nil ? .infinity : nil,
+                maxHeight: lowerH == nil ? .infinity : nil
+            )
+            .kownEraseToAnyView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
@@ -1064,7 +1155,8 @@ struct SocialMediaHubView: View {
                     .padding(14)
             }
             .kownSocialScrollKeyboardDismiss()
-            .background(Color.platformWindowBackground)
+            .kownSocialReclaimOuterStatusColumn()
+            .kownSocialFullBleedWindowBackground()
             .navigationTitle("草稿编辑与发前自检")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1175,49 +1267,84 @@ struct SocialMediaHubView: View {
         for draft: SocialPublishDraft,
         audit: SocialPrePublishAuditReport
     ) -> AnyView {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                DatePicker(
-                    "计划发布",
-                    selection: scheduleBinding(for: draft.id, fallback: audit.goldenWindow.nextRecommendedSlot),
-                    displayedComponents: [.date, .hourAndMinute]
-                )
-                .font(.caption)
+        let minTouch = iPhoneDuoChromeMetrics.findControlButtonSide
+        let datePicker = DatePicker(
+            "计划发布",
+            selection: scheduleBinding(for: draft.id, fallback: audit.goldenWindow.nextRecommendedSlot),
+            displayedComponents: [.date, .hourAndMinute]
+        )
+        .font(.caption)
+        .kownEraseToAnyView()
 
-                Button("对齐黄金窗") {
-                    store.scheduleDraft(id: draft.id, at: audit.goldenWindow.nextRecommendedSlot)
-                    feedbackBanner = "已对齐至 \(draft.platform.shortName) 下一个高活跃黄金窗"
+        let alignBtn = Button("对齐黄金窗") {
+            store.scheduleDraft(id: draft.id, at: audit.goldenWindow.nextRecommendedSlot)
+            feedbackBanner = "已对齐至 \(draft.platform.shortName) 下一个高活跃黄金窗"
+        }
+        .font(.caption2.weight(.semibold))
+        .buttonStyle(.bordered)
+        .frame(minHeight: minTouch)
+        .kownEraseToAnyView()
+
+        let copyBtn = Button {
+            Platform.copyText(draft.combinedPublishText)
+            feedbackBanner = "已复制完整发布文案到剪贴板（共 \(draft.characterCount) 字）"
+        } label: {
+            Label("复制发布正文", systemImage: "doc.on.doc")
+                .font(.caption.weight(.semibold))
+                .frame(minHeight: minTouch)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(draft.platform.hubTint)
+        .kownEraseToAnyView()
+
+        let reminderBtn = Button {
+            syncReminderAction(for: draft)
+        } label: {
+            Label(draft.reminderScheduled ? "已设系统提醒" : "写入提醒事项", systemImage: "bell.badge")
+                .font(.caption.weight(.semibold))
+                .frame(minHeight: minTouch)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isSyncingReminders)
+        .kownEraseToAnyView()
+
+        let advanceBtn: AnyView = {
+            guard let next = draft.status.nextStatus else { return EmptyView().kownEraseToAnyView() }
+            return Button {
+                _ = store.advanceDraftStatus(id: draft.id)
+            } label: {
+                Text("推进至\(next.displayName)")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: minTouch)
+            }
+            .buttonStyle(.bordered)
+            .kownEraseToAnyView()
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    datePicker
+                    alignBtn
                 }
-                .font(.caption2.weight(.semibold))
-                .buttonStyle(.bordered)
+                VStack(alignment: .leading, spacing: 6) {
+                    datePicker
+                    alignBtn
+                }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    Platform.copyText(draft.combinedPublishText)
-                    feedbackBanner = "已复制完整发布文案到剪贴板（共 \(draft.characterCount) 字）"
-                } label: {
-                    Label("复制发布正文", systemImage: "doc.on.doc")
-                        .font(.caption.weight(.semibold))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    copyBtn
+                    reminderBtn
+                    advanceBtn
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(draft.platform.hubTint)
-
-                Button {
-                    syncReminderAction(for: draft)
-                } label: {
-                    Label(draft.reminderScheduled ? "已设系统提醒" : "写入提醒事项", systemImage: "bell.badge")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .disabled(isSyncingReminders)
-
-                if let next = draft.status.nextStatus {
-                    Button("推进至\(next.displayName)") {
-                        _ = store.advanceDraftStatus(id: draft.id)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        copyBtn
+                        reminderBtn
                     }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
+                    advanceBtn
                 }
             }
         }
@@ -1507,7 +1634,17 @@ struct SocialMediaHubView: View {
                 to: dir,
                 title: packTitle
             )
+            #if os(iOS)
+            DuoAnchoredSharePresenter.present(
+                items: [written.markdownURL, written.jsonURL],
+                from: shareAnchor,
+                hingeRectInWindow: duoViewport.hingeRectInViewport
+            )
+            feedbackBanner = "已导出并调起系统分享：\(written.markdownURL.lastPathComponent) 与 \(written.jsonURL.lastPathComponent)"
+            #else
+            Platform.revealInExplorer(written.markdownURL)
             feedbackBanner = "已保存归档包至 \(written.markdownURL.lastPathComponent) 与 \(written.jsonURL.lastPathComponent)"
+            #endif
         } catch {
             feedbackBanner = "写入归档文件失败：\(error.localizedDescription)"
         }

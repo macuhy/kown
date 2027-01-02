@@ -2201,7 +2201,10 @@ struct PosterGlanceCanvasView: View {
                     }
                 }
             }
-            .frame(width: 184, alignment: .topLeading)
+            .frame(
+                width: min(184, max(144, ((metrics.canvasSize.width - metrics.outerPaddingHorizontal * 2) * 0.30).rounded())),
+                alignment: .topLeading
+            )
             .frame(maxHeight: .infinity, alignment: .topLeading)
             .kownEraseToAnyView()
 

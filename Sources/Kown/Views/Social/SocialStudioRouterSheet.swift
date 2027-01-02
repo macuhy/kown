@@ -7,6 +7,47 @@ import UIKit
 
 // MARK: - 社媒工坊跨平台 Sheet 尺寸、键盘收起与 Duo 统一规范
 
+/// 社媒工坊与海报舞台的统一折痕轴向分屏模式：
+/// - `.singleColumn`：5.4" 外屏（466×678）或过窄容器；
+/// - `.verticalHingeSideBySide`：7.6" 内屏书本展开态（951×669），严格对齐 24pt 纵向物理折痕；
+/// - `.horizontalHingeTopBottom`：7.6" 内屏旋转 90° 竖长态（669×951），上预览/主区 + 24pt 水平折痕安全槽 + 下编辑/控制区；
+/// - `.desktopAsymmetric`：macOS / 大屏 iPad 宽屏（无物理折痕）。
+enum SocialWorkshopSplitMode: Equatable, Sendable {
+    case singleColumn
+    case verticalHingeSideBySide(leftWidth: CGFloat, gutterWidth: CGFloat, rightWidth: CGFloat)
+    case horizontalHingeTopBottom(upperHeight: CGFloat, gutterHeight: CGFloat, lowerHeight: CGFloat)
+    case desktopAsymmetric(gutterWidth: CGFloat, inspectorWidth: CGFloat)
+
+    var isSideBySide: Bool {
+        switch self {
+        case .verticalHingeSideBySide, .desktopAsymmetric: return true
+        case .singleColumn, .horizontalHingeTopBottom: return false
+        }
+    }
+
+    var isHorizontalHingeSplit: Bool {
+        if case .horizontalHingeTopBottom = self { return true }
+        return false
+    }
+
+    var isSingleColumn: Bool {
+        self == .singleColumn
+    }
+}
+
+/// 社媒工坊当前所处的宿主 Chrome 角色，用于消除嵌套容器重复顶栏与多个关闭按钮。
+enum SocialWorkshopChromeHost: Equatable, Sendable {
+    case standalone
+    case routerSheet
+    case workspaceHubEmbedded
+
+    var isEmbedded: Bool { self != .standalone }
+}
+
+extension EnvironmentValues {
+    @Entry var socialWorkshopChromeHost: SocialWorkshopChromeHost = .standalone
+}
+
 /// 0.39.0 全部 9 大社媒工坊与总控台统一的跨平台尺寸、窄屏断点与关闭/键盘交互规范（纯值类型，便于单测）。
 enum SocialStudioSheetChromeSpec {
     /// macOS 社媒总控台 Sheet 最小与默认理想尺寸（兼容 13" MacBook 且舒展不局促）。
@@ -23,6 +64,9 @@ enum SocialStudioSheetChromeSpec {
     /// 双栏工作区最小容器宽度：低于此宽度即使在展开/桌面态也平滑退化为单列。
     static let minimumDualPaneWidth: CGFloat = 600
 
+    /// 水平物理折痕上下分屏最小容器高度（669×951 内屏竖长态）。
+    static let minimumHorizontalSplitHeight: CGFloat = 560
+
     /// 给定容器宽度与 Duo 形态，判断是否启用紧凑顶栏布局。
     static func usesCompactHeader(posture: DuoDisplayPosture, containerWidth: CGFloat) -> Bool {
         if posture == .outerCompact { return true }
@@ -32,13 +76,81 @@ enum SocialStudioSheetChromeSpec {
         return false
     }
 
-    /// 给定容器宽度与 Duo 形态，判断是否可安全启用双栏布局（避免窄窗挤压）。
+    /// 给定容器宽度与 Duo 形态，判断是否可安全启用双栏布局（兼容既有只传宽度的调用与单测）。
     static func usesDualPane(posture: DuoDisplayPosture, containerWidth: CGFloat) -> Bool {
         guard posture != .outerCompact else { return false }
         if containerWidth.isFinite, containerWidth > 0 {
             return containerWidth >= minimumDualPaneWidth
         }
         return true
+    }
+
+    /// 统一折痕轴向几何决策器：结合 `duoContext.posture`、`hingeAxis` 与 `viewport.hingeRectInViewport`
+    /// 输出严格对齐物理折痕的分屏方案，根治 951×669 偏心压折痕与 669×951 正交假竖槽。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect,
+        desktopInspectorWidth: CGFloat = 392
+    ) -> SocialWorkshopSplitMode {
+        let size = containerFrameInGlobal.size
+        guard size.width.isFinite, size.width > 0 else { return .singleColumn }
+        switch context.posture {
+        case .outerCompact:
+            return .singleColumn
+        case .desktopWide:
+            guard size.width >= minimumDualPaneWidth else { return .singleColumn }
+            let clampedInspector = min(max(300, desktopInspectorWidth), max(300, (size.width * 0.48).rounded()))
+            return .desktopAsymmetric(gutterWidth: 16, inspectorWidth: clampedInspector)
+        case .innerUnfolded:
+            let gutter = iPhoneDuoSpec.innerHingeSafeGutter
+            let resolvedAxis = viewport.hingeAxis ?? context.hingeAxis
+            switch resolvedAxis {
+            case .vertical:
+                guard size.width >= minimumDualPaneWidth else { return .singleColumn }
+                let localCenterX: CGFloat = {
+                    if let rect = viewport.hingeRectInViewport, containerFrameInGlobal.width > 0 {
+                        let mapped = rect.midX - containerFrameInGlobal.minX
+                        if mapped >= 240 && mapped <= size.width - 240 { return mapped }
+                    }
+                    return size.width * 0.5
+                }()
+                let minSide: CGFloat = 240
+                let maxLeft = max(minSide, size.width - gutter - minSide)
+                let left = min(maxLeft, max(minSide, (localCenterX - gutter * 0.5).rounded(.down)))
+                let right = max(minSide, size.width - gutter - left)
+                return .verticalHingeSideBySide(leftWidth: left, gutterWidth: gutter, rightWidth: right)
+            case .horizontal:
+                guard size.height.isFinite, size.height >= minimumHorizontalSplitHeight else { return .singleColumn }
+                let localCenterY: CGFloat = {
+                    if let rect = viewport.hingeRectInViewport, viewport.size.height > 0 {
+                        let windowMidY = viewport.fullViewportGlobalOriginY + rect.midY
+                        let mapped = windowMidY - containerFrameInGlobal.minY
+                        if mapped >= 200 && mapped <= size.height - 200 { return mapped }
+                    }
+                    return size.height * 0.5
+                }()
+                let minBand: CGFloat = 200
+                let maxUpper = max(minBand, size.height - gutter - minBand)
+                let upper = min(maxUpper, max(minBand, (localCenterY - gutter * 0.5).rounded(.down)))
+                let lower = max(minBand, size.height - gutter - upper)
+                return .horizontalHingeTopBottom(upperHeight: upper, gutterHeight: gutter, lowerHeight: lower)
+            case nil:
+                return .singleColumn
+            }
+        }
+    }
+
+    /// 供未实测首帧使用的容器矩形兜底，消除初始宽度假设 960pt 带来的首帧闪跳。
+    static func effectiveContainerFrame(
+        measuredFrame: CGRect,
+        fallbackContext: iPhoneDuoLayoutContext
+    ) -> CGRect {
+        if measuredFrame.width.isFinite, measuredFrame.width > 100,
+           measuredFrame.height.isFinite, measuredFrame.height > 100 {
+            return measuredFrame
+        }
+        return CGRect(origin: .zero, size: fallbackContext.containerSize)
     }
 
     /// 在 iOS 端主动收起当前第一响应者键盘。
@@ -56,6 +168,21 @@ enum SocialStudioSheetChromeSpec {
 }
 
 extension View {
+    /// 社媒工坊与海报弹窗全出血根背景（显式忽略安全区，消除 5.4" 外屏右侧 84pt 状态列黑边断层）。
+    func kownSocialFullBleedWindowBackground() -> AnyView {
+        self.background(Color.platformWindowBackground, ignoresSafeAreaEdges: .all)
+            .kownEraseToAnyView()
+    }
+
+    /// 5.4" 外屏顶栏下方主内容区回收右侧 84pt 状态列空间（净编辑宽从 ~350pt 提升至 ~434–442pt）。
+    func kownSocialReclaimOuterStatusColumn() -> AnyView {
+        #if os(iOS)
+        return self.reclaimsStatusColumn().kownEraseToAnyView()
+        #else
+        return self.kownEraseToAnyView()
+        #endif
+    }
+
     /// 为社媒工坊长文本 `TextEditor` / 表单滚动容器补齐 iOS 交互式下滑收起键盘能力（单层类型擦除，不增加泛型栈深）。
     func kownSocialScrollKeyboardDismiss() -> AnyView {
         #if os(iOS)
@@ -347,15 +474,30 @@ enum SocialWorkshopCloseRouting {
     }
 }
 
-/// 外屏紧凑单列工坊「看预览也能打字」规范：软键盘弹起或用户点「收起预览」时，
-/// 大预览画布平滑缩为顶部固定的 `110–130pt` 实时迷你预览横条，收起键盘后恢复大图。
+/// 外屏紧凑单列工坊「看预览也能打字」规范：
+/// - 软键盘弹起极端矮视口：缩至 `84pt`（缩略图 `68pt`，单行副标题），把宝贵垂直高度还给 `TextEditor`；
+/// - 用户手动收起常态：保持 `112pt`（落在 `110...130pt` 区间）。
 enum SocialWorkshopPreviewStripSpec {
-    /// 迷你预览横条高度（含内边距）。
-    static let collapsedStripHeight: CGFloat = 120
-    /// 迷你预览横条允许的高度区间。
+    /// 软键盘弹起态迷你预览横条高度。
+    static let keyboardCollapsedStripHeight: CGFloat = 84
+    /// 软键盘弹起态缩略图最大高度。
+    static let keyboardThumbnailMaxHeight: CGFloat = 68
+    /// 手动收起常态迷你预览横条高度（含内边距）。
+    static let collapsedStripHeight: CGFloat = 112
+    /// 手动收起常态允许的高度区间。
     static let collapsedStripHeightRange: ClosedRange<CGFloat> = 110...130
-    /// 迷你横条内画布缩略图的最大高度（横条高度扣除上下 10pt 内边距）。
+    /// 手动收起常态内画布缩略图的最大高度（横条高度扣除上下 10pt 内边距）。
     static var thumbnailMaxHeight: CGFloat { collapsedStripHeight - 20 }
+
+    /// 根据软键盘是否弹出返回对应迷你预览条高度。
+    static func stripHeight(keyboardVisible: Bool) -> CGFloat {
+        keyboardVisible ? keyboardCollapsedStripHeight : collapsedStripHeight
+    }
+
+    /// 根据软键盘是否弹出返回对应缩略图最大高度。
+    static func thumbnailMaxHeight(keyboardVisible: Bool) -> CGFloat {
+        keyboardVisible ? keyboardThumbnailMaxHeight : thumbnailMaxHeight
+    }
 
     /// 仅紧凑单列布局才启用迷你横条；键盘弹起或用户手动收起时折叠。
     static func isCollapsed(usesCompactLayout: Bool, keyboardVisible: Bool, userCollapsed: Bool) -> Bool {
@@ -395,17 +537,20 @@ struct SocialWorkshopMiniPreviewStrip: View {
     let title: String
     let subtitle: String
     let tint: Color
+    var isKeyboardCompact: Bool = false
     var onExpand: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
+        let stripH = SocialWorkshopPreviewStripSpec.stripHeight(keyboardVisible: isKeyboardCompact)
+        let thumbH = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight(keyboardVisible: isKeyboardCompact)
+        return HStack(spacing: 12) {
             thumbnail
-                .frame(maxHeight: SocialWorkshopPreviewStripSpec.thumbnailMaxHeight)
+                .frame(maxHeight: thumbH)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .allowsHitTesting(false)
                 .kownEraseToAnyView()
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: isKeyboardCompact ? 2 : 3) {
                 Label(title, systemImage: "eye.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)
@@ -413,7 +558,7 @@ struct SocialWorkshopMiniPreviewStrip: View {
                 Text(subtitle)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(isKeyboardCompact ? 1 : 2)
             }
 
             Spacer(minLength: 4)
@@ -434,8 +579,8 @@ struct SocialWorkshopMiniPreviewStrip: View {
             .kownEraseToAnyView()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(height: SocialWorkshopPreviewStripSpec.collapsedStripHeight)
+        .padding(.vertical, isKeyboardCompact ? 6 : 10)
+        .frame(height: stripH)
         .background(.bar)
         .accessibilityIdentifier("kown.socialWorkshop.miniPreviewStrip")
         .kownEraseToAnyView()
@@ -551,7 +696,9 @@ struct SocialStudioRouterSheet: View {
     private func routedContent(ctx: SocialStudioContextSnapshot) -> AnyView {
         guard let item = activeWorkshop else {
             return hubContent(ctx: ctx)
+                .kownSocialFullBleedWindowBackground()
         }
+        let chromeHost: SocialWorkshopChromeHost = embedded ? .workspaceHubEmbedded : .routerSheet
         let container = VStack(spacing: 0) {
             workshopSwitcherBar(current: item.slot)
             Divider()
@@ -565,12 +712,13 @@ struct SocialStudioRouterSheet: View {
                     activeWorkshop = nil
                 }
             )
+            .environment(\.socialWorkshopChromeHost, chromeHost)
             .id(item.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .kownEraseToAnyView()
         }
         .transition(.opacity)
-        .kownEraseToAnyView()
+        .kownSocialFullBleedWindowBackground()
         #if os(macOS)
         if !embedded {
             return container
@@ -586,7 +734,7 @@ struct SocialStudioRouterSheet: View {
         return container
     }
 
-    /// 工坊顶栏：「返回总控台」+「切换工坊」快捷菜单，工坊间一键互切。
+    /// 工坊顶栏：「返回总控台」+「切换工坊」快捷菜单（独立弹窗模式下附带唯一「关闭」按钮，消除多层重复关闭钮）。
     private func workshopSwitcherBar(current: SocialWorkshopSlot) -> AnyView {
         let minTouch = iPhoneDuoChromeMetrics.minimumTouchTarget
         return HStack(spacing: 8) {
@@ -639,6 +787,21 @@ struct SocialStudioRouterSheet: View {
             .buttonStyle(.plain)
             #endif
             .accessibilityIdentifier("kown.socialRouter.switchWorkshop")
+
+            if !embedded {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(width: minTouch, height: minTouch)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭社媒创作中心")
+            }
         }
         .padding(.horizontal, 12)
         .background(Color.platformControlBackground.opacity(0.45))
@@ -659,6 +822,7 @@ struct SocialStudioRouterSheet: View {
             workshopHandlers: handlers,
             onClose: embedded ? nil : { dismiss() }
         )
+        .environment(\.socialWorkshopChromeHost, embedded ? .workspaceHubEmbedded : .standalone)
         #if os(macOS)
         if !embedded {
             return hub
@@ -918,6 +1082,9 @@ struct SocialBattleLandingExportSheet: View {
     var onClose: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
     @State private var startInBlindMode = true
     @State private var sanitizeEnabled = ExportSanitizer.isDefaultEnabled
     @State private var showGlanceSummary = true
@@ -926,6 +1093,8 @@ struct SocialBattleLandingExportSheet: View {
     @State private var customPageURL = "https://kown.ai/battle"
     @State private var statusBanner: String?
     @State private var statusIsError = false
+    @State private var bodyFrameInGlobal: CGRect = .zero
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     private let accent = SocialWorkshopSlot.battleLandingOG.tint
 
@@ -949,25 +1118,39 @@ struct SocialBattleLandingExportSheet: View {
         SocialShareMetadata.derive(from: conversation, isBattle: true)
     }
 
+    private var resolvedSplitMode: SocialWorkshopSplitMode {
+        let frame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoContext
+        )
+        return SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: frame
+        )
+    }
+
     var body: some View {
         let result = previewResult
         let meta = shareMetadata
         let content = VStack(spacing: 0) {
             headerBar(result: result)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    ogPreviewCard(meta: meta, result: result)
-                    optionsCard
-                    actionsCard(result: result)
-                    promoCopySection(meta: meta, modelCount: max(2, result.modelCount))
+            adaptiveBody(meta: meta, result: result)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    if frame.width > 100, frame.height > 100,
+                       abs(bodyFrameInGlobal.width - frame.width) > 1
+                        || abs(bodyFrameInGlobal.height - frame.height) > 1
+                        || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                        || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                        bodyFrameInGlobal = frame
+                    }
                 }
-                .padding(16)
-            }
-            .kownSocialScrollKeyboardDismiss()
+                .kownEraseToAnyView()
         }
-        .background(Color.platformWindowBackground)
-        .kownEraseToAnyView()
+        .kownSocialFullBleedWindowBackground()
 
         #if os(macOS)
         return content
@@ -983,40 +1166,107 @@ struct SocialBattleLandingExportSheet: View {
         #endif
     }
 
+    private func adaptiveBody(
+        meta: SocialShareMetadata,
+        result: InteractiveBattleExportResult
+    ) -> AnyView {
+        let leftScroll = ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                ogPreviewCard(meta: meta, result: result)
+                optionsCard
+            }
+            .padding(16)
+        }
+        .kownSocialScrollKeyboardDismiss()
+
+        let rightScroll = ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                actionsCard(result: result)
+                promoCopySection(meta: meta, modelCount: max(2, result.modelCount))
+            }
+            .padding(16)
+        }
+        .kownSocialScrollKeyboardDismiss()
+
+        switch resolvedSplitMode {
+        case .verticalHingeSideBySide(let leftWidth, let gutterWidth, let rightWidth):
+            return HStack(spacing: 0) {
+                leftScroll.frame(width: leftWidth)
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+                rightScroll.frame(width: rightWidth)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownEraseToAnyView()
+        case .desktopAsymmetric(_, let inspectorWidth):
+            return HStack(spacing: 0) {
+                leftScroll.frame(maxWidth: .infinity)
+                Divider()
+                rightScroll.frame(width: inspectorWidth)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownEraseToAnyView()
+        case .horizontalHingeTopBottom(let upperHeight, let gutterHeight, let lowerHeight):
+            return VStack(spacing: 0) {
+                leftScroll.frame(height: upperHeight)
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+                rightScroll.frame(height: lowerHeight)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .kownEraseToAnyView()
+        case .singleColumn:
+            return ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ogPreviewCard(meta: meta, result: result)
+                    optionsCard
+                    actionsCard(result: result)
+                    promoCopySection(meta: meta, modelCount: max(2, result.modelCount))
+                }
+                .padding(16)
+            }
+            .kownSocialScrollKeyboardDismiss()
+            .kownSocialReclaimOuterStatusColumn()
+        }
+    }
+
     private func headerBar(result: InteractiveBattleExportResult) -> AnyView {
-        HStack(spacing: 10) {
+        let embeddedHost = chromeHost.isEmbedded
+        return HStack(spacing: 10) {
             Image(systemName: SocialWorkshopSlot.battleLandingOG.symbol)
                 .font(.headline.weight(.bold))
                 .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
-                .background(accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(width: embeddedHost ? 28 : 34, height: embeddedHost ? 28 : 34)
+                .background(accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text("4 模型盲测互动落地页 2.0")
-                    .font(.headline.weight(.bold))
+                    .font(embeddedHost ? .subheadline.weight(.bold) : .headline.weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
-                Text("\(result.modelCount) 家模型 · \(result.turnCount) 轮对话 · 内置战绩卡与 OG 预览")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !embeddedHost {
+                    Text("\(result.modelCount) 家模型 · \(result.turnCount) 轮对话 · 内置战绩卡与 OG 预览")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 8)
-            Button {
-                if let onClose { onClose() } else { dismiss() }
-            } label: {
-                Text("完成")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+            if !embeddedHost {
+                Button {
+                    SocialWorkshopCloseRouting.close(onClose: onClose, dismiss: dismiss)
+                } label: {
+                    Text("完成")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                .fixedSize()
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("完成并关闭盲测落地页工坊")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(accent)
-            .fixedSize()
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("完成并关闭盲测落地页工坊")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, embeddedHost ? 6 : 10)
         .background(Color.platformControlBackground.opacity(0.45))
         .kownEraseToAnyView()
     }
@@ -1090,11 +1340,16 @@ struct SocialBattleLandingExportSheet: View {
         let saveBtn = Button {
             saveHTMLToDisk(result.html)
         } label: {
+            #if os(iOS)
+            Label("导出并分享 .html", systemImage: "square.and.arrow.up")
+                .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+            #else
             Label("保存 .html 落地页", systemImage: "square.and.arrow.down")
                 .frame(minHeight: iPhoneDuoChromeMetrics.findControlButtonSide)
+            #endif
         }
         .buttonStyle(.bordered)
-        .kownEraseToAnyView()
+        .kownDuoShareAnchor(shareAnchor)
 
         return VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
@@ -1192,7 +1447,12 @@ struct SocialBattleLandingExportSheet: View {
         do {
             try html.data(using: .utf8)?.write(to: url, options: .atomic)
             statusIsError = false
-            statusBanner = "已保存至文档目录：\(fileName)"
+            statusBanner = "已保存并调起系统分享：\(fileName)"
+            DuoAnchoredSharePresenter.present(
+                items: [url],
+                from: shareAnchor,
+                hingeRectInWindow: duoViewport.hingeRectInViewport
+            )
         } catch {
             statusIsError = true
             statusBanner = "保存失败：\(error.localizedDescription)"

@@ -98,6 +98,8 @@ struct GlancePosterShareSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.duoLayoutContext) private var duoContext
+    @Environment(\.duoViewportMetrics) private var duoViewport
+    @Environment(\.socialWorkshopChromeHost) private var chromeHost
     @State private var selectedTurnID: UUID
     @State private var payload: PosterGlancePayload
     @State private var options: PosterGlanceRenderOptions
@@ -109,12 +111,11 @@ struct GlancePosterShareSheetView: View {
     @State private var previewViewportWidth: CGFloat = 460
     @State private var previewViewportHeight: CGFloat = 580
     @State private var sheetContainerWidth: CGFloat = 0
+    @State private var bodyFrameInGlobal: CGRect = .zero
     // 外屏紧凑单列「看预览也能打字」：软键盘弹起或手动收起时预览缩为顶部迷你横条
     @State private var isSoftKeyboardVisible = false
     @State private var userCollapsedPreview = false
-    #if os(iOS)
-    @State private var activityPayload: PosterGlanceActivityPayload?
-    #endif
+    @State private var shareAnchor = DuoShareAnchorBox()
 
     init(request: PosterGlanceShareRequest, onClose: (() -> Void)? = nil) {
         self.request = request
@@ -170,6 +171,11 @@ struct GlancePosterShareSheetView: View {
         )
     }
 
+    private var isNarrowControls: Bool {
+        let effectiveWidth = sheetContainerWidth > 0 ? sheetContainerWidth : duoContext.containerSize.width
+        return duoContext.isOuterCompact || (effectiveWidth.isFinite && effectiveWidth > 0 && effectiveWidth < 460)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             sheetHeader
@@ -182,6 +188,7 @@ struct GlancePosterShareSheetView: View {
             Divider()
             exportActionFooter
         }
+        .kownSocialFullBleedWindowBackground()
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
@@ -195,9 +202,6 @@ struct GlancePosterShareSheetView: View {
         #else
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .sheet(item: $activityPayload) { item in
-            PosterGlanceActivitySheet(activityItems: item.items)
-        }
         #endif
         .onChange(of: selectedTurnID) { _, nextID in
             guard let turn = request.turns.first(where: { $0.id == nextID }) else { return }
@@ -217,27 +221,30 @@ struct GlancePosterShareSheetView: View {
 
     private var sheetHeader: some View {
         let compact = isCompactHeader
+        let embeddedHost = chromeHost.isEmbedded
         let btnHeight = iPhoneDuoChromeMetrics.headerButtonSide
         let titleCluster = HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(activeSkin.canvasGradient)
                 Image(systemName: activeSkin.symbolName)
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.system(size: embeddedHost ? 12 : 14, weight: .bold))
                     .foregroundStyle(activeSkin.bannerFill.color)
             }
-            .frame(width: 34, height: 34)
+            .frame(width: embeddedHost ? 28 : 34, height: embeddedHost ? 28 : 34)
             .kownEraseToAnyView()
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(compact ? "爆款海报工坊" : "一眼看结论 · 爆款海报工坊")
-                    .font(.system(.headline, design: .rounded).weight(.bold))
+                Text(compact || embeddedHost ? "爆款海报工坊" : "一眼看结论 · 爆款海报工坊")
+                    .font(.system(embeddedHost ? .subheadline : .headline, design: .rounded).weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
-                Text("\(request.mode.localizedDisplayName)模式 · \(activeSkin.name) · 3× PNG")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !embeddedHost {
+                    Text("\(request.mode.localizedDisplayName)模式 · \(activeSkin.name) · 3× PNG")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .kownEraseToAnyView()
@@ -245,7 +252,7 @@ struct GlancePosterShareSheetView: View {
         let resetBtn = Button {
             resetPayloadFromTurn()
         } label: {
-            Label(compact ? "重置" : "重置文案", systemImage: "arrow.counterclockwise")
+            Label(compact || embeddedHost ? "重置" : "重置文案", systemImage: "arrow.counterclockwise")
                 .font(.caption.weight(.semibold))
                 .frame(minHeight: btnHeight)
         }
@@ -292,14 +299,16 @@ struct GlancePosterShareSheetView: View {
                     turnPicker
                 }
                 resetBtn
-                doneBtn
+                if !embeddedHost {
+                    doneBtn
+                }
             }
             if compact && request.turns.count > 1 {
                 turnPicker
             }
         }
         .padding(.horizontal, compact ? 14 : 18)
-        .padding(.vertical, 10)
+        .padding(.vertical, embeddedHost ? 6 : 10)
         .background(.bar)
         .kownEraseToAnyView()
     }
@@ -322,38 +331,101 @@ struct GlancePosterShareSheetView: View {
         .kownEraseToAnyView()
     }
     #else
-    /// iOS 自适应主体：7.6" 内屏 / 宽幅（≥ 600pt）左右双栏实时预览 + 右侧调参；外屏紧凑单列去除同向嵌套 ScrollView。
+    /// iOS 自适应主体：
+    /// - 951×669 纵向物理折痕：严格对称避让 24pt 竖折痕（废弃偏心 +71.5pt 的 0.46/392pt 规则）；
+    /// - 669×951 横向物理折痕：上预览舞台 + 24pt 水平折痕槽 + 下调参区（`AnyLayout` 保持结构身份不断焦）；
+    /// - 5.4" 外屏紧凑单列：去除同向嵌套 ScrollView 并回收右侧 84pt 状态列。
     private var iosAdaptiveBody: some View {
-        let layout = GlancePosterWorkshopLayout.resolve(
-            posture: duoContext.posture,
-            containerWidth: sheetContainerWidth
+        let effectiveFrame = SocialStudioSheetChromeSpec.effectiveContainerFrame(
+            measuredFrame: bodyFrameInGlobal,
+            fallbackContext: duoContext
         )
-        if layout.usesDualPane {
-            return iosDualPaneBody(layout: layout)
+        let splitMode = GlancePosterWorkshopLayout.resolveSplitMode(
+            context: duoContext,
+            viewport: duoViewport,
+            containerFrameInGlobal: effectiveFrame
+        )
+        return Group {
+            if splitMode.isSingleColumn {
+                iosCompactBody
+            } else {
+                iosMultiPaneBody(splitMode: splitMode)
+            }
         }
-        return iosCompactBody
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
+            if frame.width > 100, frame.height > 100,
+               abs(bodyFrameInGlobal.width - frame.width) > 1
+                || abs(bodyFrameInGlobal.height - frame.height) > 1
+                || abs(bodyFrameInGlobal.minX - frame.minX) > 1
+                || abs(bodyFrameInGlobal.minY - frame.minY) > 1 {
+                bodyFrameInGlobal = frame
+            }
+        }
+        .kownEraseToAnyView()
     }
 
-    private func iosDualPaneBody(layout: GlancePosterWorkshopLayout) -> AnyView {
-        HStack(spacing: 0) {
-            previewStage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            ZStack {
-                Color.platformWindowBackground
-                Rectangle()
-                    .fill(Color.primary.opacity(0.08))
-                    .frame(width: 1)
-                    .padding(.vertical, 20)
+    private func iosMultiPaneBody(splitMode: SocialWorkshopSplitMode) -> AnyView {
+        let isHorizontalCrease = splitMode.isHorizontalHingeSplit
+        let stackLayout = isHorizontalCrease
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
+
+        let previewWidth: CGFloat? = {
+            if case .verticalHingeSideBySide(let leftWidth, _, _) = splitMode { return leftWidth }
+            return nil
+        }()
+        let previewHeight: CGFloat? = {
+            if case .horizontalHingeTopBottom(let upperHeight, _, _) = splitMode { return upperHeight }
+            return nil
+        }()
+        let controlsWidth: CGFloat? = {
+            switch splitMode {
+            case .verticalHingeSideBySide(_, _, let rightWidth): return rightWidth
+            case .desktopAsymmetric(_, let inspectorWidth): return inspectorWidth
+            case .horizontalHingeTopBottom, .singleColumn: return nil
             }
-            .frame(width: layout.gutterWidth)
+        }()
+        let controlsHeight: CGFloat? = {
+            if case .horizontalHingeTopBottom(_, _, let lowerHeight) = splitMode { return lowerHeight }
+            return nil
+        }()
+
+        return stackLayout {
+            previewStage
+                .frame(width: previewWidth, height: previewHeight)
+                .frame(
+                    maxWidth: previewWidth == nil ? .infinity : nil,
+                    maxHeight: previewHeight == nil ? .infinity : nil
+                )
+                .kownEraseToAnyView()
+
+            switch splitMode {
+            case .verticalHingeSideBySide(_, let gutterWidth, _):
+                DuoHingeGutterDivider(width: gutterWidth, axis: .verticalCrease)
+            case .horizontalHingeTopBottom(_, let gutterHeight, _):
+                DuoHingeGutterDivider(width: gutterHeight, axis: .horizontalCrease)
+            case .desktopAsymmetric:
+                Divider()
+            case .singleColumn:
+                EmptyView()
+            }
+
             ScrollView {
                 controlsPanel
                     .padding(16)
             }
             .kownSocialScrollKeyboardDismiss()
-            .frame(width: layout.controlsWidth)
+            .frame(width: controlsWidth, height: controlsHeight)
+            .frame(
+                maxWidth: controlsWidth == nil ? .infinity : nil,
+                maxHeight: controlsHeight == nil ? .infinity : nil
+            )
             .background(Color.platformWindowBackground)
+            .kownEraseToAnyView()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .kownEraseToAnyView()
     }
 
@@ -365,6 +437,7 @@ struct GlancePosterShareSheetView: View {
             keyboardVisible: isSoftKeyboardVisible,
             userCollapsed: userCollapsedPreview
         )
+        let compactStageHeight = max(280, min(460, previewViewportHeight * 0.56))
         return VStack(spacing: 0) {
             if collapsed {
                 glanceMiniPreviewStrip
@@ -377,7 +450,7 @@ struct GlancePosterShareSheetView: View {
                         SocialWorkshopCollapsePreviewButton(tint: activeSkin.swatchPrimary.color) {
                             withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = true }
                         }
-                        previewStageContent(availableHeight: 460)
+                        previewStageContent(availableHeight: compactStageHeight)
                             .background(previewStageBackdrop)
                     }
                     controlsPanel
@@ -387,14 +460,18 @@ struct GlancePosterShareSheetView: View {
                 .padding(.top, collapsed ? 12 : 4)
             }
             .kownSocialScrollKeyboardDismiss()
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.width
-            } action: { width in
-                if width > 100, abs(previewViewportWidth - width) > 1 {
-                    previewViewportWidth = width
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { size in
+                if size.width > 100, abs(previewViewportWidth - size.width) > 1 {
+                    previewViewportWidth = size.width
+                }
+                if size.height > 150, abs(previewViewportHeight - size.height) > 1 {
+                    previewViewportHeight = size.height
                 }
             }
-            .background(Color.platformWindowBackground)
+            .kownSocialReclaimOuterStatusColumn()
+            .background(Color.platformWindowBackground, ignoresSafeAreaEdges: .all)
         }
         .animation(.easeInOut(duration: 0.22), value: collapsed)
         .kownEraseToAnyView()
@@ -403,7 +480,7 @@ struct GlancePosterShareSheetView: View {
     private var glanceMiniPreviewStrip: AnyView {
         let resolved = resolvedOutput
         let fixed = activeFixedCanvasSize
-        let thumbHeight = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight
+        let thumbHeight = SocialWorkshopPreviewStripSpec.thumbnailMaxHeight(keyboardVisible: isSoftKeyboardVisible)
         let thumbWidth: CGFloat = {
             guard let fixed, fixed.height > 0 else { return 80 }
             return min(160, fixed.width * thumbHeight / fixed.height)
@@ -421,7 +498,8 @@ struct GlancePosterShareSheetView: View {
             thumbnail: thumbnail,
             title: "实时预览 · \(activeSkin.shortName)",
             subtitle: isSoftKeyboardVisible ? "边打字边看效果，收起键盘恢复大图" : "已收起预览，点右侧按钮恢复大图",
-            tint: activeSkin.swatchPrimary.color
+            tint: activeSkin.swatchPrimary.color,
+            isKeyboardCompact: isSoftKeyboardVisible
         ) {
             withAnimation(.easeInOut(duration: 0.22)) { userCollapsedPreview = false }
         }
@@ -518,6 +596,7 @@ struct GlancePosterShareSheetView: View {
             startPoint: .top,
             endPoint: .bottom
         )
+        .ignoresSafeArea()
         .kownEraseToAnyView()
     }
 
@@ -570,7 +649,8 @@ struct GlancePosterShareSheetView: View {
     // MARK: - 1. 可视化 6 皮肤色卡选择器
 
     private var skinPickerSection: some View {
-        let rows = AnswerCardExportLayout.chunkedRows(SocialPosterSkinCatalog.allSkins, columns: 3)
+        let columns = isNarrowControls ? 2 : 3
+        let rows = AnswerCardExportLayout.chunkedRows(SocialPosterSkinCatalog.allSkins, columns: columns)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 sectionTitle("主题皮肤（6 款色卡秒切）", systemImage: "paintpalette.fill")
@@ -655,7 +735,10 @@ struct GlancePosterShareSheetView: View {
     // MARK: - 2. 四社媒画幅比例切换
 
     private var aspectRatioSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let aspectRows = isNarrowControls
+            ? AnswerCardExportLayout.chunkedRows(PosterGlanceAspectStyle.allCases, columns: 2)
+            : [PosterGlanceAspectStyle.allCases]
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 sectionTitle("社媒画幅比例", systemImage: "aspectratio.fill")
                 Spacer(minLength: 4)
@@ -666,9 +749,13 @@ struct GlancePosterShareSheetView: View {
                 }
             }
 
-            HStack(spacing: 7) {
-                ForEach(PosterGlanceAspectStyle.allCases) { aspect in
-                    aspectRatioButton(aspect)
+            VStack(spacing: 7) {
+                ForEach(Array(aspectRows.enumerated()), id: \.offset) { _, row in
+                    HStack(spacing: 7) {
+                        ForEach(row) { aspect in
+                            aspectRatioButton(aspect)
+                        }
+                    }
                 }
             }
         }
@@ -1255,6 +1342,7 @@ struct GlancePosterShareSheetView: View {
         .buttonStyle(.borderedProminent)
         .tint(PosterShareSheetContrast.primaryExportTint(colorScheme: colorScheme))
         .disabled(isExporting)
+        .kownDuoShareAnchor(shareAnchor)
         #endif
     }
 
@@ -1345,7 +1433,12 @@ struct GlancePosterShareSheetView: View {
         if let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) {
             items = [image, fileURL]
         }
-        activityPayload = PosterGlanceActivityPayload(items: items)
+        DuoAnchoredSharePresenter.present(
+            items: items,
+            from: shareAnchor,
+            hingeRectInWindow: duoViewport.hingeRectInViewport,
+            cleanupURLs: [fileURL]
+        )
     }
     #endif
 
@@ -1398,9 +1491,23 @@ struct GlancePosterWorkshopLayout: Equatable, Sendable {
         let controls = min(maximumControlsWidth, max(minimumControlsWidth, (usable * 0.46).rounded()))
         return GlancePosterWorkshopLayout(usesDualPane: true, gutterWidth: gutter, controlsWidth: controls)
     }
+
+    /// 折痕轴向感知分屏：951×669 严格 50/50 对齐 24pt 竖折痕，669×951 切为上下 24pt 横折痕分屏。
+    static func resolveSplitMode(
+        context: iPhoneDuoLayoutContext,
+        viewport: DuoViewportMetrics,
+        containerFrameInGlobal: CGRect
+    ) -> SocialWorkshopSplitMode {
+        SocialStudioSheetChromeSpec.resolveSplitMode(
+            context: context,
+            viewport: viewport,
+            containerFrameInGlobal: containerFrameInGlobal,
+            desktopInspectorWidth: maximumControlsWidth
+        )
+    }
 }
 
-private struct PosterGlanceFittedPreview: View {
+struct PosterGlanceFittedPreview: View {
     let payload: PosterGlancePayload
     let options: PosterGlanceRenderOptions
     let canvasWidth: CGFloat
@@ -1410,18 +1517,49 @@ private struct PosterGlanceFittedPreview: View {
 
     @State private var measuredHeight: CGFloat = 620
 
+    init(
+        payload: PosterGlancePayload,
+        options: PosterGlanceRenderOptions,
+        canvasWidth: CGFloat,
+        fixedCanvasSize: CGSize?,
+        availableWidth: CGFloat,
+        availableHeight: CGFloat
+    ) {
+        self.payload = payload
+        self.options = options
+        self.canvasWidth = canvasWidth
+        self.fixedCanvasSize = fixedCanvasSize
+        self.availableWidth = availableWidth
+        self.availableHeight = availableHeight
+    }
+
     private var effectiveHeight: CGFloat {
         fixedCanvasSize?.height ?? measuredHeight
     }
 
-    private var scaleFactor: CGFloat {
-        guard canvasWidth > 0, availableWidth > 0 else { return 1 }
+    /// 等比缩放倍率封顶 1.0，杜绝小画布在宽舞台下被非整数倍向上拉伸发虚。
+    static func resolvedScaleFactor(
+        canvasWidth: CGFloat,
+        fixedCanvasSize: CGSize?,
+        availableWidth: CGFloat,
+        availableHeight: CGFloat
+    ) -> CGFloat {
+        guard canvasWidth.isFinite, availableWidth.isFinite, canvasWidth > 0, availableWidth > 0 else { return 1 }
         let widthScale = availableWidth / canvasWidth
-        if let fixed = fixedCanvasSize, fixed.height > 0, availableHeight > 0 {
+        if let fixed = fixedCanvasSize, fixed.height > 0, availableHeight.isFinite, availableHeight > 0 {
             let heightScale = availableHeight / fixed.height
-            return min(1.35, min(widthScale, heightScale))
+            return min(1.0, min(widthScale, heightScale))
         }
         return min(1.0, widthScale)
+    }
+
+    private var scaleFactor: CGFloat {
+        Self.resolvedScaleFactor(
+            canvasWidth: canvasWidth,
+            fixedCanvasSize: fixedCanvasSize,
+            availableWidth: availableWidth,
+            availableHeight: availableHeight
+        )
     }
 
     var body: some View {
@@ -1444,20 +1582,3 @@ private struct PosterGlanceFittedPreview: View {
             .kownEraseToAnyView()
     }
 }
-
-#if os(iOS)
-private struct PosterGlanceActivityPayload: Identifiable {
-    let id = UUID()
-    let items: [Any]
-}
-
-private struct PosterGlanceActivitySheet: UIViewControllerRepresentable {
-    let activityItems: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-#endif
