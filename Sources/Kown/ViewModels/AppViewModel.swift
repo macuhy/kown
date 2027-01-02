@@ -630,6 +630,25 @@ final class AppViewModel {
         if let conv = conversations.first(where: { $0.id == id }) {
             activeMode = conv.mode
         }
+        notifyConversationOpenedForLiveActivity(id)
+    }
+
+    /// 当用户在主 App 打开已完工的目标会话时通知 `LiveActivityController` 主动清理对应的已完成灵动岛/锁屏卡片。
+    /// 若该会话当前仍在流式运行中，不发送清理信号，避免误伤进行中的进度卡片。
+    @discardableResult
+    func notifyConversationOpenedForLiveActivity(
+        _ conversationID: UUID,
+        notificationCenter: NotificationCenter = .default
+    ) -> Bool {
+        if isRunning && runningConvID == conversationID {
+            return false
+        }
+        notificationCenter.post(
+            name: .kownDidOpenConversation,
+            object: nil,
+            userInfo: ["conversationID": conversationID.uuidString]
+        )
+        return true
     }
 
     /// 全局搜索命中后,跳到某会话并定位到某一轮。
@@ -1214,6 +1233,10 @@ final class AppViewModel {
     /// 软删除:移入回收站(可恢复)。bump updatedAt 保证跨 iCloud 同步以本次为准。
     func deleteConversation(_ id: UUID) {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        cancelResidualBackgroundTasks(for: id)
+        if runningConvID == id {
+            cancel()
+        }
         conversations[idx].deletedAt = Date()
         conversations[idx].updatedAt = Date()
         ConversationStore.save(conversations[idx])
@@ -1221,11 +1244,13 @@ final class AppViewModel {
         if selectedConversationID == id {
             selectedConversationID = activeConversations.first?.id
             prompt = selectedConversationID.flatMap { drafts[$0] } ?? ""
-            liveStates.removeAll()
-            liveChairState = nil
-            liveSummaryState = nil
-            liveDebateRounds.removeAll()
-            liveTournamentRounds.removeAll()
+            if !isRunning || runningConvID == nil || runningConvID == id {
+                liveStates.removeAll()
+                liveChairState = nil
+                liveSummaryState = nil
+                liveDebateRounds.removeAll()
+                liveTournamentRounds.removeAll()
+            }
         }
     }
 
@@ -1239,6 +1264,10 @@ final class AppViewModel {
 
     /// 永久删除(删文件 + 日志 + 内存),不可恢复。
     func permanentlyDeleteConversation(_ id: UUID) {
+        cancelResidualBackgroundTasks(for: id)
+        if runningConvID == id {
+            cancel()
+        }
         let title = conversations.first(where: { $0.id == id })?.title ?? ""
         conversations.removeAll { $0.id == id }
         ConversationStore.delete(id)
@@ -1247,12 +1276,23 @@ final class AppViewModel {
         if selectedConversationID == id {
             selectedConversationID = activeConversations.first?.id
             prompt = selectedConversationID.flatMap { drafts[$0] } ?? ""
-            liveStates.removeAll()
-            liveChairState = nil
-            liveSummaryState = nil
-            liveDebateRounds.removeAll()
-            liveTournamentRounds.removeAll()
+            if !isRunning || runningConvID == nil || runningConvID == id {
+                liveStates.removeAll()
+                liveChairState = nil
+                liveSummaryState = nil
+                liveDebateRounds.removeAll()
+                liveTournamentRounds.removeAll()
+            }
         }
+    }
+
+    /// 清理与指定会话绑定的残余后台任务（摘要、长期记忆抽取、辩论中途引导及排队指令）。
+    func cancelResidualBackgroundTasks(for conversationID: UUID) {
+        summarizingTasks.removeValue(forKey: conversationID)?.cancel()
+        memoryExtractionTasks.removeValue(forKey: conversationID)?.cancel()
+        autoTitleTasks.remove(conversationID)
+        autoTagTasks.remove(conversationID)
+        cancelDebateSteering(forConversationID: conversationID)
     }
 
     /// 清空回收站(永久删除所有已软删的会话)。
@@ -1700,20 +1740,19 @@ final class AppViewModel {
         let protectedNow: UUID? = isRunning ? runningConvID : nil
         var nextConversations = conversations
         var mergedCount = 0
+        var writeBackConversations: [Conversation] = []
         for remote in loadedConvs {
             if remote.id == protectedNow { continue }
             if let idx = nextConversations.firstIndex(where: { $0.id == remote.id }) {
                 let existing = nextConversations[idx]
-                let isNewer = remote.updatedAt > existing.updatedAt
-                let hasContentDiffAtSameTime = remote.updatedAt == existing.updatedAt && (
-                    remote.turns.count != existing.turns.count
-                    || remote.title != existing.title
-                    || remote.deletedAt != existing.deletedAt
-                    || remote.mode != existing.mode
-                )
-                if isNewer || hasContentDiffAtSameTime {
-                    nextConversations[idx] = remote
+                // 轮次级无损合并：避免跨设备并发修改时，晚到的旧快照或远端新快照互相抹掉对方新追加的轮次。
+                let result = ICloudSync.mergeConversation(local: existing, remote: remote)
+                if result.changedLocal {
+                    nextConversations[idx] = result.conversation
                     mergedCount += 1
+                }
+                if result.shouldWriteBack {
+                    writeBackConversations.append(result.conversation)
                 }
             } else {
                 nextConversations.append(remote)
@@ -1723,6 +1762,23 @@ final class AppViewModel {
         if mergedCount > 0 {
             nextConversations.sort { $0.updatedAt > $1.updatedAt }
             conversations = nextConversations
+        }
+        if !writeBackConversations.isEmpty {
+            if let customDir = dir {
+                let encoder = ConversationDiskWriter.makeEncoder()
+                for conv in writeBackConversations {
+                    if let data = try? encoder.encode(conv) {
+                        try? data.write(
+                            to: customDir.appendingPathComponent("\(conv.id.uuidString).json"),
+                            options: .atomic
+                        )
+                    }
+                }
+            } else {
+                for conv in writeBackConversations {
+                    ConversationStore.save(conv)
+                }
+            }
         }
 
         if summary.configChanged {

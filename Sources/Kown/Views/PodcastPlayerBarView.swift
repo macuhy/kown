@@ -201,7 +201,12 @@ struct PodcastPlayerBarView: View {
                     Text(episode.title)
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
-                    if let ch = controller.currentChapter() {
+                    if let line = controller.activeLine {
+                        Text("\(line.speakerName)：\(line.text)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let ch = controller.currentChapter() {
                         Text(ch.title)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -334,6 +339,9 @@ struct PodcastStudioSheet: View {
     @ObservedObject var controller: PodcastPlayerController = .shared
     var viewModel: AppViewModel? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var autoFollowTranscript = true
+    @State private var transcriptQuery = ""
+    @State private var exportNotice: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -488,52 +496,59 @@ struct PodcastStudioSheet: View {
     }
 
     private func episodeDetail(_ episode: PodcastEpisode) -> some View {
-        VStack(spacing: 0) {
-            // 章节胶囊跳转条
+        let filteredLines = PodcastStudioService.filterTimedLines(
+            query: transcriptQuery,
+            in: episode.timedLines
+        )
+        return VStack(spacing: 0) {
+            // 章节胶囊跳转条（随播放自动滚动高亮当前章节）
             if !episode.chapters.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(episode.chapters) { chapter in
-                            let isCurrent = controller.currentChapter()?.id == chapter.id
-                            Button {
-                                controller.jumpToChapter(chapter)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(formatTime(chapter.startTime))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    Text(chapter.title)
-                                        .font(.caption.weight(.semibold))
+                ScrollViewReader { chapterProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(episode.chapters.enumerated()), id: \.element.id) { idx, chapter in
+                                let isCurrent = controller.activeChapterIndex == idx
+                                Button {
+                                    controller.jumpToChapter(chapter)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(formatTime(chapter.startTime))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                                        Text(chapter.title)
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isCurrent ? Color.accentColor.opacity(0.18) : Color.platformControlBackground,
+                                        in: Capsule()
+                                    )
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    isCurrent ? Color.accentColor.opacity(0.18) : Color.platformControlBackground,
-                                    in: Capsule()
-                                )
+                                .buttonStyle(.plain)
+                                .id(chapter.id)
                             }
-                            .buttonStyle(.plain)
                         }
-                        Button {
-                            Platform.revealInExplorer(PodcastStudioService.audioURL(for: episode))
-                        } label: {
-                            Label("定位 .m4a", systemImage: "folder")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .onChange(of: controller.activeChapterIndex) { _, newIdx in
+                        guard let idx = newIdx, episode.chapters.indices.contains(idx) else { return }
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            chapterProxy.scrollTo(episode.chapters[idx].id, anchor: .center)
+                        }
+                    }
                 }
                 Divider()
             }
 
-            // 逐句同步高亮文稿
+            // 逐句同步高亮文稿 + 搜索/跟随/导出控制栏
             ScrollViewReader { proxy in
+                transcriptToolbar(for: episode, visibleCount: filteredLines.count, scrollProxy: proxy)
+                Divider()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        if !episode.summary.isEmpty {
+                        if !episode.summary.isEmpty && transcriptQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Text(episode.summary)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -542,19 +557,29 @@ struct PodcastStudioSheet: View {
                                 .background(Color.platformControlBackground.opacity(0.6),
                                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        ForEach(episode.timedLines) { line in
-                            let isActive = controller.activeLineIndex == line.index
-                            transcriptRow(line, isActive: isActive)
-                                .id(line.index)
-                                .onTapGesture {
-                                    controller.jumpToLine(line)
-                                }
+                        if filteredLines.isEmpty {
+                            Text("未找到包含「\(transcriptQuery)」的播客文稿片段")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 90, alignment: .center)
+                        } else {
+                            ForEach(filteredLines) { line in
+                                let isActive = controller.activeLineIndex == line.index
+                                let progress = isActive ? PodcastStudioService.lineProgress(at: controller.currentTime, line: line) : 0
+                                transcriptRow(line, isActive: isActive, lineProgress: progress)
+                                    .id(line.index)
+                                    .onTapGesture {
+                                        controller.jumpToLine(line)
+                                    }
+                            }
                         }
                     }
                     .padding(16)
                 }
                 .onChange(of: controller.activeLineIndex) { _, newIdx in
-                    guard let idx = newIdx else { return }
+                    guard autoFollowTranscript,
+                          transcriptQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          let idx = newIdx else { return }
                     withAnimation(.easeOut(duration: 0.25)) {
                         proxy.scrollTo(idx, anchor: .center)
                     }
@@ -567,7 +592,109 @@ struct PodcastStudioSheet: View {
         }
     }
 
-    private func transcriptRow(_ line: PodcastTimedLine, isActive: Bool) -> some View {
+    private func transcriptToolbar(
+        for episode: PodcastEpisode,
+        visibleCount: Int,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                TextField("搜索文稿关键词…", text: $transcriptQuery)
+                    .textFieldStyle(.plain)
+                    .font(.caption)
+                if !transcriptQuery.isEmpty {
+                    Text("\(visibleCount)/\(episode.timedLines.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        transcriptQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(Color.platformControlBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            Button {
+                autoFollowTranscript.toggle()
+                if autoFollowTranscript, let idx = controller.activeLineIndex {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        scrollProxy.scrollTo(idx, anchor: .center)
+                    }
+                }
+            } label: {
+                Label(autoFollowTranscript ? "跟随" : "定位", systemImage: autoFollowTranscript ? "location.fill" : "location")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(autoFollowTranscript ? Color.accentColor : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        autoFollowTranscript ? Color.accentColor.opacity(0.14) : Color.platformControlBackground,
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(autoFollowTranscript ? "已开启自动跟随当前播报台词" : "点击开启自动跟随并定位当前台词")
+            .accessibilityIdentifier("kown.podcastTranscriptFollowToggle")
+
+            Menu {
+                Button {
+                    Platform.copyText(PodcastStudioService.exportTranscriptMarkdown(for: episode))
+                    showExportNotice("已复制 Markdown 文稿")
+                } label: {
+                    Label("复制 Markdown 文稿", systemImage: "doc.text")
+                }
+                Button {
+                    Platform.copyText(PodcastStudioService.exportSRT(for: episode))
+                    showExportNotice("已复制 SRT 字幕")
+                } label: {
+                    Label("复制 SRT 字幕", systemImage: "captions.bubble")
+                }
+                Divider()
+                Button {
+                    Platform.revealInExplorer(PodcastStudioService.audioURL(for: episode))
+                } label: {
+                    Label("定位 .m4a 音频", systemImage: "folder")
+                }
+            } label: {
+                Label(exportNotice ?? "导出", systemImage: exportNotice == nil ? "square.and.arrow.up" : "checkmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(exportNotice != nil ? .green : .primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.platformControlBackground, in: Capsule())
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            #else
+            .buttonStyle(.plain)
+            #endif
+            .fixedSize()
+            .accessibilityIdentifier("kown.podcastTranscriptExportMenu")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private func showExportNotice(_ message: String) {
+        exportNotice = message
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if exportNotice == message {
+                exportNotice = nil
+            }
+        }
+    }
+
+    private func transcriptRow(_ line: PodcastTimedLine, isActive: Bool, lineProgress: Double = 0) -> some View {
         let hostTint: Color = line.speaker == .hostA ? .blue : .purple
         return VStack(alignment: .leading, spacing: 4) {
             if let chapter = line.chapterTitle {
@@ -576,30 +703,45 @@ struct PodcastStudioSheet: View {
                     .foregroundStyle(.secondary)
                     .padding(.top, 6)
             }
-            HStack(alignment: .top, spacing: 10) {
-                Text(line.speakerName)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(hostTint)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(hostTint.opacity(0.14), in: Capsule())
+            VStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 10) {
+                    Text(line.speakerName)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(hostTint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(hostTint.opacity(0.14), in: Capsule())
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(line.text)
-                        .font(.body)
-                        .foregroundStyle(isActive ? .primary : .secondary)
-                        .fontWeight(isActive ? .semibold : .regular)
-                    Text("\(formatTime(line.startTime)) – \(formatTime(line.endTime))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(line.text)
+                            .font(.body)
+                            .foregroundStyle(isActive ? .primary : .secondary)
+                            .fontWeight(isActive ? .semibold : .regular)
+                        Text("\(formatTime(line.startTime)) – \(formatTime(line.endTime))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(10)
+
+                if isActive {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(hostTint.opacity(0.14))
+                            Rectangle()
+                                .fill(hostTint)
+                                .frame(width: max(0, geo.size.width * min(1, max(0, lineProgress))))
+                        }
+                    }
+                    .frame(height: 2.5)
+                }
             }
-            .padding(10)
             .background(
                 isActive ? hostTint.opacity(0.10) : Color.platformControlBackground.opacity(0.45),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(isActive ? hostTint.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 1)

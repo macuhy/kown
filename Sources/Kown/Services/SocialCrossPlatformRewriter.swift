@@ -231,10 +231,19 @@ enum DeAIHumanizer: Sendable {
 
         // 4. 官腔模板收尾
         PhraseRule(phrase: "希望以上内容对您有所帮助", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 15, reason: "典型聊天机器人标准结尾，必须清除"),
+        PhraseRule(phrase: "希望以上回答对你有帮助", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 15, reason: "典型聊天机器人标准结尾，必须清除"),
         PhraseRule(phrase: "希望这对您有所帮助", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 14, reason: "典型聊天机器人客套收尾"),
+        PhraseRule(phrase: "如果你还有其他问题", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 13, reason: "聊天机器人客服式收尾，社媒发布应删除"),
+        PhraseRule(phrase: "欢迎随时向我提问", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 13, reason: "聊天机器人客服式收尾，社媒发布应删除"),
         PhraseRule(phrase: "让我们一起来看看", category: .patronizingFiller, replacement: "直接看重点", aggressiveReplacement: "", basePenalty: 10, reason: "营销号/AI 常见水词过渡"),
+        PhraseRule(phrase: "让我们深入探讨", category: .translationese, replacement: "往下拆一层", aggressiveReplacement: "直接拆核心", basePenalty: 11, reason: "直译自 Let's delve into"),
+        PhraseRule(phrase: "接下来我们将", category: .patronizingFiller, replacement: "下面直接看", aggressiveReplacement: "", basePenalty: 9, reason: "汇报/AI 机械预告语"),
+        PhraseRule(phrase: "作为大语言模型", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 18, reason: "直接暴露机器人身份"),
         PhraseRule(phrase: "作为一名AI", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 18, reason: "直接暴露机器人身份"),
         PhraseRule(phrase: "作为一个人工智能", category: .patronizingFiller, replacement: "", aggressiveReplacement: "", basePenalty: 18, reason: "直接暴露机器人身份"),
+        PhraseRule(phrase: "毫无疑问的是", category: .translationese, replacement: "可以肯定", aggressiveReplacement: "", basePenalty: 9, reason: "翻译腔过渡词（Undoubtedly）"),
+        PhraseRule(phrase: "毋庸置疑", category: .translationese, replacement: "很明确", aggressiveReplacement: "", basePenalty: 8, reason: "书面 AI 高频强调词"),
+        PhraseRule(phrase: "不难发现", category: .translationese, replacement: "其实能看到", aggressiveReplacement: "", basePenalty: 8, reason: "AI 作文高频连接语"),
         PhraseRule(phrase: "总而言之", category: .bureaucraticClosing, replacement: "说白了", aggressiveReplacement: "最后留一句：", basePenalty: 12, reason: "最高频 AI 总结收尾词（In conclusion）"),
         PhraseRule(phrase: "综上所述", category: .bureaucraticClosing, replacement: "落到实处", aggressiveReplacement: "一句话总结：", basePenalty: 12, reason: "论文/AI 官腔总结词"),
         PhraseRule(phrase: "一言以蔽之", category: .bureaucraticClosing, replacement: "说简单点", aggressiveReplacement: "省流：", basePenalty: 9, reason: "书面腔偏重"),
@@ -243,7 +252,14 @@ enum DeAIHumanizer: Sendable {
         PhraseRule(phrase: "总的来说", category: .bureaucraticClosing, replacement: "整体看下来", aggressiveReplacement: "", basePenalty: 8, reason: "平庸的总结开场"),
         PhraseRule(phrase: "不容小觑", category: .patronizingFiller, replacement: "不能轻视", aggressiveReplacement: "很关键", basePenalty: 7, reason: "AI 爱用的书面四字成语"),
         PhraseRule(phrase: "至关重要", category: .patronizingFiller, replacement: "非常关键", aggressiveReplacement: "最要紧", basePenalty: 7, reason: "AI 高频泛化强调词（crucial）"),
-        PhraseRule(phrase: "不可或缺", category: .patronizingFiller, replacement: "少不了", aggressiveReplacement: "离不开", basePenalty: 7, reason: "AI 高频泛化强调词（indispensable）")
+        PhraseRule(phrase: "不可或缺", category: .patronizingFiller, replacement: "少不了", aggressiveReplacement: "离不开", basePenalty: 7, reason: "AI 高频泛化强调词（indispensable）"),
+        PhraseRule(phrase: "全链路", category: .corporateBuzzword, replacement: "全流程", aggressiveReplacement: "从头到尾", basePenalty: 8, reason: "大厂汇报高频黑话"),
+        PhraseRule(phrase: "生态体系", category: .corporateBuzzword, replacement: "整套生态", aggressiveReplacement: "配套玩法", basePenalty: 7, reason: "公关稿抽象词"),
+        // 5. 英文/双语高频 AI 腔（适配 X / LinkedIn 双语内容）
+        PhraseRule(phrase: "in today's fast-paced world", category: .grandioseOpening, replacement: "today", aggressiveReplacement: "", basePenalty: 11, reason: "高频英文 AI 空洞开场"),
+        PhraseRule(phrase: "it is worth noting that", category: .translationese, replacement: "notably,", aggressiveReplacement: "", basePenalty: 10, reason: "典型英文 AI 垫话"),
+        PhraseRule(phrase: "delve into", category: .translationese, replacement: "dig into", aggressiveReplacement: "look at", basePenalty: 10, reason: "典型 ChatGPT/LLM 高频英文词"),
+        PhraseRule(phrase: "game-changer", category: .corporateBuzzword, replacement: "real shift", aggressiveReplacement: "big shift", basePenalty: 8, reason: "过度泛滥的英文 AI 营销词")
     ]
 
     /// 对文本执行「去 AI 味」量化诊断，输出 0～100 真人自然度评分。
@@ -256,9 +272,10 @@ enum DeAIHumanizer: Sendable {
         var totalHitCount = 0
         var matchedTextMask = trimmed
 
-        // 1. 扫描固定 AI 腔 / 翻译腔 / 爹味套话
+        // 1. 扫描固定 AI 腔 / 翻译腔 / 爹味套话（英文短语支持大小写不敏感匹配）
         for rule in phraseRules {
-            let count = countOccurrences(of: rule.phrase, in: matchedTextMask)
+            let caseInsensitive = rule.phrase.unicodeScalars.allSatisfy { $0.isASCII }
+            let count = countOccurrences(of: rule.phrase, in: matchedTextMask, caseInsensitive: caseInsensitive)
             guard count > 0 else { continue }
             // 重复命中按递减权重扣分，避免单个词把长文直接扣成 0
             let penalty = rule.basePenalty + max(0, count - 1) * max(3, rule.basePenalty / 2)
@@ -273,7 +290,12 @@ enum DeAIHumanizer: Sendable {
                 reason: rule.reason
             ))
             // 遮蔽已命中的较长词，防止子词（如「显而易见的是」里的「显而易见」）重复记账
-            matchedTextMask = matchedTextMask.replacingOccurrences(of: rule.phrase, with: String(repeating: " ", count: rule.phrase.count))
+            let maskOptions: String.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
+            matchedTextMask = matchedTextMask.replacingOccurrences(
+                of: rule.phrase,
+                with: String(repeating: " ", count: rule.phrase.count),
+                options: maskOptions
+            )
         }
 
         // 2. 扫描机械排比结构（「不仅…而且…」「一方面…另一方面…」「首先…其次…最后…」）
@@ -392,6 +414,23 @@ enum DeAIHumanizer: Sendable {
         var rewrites: [String] = []
         let primaryCatchphrase = (options.applyVoiceProfileHints ? profile?.effectiveCatchphrases.first : nil)
 
+        // Step 0: 清除 HTML 注释/脚注与（在非 Markdown 保留模式下）残余表格管道与 LaTeX 符号
+        if !options.preserveMarkdownFormatting {
+            let cleanedMarkup = SocialTextSanitizer.cleanMultilineForSocial(working, preserveURLs: true)
+            if cleanedMarkup != working {
+                working = cleanedMarkup
+                rewrites.append("清理残余 Markdown/LaTeX/HTML 标记")
+            }
+        } else if working.contains("<!--") || working.contains("[^") {
+            let strippedComments = SocialTextSanitizer.stripFootnotes(
+                working.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+            )
+            if strippedComments != working {
+                working = strippedComments
+                rewrites.append("清除 HTML 注释与残余脚注")
+            }
+        }
+
         // Step 1: 拆解机械排比句式（「不仅…而且…」「一方面…另一方面…」「首先…其次…最后…」）
         let (afterParallel, parallelLogs) = breakMechanicalParallelism(working, intensity: options.intensity)
         working = afterParallel
@@ -399,7 +438,9 @@ enum DeAIHumanizer: Sendable {
 
         // Step 2: 按规则库替换或剔除 AI 腔 / 翻译腔 / 大厂黑话 / 官腔收尾
         for rule in phraseRules {
-            guard working.contains(rule.phrase) else { continue }
+            let caseInsensitive = rule.phrase.unicodeScalars.allSatisfy { $0.isASCII }
+            let searchOptions: String.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
+            guard working.range(of: rule.phrase, options: searchOptions) != nil else { continue }
             // 轻度模式保留部分温和过渡，但依然清除最刺眼的官腔、黑话和翻译腔
             if options.intensity == .gentle && rule.basePenalty < 8 {
                 continue
@@ -421,7 +462,7 @@ enum DeAIHumanizer: Sendable {
                 replacement = catchphrase
             }
 
-            working = working.replacingOccurrences(of: rule.phrase, with: replacement)
+            working = working.replacingOccurrences(of: rule.phrase, with: replacement, options: searchOptions)
             if replacement.isEmpty {
                 rewrites.append("移除「\(rule.phrase)」")
             } else {
@@ -603,11 +644,12 @@ enum DeAIHumanizer: Sendable {
         return tips
     }
 
-    private static func countOccurrences(of needle: String, in haystack: String) -> Int {
+    private static func countOccurrences(of needle: String, in haystack: String, caseInsensitive: Bool = false) -> Int {
         guard !needle.isEmpty, !haystack.isEmpty else { return 0 }
+        let options: String.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
         var count = 0
         var range = haystack.startIndex..<haystack.endIndex
-        while let found = haystack.range(of: needle, range: range) {
+        while let found = haystack.range(of: needle, options: options, range: range) {
             count += 1
             range = found.upperBound..<haystack.endIndex
         }
@@ -1459,13 +1501,18 @@ private enum StructuredFallbackMatrixAdapter: Sendable {
     // MARK: - 文本提炼工具
 
     private static func extractCorePoints(from text: String) -> [String] {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        // 先剔除围栏代码块、HTML 注释、脚注、表格管道与 LaTeX 公式定界符，避免离线六改直接裸露原始符号
+        var scrubbed = text.replacingOccurrences(of: "\r\n", with: "\n")
+        scrubbed = scrubbed.replacingOccurrences(of: #"```[\s\S]*?```"#, with: "\n", options: .regularExpression)
+        scrubbed = SocialTextSanitizer.cleanMultilineForSocial(scrubbed, preserveURLs: true)
+        let normalized = scrubbed
+
         let rawParagraphs = normalized
             .components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .map { stripMarkdownPrefix($0) }
-            .filter { $0.count >= 6 }
+            .filter { $0.count >= 6 && !SocialTextSanitizer.isAIPreambleOrPlaceholder($0) }
 
         if rawParagraphs.count >= 2 {
             return Array(rawParagraphs.prefix(5))
@@ -1478,12 +1525,12 @@ private enum StructuredFallbackMatrixAdapter: Sendable {
             current.append(ch)
             if ch == "。" || ch == "！" || ch == "？" || ch == "!" || ch == "?" {
                 let s = stripMarkdownPrefix(current.trimmingCharacters(in: .whitespacesAndNewlines))
-                if s.count >= 6 { sentences.append(s) }
+                if s.count >= 6 && !SocialTextSanitizer.isAIPreambleOrPlaceholder(s) { sentences.append(s) }
                 current = ""
             }
         }
         let tail = stripMarkdownPrefix(current.trimmingCharacters(in: .whitespacesAndNewlines))
-        if tail.count >= 6 { sentences.append(tail) }
+        if tail.count >= 6 && !SocialTextSanitizer.isAIPreambleOrPlaceholder(tail) { sentences.append(tail) }
 
         if !sentences.isEmpty {
             return Array(sentences.prefix(5))
@@ -1509,13 +1556,14 @@ private enum StructuredFallbackMatrixAdapter: Sendable {
     }
 
     private static func stripMarkdownPrefix(_ line: String) -> String {
-        line.replacingOccurrences(
-            of: #"^(?:#{1,6}\s+|[-*•]\s+|\d+[.、)]\s+|>\s+)"#,
-            with: "",
-            options: .regularExpression
+        SocialTextSanitizer.cleanInlineForCard(
+            line.replacingOccurrences(
+                of: #"^(?:#{1,6}\s+|[-*•]\s+|\d+[.、)]\s+|>\s+)"#,
+                with: "",
+                options: .regularExpression
+            ),
+            preserveURLs: true
         )
-        .replacingOccurrences(of: "**", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func trimToConciseSentence(_ text: String, maxChars: Int) -> String {

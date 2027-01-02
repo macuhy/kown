@@ -226,6 +226,35 @@ final class CreatorVoiceMatrixViewModel {
         return sanitized
     }
 
+    /// 将单平台六改成品一键送入社媒排期总控台并自动跑隐私脱敏与合规预检。
+    @discardableResult
+    func enqueueDraftToPublishHub(_ platform: SocialPlatformChannel) -> SocialPublishDraftStore.WorkshopEnqueueReceipt? {
+        guard let draft = drafts[platform] else { return nil }
+        let mappedPlatform: SocialPlatform = {
+            switch platform {
+            case .xiaohongshu:    return .xiaohongshu
+            case .xThread:        return .xThread
+            case .zhihu:          return .wechatArticle
+            case .wechatOfficial: return .wechatArticle
+            case .linkedIn:       return .xThread
+            case .bilibiliScript: return .shortVideo
+            }
+        }()
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: draft.title.isEmpty ? "\(platform.shortName)定制稿" : draft.title,
+            platform: mappedPlatform,
+            hookLine: draft.title.isEmpty ? String(draft.body.prefix(36)) : draft.title,
+            body: draft.body,
+            tags: draft.hashtags,
+            notes: "来源：个人语感与一稿多平台工坊（原平台：\(platform.displayName) · 真人自然度 \(draft.naturalnessReport.naturalnessScore)/100）",
+            sourceTitle: draft.title,
+            sourceExcerpt: String(draft.body.prefix(100)),
+            sanitize: safeShareEnabled
+        )
+        statusBanner = receipt.feedbackMessage
+        return receipt
+    }
+
     /// 保存用户在语感训练营粘贴的 1～5 段代表作并生成新语感档案。
     @discardableResult
     func saveCustomProfileFromTrainer() -> CreatorVoiceProfile? {
@@ -1095,7 +1124,8 @@ private struct SixPlatformMatrixRightPane: View {
                             set: { vm.platformTweaks[platform] = $0 }
                         ),
                         onRegenerate: { onRegenerate(platform) },
-                        onSafeCopy: { _ = vm.copyDraftWithSafeShare(platform) }
+                        onSafeCopy: { _ = vm.copyDraftWithSafeShare(platform) },
+                        onEnqueueHub: { _ = vm.enqueueDraftToPublishHub(platform) }
                     )
                     .kownEraseToAnyView()
                 }
@@ -1115,6 +1145,7 @@ private struct PlatformMatrixCard: View {
     @Binding var tweakText: String
     let onRegenerate: () -> Void
     let onSafeCopy: () -> Void
+    let onEnqueueHub: () -> Void
 
     var body: some View {
         let tint = SocialVoiceColorPalette.platformTint(platform)
@@ -1213,6 +1244,15 @@ private struct PlatformMatrixCard: View {
                 .kownEraseToAnyView()
 
                 Spacer(minLength: 4)
+
+                Button(action: onEnqueueHub) {
+                    Label("入排期库", systemImage: "calendar.badge.plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .disabled(draft == nil)
+                .accessibilityLabel("将\(platform.displayName)成稿送入社媒排期总控台")
+                .kownEraseToAnyView()
 
                 Button(action: onSafeCopy) {
                     Label(safeShareEnabled ? "脱敏复制" : "复制原文", systemImage: safeShareEnabled ? "shield.checkered" : "doc.on.doc")

@@ -1,38 +1,195 @@
 import SwiftUI
 import WebKit
 
-// MARK: - 跨平台 WKWebView 封装（支持 Mermaid 3.2MB 壳页面单次加载 + JS 增量更新）
+// MARK: - 画布运行时 JS / Mermaid 错误捕获与 AI 自愈桥（纯值/纯函数，跨平台可单测）
+
+/// WebView 画布内捕获到的运行时 JavaScript / Promise / Mermaid 渲染错误。
+struct ArtifactRuntimeError: Identifiable, Equatable, Hashable, Sendable {
+    let id: UUID
+    let message: String
+    let source: String
+    let line: Int?
+    let column: Int?
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        message: String,
+        source: String = "runtime",
+        line: Int? = nil,
+        column: Int? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.message = message
+        self.source = source
+        self.line = line
+        self.column = column
+        self.timestamp = timestamp
+    }
+
+    var conciseSummary: String {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let line, line > 0 {
+            if let col = column, col > 0 {
+                return "第 \(line) 行第 \(col) 列：\(trimmed)"
+            }
+            return "第 \(line) 行：\(trimmed)"
+        }
+        return trimmed
+    }
+}
+
+enum ArtifactRuntimeErrorBridge {
+    static let handlerName = "kownArtifactError"
+
+    /// document-start 注入的轻量错误监听脚本：捕获未处理 JS 异常、Promise 拒绝以及 Mermaid 渲染错误。
+    static let errorCaptureUserScript = """
+    (function () {
+      if (window.__kownErrorHookInstalled) return;
+      window.__kownErrorHookInstalled = true;
+      function post(payload) {
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(handlerName)) {
+            window.webkit.messageHandlers.\(handlerName).postMessage(payload);
+          }
+        } catch (_) {}
+      }
+      window.__kownReportRuntimeError = function (message, source, line, col) {
+        var msg = String(message || '未知脚本错误').trim();
+        if (!msg) return;
+        post({
+          kind: 'error',
+          message: msg.slice(0, 600),
+          source: String(source || 'runtime'),
+          line: Number(line || 0),
+          column: Number(col || 0)
+        });
+      };
+      window.__kownClearRuntimeError = function () {
+        post({ kind: 'clear' });
+      };
+      window.addEventListener('error', function (event) {
+        var msg = (event && (event.message || (event.error && event.error.message))) || 'Script error';
+        window.__kownReportRuntimeError(msg, 'window.onerror', event && event.lineno, event && event.colno);
+      });
+      window.addEventListener('unhandledrejection', function (event) {
+        var reason = event ? event.reason : '';
+        var msg = (reason && reason.message) ? reason.message : String(reason || 'Unhandled Promise rejection');
+        window.__kownReportRuntimeError(msg, 'unhandledrejection', 0, 0);
+      });
+    })();
+    """
+
+    /// 解析 `WKScriptMessage.body`：若是 `"clear"` 信号返回 `nil`，若是有效错误返回 `ArtifactRuntimeError`。
+    static func parse(body: Any) -> (isClear: Bool, error: ArtifactRuntimeError?) {
+        guard let dict = body as? [String: Any] else { return (false, nil) }
+        if (dict["kind"] as? String) == "clear" {
+            return (true, nil)
+        }
+        guard let rawMsg = dict["message"] as? String else { return (false, nil) }
+        let msg = rawMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !msg.isEmpty else { return (false, nil) }
+        let src = (dict["source"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLine = (dict["line"] as? Int) ?? (dict["line"] as? Double).map { Int($0) }
+        let rawCol = (dict["column"] as? Int) ?? (dict["column"] as? Double).map { Int($0) }
+        let line = (rawLine ?? 0) > 0 ? rawLine : nil
+        let col = (rawCol ?? 0) > 0 ? rawCol : nil
+        return (false, ArtifactRuntimeError(
+            message: String(msg.prefix(500)),
+            source: (src?.isEmpty == false) ? src! : "runtime",
+            line: line,
+            column: col
+        ))
+    }
+
+    /// 构造供 AI 自愈修复的精准修订指令，将报错位置与原因拼入要求同时要求保留原功能与样式。
+    static func buildSelfHealInstruction(error: ArtifactRuntimeError, kind: ArtifactKind) -> String {
+        let target: String
+        switch kind {
+        case .html: target = "HTML/JavaScript 页面"
+        case .svg: target = "SVG 图形"
+        case .mermaid: target = "Mermaid 图表语法"
+        }
+        return "请修复当前\(target)的运行时渲染错误（来源：\(error.source)）：「\(error.conciseSummary)」。请保持原有视觉风格与核心交互功能不变，确保修正后的代码零报错可正常运行。"
+    }
+
+    /// 构造供生成式交互工具 AI 自愈修复的修订指令。
+    static func buildToolSelfHealInstruction(error: ArtifactRuntimeError) -> String {
+        "请修复当前交互工具的 JavaScript 运行时报错（来源：\(error.source)）：「\(error.conciseSummary)」。保持现有界面和功能不变，修复异常并确保所有按钮与回调正常运行。"
+    }
+}
+
+// MARK: - 跨平台 WKWebView 封装（支持 Mermaid 3.2MB 壳页面单次加载 + JS 增量更新 + 运行时错误捕获）
 
 /// 渲染一段完整 HTML 文档或增量 Mermaid 图表的 WebView。
 /// - 普通 HTML/SVG：Coordinator 记住上次加载的 html，避免相同内容重复 reload 闪烁；
 /// - Mermaid：仅首次加载一次含离线 `mermaid.min.js` 的壳页面，后续流式/编辑更新仅调用
-///   `evaluateJavaScript(window.__kownRenderMermaid(...))`，消除每 300ms 拼接 3.2MB 字符串与白闪。
+///   `evaluateJavaScript(window.__kownRenderMermaid(...))`，消除每 300ms 拼接 3.2MB 字符串与白闪；
+/// - 错误自愈：document-start 注入轻量监听脚本，将 JS / Mermaid 运行时报错回调给宿主横幅。
 #if os(macOS)
 struct ArtifactWebView: NSViewRepresentable {
     let html: String
     var mermaidSource: String? = nil
     var isDark: Bool = false
+    var onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onRuntimeError: onRuntimeError)
+    }
 
     func makeNSView(context: Context) -> WKWebView {
+        let controller = WKUserContentController()
+        controller.addUserScript(WKUserScript(
+            source: ArtifactRuntimeErrorBridge.errorCaptureUserScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        controller.add(context.coordinator, name: ArtifactRuntimeErrorBridge.handlerName)
         let config = WKWebViewConfiguration()
+        config.userContentController = controller
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator
         return web
     }
 
     func updateNSView(_ web: WKWebView, context: Context) {
+        context.coordinator.onRuntimeError = onRuntimeError
         context.coordinator.apply(html: html, mermaidSource: mermaidSource, isDark: isDark, to: web)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.detach(from: web)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var lastHTML: String?
         var loadedMermaidShell = false
         var isMermaidShellReady = false
         var lastMermaidSource: String?
         var lastMermaidDark: Bool?
         var pendingMermaidUpdate: (source: String, dark: Bool)?
+        var onRuntimeError: ((ArtifactRuntimeError?) -> Void)?
+
+        init(onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil) {
+            self.onRuntimeError = onRuntimeError
+        }
+
+        func detach(from web: WKWebView) {
+            web.configuration.userContentController.removeScriptMessageHandler(forName: ArtifactRuntimeErrorBridge.handlerName)
+            web.navigationDelegate = nil
+            onRuntimeError = nil
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            let parsed = ArtifactRuntimeErrorBridge.parse(body: message.body)
+            if parsed.isClear {
+                onRuntimeError?(nil)
+            } else if let err = parsed.error {
+                onRuntimeError?(err)
+            }
+        }
 
         func apply(html: String, mermaidSource: String?, isDark: Bool, to web: WKWebView) {
             if let src = mermaidSource, let shell = ArtifactHTMLBuilder.mermaidShellDocument(dark: isDark) {
@@ -43,6 +200,7 @@ struct ArtifactWebView: NSViewRepresentable {
                     lastMermaidSource = src
                     lastMermaidDark = isDark
                     pendingMermaidUpdate = (src, isDark)
+                    onRuntimeError?(nil)
                     web.loadHTMLString(shell, baseURL: nil)
                     return
                 }
@@ -65,6 +223,7 @@ struct ArtifactWebView: NSViewRepresentable {
             lastMermaidDark = nil
             guard lastHTML != html else { return }
             lastHTML = html
+            onRuntimeError?(nil)
             web.loadHTMLString(html, baseURL: nil)
         }
 
@@ -87,11 +246,23 @@ struct ArtifactWebView: UIViewRepresentable {
     let html: String
     var mermaidSource: String? = nil
     var isDark: Bool = false
+    var onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onRuntimeError: onRuntimeError)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
-        let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let controller = WKUserContentController()
+        controller.addUserScript(WKUserScript(
+            source: ArtifactRuntimeErrorBridge.errorCaptureUserScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        controller.add(context.coordinator, name: ArtifactRuntimeErrorBridge.handlerName)
+        let config = WKWebViewConfiguration()
+        config.userContentController = controller
+        let web = WKWebView(frame: .zero, configuration: config)
         web.isOpaque = false
         web.backgroundColor = .clear
         web.scrollView.backgroundColor = .clear
@@ -100,16 +271,42 @@ struct ArtifactWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ web: WKWebView, context: Context) {
+        context.coordinator.onRuntimeError = onRuntimeError
         context.coordinator.apply(html: html, mermaidSource: mermaidSource, isDark: isDark, to: web)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.detach(from: web)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var lastHTML: String?
         var loadedMermaidShell = false
         var isMermaidShellReady = false
         var lastMermaidSource: String?
         var lastMermaidDark: Bool?
         var pendingMermaidUpdate: (source: String, dark: Bool)?
+        var onRuntimeError: ((ArtifactRuntimeError?) -> Void)?
+
+        init(onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil) {
+            self.onRuntimeError = onRuntimeError
+        }
+
+        func detach(from web: WKWebView) {
+            web.configuration.userContentController.removeScriptMessageHandler(forName: ArtifactRuntimeErrorBridge.handlerName)
+            web.navigationDelegate = nil
+            onRuntimeError = nil
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            let parsed = ArtifactRuntimeErrorBridge.parse(body: message.body)
+            if parsed.isClear {
+                onRuntimeError?(nil)
+            } else if let err = parsed.error {
+                onRuntimeError?(err)
+            }
+        }
 
         func apply(html: String, mermaidSource: String?, isDark: Bool, to web: WKWebView) {
             if let src = mermaidSource, let shell = ArtifactHTMLBuilder.mermaidShellDocument(dark: isDark) {
@@ -120,6 +317,7 @@ struct ArtifactWebView: UIViewRepresentable {
                     lastMermaidSource = src
                     lastMermaidDark = isDark
                     pendingMermaidUpdate = (src, isDark)
+                    onRuntimeError?(nil)
                     web.loadHTMLString(shell, baseURL: nil)
                     return
                 }
@@ -142,6 +340,7 @@ struct ArtifactWebView: UIViewRepresentable {
             lastMermaidDark = nil
             guard lastHTML != html else { return }
             lastHTML = html
+            onRuntimeError?(nil)
             web.loadHTMLString(html, baseURL: nil)
         }
 
@@ -264,21 +463,27 @@ enum ArtifactHTMLBuilder {
                             if (mySeq !== renderSeq) return;
                             root.innerHTML = (res && res.svg) ? res.svg : String(res || "");
                             if (res && typeof res.bindFunctions === "function") { res.bindFunctions(root); }
+                            if (window.__kownClearRuntimeError) { window.__kownClearRuntimeError(); }
                         }).catch(function(err) {
                             if (mySeq !== renderSeq) return;
+                            var msg = (err && err.message) ? err.message : String(err || "Mermaid 语法错误");
                             var pre = document.createElement("pre");
-                            pre.textContent = "等待完整语法或渲染失败: " + err;
+                            pre.textContent = "等待完整语法或渲染失败: " + msg;
                             root.innerHTML = "";
                             root.appendChild(pre);
+                            if (window.__kownReportRuntimeError) { window.__kownReportRuntimeError(msg, "mermaid", 0, 0); }
                         });
                     } else if (typeof result === "string") {
                         root.innerHTML = result;
+                        if (window.__kownClearRuntimeError) { window.__kownClearRuntimeError(); }
                     }
                 } catch (e) {
+                    var msg = (e && e.message) ? e.message : String(e || "Mermaid 渲染异常");
                     var pre = document.createElement("pre");
-                    pre.textContent = "等待完整语法或渲染失败: " + e;
+                    pre.textContent = "等待完整语法或渲染失败: " + msg;
                     root.innerHTML = "";
                     root.appendChild(pre);
+                    if (window.__kownReportRuntimeError) { window.__kownReportRuntimeError(msg, "mermaid", 0, 0); }
                 }
             };
         })();
@@ -554,6 +759,7 @@ struct ArtifactPreviewPanel: View {
     @State private var showFocusField = false
     @State private var isRevising = false
     @State private var reviseError: String?
+    @State private var runtimeError: ArtifactRuntimeError?
     @State private var publishPayload: ArtifactPublishPayload?   // 非 nil 时弹「发布到 GitHub Pages」sheet
 
     @State private var refreshTask: Task<Void, Never>?
@@ -581,10 +787,19 @@ struct ArtifactPreviewPanel: View {
                 ArtifactWebView(
                     html: renderedHTML,
                     mermaidSource: activeMermaidSource,
-                    isDark: colorScheme == .dark
+                    isDark: colorScheme == .dark,
+                    onRuntimeError: { err in
+                        if !viewModel.isRunning || err == nil {
+                            runtimeError = err
+                        }
+                    }
                 )
                 .id(webViewKey)
                 .background(Color.platformControlBackground)
+            }
+            if viewMode == .preview, let block = currentBlock, let err = runtimeError {
+                Divider()
+                runtimeErrorBanner(err, kind: block.kind)
             }
             if currentBlock != nil {
                 Divider()
@@ -877,6 +1092,60 @@ struct ArtifactPreviewPanel: View {
                     .padding(10)
             }
         }
+    }
+
+    // MARK: - 运行时 JS / Mermaid 报错自愈横幅
+
+    private func runtimeErrorBanner(_ err: ArtifactRuntimeError, kind: ArtifactKind) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("检测到画布运行错误（\(err.source)）")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(err.conciseSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button {
+                let prompt = ArtifactRuntimeErrorBridge.buildSelfHealInstruction(error: err, kind: kind)
+                aiInstruction = prompt
+                if canEdit && !isRevising {
+                    sendAIRevision()
+                }
+            } label: {
+                Label("AI 自愈修复", systemImage: "wand.and.stars")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background(Color.orange, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isRevising)
+            .accessibilityIdentifier("kown.artifactSelfHealButton")
+
+            Button {
+                runtimeError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("忽略画布运行错误")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11))
+        .accessibilityIdentifier("kown.artifactRuntimeErrorBanner")
     }
 
     // MARK: - 让 AI 修改
@@ -1193,6 +1462,7 @@ struct ArtifactPreviewPanel: View {
             activeKey = newKey
             selectedVersionID = nil
             reviseError = nil
+            runtimeError = nil
             if let key = newKey, let convID = viewModel.selectedConversationID {
                 versions = ArtifactVersionStore.versions(conversationID: convID, key: key)
             } else {
@@ -1273,6 +1543,7 @@ struct ArtifactPreviewPanel: View {
         let focus = showFocusField ? aiFocus : nil
         isRevising = true
         reviseError = nil
+        runtimeError = nil
         Task { @MainActor in
             defer { isRevising = false }
             do {

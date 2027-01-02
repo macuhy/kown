@@ -94,6 +94,7 @@ struct RelayStagesView: View {
         let isFinal: Bool
         let tint: Color
         @State private var expanded: Bool
+        @State private var copiedStage = false
 
         init(stage: RelayResult.Stage, isFinal: Bool, tint: Color) {
             self.stage = stage
@@ -130,6 +131,11 @@ struct RelayStagesView: View {
                             Text(stage.modelLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 6)
+                        if hasText {
+                            Text(ResponseCardMetrics.formattedCharCount(stage.text.count))
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
                         if stage.error != nil && !hasText {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.caption2.weight(.bold)).foregroundStyle(.orange)
@@ -146,13 +152,36 @@ struct RelayStagesView: View {
                 .disabled(!hasText)
 
                 if let error = stage.error, !hasText {
-                    Text(error).font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    ResponseErrorDiagnosisCard(
+                        errorMessage: error,
+                        tint: tint
+                    )
                 }
                 if hasText, expanded {
                     MarkdownText(text: stage.text)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            Platform.copyText(stage.text)
+                            withAnimation(.easeInOut(duration: 0.14)) { copiedStage = true }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.2))
+                                withAnimation(.easeInOut(duration: 0.14)) { copiedStage = false }
+                            }
+                        } label: {
+                            Label(copiedStage ? "已复制" : "复制本阶段", systemImage: copiedStage ? "checkmark" : "doc.on.doc")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(copiedStage ? .green : .secondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .frame(minHeight: TapTarget.chipHeight)
+                                .background((copiedStage ? Color.green : Color.secondary).opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("复制\(stage.title)阶段输出")
+                    }
                 }
             }
             .padding(10)

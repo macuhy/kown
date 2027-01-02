@@ -27,6 +27,9 @@ final class KeyboardViewController: UIInputViewController {
         model.deleteBackward = { [weak self] in
             self?.textDocumentProxy.deleteBackward()
         }
+        model.requestRefreshState = { [weak self] in
+            self?.refreshState()
+        }
 
         let host = UIHostingController(rootView: KeyboardRootView(model: model, controller: self))
         addChild(host)
@@ -52,9 +55,14 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // 切走自定义键盘(地球键 / 收起 / 换宿主 App)时立刻停掉流式请求:
-        // 释放 SSE 连接和缓冲,键盘扩展只有约 48MB 内存额度,后台继续跑容易被系统直接杀掉。
+        // 切走自定义键盘(地球键 / 收起 / 换宿主 App)时立刻停掉流式请求与在途 OCR:
+        // 释放 SSE 连接和位图缓冲,键盘扩展只有约 48MB 内存额度,后台继续跑容易被系统直接杀掉。
         model.cancel()
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        model.handleMemoryWarning()
     }
 
     override func updateViewConstraints() {

@@ -982,14 +982,19 @@ enum ShortVideoScriptService {
 
     // MARK: - 文本清洗与解析工具
 
-    /// 剥离 Markdown 语法符号，还原适合口播朗读的干净纯文本。
+    /// 剥离 Markdown 语法、HTML 注释、LaTeX 公式符号与引用脚注，还原适合口播朗读与字幕导出的干净纯文本。
     static func stripMarkdown(_ raw: String) -> String {
-        var text = raw
+        var text = SocialTextSanitizer.stripHTMLCommentsAndTags(raw, preserveLineBreaks: true)
+        text = SocialTextSanitizer.stripFootnotes(text)
+        // 表格管道行转自然口播句（跳过分隔行）
+        text = SocialTextSanitizer.convertMarkdownTables(text, bulletPrefix: "")
         // 移除代码块围栏
         text = text.replacingOccurrences(of: "```[a-zA-Z0-9_-]*", with: " ", options: .regularExpression)
         text = text.replacingOccurrences(of: "```", with: " ")
         // Markdown 链接 [文字](url) -> 文字
         text = text.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        // 行内 LaTeX 转 Unicode 可读表达（保护货币金额 $20）
+        text = SocialTextSanitizer.humanizeLaTeX(text)
         // 行首标题/引用/无序列表符
         text = text.replacingOccurrences(of: #"(?m)^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+•]\s+|\d+\.\s+)"#, with: "", options: .regularExpression)
         // 粗体/斜体/行内代码
@@ -1626,7 +1631,9 @@ extension ShortVideoScriptService {
         // 计算目标行数与每行理想均衡宽度（防止前面塞满 14 字、最后孤零零剩 2 字）
         let estimatedLines = max(2, Int(ceil(totalWidth / maxWidth)))
         let balancedTarget = min(maxWidth, max(maxWidth * 0.68, totalWidth / Double(estimatedLines) + 1.0))
-        let breakLeadChars: Set<String> = ["但", "却", "而", "并", "或", "就", "把", "让", "在", "从", "对", "跟", "比", "其", "因", "所", "如", "直", "结"]
+        let breakLeadChars: Set<String> = ["但", "却", "而", "并", "或", "就", "把", "让", "在", "从", "对", "跟", "比", "其", "因", "所", "如", "直", "结", "连"]
+        // 避免虚词/介词/助词悬空留在行尾破坏中文口播自然语流（如 "...把 / 隔夜米饭" -> "... / 把隔夜米饭"）
+        let avoidTrailingParticles: Set<String> = ["的", "地", "得", "把", "被", "在", "对", "和", "与", "让", "将", "向", "给", "从", "比", "跟", "很", "更", "最", "不", "也", "都", "就", "连", "「", "“", "（", "("]
 
         var lines: [String] = []
         var currentTokens: [String] = []
@@ -1652,11 +1659,22 @@ extension ShortVideoScriptService {
                 && breakLeadChars.contains(token)
 
             if exceedsHardLimit || goodNaturalBreak {
+                var carriedTokens: [String] = []
+                if currentTokens.count >= 4,
+                   let trailing = currentTokens.last,
+                   avoidTrailingParticles.contains(trailing) {
+                    let carriedWidth = SpeechDurationEstimator.visualChineseWidth(of: trailing)
+                        + (needsSpaceBetween(trailing, token) ? 0.25 : 0.0)
+                        + tokenWidth
+                    if carriedWidth <= maxWidth {
+                        carriedTokens.append(currentTokens.removeLast())
+                    }
+                }
                 let lineText = joinTokens(currentTokens)
                 let cleaned = sanitizeCueFragment(lineText, stripTrailingSoft: stripTrailingSoft)
                 if !cleaned.isEmpty { lines.append(cleaned) }
-                currentTokens = [token]
-                currentWidth = tokenWidth
+                currentTokens = carriedTokens + [token]
+                currentWidth = SpeechDurationEstimator.visualChineseWidth(of: joinTokens(currentTokens))
             } else {
                 currentTokens.append(token)
                 currentWidth = projected

@@ -1677,17 +1677,64 @@ struct SocialQuoteAndAudiogramView: View {
                     barCount: 28
                 )
                 : nil
-            SocialQuotePosterCanvasView(
-                payload: payload,
-                animationPhase: elapsed,
-                liveWaveformSamples: bars
-            )
-            .scaleEffect(scale, anchor: .topLeading)
-            .frame(width: canvasSize.width * scale, height: canvasSize.height * scale, alignment: .topLeading)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
+            let previewSubtitles: [SocialAudiogramSubtitleSegment] = activeTab == .audiogramVideo
+                ? currentAudiogramConfig.resolvedSubtitles(for: videoDurationSeconds)
+                : []
+            let activeSegIndex = previewSubtitles.firstIndex(where: { elapsed >= $0.startTime && elapsed <= $0.endTime })
+                ?? previewSubtitles.lastIndex(where: { elapsed >= $0.startTime })
+                ?? (previewSubtitles.isEmpty ? nil : 0)
+
+            VStack(spacing: 8) {
+                SocialQuotePosterCanvasView(
+                    payload: payload,
+                    animationPhase: elapsed,
+                    liveWaveformSamples: bars
+                )
+                .scaleEffect(scale, anchor: .topLeading)
+                .frame(width: canvasSize.width * scale, height: canvasSize.height * scale, alignment: .topLeading)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
+                .kownEraseToAnyView()
+
+                if activeTab == .audiogramVideo, let idx = activeSegIndex, idx < previewSubtitles.count {
+                    audiogramLiveSubtitleBadge(
+                        segment: previewSubtitles[idx],
+                        index: idx + 1,
+                        total: previewSubtitles.count
+                    )
+                }
+            }
             .kownEraseToAnyView()
         }
+        .kownEraseToAnyView()
+    }
+
+    private func audiogramLiveSubtitleBadge(
+        segment: SocialAudiogramSubtitleSegment,
+        index: Int,
+        total: Int
+    ) -> AnyView {
+        let rangeLabel = "\(SocialShowNotesGenerator.formatTimestamp(segment.startTime))–\(SocialShowNotesGenerator.formatTimestamp(segment.endTime))"
+        return HStack(spacing: 8) {
+            Text("字幕 \(index)/\(total)")
+                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+            Text(segment.text)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(rangeLabel)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.platformControlBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityLabel("当前同步字幕第 \(index) 段，共 \(total) 段，\(segment.text)")
         .kownEraseToAnyView()
     }
 
@@ -2167,9 +2214,20 @@ struct SocialQuoteAndAudiogramView: View {
     }
 
     private var footerActionButtons: AnyView {
+        let enqueueBtn = Button {
+            enqueueQuoteAssetToPublishHub()
+        } label: {
+            Label("入排期库", systemImage: "calendar.badge.plus")
+                .font(.subheadline.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("将当前金句声波作品送入社媒排期总控台并自动预检")
+        .kownEraseToAnyView()
+
         switch activeTab {
         case .quotePoster:
             return HStack(spacing: 8) {
+                enqueueBtn
                 Button {
                     copyPosterPNG()
                 } label: {
@@ -2197,6 +2255,7 @@ struct SocialQuoteAndAudiogramView: View {
                     }
                     .buttonStyle(.bordered)
                 } else {
+                    enqueueBtn
                     if let url = lastExportedMP4URL, FileManager.default.fileExists(atPath: url.path) {
                         Button {
                             revealOrShareURL(url)
@@ -2220,14 +2279,17 @@ struct SocialQuoteAndAudiogramView: View {
             .kownEraseToAnyView()
 
         case .showNotes:
-            return Button {
-                Platform.copyText(currentShowNotesDocument.formattedText)
-                showFeedback("已复制 Show Notes 到剪贴板", isError: false)
-            } label: {
-                Label("复制 Show Notes", systemImage: "doc.on.doc.fill")
-                    .font(.subheadline.weight(.bold))
+            return HStack(spacing: 8) {
+                enqueueBtn
+                Button {
+                    Platform.copyText(currentShowNotesDocument.formattedText)
+                    showFeedback("已复制 Show Notes 到剪贴板", isError: false)
+                } label: {
+                    Label("复制 Show Notes", systemImage: "doc.on.doc.fill")
+                        .font(.subheadline.weight(.bold))
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
             .kownEraseToAnyView()
         }
     }
@@ -2337,6 +2399,7 @@ struct SocialQuoteAndAudiogramView: View {
                     outputURL: targetURL
                 ) { progress in
                     Task { @MainActor in
+                        guard self.isExportingMP4 else { return }
                         self.exportProgress = progress
                     }
                 }
@@ -2376,6 +2439,9 @@ struct SocialQuoteAndAudiogramView: View {
     private func cancelMP4Export() {
         exportTask?.cancel()
         exportTask = nil
+        isExportingMP4 = false
+        exportProgress = nil
+        showFeedback("已取消 MP4 声波视频合成", isError: false)
     }
 
     private func revealOrShareURL(_ url: URL) {
@@ -2388,6 +2454,24 @@ struct SocialQuoteAndAudiogramView: View {
             hingeRectInWindow: duoViewport.hingeRectInViewport
         )
         #endif
+    }
+
+    private func enqueueQuoteAssetToPublishHub() {
+        let quote = activeQuote
+        let isShowNotes = activeTab == .showNotes
+        let title = quote.contextTitle.isEmpty ? "\(quote.speaker) 高光金句" : quote.contextTitle
+        let body = isShowNotes ? currentShowNotesDocument.formattedText : quote.text
+        let receipt = SocialPublishDraftStore.shared.enqueueFromWorkshop(
+            title: title,
+            platform: .podcastAudiogram,
+            hookLine: quote.text,
+            body: body,
+            tags: ["高光金句", selectedStyle.displayName, quote.speaker],
+            notes: "来源：金句画报 & 声波短视频工坊（\(selectedStyle.displayName) · \(selectedAspectRatio.shortBadge)）",
+            sourceTitle: title,
+            sourceExcerpt: quote.text
+        )
+        showFeedback(receipt.feedbackMessage, isError: false)
     }
 
     private func showFeedback(_ message: String, isError: Bool) {

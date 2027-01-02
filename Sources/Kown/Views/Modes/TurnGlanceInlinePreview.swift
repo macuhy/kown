@@ -465,8 +465,9 @@ enum InlineGlanceBuilder {
         let synthesisBadgeLabel = resolveSynthesisBadge(turn: turn, maxPanels: maxPanels)
 
         let promptFrame = detectPromptPolarityPair(prompt: turn.prompt)
+        let choiceOptions = promptFrame == nil ? extractChoiceOptions(from: turn.prompt) : []
         let intent = classifyPromptIntent(turn.prompt)
-        let isDecisionPrompt = promptFrame != nil || promptHasDecisionCue(turn.prompt)
+        let isDecisionPrompt = promptFrame != nil || !choiceOptions.isEmpty || promptHasDecisionCue(turn.prompt)
         // 纯生成指令（写代码 / 写诗 / 翻译 / 润色）且无是非/对比选型词：回答中出现的「不」「可以」多为正文内容而非立场。
         let isPureGenerationPrompt = intent.isGeneration && !isDecisionPrompt
         let shortNames = buildShortNames(for: validPairs.map(\.config))
@@ -482,6 +483,7 @@ enum InlineGlanceBuilder {
             let polarity: InlineGlancePolarity
             let verdictWord: String
             let rationale: String
+            let stanceKey: String
             if pureCode.isPureCode || isCodeHeavy {
                 polarity = .neutral
                 verdictWord = codeVerdictWord
@@ -491,30 +493,47 @@ enum InlineGlanceBuilder {
                 } else {
                     rationale = "已提供代码实现，点击查看完整源码。"
                 }
+                stanceKey = "neutral:\(verdictWord.lowercased())"
             } else if isPureGenerationPrompt {
                 let body = stripPleasantryOpeners(cleaned)
                 polarity = .neutral
                 verdictWord = extractNeutralHeadline(from: body, intent: intent)
                 rationale = extractRationale(from: body.isEmpty ? cleaned : body, verdictWord: verdictWord)
-            } else {
-                // 开放题（无是非句式）里的「好的 / 当然 / Sure」只是客套开场，不能当成肯定立场。
-                let polarityInput = isDecisionPrompt ? cleaned : stripPleasantryOpeners(cleaned)
-                let analysisText = polarityInput.isEmpty ? cleaned : polarityInput
-                polarity = detectPolarity(in: analysisText)
-                verdictWord = resolveVerdictWord(
-                    polarity: polarity,
-                    cleanedText: analysisText,
-                    promptFrame: promptFrame,
-                    intent: intent
-                )
-                rationale = extractRationale(from: analysisText, verdictWord: verdictWord)
-            }
-            let stanceKey: String
-            switch polarity {
-            case .affirmative, .negative, .cautious:
-                stanceKey = polarity.rawValue
-            case .neutral:
                 stanceKey = "neutral:\(verdictWord.lowercased())"
+            } else {
+                // 决策题安全剥离纯客套铺垫（如「好问题，」「从技术角度看，」），保留「可以/是的/Yes/No」等直接表态；
+                // 开放题剥离全量客套开场白，避免把「好的 / 当然 / Sure」误当成肯定立场。
+                let polarityInput = isDecisionPrompt
+                    ? stripDecisionPleasantries(cleaned)
+                    : stripPleasantryOpeners(cleaned)
+                let analysisText = polarityInput.isEmpty ? cleaned : polarityInput
+
+                if !choiceOptions.isEmpty, let chosen = detectChosenOption(in: analysisText, options: choiceOptions) {
+                    polarity = .affirmative
+                    verdictWord = chosen
+                    rationale = extractRationale(from: analysisText, verdictWord: verdictWord)
+                    stanceKey = "choice:\(chosen.lowercased())"
+                } else if !choiceOptions.isEmpty, detectConditionalOrDialecticalStance(in: leadingAnalysisWindow(from: analysisText)) {
+                    polarity = .cautious
+                    verdictWord = isMostlyASCII(analysisText) ? "Depends" : "看情况"
+                    rationale = extractRationale(from: analysisText, verdictWord: verdictWord)
+                    stanceKey = InlineGlancePolarity.cautious.rawValue
+                } else {
+                    polarity = detectPolarity(in: analysisText)
+                    verdictWord = resolveVerdictWord(
+                        polarity: polarity,
+                        cleanedText: analysisText,
+                        promptFrame: promptFrame,
+                        intent: intent
+                    )
+                    rationale = extractRationale(from: analysisText, verdictWord: verdictWord)
+                    switch polarity {
+                    case .affirmative, .negative, .cautious:
+                        stanceKey = polarity.rawValue
+                    case .neutral:
+                        stanceKey = "neutral:\(verdictWord.lowercased())"
+                    }
+                }
             }
             rawCells.append(
                 RawCell(
@@ -530,8 +549,11 @@ enum InlineGlanceBuilder {
             )
         }
 
-        // 只有明确立场组（肯定 / 否定 / 谨慎条件）之间才计算分歧；纯 `.neutral` 回答不参与多数/少数派对立。
-        let stance = resolveStanceGroups(rawCells.map(\.polarity))
+        // 只有明确立场组（肯定 / 否定 / 谨慎条件 / 方案选型）之间才计算分歧；纯 `.neutral` 回答不参与多数/少数派对立。
+        let hasChoiceStances = rawCells.contains { $0.stanceKey.hasPrefix("choice:") }
+        let stance = hasChoiceStances
+            ? resolveStanceGroupsByKey(rawCells.map { ($0.polarity, $0.stanceKey) })
+            : resolveStanceGroups(rawCells.map(\.polarity))
         let hasDisagreement = stance.hasDisagreement
         let isNeutralOverview = stance.isNeutralOverview
         let majorityIndices = stance.majorityIndices
@@ -539,7 +561,7 @@ enum InlineGlanceBuilder {
         // 统一同一极性分组内的巨字结论词，避免 3 个否定分别显示「不能」「不行」「不建议」削弱一眼扫读感。
         let majorityVerdictWord = dominantVerdictWord(
             in: rawCells.enumerated().filter { majorityIndices.contains($0.offset) }.map(\.element),
-            promptFrame: promptFrame
+            promptFrame: hasChoiceStances ? nil : promptFrame
         )
 
         var cells: [InlineGlanceVerdictCell] = []
@@ -649,6 +671,49 @@ enum InlineGlanceBuilder {
         var minority: Set<Int> = []
         for polarity in order where polarity != majority {
             minority.formUnion(groups[polarity] ?? [])
+        }
+        return StanceGroups(
+            majorityIndices: majorityIndices,
+            minorityIndices: minority,
+            neutralIndices: neutral,
+            hasDisagreement: order.count >= 2,
+            isNeutralOverview: false
+        )
+    }
+
+    /// 方案选型（如 Redis vs Memcached、方案 A 还是方案 B）按具体 `stanceKey` 分组，
+    /// 避免不同模型各自推荐不同方案时因同属 `.affirmative` 被误判为「一致推荐」的假共识。
+    private nonisolated static func resolveStanceGroupsByKey(_ items: [(polarity: InlineGlancePolarity, stanceKey: String)]) -> StanceGroups {
+        var order: [String] = []
+        var groups: [String: [Int]] = [:]
+        var neutral: Set<Int> = []
+        for (idx, item) in items.enumerated() {
+            guard item.polarity != .neutral else {
+                neutral.insert(idx)
+                continue
+            }
+            if groups[item.stanceKey] == nil { order.append(item.stanceKey) }
+            groups[item.stanceKey, default: []].append(idx)
+        }
+        guard !order.isEmpty else {
+            return StanceGroups(
+                majorityIndices: Set(items.indices),
+                minorityIndices: [],
+                neutralIndices: neutral,
+                hasDisagreement: false,
+                isNeutralOverview: true
+            )
+        }
+        let majority = order.enumerated().max { lhs, rhs in
+            let lc = groups[lhs.element]?.count ?? 0
+            let rc = groups[rhs.element]?.count ?? 0
+            if lc != rc { return lc < rc }
+            return lhs.offset > rhs.offset
+        }?.element ?? order[0]
+        let majorityIndices = Set(groups[majority] ?? [])
+        var minority: Set<Int> = []
+        for key in order where key != majority {
+            minority.formUnion(groups[key] ?? [])
         }
         return StanceGroups(
             majorityIndices: majorityIndices,
@@ -771,6 +836,17 @@ enum InlineGlanceBuilder {
         let hasPivotOrConcession = containsPivotOrConcession(firstSentence)
             || startsWithPivotMarker(secondSentence)
 
+        // 0. 显式条件分支 / 正反辩证（如「如果预算充足就推荐，否则不建议」「一方面…另一方面…」「If X then yes, otherwise no」）：
+        // 若首句并非无条件强硬表态开头，直接归为 `.cautious`（看情况），避免误归为单边肯定/否定导致假分歧。
+        if detectConditionalOrDialecticalStance(in: firstSentence)
+            || (!hasPivotOrConcession && detectConditionalOrDialecticalStance(in: sanitizedLead)) {
+            let openingClause = firstClause(of: firstSentence)
+            let openingPol = detectOpeningClausePolarity(openingClause)
+            if openingPol == nil || openingPol == .cautious {
+                return .cautious
+            }
+        }
+
         // 1. 若首句不含转折/让步且第二句不以转折开头，优先检查显式强开头前缀（如「不能，……」「Yes, ...」）。
         if !hasPivotOrConcession {
             let openingClause = firstClause(of: firstSentence)
@@ -787,6 +863,195 @@ enum InlineGlanceBuilder {
             return weightedPolarity
         }
         return .neutral
+    }
+
+    /// 识别中英文条件分支与正反辩证句式（如「如果…否则…」「一方面…另一方面…」「有利有弊」「If … otherwise …」「pros and cons」）。
+    nonisolated static func detectConditionalOrDialecticalStance(in text: String) -> Bool {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        let lower = s.lowercased()
+
+        let chinesePairedMarkers: [(String, String)] = [
+            ("如果", "否则"), ("若", "否则"), ("只要", "否则"),
+            ("如果", "反之"), ("若", "反之"), ("如果", "如果不"),
+            ("一方面", "另一方面"), ("既有", "也有"), ("既有", "又有"),
+            ("既可以", "也可能"), ("适合", "但如果你")
+        ]
+        for (a, b) in chinesePairedMarkers {
+            if let rA = s.range(of: a), let rB = s.range(of: b), rA.lowerBound < rB.lowerBound {
+                return true
+            }
+        }
+
+        let chineseDialecticalSignals = [
+            "有利有弊", "各有利弊", "各有优劣", "利弊参半", "因场景而异",
+            "视场景而定", "视需求而定", "视预算而定", "视具体情况",
+            "取决于你的", "取决于具体", "分情况讨论", "需要分情况",
+            "只有在满足", "仅在满足"
+        ]
+        if chineseDialecticalSignals.contains(where: { s.contains($0) }) {
+            return true
+        }
+
+        let englishPairedMarkers: [(String, String)] = [
+            ("if ", "otherwise"), ("if ", "else"),
+            ("on one hand", "on the other"), ("on the one hand", "on the other"),
+            ("for small", "for large"), ("if you need", "if you don't")
+        ]
+        for (a, b) in englishPairedMarkers {
+            if let rA = lower.range(of: a), let rB = lower.range(of: b), rA.lowerBound < rB.lowerBound {
+                return true
+            }
+        }
+
+        let englishDialecticalSignals = [
+            "pros and cons", "trade-off", "tradeoff", "only if",
+            "depends on whether", "depends on your", "it really depends",
+            "conditional on", "both have pros", "mixed bag"
+        ]
+        if englishDialecticalSignals.contains(where: { containsEnglishPhrase(lower, phrase: $0) }) {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 方案选型识别（A 还是 B / A vs B）
+
+    /// 从选型类提问中提取 2–4 个候选方案名（如 `"Redis vs Memcached 选哪个？"` → `["Redis", "Memcached"]`，
+    /// `"用 Swift 还是 Kotlin 开发更好？"` → `["Swift", "Kotlin"]`）。非选型题返回空数组。
+    nonisolated static func extractChoiceOptions(from prompt: String) -> [String] {
+        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return [] }
+
+        // 1. 英文/混合 vs / versus / or 选型（如 "PostgreSQL vs MySQL", "Redis or Memcached?"）
+        let vsPattern = ##"(?i)([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff\.\+\-# ]{0,18}?)\s*(?:vs\.?|versus)\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff\.\+\-# ]{0,18})"##
+        if let regex = try? NSRegularExpression(pattern: vsPattern),
+           let match = regex.firstMatch(in: p, range: NSRange(p.startIndex..<p.endIndex, in: p)),
+           match.numberOfRanges >= 3,
+           let r1 = Range(match.range(at: 1), in: p),
+           let r2 = Range(match.range(at: 2), in: p) {
+            let opt1 = cleanChoiceCandidate(String(p[r1]), isLeading: true)
+            let opt2 = cleanChoiceCandidate(String(p[r2]), isLeading: false)
+            if isValidChoicePair(opt1, opt2) {
+                return [opt1, opt2]
+            }
+        }
+
+        // 2. 中文「X 还是 Y」选型句式（如 "Swift 还是 Kotlin 更好？"、"方案 A 还是方案 B？"）
+        if let range = p.range(of: "还是") {
+            let leftRaw = String(p[..<range.lowerBound])
+            let rightRaw = String(p[range.upperBound...])
+            let opt1 = cleanChoiceCandidate(leftRaw, isLeading: true)
+            let opt2 = cleanChoiceCandidate(rightRaw, isLeading: false)
+            if isValidChoicePair(opt1, opt2) {
+                return [opt1, opt2]
+            }
+        }
+
+        // 3. 英文 "Should I use X or Y" / "Which is better: X or Y"
+        let lower = p.lowercased()
+        let hasEnglishChoiceCue = lower.contains("which ") || lower.contains("better")
+            || lower.contains("choose") || lower.contains("pick") || lower.contains("use ")
+        if hasEnglishChoiceCue,
+           let regex = try? NSRegularExpression(pattern: ##"(?i)\b([A-Za-z][A-Za-z0-9\.\+\-#]{1,16})\s+or\s+([A-Za-z][A-Za-z0-9\.\+\-#]{1,16})\b"##),
+           let match = regex.firstMatch(in: p, range: NSRange(p.startIndex..<p.endIndex, in: p)),
+           match.numberOfRanges >= 3,
+           let r1 = Range(match.range(at: 1), in: p),
+           let r2 = Range(match.range(at: 2), in: p) {
+            let opt1 = cleanChoiceCandidate(String(p[r1]), isLeading: true)
+            let opt2 = cleanChoiceCandidate(String(p[r2]), isLeading: false)
+            if isValidChoicePair(opt1, opt2) {
+                return [opt1, opt2]
+            }
+        }
+        return []
+    }
+
+    private nonisolated static func cleanChoiceCandidate(_ raw: String, isLeading: Bool) -> String {
+        var s = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "？?。！!，,：:；;「」“”\"'()（）")))
+        if isLeading {
+            // 去掉前导疑问/引导词，保留紧贴分隔符的候选词
+            let leadSplitters = ["应该选", "应该用", "建议选", "建议用", "选择", "采用", "使用", "选", "用", "买", "学", "对比", "比较", "请问", "：", ":", "，", ",", "？", "?"]
+            for splitter in leadSplitters {
+                if let range = s.range(of: splitter, options: .backwards) {
+                    let after = String(s[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !after.isEmpty {
+                        s = after
+                    }
+                }
+            }
+            let englishLeadTokens = ["choose ", "pick ", "use ", "compare ", "between ", "for "]
+            for token in englishLeadTokens {
+                if let range = s.lowercased().range(of: token, options: .backwards) {
+                    let offset = s.lowercased().distance(from: s.lowercased().startIndex, to: range.upperBound)
+                    let after = String(s[s.index(s.startIndex, offsetBy: offset)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !after.isEmpty { s = after }
+                }
+            }
+        } else {
+            let tailCutters = ["更好", "更合适", "更推荐", "选哪个", "怎么选", "哪个好", "哪一个", "比较好", "好一些", "合适", "开发", "做后端", "做前端", "如何选", "有什么区别", "吗", "呢", "，", ",", "？", "?", "。", " for ", " in ", " to ", " is ", " are ", " better", " which"]
+            for cutter in tailCutters {
+                if let range = s.range(of: cutter, options: .caseInsensitive) {
+                    let before = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !before.isEmpty { s = before }
+                }
+            }
+        }
+        return s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "？?。！!，,：:；;「」“”\"'()（）")))
+    }
+
+    private nonisolated static func isValidChoicePair(_ a: String, _ b: String) -> Bool {
+        guard a.count >= 2, a.count <= 16, b.count >= 2, b.count <= 16 else { return false }
+        guard a.lowercased() != b.lowercased() else { return false }
+        let blocked: Set<String> = ["是", "否", "好", "不好", "能", "不能", "可以", "不可以", "值得", "不值得", "yes", "no", "not", "true", "false", "this", "that", "it"]
+        if blocked.contains(a.lowercased()) || blocked.contains(b.lowercased()) { return false }
+        return true
+    }
+
+    /// 识别模型回答中明确推荐/选定的候选方案；若同时对两个方案做条件分场景讨论则返回 `nil`。
+    nonisolated static func detectChosenOption(in analysisText: String, options: [String]) -> String? {
+        guard options.count >= 2 else { return nil }
+        let lead = leadingAnalysisWindow(from: analysisText)
+        let firstSent = splitSentences(lead).first ?? lead
+        let lowerFirst = firstSent.lowercased()
+        let lowerLead = lead.lowercased()
+
+        // 若首句出现条件分支（如「小项目选 A，大项目选 B」或「取决于场景」），不强行归单边。
+        if detectConditionalOrDialecticalStance(in: firstSent) {
+            return nil
+        }
+
+        let positiveCues = ["推荐", "建议", "首选", "优先", "更适合", "更好", "选", "用", "选择", "倾向", "recommend", "prefer", "choose", "pick", "go with", "best", "better", "winner"]
+        let negativeCues = ["不推荐", "不建议", "不要选", "避免", "放弃", "而不是", "优于", "胜过", "avoid", "instead of", "rather than", "over ", "not "]
+
+        var scores: [String: Double] = [:]
+        for opt in options {
+            let optLower = opt.lowercased()
+            var score = 0.0
+            if let r = lowerFirst.range(of: optLower) {
+                score += 2.0
+                let pos = lowerFirst.distance(from: lowerFirst.startIndex, to: r.lowerBound)
+                // 首句靠前位置权重更高
+                if pos <= 10 { score += 1.5 }
+                let beforeWindowStart = lowerFirst.index(r.lowerBound, offsetBy: -min(pos, 14))
+                let beforeSlice = String(lowerFirst[beforeWindowStart..<r.lowerBound])
+                if negativeCues.contains(where: { beforeSlice.contains($0) }) {
+                    score -= 3.2
+                } else if positiveCues.contains(where: { beforeSlice.contains($0) }) {
+                    score += 2.5
+                }
+            } else if lowerLead.contains(optLower) {
+                score += 0.8
+            }
+            scores[opt] = score
+        }
+
+        let ranked = options.sorted { (scores[$0] ?? 0) > (scores[$1] ?? 0) }
+        guard let top = ranked.first, let second = ranked.dropFirst().first else { return nil }
+        let topScore = scores[top] ?? 0
+        let secondScore = scores[second] ?? 0
+        guard topScore >= 2.0, topScore - secondScore >= 1.2 else { return nil }
+        return top
     }
 
     private nonisolated static func detectOpeningClausePolarity(_ openingClause: String) -> InlineGlancePolarity? {
@@ -1223,15 +1488,43 @@ enum InlineGlanceBuilder {
 
     /// 常见客套开场白（中英文），会被循环剥离直到露出核心内容。
     nonisolated static let pleasantryOpeners: [String] = [
+        "这是一个很好的问题", "这是个很好的问题", "这是个好问题", "很好的问题", "好问题",
+        "谢谢提问", "感谢提问", "感谢您的提问", "简单来说", "简而言之", "总体而言", "总的来说",
+        "从技术角度来看", "从技术角度看", "从安全角度来看", "从安全角度看", "老实说", "说实话",
+        "先说结论", "直接给结论", "直接说结论", "结论如下", "一句话总结",
         "好的", "好嘞", "好呀", "好", "当然可以", "当然", "没问题", "可以的", "收到", "明白",
         "以下是", "以下为", "下面给出", "下面是", "下面为", "下面", "这是", "这里是", "这边是",
         "为您", "为你", "给您", "给你", "我来", "我将", "让我们", "让我",
-        "sure", "certainly", "of course", "absolutely", "okay", "ok", "great question",
+        "that's a great question", "that is a great question", "great question", "good question",
+        "thanks for asking", "to answer your question", "to be honest", "honestly",
+        "in short", "bottom line", "to summarize", "well",
+        "sure", "certainly", "of course", "absolutely", "okay", "ok",
         "here is", "here's", "here are", "below is", "below are", "the following is"
     ]
 
+    /// 决策题专用安全客套前缀：仅剥离纯礼貌/铺垫开场（绝不误剥「可以/当然可以/是的/Yes/No/Sure」等直接立场词）。
+    nonisolated static let decisionPleasantryOpeners: [String] = [
+        "这是一个很好的问题", "这是个很好的问题", "这是个好问题", "很好的问题", "好问题",
+        "谢谢提问", "感谢提问", "感谢您的提问", "简单来说", "简而言之", "总体而言", "总的来说",
+        "从技术角度来看", "从技术角度看", "从安全角度来看", "从安全角度看", "老实说", "说实话",
+        "先说结论", "直接给结论", "直接说结论", "结论如下", "一句话总结",
+        "好的", "好嘞", "好呀", "收到", "明白",
+        "that's a great question", "that is a great question", "great question", "good question",
+        "thanks for asking", "to answer your question", "to be honest", "honestly",
+        "in short", "bottom line", "to summarize", "well"
+    ]
+
+    /// 决策题前导安全剥离：消除「好问题！不能，……」「Great question! No, ...」等客套对极性识别与理由抽取的干扰。
+    nonisolated static func stripDecisionPleasantries(_ text: String) -> String {
+        stripOpeners(text, using: decisionPleasantryOpeners)
+    }
+
     /// 循环剥离客套开场白与其后的分隔标点（如「好的，以下是为您整理的…」→「整理的…」）。
     nonisolated static func stripPleasantryOpeners(_ text: String) -> String {
+        stripOpeners(text, using: pleasantryOpeners)
+    }
+
+    private nonisolated static func stripOpeners(_ text: String, using openers: [String]) -> String {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let separators = CharacterSet(charactersIn: "，,。.!！:：;；~～ \n—-")
         var changed = true
@@ -1240,13 +1533,14 @@ enum InlineGlanceBuilder {
             changed = false
             guardCount += 1
             let lower = s.lowercased()
-            for opener in pleasantryOpeners where lower.hasPrefix(opener) {
+            for opener in openers where lower.hasPrefix(opener) {
                 let rest = s.dropFirst(opener.count)
-                // 英文开场白必须在词界结束，避免把「Okapi」「Sureness」误剥。
+                // 英文开场白必须在词界结束，避免把「Okapi」「Sureness」「Wellness」误剥。
                 if opener.first?.isASCII == true, let next = rest.first, next.isLetter { continue }
                 // 单字「好」只在后面紧跟分隔符时视为客套（避免「好用的…」被误剥）。
                 if opener == "好", let next = rest.first, !"，,！!。 ".contains(next) { continue }
                 let trimmed = String(rest).trimmingCharacters(in: separators)
+                guard !trimmed.isEmpty else { return "" }
                 s = trimmed
                 changed = true
                 break
@@ -1445,8 +1739,11 @@ enum InlineGlanceBuilder {
             (["价格", "成本", "性价比", "预算", "划算", "贵", "price", "cost", "budget"], "成本与性价比"),
             (["性能", "速度", "延迟", "吞吐", "效率", "performance", "speed", "latency"], "性能与效率取舍"),
             (["时间", "小时", "隔夜", "保质期", "时长", "hours", "overnight"], "时效边界判断"),
-            (["维护", "复杂度", "学习成本", "上手", "复杂度", "maintain", "complex"], "复杂度与维护成本"),
-            (["稳定", "兼容", "生态", "成熟度", "stability", "ecosystem"], "稳定性与生态考量")
+            (["维护", "复杂度", "学习成本", "上手", "maintain", "complex"], "复杂度与维护成本"),
+            (["稳定", "兼容", "生态", "成熟度", "stability", "ecosystem"], "稳定性与生态考量"),
+            (["隐私", "合规", "加密", "数据安全", "privacy", "compliance", "gdpr"], "隐私与合规要求"),
+            (["迁移", "重构", "改造成本", "升级路径", "migration", "refactor"], "迁移与改造成本"),
+            (["并发", "扩展", "分布式", "高可用", "concurrency", "scalability"], "并发与扩展架构")
         ]
 
         // 优先命中「多数派与少数派都提及」的焦点维度（最精准的核心分歧！）
@@ -1456,6 +1753,10 @@ enum InlineGlanceBuilder {
             if inMinority && inMajority {
                 return "分歧：\(dim.topic)"
             }
+        }
+        // 数值对比分歧：多数派与少数派给出不同带单位数值（如「2小时 vs 4小时」「30% vs 60%」）
+        if let numericTopic = extractNumericDivergenceTopic(majorityText: majorityText, minorityText: minorityText) {
+            return numericTopic
         }
         // 次优命中任一关键维度
         for dim in contrastDimensions {
@@ -1473,6 +1774,32 @@ enum InlineGlanceBuilder {
             }
         }
         return "分歧：核心依据存在差异"
+    }
+
+    /// 当多数派与少数派在同单位数值上存在差异（如 `10ms` vs `80ms`、`30%` vs `70%`）时，提炼直观数值对比分歧。
+    nonisolated static func extractNumericDivergenceTopic(majorityText: String, minorityText: String) -> String? {
+        let pattern = #"(\d+(?:\.\d+)?)\s*(%|ms|s|秒|分钟|小时|天|年|元|万|亿|GB|MB|KB|倍|次|美元)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        func extractPairs(from text: String) -> [(value: String, unit: String, display: String)] {
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            return matches.compactMap { m in
+                guard m.numberOfRanges >= 3 else { return nil }
+                let val = ns.substring(with: m.range(at: 1))
+                let unit = ns.substring(with: m.range(at: 2))
+                return (val, unit.lowercased(), "\(val)\(unit)")
+            }
+        }
+        let maj = extractPairs(from: majorityText)
+        let min = extractPairs(from: minorityText)
+        for m1 in maj {
+            if let m2 = min.first(where: { $0.unit == m1.unit && $0.value != m1.value }) {
+                return formatTopic(prefix: "分歧", body: "数值判断（\(m1.display) vs \(m2.display)）")
+            }
+        }
+        return nil
     }
 
     private nonisolated static func formatTopic(prefix: String, body: String) -> String {
@@ -1677,6 +2004,20 @@ enum InlineGlanceBuilder {
         return beforeOK && afterOK
     }
 
+    /// 生成「针对本轮速览分歧一键定向追问」的结构化提示词（纯函数，便于测试与复盘）。
+    nonisolated static func disagreementFollowUpPrompt(for data: InlineGlanceData, anonymous: Bool = false) -> String {
+        var lines: [String] = []
+        lines.append("针对原问题「\(data.prompt)」，各模型刚刚出现分歧（\(data.headline(anonymous: anonymous))，\(data.divergenceTopic)）：")
+        lines.append("")
+        for cell in data.cells {
+            let role = cell.isMinority ? "异议" : "主流"
+            lines.append("- \(cell.displayLabel(anonymous: anonymous))（\(role)·\(cell.verdictWord)）：\(cell.rationale)")
+        }
+        lines.append("")
+        lines.append("请围绕核心分歧点逐一核查事实依据与适用边界，并给出最稳妥的最终结论。")
+        return lines.joined(separator: "\n")
+    }
+
     private nonisolated static func isMostlyASCII(_ text: String) -> Bool {
         let nonSpace = text.filter { !$0.isWhitespace }
         guard !nonSpace.isEmpty else { return false }
@@ -1770,6 +2111,7 @@ struct InlineGlanceCardView: View {
     var onAskAgain: () -> Void
     var onSharePoster: () -> Void
     var onOpenSocialStudio: (() -> Void)? = nil
+    var onFollowUpDivergence: (() -> Void)? = nil
     var onEditTurn: (() -> Void)? = nil
     var onFoldTurn: (() -> Void)? = nil
 
@@ -2037,6 +2379,25 @@ struct InlineGlanceCardView: View {
 
     private var bannerControls: some View {
         HStack(spacing: isCompact ? 6 : 8) {
+            if data.hasDisagreement, let onFollowUpDivergence {
+                Button {
+                    onFollowUpDivergence()
+                } label: {
+                    Label("追问分歧", systemImage: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(bannerInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(bannerInk.opacity(0.14), in: Capsule())
+                        .frame(minHeight: TapTarget.chipHeight ?? 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FooterChipButtonStyle())
+                .help("围绕本轮核心分歧一键填入定向追问")
+                .accessibilityLabel("针对本轮核心分歧一键定向追问")
+                .accessibilityIdentifier("kown.glance.followUpDivergence")
+            }
+
             Button {
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
                     useAnonymousNames.toggle()

@@ -1183,8 +1183,8 @@ enum SocialPrePublishAuditEngine {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n")
 
-        // 1) 联动 ExportSanitizer 扫描未脱敏隐私与 API Key
-        let privacyReport = ExportSanitizer.inspect(auditText, options: sanitizationOptions)
+        // 1) 联动 SocialExportRedactor（含 ExportSanitizer + 本地路径/JWT/Bearer/云密钥）扫描未脱敏隐私
+        let privacyReport = SocialExportRedactor.inspect(auditText, options: sanitizationOptions)
         let privacyScore: Int = {
             guard privacyReport.hasSensitiveContent else { return 25 }
             let secretHits = privacyReport.countsByCategory["密钥"] ?? 0
@@ -1410,7 +1410,7 @@ enum SocialPrePublishAuditEngine {
         return (updated, t.replacedCount + h.replacedCount + b.replacedCount)
     }
 
-    /// 联动 `ExportSanitizer` 对整份草稿执行一键脱敏，消除手机号/邮箱/API Key/身份信息残留。
+    /// 联动 `SocialExportRedactor`（`ExportSanitizer` + 扩展私密路径/令牌/私钥脱敏）对整份草稿执行一键脱敏。
     static func sanitizeDraft(
         _ draft: SocialPublishDraft,
         options: ExportSanitizationOptions = .safeDefault
@@ -1418,19 +1418,19 @@ enum SocialPrePublishAuditEngine {
         var updated = draft
         var aggregate = ExportSanitizationReport.clean
 
-        let titleRes = ExportSanitizer.sanitize(draft.title, options: options)
+        let titleRes = SocialExportRedactor.sanitize(draft.title, options: options)
         updated.title = titleRes.text
         aggregate.merge(titleRes.report)
 
-        let hookRes = ExportSanitizer.sanitize(draft.hookLine, options: options)
+        let hookRes = SocialExportRedactor.sanitize(draft.hookLine, options: options)
         updated.hookLine = hookRes.text
         aggregate.merge(hookRes.report)
 
-        let bodyRes = ExportSanitizer.sanitize(draft.body, options: options)
+        let bodyRes = SocialExportRedactor.sanitize(draft.body, options: options)
         updated.body = bodyRes.text
         aggregate.merge(bodyRes.report)
 
-        let notesRes = ExportSanitizer.sanitize(draft.notes, options: options)
+        let notesRes = SocialExportRedactor.sanitize(draft.notes, options: options)
         updated.notes = notesRes.text
         aggregate.merge(notesRes.report)
 

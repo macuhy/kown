@@ -1,6 +1,12 @@
 import Foundation
 import SwiftUI
 
+extension Notification.Name {
+    /// 主 App 打开指定会话时广播（供 iOS `LiveActivityController` 主动清理该会话已完成的灵动岛/锁屏卡片）。
+    /// `userInfo["conversationID"]` 为目标会话 UUID 字符串。
+    static let kownDidOpenConversation = Notification.Name("kown.liveActivity.didOpenConversation")
+}
+
 /// Apple Handoff（跨设备接力）支持层。
 ///
 /// 提供标准 `NSUserActivity` 类型常量、轻量 JSON payload 编解码，
@@ -44,7 +50,10 @@ enum KownHandoff {
         ) {
             self.version = version
             self.conversationID = conversationID
-            self.title = title
+            let cleanedTitle = title
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            self.title = cleanedTitle.isEmpty ? "Kown 对话" : String(cleanedTitle.prefix(80))
             self.modeRawValue = mode.rawValue
             let trimmedDraft = draftPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let trimmedDraft, !trimmedDraft.isEmpty {
@@ -219,6 +228,7 @@ extension AppViewModel {
         if opened {
             pendingHandoffPayload = nil
             applyHandoffDraftIfEmpty(payload.draftPrompt)
+            notifyConversationOpenedForLiveActivity(payload.conversationID)
             return true
         }
         // 目标会话尚未在本地落地：暂存接力载荷，待初始化加载或 iCloud 同步完成后自动延续打开。
@@ -242,6 +252,7 @@ extension AppViewModel {
         guard opened else { return false }
         pendingHandoffPayload = nil
         applyHandoffDraftIfEmpty(payload.draftPrompt)
+        notifyConversationOpenedForLiveActivity(payload.conversationID)
         return true
     }
 

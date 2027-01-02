@@ -10,12 +10,32 @@ extension EnvironmentValues {
     @Entry var statusColumnTopBandTrailingAvoidance: CGFloat = 0
 }
 
-#if os(iOS)
-/// 状态列回收的去抖与动画常量（120ms 防抖 + 160ms easeOut，避免 240ms 无动画硬跳）。
+/// 状态列回收的去抖、动画与几何容差常量（双端可见，便于 macOS 侧单元测试覆盖）。
 enum StatusColumnReclaimTiming {
     static let debounceMilliseconds: Int = 120
     static let transitionDuration: Double = 0.16
+    static let frameJitterTolerance: CGFloat = 2
+
+    /// 过滤 NaN / Inf 矩形，防止非法几何触发无限 `measurementID` 自增循环。
+    static func isValidFiniteRect(_ rect: CGRect) -> Bool {
+        rect.minX.isFinite && rect.minY.isFinite && rect.width.isFinite && rect.height.isFinite
+    }
+
+    static func isValidFiniteSize(_ size: CGSize) -> Bool {
+        size.width.isFinite && size.height.isFinite && size.width >= 0 && size.height >= 0
+    }
+
+    /// 窗口坐标里小于 `tolerance`（默认 2pt）的抖动不算位置变化，弹窗停稳后不再推迟放宽决定。
+    static func nearlyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = frameJitterTolerance) -> Bool {
+        guard isValidFiniteRect(lhs), isValidFiniteRect(rhs), tolerance.isFinite else { return false }
+        return abs(lhs.minX - rhs.minX) < tolerance
+            && abs(lhs.minY - rhs.minY) < tolerance
+            && abs(lhs.width - rhs.width) < tolerance
+            && abs(lhs.height - rhs.height) < tolerance
+    }
 }
+
+#if os(iOS)
 
 /// 让弹窗里已经落到状态图标下面的正文，在 Duo 外屏竖屏用满右侧。
 /// 编辑表单这类内容从导航栏下面就开始，顶部还和时间和 Wi-Fi 并排，所以整块继续让开状态列。
@@ -49,13 +69,15 @@ private struct StatusColumnReclaimModifier: ViewModifier {
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
-                guard !Self.nearlyEqual(contentFrame, frame) else { return }
+                guard StatusColumnReclaimTiming.isValidFiniteRect(frame),
+                      !StatusColumnReclaimTiming.nearlyEqual(contentFrame, frame) else { return }
                 contentFrame = frame
                 measurementID &+= 1
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.safeAreaInsets.trailing
             } action: { inset in
+                guard inset.isFinite else { return }
                 let stable = AdaptiveLayoutPolicy.resolvedStatusColumnTrailingInset(
                     windowSize: viewportMetrics.size,
                     windowSafeAreaTrailing: viewportMetrics.safeAreaTrailing,
@@ -105,10 +127,7 @@ private struct StatusColumnReclaimModifier: ViewModifier {
 
     /// 窗口坐标里小于 2 点的抖动不算位置变化。弹窗停稳后如果还在抖，放宽决定会一直被推迟。
     private static func nearlyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
-        abs(lhs.minX - rhs.minX) < 2
-            && abs(lhs.minY - rhs.minY) < 2
-            && abs(lhs.width - rhs.width) < 2
-            && abs(lhs.height - rhs.height) < 2
+        StatusColumnReclaimTiming.nearlyEqual(lhs, rhs)
     }
 }
 
@@ -156,6 +175,7 @@ private struct TopBandStatusColumnReclaimModifier: ViewModifier {
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
             } action: { size in
+                guard StatusColumnReclaimTiming.isValidFiniteSize(size) else { return }
                 guard abs(containerSize.width - size.width) >= 2 || abs(containerSize.height - size.height) >= 2 else { return }
                 containerSize = size
                 measurementID &+= 1
@@ -163,6 +183,7 @@ private struct TopBandStatusColumnReclaimModifier: ViewModifier {
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.safeAreaInsets.trailing
             } action: { inset in
+                guard inset.isFinite else { return }
                 let resolved = AdaptiveLayoutPolicy.resolvedStatusColumnTrailingInset(
                     windowSize: viewportMetrics.size,
                     windowSafeAreaTrailing: viewportMetrics.safeAreaTrailing,

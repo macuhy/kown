@@ -19,6 +19,153 @@ extension EnvironmentValues {
     }
 }
 
+/// 共识与分歧差异词高亮引擎（供 `DisagreementRadarView` 与 `ConsensusPanel` 共用，纯函数便于单测）。
+enum ConsensusDifferenceHighlighter {
+    /// 从一个分歧点的各家立场中提取最具辨识度的差异关键词（带单位数值、高对比立场词、独占技术名词）。
+    nonisolated static func extractKeyTerms(for point: ConsensusDisagreement, maxTerms: Int = 6) -> [String] {
+        guard !point.positions.isEmpty, maxTerms > 0 else { return [] }
+        var orderedTerms: [String] = []
+        var seenLower: Set<String> = []
+
+        func appendTerm(_ term: String) {
+            let cleaned = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleaned.count >= 2, orderedTerms.count < maxTerms else { return }
+            let key = cleaned.lowercased()
+            guard !seenLower.contains(key) else { return }
+            seenLower.insert(key)
+            orderedTerms.append(cleaned)
+        }
+
+        // 1) 提取带单位的数值差异（如 2小时、100ms、30%、$50）
+        if let numRegex = try? NSRegularExpression(
+            pattern: #"(?:\$|¥|€)?\d+(?:\.\d+)?\s*(?:%|ms|s|秒|分钟|小时|天|年|元|万|亿|GB|MB|KB|倍|次|美元)?"#,
+            options: [.caseInsensitive]
+        ) {
+            var numCounts: [String: Int] = [:]
+            var numOrder: [String] = []
+            for pos in point.positions {
+                let ns = pos.stance as NSString
+                let matches = numRegex.matches(in: pos.stance, range: NSRange(location: 0, length: ns.length))
+                var seenInPos: Set<String> = []
+                for m in matches {
+                    let token = ns.substring(with: m.range).trimmingCharacters(in: .whitespaces)
+                    // 忽略单个裸数字，保留带单位/货币或两位以上数字
+                    guard token.count >= 2 || token.contains(where: { !$0.isNumber }) else { continue }
+                    if seenInPos.insert(token).inserted {
+                        if numCounts[token] == nil { numOrder.append(token) }
+                        numCounts[token, default: 0] += 1
+                    }
+                }
+            }
+            for token in numOrder where (numCounts[token] ?? 0) < point.positions.count {
+                appendTerm(token)
+            }
+        }
+
+        // 2) 提取仅出现在部分模型立场中的核心对比/立场信号词
+        let contrastLexicon = [
+            "不能", "不建议", "不推荐", "不可", "禁止", "必须", "仅限", "彻底加热", "耐热毒素", "无法消除",
+            "可以", "推荐", "建议", "可行", "安全", "风险", "低延迟", "高并发", "高成本", "性价比",
+            "有条件", "取决于", "维护成本", "复杂度", "兼容性", "稳定性",
+            "unsafe", "not recommended", "recommended", "avoid", "only if", "never", "always",
+            "faster", "slower", "cheaper", "expensive", "scalable", "simpler"
+        ]
+        for token in contrastLexicon {
+            let hitCount = point.positions.filter {
+                $0.stance.localizedCaseInsensitiveContains(token)
+            }.count
+            if hitCount > 0 && hitCount < point.positions.count {
+                appendTerm(token)
+            }
+        }
+
+        // 3) 提取仅在部分立场出现的英文技术专词（如 Redis / PostgreSQL / Actor / GraphQL）
+        if let techRegex = try? NSRegularExpression(pattern: ##"\b[A-Za-z][A-Za-z0-9\+#\.\-]{2,18}\b"##) {
+            var techCounts: [String: Int] = [:]
+            var techOrder: [String] = []
+            let stopWords: Set<String> = [
+                "the", "and", "for", "with", "that", "this", "from", "have", "will", "should",
+                "would", "could", "more", "most", "very", "also", "into", "than", "when", "only"
+            ]
+            for pos in point.positions {
+                let ns = pos.stance as NSString
+                let matches = techRegex.matches(in: pos.stance, range: NSRange(location: 0, length: ns.length))
+                var seenInPos: Set<String> = []
+                for m in matches {
+                    let word = ns.substring(with: m.range)
+                    let low = word.lowercased()
+                    guard !stopWords.contains(low) else { continue }
+                    if seenInPos.insert(low).inserted {
+                        if techCounts[low] == nil { techOrder.append(word) }
+                        techCounts[low, default: 0] += 1
+                    }
+                }
+            }
+            for word in techOrder where (techCounts[word.lowercased()] ?? 0) < point.positions.count {
+                appendTerm(word)
+            }
+        }
+
+        return orderedTerms
+    }
+
+    /// 将立场正文中的关键差异词加粗着色，帮助用户在扫读多模型立场时一眼锁定冲突焦点。
+    static func highlightedStance(
+        _ stance: String,
+        terms: [String],
+        highlightColor: Color
+    ) -> AttributedString {
+        var attributed = AttributedString(stance)
+        guard !terms.isEmpty, !stance.isEmpty else { return attributed }
+        let sortedTerms = terms.sorted { $0.count > $1.count }
+        for term in sortedTerms {
+            var searchStart = attributed.startIndex
+            while searchStart < attributed.endIndex,
+                  let range = attributed[searchStart..<attributed.endIndex].range(of: term, options: [.caseInsensitive]) {
+                attributed[range].foregroundColor = highlightColor
+                attributed[range].inlinePresentationIntent = .stronglyEmphasized
+                searchStart = range.upperBound
+            }
+        }
+        return attributed
+    }
+
+    /// 导出整份共识与分歧结构化摘要，支持一键复制分享或粘贴复盘。
+    nonisolated static func fullReportMarkdown(for analysis: ConsensusAnalysis) -> String {
+        var lines: [String] = []
+        if let score = analysis.agreementScore {
+            lines.append("【共识与分歧分析 · 一致度 \(score)%】")
+        } else {
+            lines.append("【共识与分歧分析】")
+        }
+        if !analysis.agreements.isEmpty {
+            lines.append("")
+            lines.append("共识：")
+            for item in analysis.agreements {
+                lines.append("- \(item)")
+            }
+        }
+        if let points = analysis.disagreementPoints, !points.isEmpty {
+            lines.append("")
+            lines.append("核心分歧：")
+            for (idx, point) in points.enumerated() {
+                lines.append("\(idx + 1). \(point.point)")
+                for pos in point.positions {
+                    let prefix = pos.model.isEmpty ? "立场" : pos.model
+                    lines.append("   - \(prefix)：\(pos.stance)")
+                }
+            }
+        } else if !analysis.disagreements.isEmpty {
+            lines.append("")
+            lines.append("分歧：")
+            for item in analysis.disagreements {
+                lines.append("- \(item)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct DisagreementRadarView: View {
     let analysis: ConsensusAnalysis
     /// 可选显式追问回调;为空时自动回退读取 SwiftUI 环境中的 `disagreementFollowUpHandler`。
@@ -128,9 +275,10 @@ struct DisagreementRadarView: View {
         }
     }
 
-    /// 单个分歧点卡:点题 + 「N 家表态」摘要 + 各家立场逐行(模型徽章 + 立场)。
+    /// 单个分歧点卡:点题 + 「N 家表态」摘要 + 关键差异词胶囊 + 各家立场逐行(模型徽章 + 差异高亮立场)。
     private func pointCard(index: Int, point: ConsensusDisagreement) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let keyTerms = ConsensusDifferenceHighlighter.extractKeyTerms(for: point, maxTerms: 4)
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 8) {
                 Text("\(index)")
                     .font(.caption.weight(.heavy)).monospacedDigit()
@@ -145,13 +293,23 @@ struct DisagreementRadarView: View {
             }
 
             if !point.positions.isEmpty {
-                Text(positionsSummary(point.positions))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(tint)
+                WrappingHStack(horizontalSpacing: 6, verticalSpacing: 4) {
+                    Text(positionsSummary(point.positions))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                    ForEach(keyTerms.prefix(3), id: \.self) { term in
+                        Text(term)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(tint.opacity(0.14), in: Capsule())
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(Array(point.positions.enumerated()), id: \.offset) { _, pos in
-                        positionRow(pos)
+                        positionRow(pos, highlightTerms: keyTerms)
                     }
                 }
             }
@@ -252,7 +410,7 @@ struct DisagreementRadarView: View {
         return lines.joined(separator: "\n")
     }
 
-    private func positionRow(_ pos: ConsensusDisagreement.Position) -> some View {
+    private func positionRow(_ pos: ConsensusDisagreement.Position, highlightTerms: [String] = []) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "arrowtriangle.right.fill")
                 .font(.system(size: 8, weight: .bold))
@@ -267,11 +425,17 @@ struct DisagreementRadarView: View {
                         .background(tint, in: Capsule())
                         .fixedSize()
                 }
-                Text(pos.stance)
-                    .font(.callout)
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                Text(
+                    ConsensusDifferenceHighlighter.highlightedStance(
+                        pos.stance,
+                        terms: highlightTerms,
+                        highlightColor: tint
+                    )
+                )
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
             }
         }
     }

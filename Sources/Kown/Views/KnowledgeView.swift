@@ -14,12 +14,140 @@ enum KnowledgePodcastHelper {
     }
 }
 
+// MARK: - 知识库文档全文检索与命中片段预览引擎（纯值/纯函数，可单测）
+
+/// 单条知识库文档关键词检索命中结果（含上下文摘要与命中次数）。
+struct KnowledgeSearchHit: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let folderID: UUID
+    let folderName: String
+    let docID: UUID
+    let docName: String
+    let matchCount: Int
+    let snippet: String
+
+    init(
+        folderID: UUID,
+        folderName: String,
+        docID: UUID,
+        docName: String,
+        matchCount: Int,
+        snippet: String
+    ) {
+        self.id = "\(folderID.uuidString):\(docID.uuidString)"
+        self.folderID = folderID
+        self.folderName = folderName
+        self.docID = docID
+        self.docName = docName
+        self.matchCount = max(1, matchCount)
+        self.snippet = snippet
+    }
+}
+
+enum KnowledgeDocumentSearchEngine {
+    /// 在全部资料夹文档中执行多关键词 AND 检索（覆盖文档名、正文、标签与双链），返回带上下文命中片段的结果列表。
+    static func search(
+        query: String,
+        in folders: [KnowledgeFolder],
+        maxHits: Int = 40,
+        snippetRadius: Int = 36
+    ) -> [KnowledgeSearchHit] {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0).lowercased() }
+        guard !tokens.isEmpty else { return [] }
+
+        var hits: [KnowledgeSearchHit] = []
+        for folder in folders {
+            for doc in folder.docs {
+                let tags = (doc.frontmatterTags ?? []).joined(separator: " ")
+                let links = (doc.wikiLinks ?? []).joined(separator: " ")
+                let searchable = "\(doc.name)\n\(tags)\n\(links)\n\(doc.text)".lowercased()
+                guard tokens.allSatisfy({ searchable.contains($0) }) else { continue }
+
+                let count = countOccurrences(of: tokens, in: searchable)
+                let snippet = buildSnippet(
+                    in: doc.text,
+                    fallback: tags.isEmpty ? doc.name : "#\(tags)",
+                    tokens: tokens,
+                    radius: snippetRadius
+                )
+                hits.append(KnowledgeSearchHit(
+                    folderID: folder.id,
+                    folderName: folder.name,
+                    docID: doc.id,
+                    docName: doc.name,
+                    matchCount: max(1, count),
+                    snippet: snippet
+                ))
+            }
+        }
+
+        hits.sort { lhs, rhs in
+            if lhs.matchCount != rhs.matchCount { return lhs.matchCount > rhs.matchCount }
+            return lhs.docName.localizedStandardCompare(rhs.docName) == .orderedAscending
+        }
+        return Array(hits.prefix(max(1, maxHits)))
+    }
+
+    static func search(
+        query: String,
+        in folder: KnowledgeFolder,
+        maxHits: Int = 40,
+        snippetRadius: Int = 36
+    ) -> [KnowledgeSearchHit] {
+        search(query: query, in: [folder], maxHits: maxHits, snippetRadius: snippetRadius)
+    }
+
+    static func buildSnippet(in text: String, fallback: String, tokens: [String], radius: Int = 36) -> String {
+        let normalized = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return fallback }
+        let safeRadius = max(12, radius)
+
+        var firstMatchRange: Range<String.Index>?
+        for token in tokens {
+            if let range = normalized.range(of: token, options: [.caseInsensitive, .diacriticInsensitive]) {
+                if firstMatchRange == nil || range.lowerBound < firstMatchRange!.lowerBound {
+                    firstMatchRange = range
+                }
+            }
+        }
+        guard let range = firstMatchRange else {
+            return String(normalized.prefix(safeRadius * 2))
+        }
+        let start = normalized.index(range.lowerBound, offsetBy: -safeRadius, limitedBy: normalized.startIndex) ?? normalized.startIndex
+        let end = normalized.index(range.upperBound, offsetBy: safeRadius, limitedBy: normalized.endIndex) ?? normalized.endIndex
+        let prefix = start > normalized.startIndex ? "…" : ""
+        let suffix = end < normalized.endIndex ? "…" : ""
+        return "\(prefix)\(normalized[start..<end])\(suffix)"
+    }
+
+    private static func countOccurrences(of tokens: [String], in loweredText: String) -> Int {
+        var total = 0
+        for token in tokens where !token.isEmpty {
+            var searchStart = loweredText.startIndex
+            while searchStart < loweredText.endIndex,
+                  let range = loweredText.range(of: token, range: searchStart..<loweredText.endIndex) {
+                total += 1
+                searchStart = range.upperBound
+                if total >= 999 { return total }
+            }
+        }
+        return total
+    }
+}
+
 /// 知识库管理 + 当前会话绑定。作为 sheet 从输入栏「资料夹」按钮弹出。
 struct KnowledgeView: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var newFolderName = ""
+    @State private var searchQuery = ""
     @State private var confirmDeleteFolderID: UUID?
     // 检索引擎设置(语义引擎状态 + LLM 智能重排)。
     @State private var rerankConfig = RAGRerankConfig.default
@@ -33,6 +161,7 @@ struct KnowledgeView: View {
             VStack(alignment: .leading, spacing: 16) {
                 eraseView(heroCard)
                 eraseView(bindingCard)
+                eraseView(searchCard)
                 eraseView(foldersSection)
                 eraseView(createFolderCard)
                 eraseView(retrievalEngineCard)
@@ -248,6 +377,87 @@ struct KnowledgeView: View {
         .labelsHidden()
         .pickerStyle(.menu)
         .frame(minWidth: 128, alignment: .trailing)
+    }
+
+    private var searchCard: some View {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hits = trimmed.isEmpty
+            ? []
+            : KnowledgeDocumentSearchEngine.search(query: trimmed, in: viewModel.knowledgeFolders, maxHits: 12)
+        return cardContainer {
+            VStack(alignment: .leading, spacing: 10) {
+                sectionTitle("全文检索", icon: "magnifyingglass", color: tint)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索所有资料夹文档、标签与正文片段…", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空知识库检索词")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.platformControlBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if !trimmed.isEmpty {
+                    if hits.isEmpty {
+                        Text("未在已入库文档中找到「\(trimmed)」")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("命中 \(hits.count) 份文档")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(hits) { hit in
+                                NavigationLink {
+                                    KnowledgeFolderDetail(viewModel: viewModel, folderID: hit.folderID)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(hit.docName)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(hit.folderName)
+                                                .font(.caption2)
+                                                .foregroundStyle(tint)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(tint.opacity(0.12), in: Capsule())
+                                            Spacer(minLength: 4)
+                                            Text("\(hit.matchCount) 处")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(hit.snippet)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.platformControlBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var foldersSection: some View {
@@ -586,6 +796,7 @@ private struct KnowledgeFolderDetail: View {
     let folderID: UUID
 
     @State private var name = ""
+    @State private var docSearchQuery = ""
     @State private var showAddDoc = false
     @State private var showImporter = false
     @State private var showPDFImporter = false
@@ -679,15 +890,61 @@ private struct KnowledgeFolderDetail: View {
                 }
             }
             Section("文档(\(folder?.docs.count ?? 0))") {
-                ForEach(folder?.docs ?? []) { doc in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(doc.name).font(.body.weight(.medium)).lineLimit(1)
+                if (folder?.docs.count ?? 0) > 1 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("在当前资料夹中检索文档与片段…", text: $docSearchQuery)
+                            .textFieldStyle(.plain)
+                            .font(.callout)
+                        if !docSearchQuery.isEmpty {
+                            Button {
+                                docSearchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                let trimmedDocQuery = docSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                let docHitsByID: [UUID: KnowledgeSearchHit] = {
+                    guard !trimmedDocQuery.isEmpty, let current = folder else { return [:] }
+                    let hits = KnowledgeDocumentSearchEngine.search(query: trimmedDocQuery, in: current, maxHits: 200)
+                    return Dictionary(uniqueKeysWithValues: hits.map { ($0.docID, $0) })
+                }()
+                let displayedDocs: [KnowledgeDoc] = {
+                    let allDocs = folder?.docs ?? []
+                    guard !trimmedDocQuery.isEmpty else { return allDocs }
+                    return allDocs.filter { docHitsByID[$0.id] != nil }
+                }()
+                ForEach(displayedDocs) { doc in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(doc.name).font(.body.weight(.medium)).lineLimit(1)
+                            if let hit = docHitsByID[doc.id] {
+                                Spacer(minLength: 4)
+                                Text("\(hit.matchCount) 处命中")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        if let hit = docHitsByID[doc.id] {
+                            Text(hit.snippet)
+                                .font(.caption2)
+                                .foregroundStyle(.primary.opacity(0.82))
+                                .lineLimit(2)
+                        }
                         Text(docSubtitle(doc)).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 .onDelete { idx in
-                    guard let docs = folder?.docs else { return }
-                    for i in idx { viewModel.removeKnowledgeDoc(folderID: folderID, docID: docs[i].id) }
+                    for i in idx where displayedDocs.indices.contains(i) {
+                        viewModel.removeKnowledgeDoc(folderID: folderID, docID: displayedDocs[i].id)
+                    }
                 }
                 Button {
                     showAddDoc = true

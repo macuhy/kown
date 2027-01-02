@@ -523,6 +523,27 @@ enum ComposerSupport {
         guard attachmentCount > 0 else { return modeName }
         return "\(modeName) · \(attachmentCount) 附件"
     }
+
+    /// 估算全部已挂载附件的总字节数（文件与 PDF 取精确 `byteCount`，图片按 Base64 长度换算约 3/4）。
+    nonisolated static func totalAttachmentBytes(_ attachments: [Attachment]) -> Int {
+        attachments.reduce(0) { acc, att in
+            switch att {
+            case .file(let f): return acc + max(0, f.byteCount)
+            case .pdf(let p):  return acc + max(0, p.byteCount)
+            case .image(let i): return acc + max(0, (i.base64.utf8.count * 3) / 4)
+            }
+        }
+    }
+
+    /// 多附件汇总胶囊文案（如 `"3 附件 · 1.4 MB"`）。
+    nonisolated static func attachmentBatchSummary(_ attachments: [Attachment]) -> String {
+        guard !attachments.isEmpty else { return "" }
+        let bytes = totalAttachmentBytes(attachments)
+        if bytes > 0 {
+            return "\(attachments.count) 附件 · \(formattedByteCount(bytes))"
+        }
+        return "\(attachments.count) 附件"
+    }
 }
 
 /// 软键盘 / 外接硬键盘与输入坞、模型条的协同策略（纯函数，便于单测）。
@@ -885,6 +906,7 @@ struct InputBarView: View {
                 inputFocused = true // pragma: allowlist secret
             }
         }
+        .kownEraseToAnyView()
         .sheet(isPresented: $showEnhancer, onDismiss: { viewModel.dismissEnhancer() }) {
             PromptEnhancerSheet(viewModel: viewModel, isPresented: $showEnhancer)
                 #if os(macOS)
@@ -909,6 +931,7 @@ struct InputBarView: View {
             VoiceConversationView(viewModel: viewModel)
         }
         #endif
+        .kownEraseToAnyView()
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: {
@@ -923,6 +946,7 @@ struct InputBarView: View {
             handlePicked(result, isImage: false)
         }
         #if os(macOS)
+        .kownEraseToAnyView()
         .fileImporter(
             isPresented: $showImageImporter,
             allowedContentTypes: [.image]
@@ -1271,6 +1295,18 @@ struct InputBarView: View {
                     }
                     return .ignored
                 }
+                // 外接硬件键盘 Esc：优先关闭润色弹窗或退出输入框焦点，提升键盘流效率。
+                .onKeyPress(.escape) {
+                    if showEnhancer {
+                        showEnhancer = false
+                        return .handled
+                    }
+                    if inputFocused {
+                        inputFocused = false
+                        return .handled
+                    }
+                    return .ignored
+                }
             }
         }
         .focused($inputFocused)
@@ -1300,6 +1336,13 @@ struct InputBarView: View {
                 ) {
                     micButton
                 }
+                Button {
+                    showPromptLibrary = true
+                } label: {
+                    Label("提示词", systemImage: "text.badge.plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .accessibilityLabel("插入提示词模板")
                 Button {
                     inputFocused = false
                     dismissPromptKeyboard()
@@ -2613,19 +2656,40 @@ struct InputBarView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if viewModel.attachments.count > 1 {
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperclip")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("\(viewModel.attachments.count)")
-                            .font(.caption2.weight(.bold))
-                            .monospacedDigit()
+                    let summary = ComposerSupport.attachmentBatchSummary(viewModel.attachments)
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "paperclip")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(summary)
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(.secondary)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                for att in viewModel.attachments {
+                                    viewModel.removeAttachment(att.id)
+                                }
+                            }
+                        } label: {
+                            Text("清空")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空全部 \(viewModel.attachments.count) 个附件")
                     }
-                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 5)
                     .background(Color.primary.opacity(0.055), in: Capsule())
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                    .accessibilityLabel("已添加 \(viewModel.attachments.count) 个附件")
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("已添加 \(summary)")
                 }
                 ForEach(viewModel.attachments) { att in
                     attachmentChip(att)

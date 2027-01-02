@@ -384,6 +384,9 @@ struct EmptyStateCard: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(modeTint)
+            .accessibilityLabel("打开 60 秒快配向导")
+            .accessibilityHint("粘贴 API Key 自动识别厂商或一键启用 Apple 端侧模型")
+            .accessibilityIdentifier("kown.emptyState.quickOnboarding")
         }
         .padding(16)
         .background(cardBackground(tint: .orange, cornerRadius: 20))
@@ -432,12 +435,18 @@ struct EmptyStateCard: View {
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
                         .background(botTint.opacity(0.11), in: Capsule())
                         .overlay {
                             Capsule().strokeBorder(botTint.opacity(0.24), lineWidth: 1)
                         }
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(EmptyStateCardPressStyle(tint: botTint))
+                    .accessibilityLabel("小程序助手：\(bot.name)")
+                    .accessibilityHint(bot.hasMiniAppForm ? "轻点打开结构化填空表单" : "轻点使用该助手开启对话")
                 }
             }
         }
@@ -874,6 +883,8 @@ struct EmptyStateCard: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(enabledProviders.isEmpty ? "启用模型" : "配置模型")
+        .accessibilityHint("打开设置中心添加或管理 AI 模型厂商")
     }
 
     private var mobileQuickStartCard: some View {
@@ -1017,6 +1028,8 @@ struct EmptyStateCard: View {
         .padding(.trailing, 10)
         .padding(.vertical, 5)
         .background(Color.platformControlBackground.opacity(0.50), in: Capsule())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("已启用模型：\(cfg.displayName)")
     }
     #endif
 
@@ -1088,6 +1101,8 @@ struct EmptyStateCard: View {
         .overlay {
             Capsule().strokeBorder(modeTint.opacity(0.22), lineWidth: 1)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(EmptyStateAccessibility.heroModeSummary(mode: mode, enabledProvidersCount: enabledProviders.count))
     }
 
     @ViewBuilder
@@ -1343,6 +1358,8 @@ struct EmptyStateCard: View {
                     #if os(iOS)
                     .contentShape(Capsule())
                     #endif
+                    .accessibilityLabel("场景模板：\(s.name)")
+                    .accessibilityHint(EmptyStateAccessibility.scenarioHint(for: s))
                 }
             }
         }
@@ -1433,6 +1450,8 @@ struct EmptyStateCard: View {
             #endif
         }
         .buttonStyle(EmptyStateCardPressStyle(tint: modeTint))
+        .accessibilityLabel("示例提问：\(prompt)")
+        .accessibilityHint(EmptyStateAccessibility.samplePromptHint(enabledProvidersCount: enabledProviders.count))
     }
 
     private func sectionHeader(title: String, subtitle: String, icon: String, tint: Color) -> some View {
@@ -1746,5 +1765,22 @@ enum EmptyStateSamplePromptPolicy {
     /// 0 个已启用模型时，点示例提问在填入草稿后弹出快配向导。
     static func shouldPresentOnboarding(enabledProvidersCount: Int) -> Bool {
         enabledProvidersCount <= 0
+    }
+}
+
+/// 空会话页无障碍文案构造器（纯函数，确保首屏示例提问、场景芯片与模式摘要均可被 VoiceOver 清晰朗读）。
+enum EmptyStateAccessibility {
+    static func samplePromptHint(enabledProvidersCount: Int) -> String {
+        enabledProvidersCount > 0
+            ? "轻点填入输入框并准备发送"
+            : "轻点填入草稿并打开 60 秒快配向导"
+    }
+
+    static func scenarioHint(for scenario: ScenarioTemplate) -> String {
+        "切换至\(scenario.mode.localizedDisplayName)模式并载入「\(scenario.name)」系统提示"
+    }
+
+    static func heroModeSummary(mode: ConversationMode, enabledProvidersCount: Int) -> String {
+        "\(mode.localizedDisplayName)模式，已启用 \(enabledProvidersCount) 个模型"
     }
 }

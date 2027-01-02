@@ -228,35 +228,71 @@ struct KeyboardRootView: View {
 
     // MARK: 引导态
 
-    /// 未授予「完全访问」:键盘进程没网络、也读不到 App Group 配置,先引导去系统设置。
+    /// 未授予「完全访问」:键盘进程没网络、也读不到 App Group 配置,内联展示 3 步开启路径 + 重新检测 + 本地复制降级。
     private var fullAccessGuide: some View {
-        guideCard(
-            icon: "lock.shield",
-            title: "需要开启「完全访问」",
-            detail: "AI 处理需要联网。请到 设置 → 通用 → 键盘 → 键盘 → Kown,打开「允许完全访问」,然后回来重新切到本键盘。"
-        )
+        VStack(spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text("需要开启「完全访问」")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("前往 设置 → 通用 → 键盘 → 键盘 → Kown，打开「允许完全访问」以启用联网 AI 与截屏回复。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+            HStack(spacing: 8) {
+                Button {
+                    model.requestRefreshState()
+                } label: {
+                    Label("已开启，重新检测", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    model.copyFallbackContent()
+                } label: {
+                    Label(model.fallbackCopied ? "已复制原文" : "复制当前输入",
+                          systemImage: model.fallbackCopied ? "checkmark" : "doc.on.clipboard")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     /// 主 app 还没共享模型配置。
     private var configGuide: some View {
-        guideCard(
-            icon: "app.badge",
-            title: "还没有可用的模型配置",
-            detail: "打开 Kown 主 app → 设置 → 模型,开启「AI 键盘」开关,把当前模型共享给键盘后即可使用。"
-        )
-    }
-
-    private func guideCard(icon: String, title: String, detail: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-            Text(detail)
+        VStack(spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "app.badge")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text("还没有可用的模型配置")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("打开 Kown 主 app → 设置 → 模型，开启「AI 键盘」开关共享模型后即可使用。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+                .lineLimit(3)
+            Button {
+                model.requestRefreshState()
+            } label: {
+                Label("刷新配置", systemImage: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -409,10 +445,7 @@ struct KeyboardRootView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color(uiColor: .secondarySystemBackground))
             if let err = model.errorText {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(10)
+                errorFallbackView(err)
             } else if model.isPreparingShot {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -447,6 +480,55 @@ struct KeyboardRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 错误与网络异常内联降级视图：支持一键重试、一键复制已生成/取材原文，以及忽略返回。
+    private func errorFallbackView(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: model.lastErrorIsNetwork ? "wifi.exclamationmark" : "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+            HStack(spacing: 8) {
+                if !model.lastSourceText.isEmpty {
+                    Button {
+                        model.retryLastRequest()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+
+                    Button {
+                        model.copyFallbackContent()
+                    } label: {
+                        Label(
+                            model.fallbackCopied ? "已复制" : (model.result.isEmpty ? "复制原文" : "复制已生成"),
+                            systemImage: model.fallbackCopied ? "checkmark" : "doc.on.clipboard"
+                        )
+                        .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                Button {
+                    model.dismissError()
+                } label: {
+                    Text("关闭")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func scheduleThrottledScrollToBottom(using scroll: ScrollViewProxy) {

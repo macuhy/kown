@@ -14,6 +14,12 @@ enum KeyboardScreenshot {
     static let lastIDKey = "kown.keyboard.lastScreenshotID.v1"
     /// 键盘扩展 48MB 内存墙保护：ImageIO 缩略图长边像素硬上限（2853×2007 → 1280×900，RGBA 位图 ≤ 4.6MB）。
     static let maxThumbnailPixelSize: Int = 1280
+    /// 超长滚动聊天截屏的最大 RGBA 位图内存预算（6MB），守住 48MB 扩展内存墙同时避免超长截屏宽度被压糊。
+    static let maxDecodedBitmapBytes: Int = 6 * 1024 * 1024
+    /// 触发长截图底部聚焦裁剪的高宽比阈值（普通竖屏约 2.16，长截屏通常 > 2.6）。
+    static let tallScreenshotAspectThreshold: Double = 2.6
+    /// 单张待解码截图原始数据上限（24MB），防止异常巨图直接撑爆扩展进程。
+    static let maxRawImageDataBytes: Int = 24 * 1024 * 1024
 
     enum ScreenshotError: LocalizedError {
         case photoAccessDenied
@@ -103,25 +109,66 @@ enum KeyboardScreenshot {
     }
 
     /// 使用 `ImageIO` 硬上限降采样编码数据（避免全分辨率解码撑爆 48MB 内存墙）。
+    /// 对超长滚动聊天截屏（高/宽 > 2.6）：先按 6MB 内存上限保留足够文字宽度，再裁取底部最新对话窗口，
+    /// 既防止宽边被压到 <250px 导致 OCR 乱码，又把最终位图内存控制在 ~4MB 以内。
     static func downsampleImageData(_ data: Data, maxPixelSize: Int = maxThumbnailPixelSize) -> UIImage? {
-        autoreleasepool {
+        guard !data.isEmpty, data.count <= maxRawImageDataBytes else { return nil }
+        return autoreleasepool {
             let sourceOptions: [CFString: Any] = [
                 kCGImageSourceShouldCache: false
             ]
             guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
                 return nil
             }
+
+            let targetMaxPixel = computeSafeMaxPixelSize(for: source, requestedMaxPixel: max(64, maxPixelSize))
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: false,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+                kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel
             ]
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
                 return nil
             }
-            return UIImage(cgImage: cgImage)
+            let focused = cropBottomIfUltraTall(cgImage)
+            return UIImage(cgImage: focused)
         }
+    }
+
+    /// 零解码读取原图尺寸，计算在 6MB RGBA 预算内的安全最大边长（兼容超长滚动截屏）。
+    private static func computeSafeMaxPixelSize(for source: CGImageSource, requestedMaxPixel: Int) -> Int {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawW = props[kCGImagePropertyPixelWidth] as? Double,
+              let rawH = props[kCGImagePropertyPixelHeight] as? Double,
+              rawW > 0, rawH > 0 else {
+            return requestedMaxPixel
+        }
+        let orientationRaw = (props[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        let isRotated = orientationRaw >= 5 && orientationRaw <= 8
+        let width = isRotated ? rawH : rawW
+        let height = isRotated ? rawW : rawH
+        let heightToWidth = height / width
+
+        guard heightToWidth > tallScreenshotAspectThreshold else {
+            return requestedMaxPixel
+        }
+        // 在不超过 6MB RGBA 的前提下适度放宽长边（最高 2400px），保证长截图文字宽度清晰可读。
+        let maxPixelsForBudget = Double(maxDecodedBitmapBytes / 4)
+        let budgetLongSide = Int(floor(sqrt(maxPixelsForBudget * heightToWidth)))
+        return min(2400, max(requestedMaxPixel, budgetLongSide))
+    }
+
+    /// 对超高长聊天截屏保留底部最近 2.3 屏高对话区，丢弃顶部久远历史，提升 OCR 准确度并降低 Vision 峰值内存。
+    private static func cropBottomIfUltraTall(_ image: CGImage) -> CGImage {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return image }
+        let ratio = Double(h) / Double(w)
+        guard ratio > tallScreenshotAspectThreshold else { return image }
+        let keepHeight = min(h, max(w, Int(Double(w) * 2.3)))
+        let cropRect = CGRect(x: 0, y: h - keepHeight, width: w, height: keepHeight)
+        return image.cropping(to: cropRect) ?? image
     }
 
     /// 请求原始编码数据并通过 `ImageIO` 严格限长边像素 1280px 降采样，

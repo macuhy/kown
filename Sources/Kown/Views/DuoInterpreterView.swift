@@ -324,6 +324,141 @@ struct DuoInterpreterSessionState: Equatable, Sendable {
     }
 }
 
+// MARK: - 同传常用短语与双语 Markdown 纪要导出（纯值/纯函数，跨平台可单测）
+
+/// 同传快捷常用短语预设：一键按当前发言方语种发出并同传翻译+播报。
+struct DuoInterpreterQuickPhrase: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let textByLanguagePrefix: [String: String]
+
+    init(id: String, title: String, textByLanguagePrefix: [String: String]) {
+        self.id = id
+        self.title = title
+        self.textByLanguagePrefix = textByLanguagePrefix
+    }
+
+    func text(for language: InterpreterLanguage) -> String {
+        let prefix = language.id.split(separator: "-").first.map { String($0).lowercased() } ?? "en"
+        return textByLanguagePrefix[prefix]
+            ?? textByLanguagePrefix["en"]
+            ?? textByLanguagePrefix["zh"]
+            ?? title
+    }
+
+    static let presets: [DuoInterpreterQuickPhrase] = [
+        DuoInterpreterQuickPhrase(
+            id: "slower",
+            title: "请慢一点说",
+            textByLanguagePrefix: [
+                "zh": "请慢一点说，谢谢。",
+                "en": "Could you please speak a bit slower?",
+                "ja": "もう少しゆっくり話していただけますか？",
+                "ko": "조금 더 천천히 말씀해 주시겠어요?",
+                "fr": "Pourriez-vous parler un peu plus lentement, s'il vous plaît ?",
+                "de": "Könnten Sie bitte etwas langsamer sprechen?",
+                "es": "¿Podría hablar un poco más despacio, por favor?"
+            ]
+        ),
+        DuoInterpreterQuickPhrase(
+            id: "repeat",
+            title: "请再说一遍",
+            textByLanguagePrefix: [
+                "zh": "不好意思，请再说一遍。",
+                "en": "Excuse me, could you say that again?",
+                "ja": "すみません、もう一度お願いできますか？",
+                "ko": "죄송하지만 다시 한 번 말씀해 주시겠어요?",
+                "fr": "Excusez-moi, pourriez-vous répéter ?",
+                "de": "Entschuldigung, könnten Sie das noch einmal wiederholen?",
+                "es": "Disculpe, ¿podría repetir eso?"
+            ]
+        ),
+        DuoInterpreterQuickPhrase(
+            id: "understood",
+            title: "我明白了",
+            textByLanguagePrefix: [
+                "zh": "我明白了，没问题。",
+                "en": "Got it, that works for me.",
+                "ja": "分かりました、大丈夫です。",
+                "ko": "알겠습니다, 괜찮습니다.",
+                "fr": "C'est compris, pas de problème.",
+                "de": "Verstanden, kein Problem.",
+                "es": "Entendido, sin problema."
+            ]
+        ),
+        DuoInterpreterQuickPhrase(
+            id: "wait",
+            title: "请稍等",
+            textByLanguagePrefix: [
+                "zh": "请稍等一下，我确认一下。",
+                "en": "Just a moment please, let me check.",
+                "ja": "少々お待ちください、確認します。",
+                "ko": "잠시만 기다려 주세요, 확인해 보겠습니다.",
+                "fr": "Un instant s'il vous plaît, je vérifie.",
+                "de": "Einen Moment bitte, ich schaue nach.",
+                "es": "Un momento por favor, déjeme comprobarlo."
+            ]
+        ),
+        DuoInterpreterQuickPhrase(
+            id: "thanks",
+            title: "非常感谢",
+            textByLanguagePrefix: [
+                "zh": "非常感谢你的帮助！",
+                "en": "Thank you very much for your help!",
+                "ja": "ご協力ありがとうございます！",
+                "ko": "도와주셔서 정말 감사합니다!",
+                "fr": "Merci beaucoup pour votre aide !",
+                "de": "Vielen Dank für Ihre Hilfe!",
+                "es": "¡Muchas gracias por su ayuda!"
+            ]
+        )
+    ]
+}
+
+/// 同传双语对话 Markdown 纪要导出器。
+enum DuoInterpreterTranscriptExporter {
+    static func exportMarkdown(
+        turns: [InterpreterTurn],
+        selfLanguage: InterpreterLanguage,
+        partnerLanguage: InterpreterLanguage,
+        generatedAt: Date = Date()
+    ) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "HH:mm:ss"
+
+        var lines: [String] = [
+            "# 双屏面对面同传纪要",
+            "",
+            "- **语种对**：\(selfLanguage.flag) \(selfLanguage.displayName)（\(selfLanguage.id)） ⇄ \(partnerLanguage.flag) \(partnerLanguage.displayName)（\(partnerLanguage.id)）",
+            "- **导出时间**：\(fmt.string(from: generatedAt))",
+            "- **总轮次**：\(turns.count)",
+            ""
+        ]
+
+        if turns.isEmpty {
+            lines.append("_暂无同传对话记录。_")
+            return lines.joined(separator: "\n")
+        }
+
+        lines.append("## 双语对话实录")
+        lines.append("")
+        for (idx, turn) in turns.enumerated() {
+            let role = turn.speaker == .selfSide ? "我方" : "对方"
+            let ts = timeFmt.string(from: turn.timestamp)
+            lines.append("### \(idx + 1). \(role)（\(turn.sourceLanguage.displayName) → \(turn.targetLanguage.displayName) · \(ts)）")
+            lines.append("- **原文**：\(turn.sourceText)")
+            let translated = turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            lines.append("- **译文**：\(translated.isEmpty ? "（翻译中或暂无译文）" : translated)")
+            lines.append("")
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .newlines)
+    }
+}
+
 // MARK: - 同传编排控制器
 
 @MainActor
@@ -358,10 +493,21 @@ final class DuoInterpreterController: ObservableObject {
         liveSourceText = ""
 
         let locale = state.beginListening(side: side)
+        recognizer.lastError = nil
         recognizer.start(locale: locale) { [weak self] partial in
             Task { @MainActor [weak self] in
                 guard let self, self.state.activeSpeaker == side else { return }
                 self.liveSourceText = partial
+            }
+        }
+        // 短延迟检查异步权限或音频启动报错，及时向界面反馈并停止无效录音态。
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard let self, self.state.activeSpeaker == side else { return }
+            if let err = self.recognizer.lastError, !err.isEmpty {
+                self.errorMessage = err
+                self.state.stopListening()
+                self.recognizer.stop()
             }
         }
     }
@@ -453,6 +599,37 @@ final class DuoInterpreterController: ObservableObject {
         errorMessage = nil
     }
 
+    /// 复读最近一轮对话中展示给 `side` 这一侧的语句（优先复读译文）。
+    func replayLatest(for side: InterpreterSide) {
+        guard let last = turns.last else { return }
+        replayTurn(last)
+    }
+
+    /// 复读指定同传轮次的目标译文（若译文为空则复读原文）。
+    func replayTurn(_ turn: InterpreterTurn) {
+        let translated = turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !translated.isEmpty {
+            SpeechService.shared.speak(translated, languageCode: turn.targetLanguage.id)
+        } else if !turn.sourceText.isEmpty {
+            SpeechService.shared.speak(turn.sourceText, languageCode: turn.sourceLanguage.id)
+        }
+    }
+
+    /// 一键发出常用短语并即时同传翻译与播报。
+    func speakQuickPhrase(_ phrase: DuoInterpreterQuickPhrase, from side: InterpreterSide) {
+        let text = phrase.text(for: state.sourceLanguage(for: side))
+        translateText(text, from: side)
+    }
+
+    /// 导出当前同传双语对话为结构化 Markdown 纪要。
+    func exportMarkdownTranscript() -> String {
+        DuoInterpreterTranscriptExporter.exportMarkdown(
+            turns: turns,
+            selfLanguage: state.selfLanguage,
+            partnerLanguage: state.partnerLanguage
+        )
+    }
+
     func shutdown() {
         translateTask?.cancel()
         translateTask = nil
@@ -510,6 +687,8 @@ struct DuoInterpreterView: View {
     var onClose: (() -> Void)? = nil
 
     @StateObject private var controller: DuoInterpreterController
+    @State private var showQuickPhrases = false
+    @State private var exportFeedback: String?
     @Environment(\.duoLayoutContext) private var duoContext
     @Environment(\.duoViewportMetrics) private var viewportMetrics
     @Environment(\.colorScheme) private var colorScheme
@@ -751,6 +930,47 @@ struct DuoInterpreterView: View {
                     .accessibilityIdentifier("kown.duoInterpreter.toggleAutoSpeak")
 
                     Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            showQuickPhrases.toggle()
+                        }
+                    } label: {
+                        Label("常用短语", systemImage: "text.bubble")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(showQuickPhrases ? Color.blue : Color.primary)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: minTouch, minHeight: minTouch)
+                            .background(
+                                showQuickPhrases
+                                    ? Color.blue.opacity(0.14)
+                                    : Color.platformControlBackground.opacity(0.75),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("kown.duoInterpreter.quickPhrasesToggle")
+
+                    Button {
+                        let md = controller.exportMarkdownTranscript()
+                        Platform.copyText(md)
+                        showExportFeedback("已复制 Markdown 纪要")
+                    } label: {
+                        Label(exportFeedback ?? "导出纪要", systemImage: exportFeedback == nil ? "doc.text" : "checkmark")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(exportFeedback != nil ? Color.green : (controller.turns.isEmpty ? Color.secondary.opacity(0.55) : Color.primary))
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: minTouch, minHeight: minTouch)
+                            .background(Color.platformControlBackground.opacity(0.75), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.turns.isEmpty)
+                    .accessibilityLabel("导出双语同传 Markdown 纪要")
+                    .accessibilityIdentifier("kown.duoInterpreter.exportMarkdown")
+
+                    Button {
                         controller.clearHistory()
                     } label: {
                         Image(systemName: "trash")
@@ -929,26 +1149,54 @@ struct DuoInterpreterView: View {
             }
 
             // 大号实时同传译文展示区
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(display.primary)
-                        .font(.system(.title3, design: .rounded).weight(.semibold))
-                        .foregroundStyle(display.isLive ? accent : .primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-
-                    if !display.secondary.isEmpty {
-                        Text(display.secondary)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(display.primary)
+                            .font(.system(.title3, design: .rounded).weight(.semibold))
+                            .foregroundStyle(display.isLive ? accent : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+
+                        if !display.secondary.isEmpty {
+                            Text(display.secondary)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
+                    .padding(12)
+                    .padding(.bottom, (!controller.turns.isEmpty && !display.isLive) ? 36 : 0)
                 }
-                .padding(12)
+                if !controller.turns.isEmpty && !display.isLive {
+                    Button {
+                        controller.replayLatest(for: side)
+                    } label: {
+                        Label("复读", systemImage: "speaker.wave.2.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(.thinMaterial, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                    .accessibilityLabel("复读最新同传译文")
+                    .accessibilityIdentifier("kown.duoInterpreter.replay.\(side.rawValue)")
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.platformControlBackground.opacity(0.55),
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            if side == .selfSide, let err = controller.errorMessage, !err.isEmpty {
+                interpreterErrorBanner(err)
+            }
+
+            if side == .selfSide && showQuickPhrases {
+                quickPhraseStrip(accent: accent)
+            }
 
             // 底部大触控麦克风按钮（保证 ≥ 46pt 拇指热区）
             Button {
@@ -976,5 +1224,72 @@ struct DuoInterpreterView: View {
         .padding(.top, topPadding)
         .padding(.bottom, bottomPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func quickPhraseStrip(accent: Color) -> some View {
+        let minTouch = DuoInterpreterSessionState.minimumControlTouchTarget
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(DuoInterpreterQuickPhrase.presets) { phrase in
+                    Button {
+                        controller.speakQuickPhrase(phrase, from: .selfSide)
+                    } label: {
+                        Text(phrase.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: minTouch)
+                            .background(accent.opacity(0.11), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("kown.duoInterpreter.phrase.\(phrase.id)")
+                }
+            }
+        }
+    }
+
+    private func interpreterErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption2)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            if let perm = VoicePermissionGuidance.detect(from: message),
+               let url = VoicePermissionGuidance.settingsURL(for: perm) {
+                Button("系统设置") {
+                    Platform.open(url)
+                }
+                .font(.caption2.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.mini)
+            }
+            Button {
+                controller.errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func showExportFeedback(_ message: String) {
+        exportFeedback = message
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if exportFeedback == message {
+                exportFeedback = nil
+            }
+        }
     }
 }

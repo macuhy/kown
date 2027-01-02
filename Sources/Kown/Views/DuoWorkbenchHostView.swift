@@ -214,7 +214,10 @@ struct DuoWorkbenchHostView: View {
         case .canvas:
             return tab.title
         case .pdf:
-            if coordinator.activePDF != nil {
+            if let pdf = coordinator.activePDF {
+                if !isCompact && pdf.totalPages > 1 {
+                    return "PDF · \(coordinator.currentPDFPage)/\(pdf.totalPages)"
+                }
                 return "PDF · P.\(coordinator.currentPDFPage)"
             }
             return isCompact ? "PDF" : tab.title

@@ -4,6 +4,53 @@ import SwiftUI
 ///
 /// It does not depend on navigation, settings, or `AppViewModel`, so the main
 /// app can embed it later from any sheet, inspector, or detail route.
+enum MeetingActionChecklistExporter {
+    static func openActionCount(in workflow: MeetingWorkflow) -> Int {
+        workflow.inMeeting.actionItems.filter { $0.status != .done }.count
+    }
+
+    /// 将会议行动项（与关键决策）导出为 GitHub / Notion 兼容的 Markdown 任务清单（`- [ ]` / `- [x]`）。
+    static func exportMarkdownChecklist(
+        workflow: MeetingWorkflow,
+        onlyOpen: Bool = false
+    ) -> String {
+        let items = onlyOpen
+            ? workflow.inMeeting.actionItems.filter { $0.status != .done }
+            : workflow.inMeeting.actionItems
+
+        var lines: [String] = [
+            "# \(workflow.title) · 会议行动项清单",
+            ""
+        ]
+        if !workflow.inMeeting.decisions.isEmpty {
+            lines.append("## 关键决策")
+            for decision in workflow.inMeeting.decisions {
+                let ownerSuffix = (decision.owner?.isEmpty == false) ? "（负责人：\(decision.owner!)）" : ""
+                lines.append("- \(decision.text)\(ownerSuffix)")
+            }
+            lines.append("")
+        }
+        lines.append("## 行动项（共 \(items.count) 项）")
+        if items.isEmpty {
+            lines.append("- _当前无待办行动项_")
+        } else {
+            for item in items {
+                let box = item.status == .done ? "[x]" : "[ ]"
+                var meta: [String] = []
+                if let owner = item.owner?.trimmingCharacters(in: .whitespacesAndNewlines), !owner.isEmpty {
+                    meta.append("@\(owner)")
+                }
+                if let due = item.dueText?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
+                    meta.append("截止：\(due)")
+                }
+                let suffix = meta.isEmpty ? "" : " （\(meta.joined(separator: " · "))）"
+                lines.append("- \(box) \(item.title)\(suffix)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct MeetingWorkflowView: View {
     @State private var workflow: MeetingWorkflow
     let embeddedInSettings: Bool
@@ -28,6 +75,7 @@ struct MeetingWorkflowView: View {
     @State private var writtenReminderIDs: Set<UUID> = []
     @State private var writtenCalendarIDs: Set<UUID> = []
     @State private var copiedDraftID: UUID?
+    @State private var copiedActionChecklist = false
     @State private var hasTriggeredAutoLLM = false
 
     private let preTint = Color(red: 0.18, green: 0.48, blue: 0.74)
@@ -418,9 +466,31 @@ private extension MeetingWorkflowView {
             }
 
             if !workflow.inMeeting.actionItems.isEmpty {
-                HStack {
+                HStack(spacing: 8) {
                     subsectionTitle("行动项")
                     Spacer()
+                    Button {
+                        let md = MeetingActionChecklistExporter.exportMarkdownChecklist(workflow: workflow)
+                        Platform.copyText(md)
+                        copiedActionChecklist = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            copiedActionChecklist = false
+                        }
+                    } label: {
+                        Label(
+                            copiedActionChecklist ? "已复制清单" : "导出清单",
+                            systemImage: copiedActionChecklist ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(inTint.opacity(0.12), in: Capsule())
+                        .foregroundStyle(inTint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("kown.meetingExportChecklist")
+
                     Button {
                         Task { await writeAllActionsToReminders() }
                     } label: {

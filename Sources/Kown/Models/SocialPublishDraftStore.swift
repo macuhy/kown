@@ -579,6 +579,103 @@ final class SocialPublishDraftStore {
         }
     }
 
+    // MARK: - 10 大社媒工坊一键入排期库闭环（自动脱敏 + 合规预检 + 黄金时段对齐）
+
+    /// 子工坊成品一键入排期库后的回执（含脱敏统计与发前合规预检分）。
+    struct WorkshopEnqueueReceipt: Equatable, Sendable {
+        let draft: SocialPublishDraft
+        let auditReport: SocialPrePublishAuditReport
+        let sanitizationReport: ExportSanitizationReport
+
+        var feedbackMessage: String {
+            var extras: [String] = []
+            if sanitizationReport.hasSensitiveContent {
+                extras.append("已自动脱敏 \(sanitizationReport.totalHits) 处敏感信息")
+            }
+            if auditReport.hasHighRiskSensitiveWords {
+                extras.append("检出 \(auditReport.sensitiveWordHits.count) 处限流敏感词（请进总控台一键温和替换）")
+            } else if auditReport.goldenWindow.isWithinGoldenWindow {
+                extras.append("已对齐黄金发布窗")
+            }
+            let suffix = extras.isEmpty ? "" : " · \(extras.joined(separator: " · "))"
+            return "已入排期总控台（\(draft.platform.shortName) · 自检 \(auditReport.viralPotentialScore) 分 \(auditReport.grade.rawValue) 级）\(suffix)"
+        }
+    }
+
+    /// 供 10 大社媒创作工坊一键将当前成品送入排期总控台，自动执行强化隐私脱敏、对齐平台黄金发布时段并跑完发前合规预检。
+    @discardableResult
+    func enqueueFromWorkshop(
+        title: String,
+        platform: SocialPlatform,
+        hookLine: String = "",
+        body: String,
+        tags: [String] = [],
+        notes: String = "",
+        sourceTitle: String? = nil,
+        sourceExcerpt: String = "",
+        sanitize: Bool = true,
+        autoAlignGoldenWindow: Bool = true,
+        referenceDate: Date = Date()
+    ) -> WorkshopEnqueueReceipt {
+        let sanitizationOptions: ExportSanitizationOptions = sanitize ? .safeDefault : .disabled
+        var aggregate = ExportSanitizationReport.clean
+
+        func clean(_ raw: String) -> String {
+            guard sanitize, !raw.isEmpty else { return raw }
+            let res = SocialExportRedactor.sanitize(raw, options: sanitizationOptions)
+            aggregate.merge(res.report)
+            return res.text
+        }
+
+        let safeTitle = clean(title)
+        let safeHook = clean(hookLine)
+        let safeBody = clean(body)
+        let safeNotes = clean(notes)
+        let safeTags = tags.map { clean($0) }
+        let provenance: SocialDraftSourceProvenance? = {
+            let trimmedSource = (sourceTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSource.isEmpty else { return nil }
+            return SocialDraftSourceProvenance(
+                conversationTitle: clean(trimmedSource),
+                excerpt: clean(String(sourceExcerpt.prefix(120)))
+            )
+        }()
+
+        let scheduledDate: Date? = autoAlignGoldenWindow
+            ? SocialPrePublishAuditEngine.recommendedNextSlot(for: platform, relativeTo: referenceDate)
+            : nil
+
+        // 先构造待预检草稿并跑发前合规与爆款潜力预检
+        let probeDraft = SocialPublishDraft(
+            title: safeTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "\(platform.shortName)工坊成品" : safeTitle,
+            platform: platform,
+            status: .readyToPublish,
+            hookLine: safeHook,
+            body: safeBody,
+            tags: safeTags,
+            notes: safeNotes,
+            scheduledAt: scheduledDate,
+            source: provenance
+        )
+        let auditReport = SocialPrePublishAuditEngine.audit(
+            draft: probeDraft,
+            referenceDate: referenceDate
+        )
+        var finalDraft = probeDraft
+        finalDraft.lastAuditScore = auditReport.viralPotentialScore
+        // 若命中高危限流词或仍有未脱敏风险，降级为「制作中」提醒先去总控台处理
+        if !auditReport.canPublishDirectly {
+            finalDraft.status = .inProgress
+        }
+
+        let stored = upsertDraft(finalDraft)
+        return WorkshopEnqueueReceipt(
+            draft: stored,
+            auditReport: auditReport,
+            sanitizationReport: sanitize ? aggregate : .bypassed
+        )
+    }
+
     // MARK: - 战役分组管理
 
     @discardableResult

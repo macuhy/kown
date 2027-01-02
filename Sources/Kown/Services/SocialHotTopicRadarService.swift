@@ -279,7 +279,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         // 第三步：将聚类转化为带争议指数、情绪极性与爆款潜力的 `SocialTopicBrief`
         let briefs: [SocialTopicBrief] = clusters.map { cluster in
             let mergedSnippets = cluster.hits
-                .map { $0.snippet.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .map { SocialTextSanitizer.cleanInlineForCard($0.snippet) }
                 .filter { !$0.isEmpty }
             let bestSummary: String
             if let longest = mergedSnippets.max(by: { $0.count < $1.count }) {
@@ -356,13 +356,12 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
     }
 
     static func sanitizeHeadlineTitle(_ raw: String) -> String {
-        var title = raw
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
+        var title = SocialTextSanitizer.cleanInlineForCard(raw)
+            .replacingOccurrences(of: #"^(?:\[(?:原创|转载|热议|独家)\]|【(?:原创|转载|热议|独家)】)\s*"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 剥离站点后缀（如 " - 知乎" / " | 36氪" / " _ 少数派"）
-        let separators = [" - ", " | ", " — ", " _ ", " – "]
+        let separators = [" - ", " | ", " · ", " — ", " _ ", " – "]
         for sep in separators {
             if let range = title.range(of: sep, options: .backwards) {
                 let prefixPart = String(title[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
@@ -589,8 +588,8 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         }
 
         let briefs = rawItems.compactMap { item -> SocialTopicBrief? in
-            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = sanitizeHeadlineTitle(item.title)
+            let summary = SocialTextSanitizer.cleanInlineForCard(item.summary)
             guard !title.isEmpty, !summary.isEmpty else { return nil }
             let sentiment = SocialSentimentDistribution(
                 positive: item.positivePercent ?? 38,
@@ -666,7 +665,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         customKeyword: String?,
         limit: Int = 6
     ) -> [SocialTopicBrief] {
-        let trimmedKeyword = customKeyword?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedKeyword = SocialTextSanitizer.cleanInlineForCard(customKeyword ?? "")
         if track == .customKeyword || !trimmedKeyword.isEmpty {
             let keyword = trimmedKeyword.isEmpty ? "AI 超级个体" : trimmedKeyword
             let fissioned = buildKeywordFissionTopics(keyword: keyword, track: track)
@@ -685,7 +684,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         [
             SocialTopicBrief(
                 title: "「\(keyword)」爆火背后：真刚需还是下一轮焦虑税？",
-                summary: "围绕「\(keyword)」的讨论迅速两极化：支持者认为它正在重构行业效率底盘，质疑者则指出多数普通人买单后 7 天即吃灰，真正的分水岭在于高频场景闭环。",
+                summary: "围绕「\(keyword)」的讨论迅速两极化：支持者认为它正在重构行业效率底盘，质疑者则指出多数普通人买单后 7 天即吃灰，真正的分水岭在于高频刚需复用。",
                 track: track,
                 customKeyword: keyword,
                 controversyIndex: 88,
@@ -725,6 +724,28 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
                 sentiment: SocialSentimentDistribution(positive: 38, neutral: 24, negative: 38),
                 timelinessScore: 82,
                 tags: [keyword, "行业洗牌", "周期预言"],
+                origin: .offlineFissionEngine
+            ),
+            SocialTopicBrief(
+                title: "同台横向测评：「\(keyword)」三套主流方案，谁在营销谁真能打？",
+                summary: "抛开宣传口径，直接用同一组真实任务横向对照三套「\(keyword)」方案的耗时、出错率与上手门槛，高信息密度对比最易引发转发收藏。",
+                track: track,
+                customKeyword: keyword,
+                controversyIndex: 81,
+                sentiment: SocialSentimentDistribution(positive: 40, neutral: 26, negative: 34),
+                timelinessScore: 80,
+                tags: [keyword, "横向实测", "选型对照"],
+                origin: .offlineFissionEngine
+            ),
+            SocialTopicBrief(
+                title: "从 0 跑通「\(keyword)」的 7 天实战日志：哪些动作真值钱？",
+                summary: "用一线亲历者的第一视角复盘 7 天内踩过的坑、删掉的无效步骤和真正带来结果的关键转折，真人感强且自带评论区讨论钩子。",
+                track: track,
+                customKeyword: keyword,
+                controversyIndex: 76,
+                sentiment: SocialSentimentDistribution(positive: 48, neutral: 28, negative: 24),
+                timelinessScore: 79,
+                tags: [keyword, "实战复盘", "一线手记"],
                 origin: .offlineFissionEngine
             )
         ]
@@ -1001,7 +1022,7 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
         providers: [ProviderConfig] = [],
         providerAPIKeyLoader: @Sendable (UUID) -> String? = { _ in nil }
     ) async -> SocialTopicBrief {
-        let cleaned = rawIdea.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = SocialTextSanitizer.cleanInlineForCard(rawIdea)
         let effectiveIdea = cleaned.isEmpty ? "普通人如何用多模型 AI 打造高复利副业" : cleaned
         let controversy = max(72, Self.estimateControversyIndex(corpus: effectiveIdea, sourceCount: 2))
         let sentiment = Self.estimateSentimentDistribution(corpus: effectiveIdea, controversy: controversy)
@@ -1127,13 +1148,13 @@ final class SocialHotTopicRadarService: @unchecked Sendable {
                 let thesis = "把「\(shortSubject)」浓缩成一张拿来就能用的 5 步避坑清单，帮普通人少交 90% 的试错学费。"
                 let outline = [
                     "【高频雷区】先列出新手切入「\(shortSubject)」最容易血亏的 3 个典型误区与止损红线。",
-                    "【极简 SOP】拆成 5 步最小闭环行动清单，每一步标明耗时、工具与验收标准。",
+                    "【极简 SOP】拆成 5 步最小可执行流程，每一步标明耗时、工具与验收标准。",
                     "【避坑模板】附上一套可直接抄作业的判断 Checklist（满足 3 项再行动）。",
                     "【收藏钩子】总结一页速查卡，在结尾引导点赞收藏并按自身情况对号入座。"
                 ]
                 let pair = SocialHeadlineABCompetitor.compete(
                     headlineA: "别再瞎折腾「\(shortSubject)」！90% 新手踩过的 5 个大坑（附避坑清单）",
-                    headlineB: "「\(shortSubject)」新手实操指南：3 步搭建最小闭环少走弯路",
+                    headlineB: "「\(shortSubject)」新手实操指南：3 步跑通首轮验证少走弯路",
                     topicContext: topicTitle,
                     archetype: archetype
                 )

@@ -1407,8 +1407,31 @@ enum GlanceVerdictExtractor {
         return String(trimmed[start...end])
     }
 
+    /// 线程安全的预编译正则缓存：消除 `stripMarkdown` 每行重复编译 `NSRegularExpression` 的 CPU 开销。
+    private final class CompiledRegexCache: @unchecked Sendable {
+        static let shared = CompiledRegexCache()
+        private let lock = NSLock()
+        private var storage: [String: NSRegularExpression] = [:]
+
+        func regex(for pattern: String) -> NSRegularExpression? {
+            lock.lock()
+            if let hit = storage[pattern] {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
+            guard let compiled = try? NSRegularExpression(pattern: pattern, options: []) else {
+                return nil
+            }
+            lock.lock()
+            storage[pattern] = compiled
+            lock.unlock()
+            return compiled
+        }
+    }
+
     private static func replaceRegex(_ text: String, pattern: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+        guard let regex = CompiledRegexCache.shared.regex(for: pattern) else {
             return text
         }
         let range = NSRange(text.startIndex..., in: text)
@@ -1561,6 +1584,10 @@ final class GlanceVerdictStore {
                 }
             }
             summariesByTurnID = map
+            fingerprintsByTurnID = [:]
+        } else {
+            // 磁盘缓存文件损坏（截断 / 非法 JSON）：安全清零内存状态，不崩溃、不保留脏数据。
+            summariesByTurnID = [:]
             fingerprintsByTurnID = [:]
         }
     }

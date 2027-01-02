@@ -106,15 +106,15 @@ enum InteractiveBattleHTMLExporter {
         conversation: Conversation,
         options: InteractiveBattleExportOptions = InteractiveBattleExportOptions()
     ) -> InteractiveBattleExportResult {
-        let (safeConv, initialReport) = ExportSanitizer.sanitizeConversation(conversation, options: options.sanitization)
+        let (safeConv, initialReport) = SocialExportRedactor.sanitizeConversation(conversation, options: options.sanitization)
         var report = initialReport
         let titleRaw = safeConv.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = titleRaw.isEmpty ? "Kown 多模型对战分享" : titleRaw
 
         var resolvedMeta = options.shareMetadata ?? SocialShareMetadata.derive(from: safeConv, isBattle: true)
         if options.shareMetadata != nil, options.sanitization.enabled {
-            let cleanTitle = ExportSanitizer.sanitize(resolvedMeta.title, options: options.sanitization)
-            let cleanDesc = ExportSanitizer.sanitize(resolvedMeta.description, options: options.sanitization)
+            let cleanTitle = SocialExportRedactor.sanitize(resolvedMeta.title, options: options.sanitization)
+            let cleanDesc = SocialExportRedactor.sanitize(resolvedMeta.description, options: options.sanitization)
             resolvedMeta.title = cleanTitle.text
             resolvedMeta.description = cleanDesc.text
             report.merge(cleanTitle.report)

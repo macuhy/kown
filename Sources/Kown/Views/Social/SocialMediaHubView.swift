@@ -697,6 +697,7 @@ struct SocialMediaHubView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("切换到\(section.title)分区")
             }
         }
         .kownEraseToAnyView()
@@ -764,6 +765,7 @@ struct SocialMediaHubView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("筛选\(status.displayName)草稿，当前共 \(count) 条")
             }
         }
         .kownEraseToAnyView()
@@ -776,10 +778,12 @@ struct SocialMediaHubView: View {
                     .foregroundStyle(.secondary)
                 TextField("搜索标题、钩子、正文或 #标签...", text: $filter.searchQuery)
                     .textFieldStyle(.plain)
+                    .accessibilityLabel("搜索社媒排期草稿")
                 if filter.isActive {
                     Button("重置") { filter = .all }
                         .font(.caption2.weight(.semibold))
                         .buttonStyle(.plain)
+                        .accessibilityLabel("重置草稿筛选条件")
                 }
             }
             .padding(.horizontal, 10)

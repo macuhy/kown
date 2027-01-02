@@ -100,41 +100,70 @@ private struct BriefingView: View {
         .widgetURL(BriefingLinks.workspace)
     }
 
+    private func isSnapshotStale(_ snap: WidgetBridge.BriefingSnapshot) -> Bool {
+        !Calendar.current.isDate(snap.generatedAt, inSameDayAs: entry.date)
+            || entry.date.timeIntervalSince(snap.generatedAt) > 24 * 3600
+    }
+
+    private func staleBadgeLabel(for generatedAt: Date) -> String {
+        if Calendar.current.isDateInYesterday(generatedAt) {
+            return "昨日缓存"
+        }
+        return "待更新"
+    }
+
     private func content(_ snap: WidgetBridge.BriefingSnapshot) -> some View {
         let accent = isDark ? Color(red: 1.0, green: 0.72, blue: 0.30) : Color(red: 0.88, green: 0.48, blue: 0.06)
+        let isStale = isSnapshotStale(snap)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "sun.max.fill")
+                Image(systemName: isStale ? "clock.arrow.circlepath" : "sun.max.fill")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(isStale ? secondaryText : accent)
                     .widgetAccentable()
                 Text(snap.title)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(primaryText)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(snap.generatedAt, style: .date)
-                    .font(.caption2)
-                    .foregroundStyle(secondaryText)
+                if isStale {
+                    Text(staleBadgeLabel(for: snap.generatedAt))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(pillBackground, in: Capsule())
+                } else {
+                    Text(snap.generatedAt, style: .date)
+                        .font(.caption2)
+                        .foregroundStyle(secondaryText)
+                }
             }
 
             Rectangle()
                 .fill(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
                 .frame(height: 0.75)
 
-            VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
-                ForEach(Array(snap.points.prefix(maxPoints).enumerated()), id: \.offset) { _, point in
-                    HStack(alignment: .top, spacing: 6) {
-                        Circle()
-                            .fill(accent)
-                            .frame(width: 4.5, height: 4.5)
-                            .padding(.top, 5)
-                            .widgetAccentable()
-                        Text(point)
-                            .font(.caption)
-                            .foregroundStyle(primaryText.opacity(0.94))
-                            .lineLimit(family == .systemLarge ? 2 : 1)
+            if snap.points.isEmpty {
+                Text("本次简报暂无要点摘要，轻点打开工作台查看完整内容或重新生成。")
+                    .font(.caption)
+                    .foregroundStyle(secondaryText)
+                    .lineLimit(2)
+            } else {
+                VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
+                    ForEach(Array(snap.points.prefix(maxPoints).enumerated()), id: \.offset) { _, point in
+                        HStack(alignment: .top, spacing: 6) {
+                            Circle()
+                                .fill(accent)
+                                .frame(width: 4.5, height: 4.5)
+                                .padding(.top, 5)
+                                .widgetAccentable()
+                            Text(point)
+                                .font(.caption)
+                                .foregroundStyle(primaryText.opacity(0.94))
+                                .lineLimit(family == .systemLarge ? 2 : 1)
+                        }
                     }
                 }
             }
@@ -142,7 +171,7 @@ private struct BriefingView: View {
             Spacer(minLength: 2)
 
             HStack(spacing: 6) {
-                footerLink(url: BriefingLinks.workspace, icon: "square.grid.2x2.fill", title: "打开工作台")
+                footerLink(url: BriefingLinks.workspace, icon: "square.grid.2x2.fill", title: isStale ? "刷新晨报" : "打开工作台")
                 footerLink(url: BriefingLinks.newCouncil, icon: "person.3.fill", title: "议会追问")
                 if family == .systemLarge {
                     footerLink(url: BriefingLinks.voice, icon: "waveform", title: "语音速问")

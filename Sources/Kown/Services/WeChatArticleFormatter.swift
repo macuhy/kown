@@ -1373,24 +1373,47 @@ enum WeChatArticleFormatter {
         collector: inout FootnoteCollector
     ) -> String {
         let nonEmpty = lines.map { $0.trimmingCharacters(in: .whitespaces) }
-        let body = nonEmpty
-            .map { line in
-                line.isEmpty ? "<br>" : renderInline(line, tokens: tokens, collector: &collector)
+        // 按空行切分为独立引用段，提升多段金句的可读性，同时保持高对比正文色（避免微信深色反色过淡）
+        var paragraphs: [[String]] = []
+        var current: [String] = []
+        for line in nonEmpty {
+            if line.isEmpty {
+                if !current.isEmpty {
+                    paragraphs.append(current)
+                    current = []
+                }
+            } else {
+                current.append(line)
             }
-            .joined(separator: "<br>")
+        }
+        if !current.isEmpty { paragraphs.append(current) }
+        if paragraphs.isEmpty { paragraphs = [[""]] }
 
         let boxStyle = [
             "margin:18px 0",
-            "padding:14px 16px",
+            "padding:14px 16px 14px 18px",
             "background-color:\(tokens.quoteBgHex)",
             "border-left:4px solid \(tokens.primaryHex)",
+            "border-top:1px solid \(tokens.borderHex)",
+            "border-right:1px solid \(tokens.borderHex)",
+            "border-bottom:1px solid \(tokens.borderHex)",
             "border-radius:0 8px 8px 0",
-            "color:\(tokens.mutedTextHex)",
+            "color:\(tokens.bodyTextHex)",
             "font-size:\(max(14, tokens.fontSizePx - 1))px",
             "line-height:\(String(format: "%.2f", tokens.lineHeight))"
         ].joined(separator: ";") + ";"
 
-        return "<blockquote style=\"\(boxStyle)\"><p style=\"margin:0;padding:0;\">\(body)</p></blockquote>"
+        let quoteGlyph = "<span style=\"color:\(tokens.primaryHex);font-size:18px;font-weight:700;line-height:1;margin-right:4px;\">&ldquo;</span>"
+        let renderedParagraphs = paragraphs.enumerated().map { idx, group in
+            let inner = group
+                .map { renderInline($0, tokens: tokens, collector: &collector) }
+                .joined(separator: "<br>")
+            let marginBottom = idx == paragraphs.count - 1 ? "0" : "8px"
+            let prefix = idx == 0 ? quoteGlyph : ""
+            return "<p style=\"margin:0 0 \(marginBottom) 0;padding:0;color:\(tokens.bodyTextHex);\">\(prefix)\(inner)</p>"
+        }.joined(separator: "\n")
+
+        return "<blockquote style=\"\(boxStyle)\">\(renderedParagraphs)</blockquote>"
     }
 
     private static func renderList(
@@ -1486,8 +1509,17 @@ enum WeChatArticleFormatter {
         language: String,
         tokens: StyleTokens
     ) -> String {
-        let escaped = escapeHTML(code)
-            .replacingOccurrences(of: "  ", with: "&nbsp;&nbsp;")
+        let normalizedCode = code
+            .replacingOccurrences(of: "\t", with: "  ")
+        let rawLines = normalizedCode.components(separatedBy: "\n")
+        let lineCount = max(1, rawLines.count)
+        let escapedLines = rawLines.map { line -> String in
+            let leadingSpaces = line.prefix(while: { $0 == " " }).count
+            let indent = String(repeating: "&nbsp;", count: leadingSpaces)
+            let rest = escapeHTML(String(line.dropFirst(leadingSpaces)))
+            return indent + rest
+        }
+        let escaped = escapedLines.joined(separator: "\n")
 
         let containerStyle = [
             "margin:18px 0",
@@ -1500,6 +1532,7 @@ enum WeChatArticleFormatter {
         let headerStyle = [
             "padding:8px 12px",
             "background-color:\(tokens.codeHeaderBgHex)",
+            "border-bottom:1px solid rgba(148,163,184,0.18)",
             "display:flex",
             "align-items:center",
             "justify-content:space-between"
@@ -1510,26 +1543,29 @@ enum WeChatArticleFormatter {
         <span style="display:inline-block;"><span style="\(dotBase)background-color:#EF4444;"></span><span style="\(dotBase)background-color:#F59E0B;"></span><span style="\(dotBase)background-color:#10B981;margin-right:0;"></span></span>
         """
         let langText = language.isEmpty ? "CODE" : escapeHTML(language.uppercased())
-        let langStyle = "font-size:11px;font-weight:600;color:#94A3B8;font-family:Menlo,Monaco,Consolas,monospace;letter-spacing:0.06em;"
+        let langStyle = "font-size:11px;font-weight:600;color:#CBD5E1;font-family:Menlo,Monaco,Consolas,monospace;letter-spacing:0.06em;"
+        let metaText = "\(langText) · \(lineCount) 行"
 
         let preStyle = [
             "margin:0",
             "padding:14px 14px",
             "overflow-x:auto",
+            "-webkit-overflow-scrolling:touch",
             "background-color:\(tokens.codeBgHex)",
             "color:\(tokens.codeTextHex)",
             "font-family:Menlo,Monaco,Consolas,'Courier New',monospace",
             "font-size:13px",
-            "line-height:1.6",
+            "line-height:1.65",
             "white-space:pre-wrap",
-            "word-break:break-all"
+            "word-break:normal",
+            "overflow-wrap:anywhere"
         ].joined(separator: ";") + ";"
 
         let codeStyle = "font-family:Menlo,Monaco,Consolas,'Courier New',monospace;color:\(tokens.codeTextHex);background:transparent;"
 
         return """
         <section style="\(containerStyle)">
-        <section style="\(headerStyle)">\(dots)<span style="\(langStyle)">\(langText)</span></section>
+        <section style="\(headerStyle)">\(dots)<span style="\(langStyle)">\(metaText)</span></section>
         <pre style="\(preStyle)"><code style="\(codeStyle)">\(escaped)</code></pre>
         </section>
         """
@@ -1561,17 +1597,18 @@ enum WeChatArticleFormatter {
         ].joined(separator: ";") + ";"
 
         let itemStyle = [
-            "margin:6px 0",
+            "margin:7px 0",
             "font-size:12px",
             "line-height:1.65",
-            "color:\(tokens.mutedTextHex)",
-            "word-break:break-all"
+            "color:\(tokens.bodyTextHex)",
+            "overflow-wrap:anywhere",
+            "word-break:break-word"
         ].joined(separator: ";") + ";"
 
         let badgeStyle = [
             "display:inline-block",
             "margin-right:6px",
-            "padding:0 5px",
+            "padding:1px 6px",
             "border-radius:3px",
             "background-color:\(tokens.accentSoftBgHex)",
             "color:\(tokens.primaryHex)",
@@ -1579,15 +1616,41 @@ enum WeChatArticleFormatter {
             "font-size:11px"
         ].joined(separator: ";") + ";"
 
+        let domainStyle = [
+            "display:inline-block",
+            "margin-left:6px",
+            "padding:0 5px",
+            "border-radius:3px",
+            "border:1px solid \(tokens.borderHex)",
+            "color:\(tokens.mutedTextHex)",
+            "font-size:10px",
+            "font-family:Menlo,Monaco,Consolas,monospace"
+        ].joined(separator: ";") + ";"
+
+        let urlStyle = [
+            "display:block",
+            "margin-top:2px",
+            "padding-left:26px",
+            "color:\(tokens.primaryHex)",
+            "font-family:Menlo,Monaco,Consolas,monospace",
+            "font-size:11px",
+            "word-break:break-all",
+            "overflow-wrap:anywhere"
+        ].joined(separator: ";") + ";"
+
         let rowsHTML = footnotes.map { ref in
             let escLabel = escapeHTML(ref.label)
+            let escDomain = escapeHTML(ref.domain)
             let escURL = escapeHTML(ref.url)
-            return "<p style=\"\(itemStyle)\"><span style=\"\(badgeStyle)\">[\(ref.index)]</span><strong style=\"color:\(tokens.bodyTextHex);font-weight:600;\">\(escLabel)</strong>：<span style=\"color:\(tokens.primaryHex);\">\(escURL)</span></p>"
+            let domainBadge = (ref.label.lowercased() == ref.domain.lowercased() || ref.domain.isEmpty)
+                ? ""
+                : "<span style=\"\(domainStyle)\">\(escDomain)</span>"
+            return "<p style=\"\(itemStyle)\"><span style=\"\(badgeStyle)\">[\(ref.index)]</span><strong style=\"color:\(tokens.secondaryHex);font-weight:600;\">\(escLabel)</strong>\(domainBadge)<span style=\"\(urlStyle)\">\(escURL)</span></p>"
         }.joined(separator: "\n")
 
         return """
         <section style="\(cardStyle)">
-        <p style="\(headingStyle)">参考链接</p>
+        <p style="\(headingStyle)">参考链接（共 \(footnotes.count) 条 · 公众号外链自动收归脚注）</p>
         \(rowsHTML)
         </section>
         """
@@ -1662,6 +1725,10 @@ enum WeChatArticleFormatter {
                 return key
             }
         }
+
+        // 第三点五步：剔除 HTML 注释并将行内 LaTeX 公式（$...$ / \(...\)）人性化为 Unicode 可读符号（保护货币 $20）。
+        working = working.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+        working = SocialTextSanitizer.humanizeLaTeX(working)
 
         // 第四步：HTML 转义普通文本，防止尖括号注入或破坏 DOM 结构。
         var html = escapeHTML(working)
@@ -1779,6 +1846,9 @@ enum WeChatArticleFormatter {
         var working = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        // 移除 HTML 注释与表格分隔行
+        working = working.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+        working = replaceRegex(in: working, pattern: #"(?m)^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$"#) { _ in "" }
         // 去掉围栏代码标记行
         working = replaceRegex(in: working, pattern: #"(?m)^```[^\n]*$"#) { _ in "" }
         // 标题前缀
@@ -1789,6 +1859,8 @@ enum WeChatArticleFormatter {
         working = replaceRegex(in: working, pattern: #"(?m)^\s*[-*+]\s+"#) { _ in "• " }
         // Markdown 链接保留文本
         working = replaceRegex(in: working, pattern: #"\[([^\]]+)\]\((https?://[^\s\)]+)\)"#) { $0[1] }
+        // 行内公式人性化（保留货币 $20）
+        working = SocialTextSanitizer.humanizeLaTeX(working)
         // 行内强调标记
         working = replaceRegex(in: working, pattern: #"(\*\*|__|==|~~|`)"#) { _ in "" }
         return working.trimmingCharacters(in: .whitespacesAndNewlines)

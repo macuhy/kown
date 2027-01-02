@@ -1,5 +1,327 @@
 import Foundation
 
+/// 强化版导出与社媒隐私脱敏器：
+/// 在 `ExportSanitizer`（手机号 / 邮箱 / 身份证 / 银行卡 / 人名 / 常规 API Key）基础上，
+/// 额外拦截本地用户路径（`/Users/...`、`/home/...`、`C:\Users\...`）、私钥证书块、JWT、Bearer/Basic 令牌、
+/// Slack / AWS / GitHub 扩展 Token / Tavily / Perplexity / HuggingFace 密钥及键值赋值敏感串，
+/// 防止 HTML 导出、互动对战页与社媒草稿外发时泄露开发环境隐私。
+enum SocialExportRedactor {
+
+    private struct ExtraRule: Sendable {
+        let pattern: String
+        let category: String
+        let prefix: String
+        let replacementFormat: (@Sendable (String, String) -> String)?
+    }
+
+    private static let extraRules: [ExtraRule] = [
+        // 1. PEM 私钥块（先于单行规则匹配，避免跨行残留）
+        ExtraRule(
+            pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+            category: "密钥",
+            prefix: "私密证书",
+            replacementFormat: nil
+        ),
+        // 2. JWT 三段式令牌 (eyJ...)
+        ExtraRule(
+            pattern: #"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{8,}\b"#,
+            category: "密钥",
+            prefix: "令牌",
+            replacementFormat: nil
+        ),
+        // 3. Authorization Bearer / Basic 令牌
+        ExtraRule(
+            pattern: #"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{16,}"#,
+            category: "密钥",
+            prefix: "令牌",
+            replacementFormat: nil
+        ),
+        // 4. 云服务与第三方扩展 Token（AWS / Slack / GitHub OAuth / Tavily / Perplexity / HuggingFace / Stripe）
+        ExtraRule(
+            pattern: #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#,
+            category: "密钥",
+            prefix: "密钥",
+            replacementFormat: nil
+        ),
+        ExtraRule(
+            pattern: #"\bxox[baprs]-[A-Za-z0-9\-]{12,}\b"#,
+            category: "密钥",
+            prefix: "密钥",
+            replacementFormat: nil
+        ),
+        ExtraRule(
+            pattern: #"\b(?:gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"#,
+            category: "密钥",
+            prefix: "密钥",
+            replacementFormat: nil
+        ),
+        ExtraRule(
+            pattern: #"\b(?:tvly|pplx|rk_live|sk_live|pk_live)_[A-Za-z0-9_\-]{14,}\b|\b(?:tvly|pplx)-[A-Za-z0-9_\-]{14,}\b|\bhf_[A-Za-z0-9]{20,}\b"#,
+            category: "密钥",
+            prefix: "密钥",
+            replacementFormat: nil
+        ),
+        // 5. 常见配置文件敏感键值（api_key=... / access_token=... / client_secret=...）
+        ExtraRule(
+            pattern: #"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{14,}["']?"#,
+            category: "密钥",
+            prefix: "密钥",
+            replacementFormat: { matched, placeholder in
+                if let sepRange = matched.range(of: #"[:=]"#, options: .regularExpression) {
+                    let head = matched[..<sepRange.upperBound]
+                    return "\(head) \(placeholder)"
+                }
+                return placeholder
+            }
+        ),
+        // 6. 本地用户目录绝对路径（macOS /Users/<user>/..., Linux /home/<user>/..., Windows C:\Users\<user>\...）
+        ExtraRule(
+            pattern: #"/(?:Users|home)/[A-Za-z0-9._\-]+(?:/[^\s"'<>|)\]}，。；：、]+)?"#,
+            category: "本地路径",
+            prefix: "本地路径",
+            replacementFormat: { _, placeholder in
+                "~/\(placeholder)"
+            }
+        ),
+        ExtraRule(
+            pattern: #"[A-Za-z]:\\Users\\[A-Za-z0-9._\-]+(?:\\[^\s"'<>|)\]}，。；：、]+)?"#,
+            category: "本地路径",
+            prefix: "本地路径",
+            replacementFormat: { _, placeholder in
+                "C:\\Users\\\(placeholder)"
+            }
+        )
+    ]
+
+    /// 对单段文本执行 `ExportSanitizer` + 强化私密路径/令牌/私钥脱敏。
+    static func sanitize(
+        _ text: String,
+        options: ExportSanitizationOptions = .safeDefault
+    ) -> ExportSanitizationResult {
+        guard options.enabled else {
+            return ExportSanitizationResult(text: text, report: .bypassed)
+        }
+        guard !text.isEmpty else {
+            return ExportSanitizationResult(text: text, report: .clean)
+        }
+        var extraMap: [String: String] = [:]
+        var aggregate = ExportSanitizationReport.clean
+        var working = text
+
+        if options.redactSecrets {
+            let hardened = redactExtendedSecretsAndPaths(in: working, tokenMap: &extraMap)
+            working = hardened.text
+            aggregate.merge(hardened.report)
+        }
+
+        let base = ExportSanitizer.sanitize(working, options: options)
+        aggregate.merge(base.report)
+        return ExportSanitizationResult(text: base.text, report: aggregate)
+    }
+
+    /// 仅扫描文本是否包含基础 PII/密钥 或 扩展私密路径/令牌。
+    static func inspect(
+        _ text: String,
+        options: ExportSanitizationOptions = .safeDefault
+    ) -> ExportSanitizationReport {
+        sanitize(text, options: options).report
+    }
+
+    /// 对整个 `Conversation` 执行 `ExportSanitizer` + 扩展私密路径/令牌/私钥全字段脱敏。
+    static func sanitizeConversation(
+        _ conversation: Conversation,
+        options: ExportSanitizationOptions = .safeDefault
+    ) -> (conversation: Conversation, report: ExportSanitizationReport) {
+        guard options.enabled else {
+            return (conversation, .bypassed)
+        }
+        let (baseSafe, baseReport) = ExportSanitizer.sanitizeConversation(conversation, options: options)
+        guard options.redactSecrets else {
+            return (baseSafe, baseReport)
+        }
+
+        var tokenMap: [String: String] = [:]
+        var aggregate = baseReport
+
+        func harden(_ input: String) -> String {
+            guard !input.isEmpty else { return input }
+            let res = redactExtendedSecretsAndPaths(in: input, tokenMap: &tokenMap)
+            aggregate.merge(res.report)
+            return res.text
+        }
+
+        func hardenOptional(_ input: String?) -> String? {
+            guard let input else { return nil }
+            return harden(input)
+        }
+
+        var copy = baseSafe
+        copy.title = harden(copy.title)
+        copy.contextSummary = hardenOptional(copy.contextSummary)
+        copy.compressedContextSummary = hardenOptional(copy.compressedContextSummary)
+        copy.systemPrompt = hardenOptional(copy.systemPrompt)
+        copy.tags = copy.tags.map { harden($0) }
+
+        copy.turns = copy.turns.map { turn in
+            var t = turn
+            t.prompt = harden(t.prompt)
+            t.systemPrompt = harden(t.systemPrompt)
+            t.responses = t.responses.mapValues { harden($0) }
+            t.errors = t.errors.mapValues { harden($0) }
+            t.chairSummary = hardenOptional(t.chairSummary)
+            t.chairError = hardenOptional(t.chairError)
+            t.summaryText = hardenOptional(t.summaryText)
+            t.summaryError = hardenOptional(t.summaryError)
+            t.routeNote = hardenOptional(t.routeNote)
+
+            if let reasoning = t.reasoningByProvider {
+                t.reasoningByProvider = reasoning.mapValues { harden($0) }
+            }
+            if var votes = t.councilVotes {
+                votes.rationale = harden(votes.rationale)
+                t.councilVotes = votes
+            }
+            if var verdict = t.compareVerdict {
+                verdict.rationale = harden(verdict.rationale)
+                t.compareVerdict = verdict
+            }
+            if var analysis = t.consensusAnalysis {
+                analysis.agreements = analysis.agreements.map { harden($0) }
+                analysis.disagreements = analysis.disagreements.map { harden($0) }
+                if let points = analysis.disagreementPoints {
+                    analysis.disagreementPoints = points.map { pt in
+                        ConsensusDisagreement(
+                            point: harden(pt.point),
+                            positions: pt.positions.map {
+                                ConsensusDisagreement.Position(model: $0.model, stance: harden($0.stance))
+                            }
+                        )
+                    }
+                }
+                t.consensusAnalysis = analysis
+            }
+            if var synth = t.synthesizedConclusion {
+                synth.text = harden(synth.text)
+                synth.rationale = harden(synth.rationale)
+                t.synthesizedConclusion = synth
+            }
+            if var rev = t.selfRevision {
+                rev.critique = harden(rev.critique)
+                rev.revised = harden(rev.revised)
+                t.selfRevision = rev
+            }
+            if var fc = t.factCheck {
+                fc.claims = fc.claims.map { c in
+                    FactCheckResult.Claim(
+                        claim: harden(c.claim),
+                        verdict: c.verdict,
+                        note: harden(c.note),
+                        sources: c.sources
+                    )
+                }
+                t.factCheck = fc
+            }
+            if var rt = t.redTeamResult {
+                rt.verdict = harden(rt.verdict)
+                rt.attacks = rt.attacks.map { a in
+                    RedTeamResult.Attack(
+                        claim: harden(a.claim),
+                        kind: a.kind,
+                        attack: harden(a.attack),
+                        defense: harden(a.defense),
+                        resolution: a.resolution
+                    )
+                }
+                t.redTeamResult = rt
+            }
+            if var relay = t.relayResult {
+                relay.stages = relay.stages.map { s in
+                    var stage = s
+                    stage.text = harden(stage.text)
+                    stage.error = hardenOptional(stage.error)
+                    return stage
+                }
+                t.relayResult = relay
+            }
+            if let rounds = t.debateRounds {
+                t.debateRounds = rounds.map { round in
+                    var r = round
+                    r.title = harden(r.title)
+                    r.responses = r.responses.mapValues { harden($0) }
+                    r.errors = r.errors.mapValues { harden($0) }
+                    return r
+                }
+            }
+            if let tRounds = t.tournamentRounds {
+                t.tournamentRounds = tRounds.map { round in
+                    var r = round
+                    r.title = harden(r.title)
+                    r.matches = r.matches.map { match in
+                        var m = match
+                        m.rationale = harden(m.rationale)
+                        m.error = hardenOptional(m.error)
+                        return m
+                    }
+                    return r
+                }
+            }
+            return t
+        }
+
+        return (copy, aggregate)
+    }
+
+    private static func redactExtendedSecretsAndPaths(
+        in text: String,
+        tokenMap: inout [String: String]
+    ) -> ExportSanitizationResult {
+        var working = text
+        var counts: [String: Int] = [:]
+
+        for rule in extraRules {
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) else { continue }
+            let ns = working as NSString
+            let matches = regex.matches(in: working, options: [], range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { continue }
+
+            let mutable = NSMutableString(string: working)
+            var hits = 0
+            for match in matches.reversed() {
+                let range = match.range
+                guard range.length > 0 else { continue }
+                let raw = ns.substring(with: range)
+                // 避免重复替换已经生成的占位符
+                if raw.contains("[\(rule.prefix)") { continue }
+                let placeholder: String
+                if let existing = tokenMap[raw] {
+                    placeholder = existing
+                } else {
+                    let index = tokenMap.count + 1
+                    placeholder = "[\(rule.prefix)\(index)]"
+                    tokenMap[raw] = placeholder
+                }
+                let replacement = rule.replacementFormat?(raw, placeholder) ?? placeholder
+                mutable.replaceCharacters(in: range, with: replacement)
+                hits += 1
+            }
+            if hits > 0 {
+                working = mutable as String
+                counts[rule.category, default: 0] += hits
+            }
+        }
+
+        let total = counts.values.reduce(0, +)
+        return ExportSanitizationResult(
+            text: working,
+            report: ExportSanitizationReport(
+                totalHits: total,
+                countsByCategory: counts,
+                sanitizationEnabled: true
+            )
+        )
+    }
+}
+
 /// 社媒分享预览卡元数据（OpenGraph / Twitter Card）。
 struct SocialShareMetadata: Equatable, Sendable {
     var title: String
@@ -272,7 +594,7 @@ enum HTMLExporter {
         sanitization: ExportSanitizationOptions,
         customMetadata: SocialShareMetadata?
     ) -> ExportSanitizationResult {
-        let (safeConv, initialReport) = ExportSanitizer.sanitizeConversation(conversation, options: sanitization)
+        let (safeConv, initialReport) = SocialExportRedactor.sanitizeConversation(conversation, options: sanitization)
         var report = initialReport
         let title = safeConv.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeTitle = title.isEmpty ? "Kown 对话" : title
@@ -282,8 +604,8 @@ enum HTMLExporter {
         let bodyHTML = MiniMarkdown.toHTML(markdownText)
         var resolvedMeta = customMetadata ?? SocialShareMetadata.derive(from: safeConv, isBattle: false)
         if customMetadata != nil, sanitization.enabled {
-            let cleanTitle = ExportSanitizer.sanitize(resolvedMeta.title, options: sanitization)
-            let cleanDesc = ExportSanitizer.sanitize(resolvedMeta.description, options: sanitization)
+            let cleanTitle = SocialExportRedactor.sanitize(resolvedMeta.title, options: sanitization)
+            let cleanDesc = SocialExportRedactor.sanitize(resolvedMeta.description, options: sanitization)
             resolvedMeta.title = cleanTitle.text
             resolvedMeta.description = cleanDesc.text
             report.merge(cleanTitle.report)

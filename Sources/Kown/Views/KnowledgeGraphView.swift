@@ -19,6 +19,8 @@ struct KnowledgeGraphView: View {
     @State private var baseZoomScale: CGFloat = 1.0
     @State private var showThresholdPopover = false
     @State private var copiedNodeToast: String?
+    @State private var searchQuery = ""
+    @State private var activeSearchIndex: Int?
 
     /// 是否打开知识库(点知识节点时)。
     @State private var openKnowledge = false
@@ -43,6 +45,18 @@ struct KnowledgeGraphView: View {
     private var selectedNode: GraphNode? {
         guard let id = selectedNodeID else { return nil }
         return graph.nodes.first(where: { $0.id == id })
+    }
+
+    private var matchedSearchNodes: [GraphNode] {
+        KnowledgeGraphSearchEngine.matchingNodes(query: searchQuery, in: graph)
+    }
+
+    private var matchedSearchNodeIDs: Set<String> {
+        Set(matchedSearchNodes.map(\.id))
+    }
+
+    private var isSearchActive: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -226,6 +240,9 @@ struct KnowledgeGraphView: View {
             .kownEraseToAnyView()
 
             scrollStage
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    graphSearchBar
+                }
                 .overlay(alignment: .bottomTrailing) {
                     zoomControlCapsule
                         .padding(.trailing, 14)
@@ -241,8 +258,102 @@ struct KnowledgeGraphView: View {
                         legend.frame(maxWidth: .infinity)
                     }
                 }
+                .onChange(of: searchQuery) { _, newValue in
+                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else {
+                        activeSearchIndex = nil
+                        return
+                    }
+                    let matches = KnowledgeGraphSearchEngine.matchingNodes(query: trimmed, in: graph)
+                    if let first = matches.first {
+                        activeSearchIndex = 0
+                        selectedNodeID = first.id
+                    } else {
+                        activeSearchIndex = nil
+                    }
+                }
                 .background(backdrop)
         }
+    }
+
+    private var graphSearchBar: some View {
+        let side = iPhoneDuoChromeMetrics.findControlButtonSide
+        let matches = matchedSearchNodes
+        return HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("搜索知识图谱节点（标题/正文/来源）…", text: $searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.caption)
+                    .onSubmit { stepGraphSearch(by: 1) }
+                if isSearchActive {
+                    Text(matches.isEmpty
+                         ? "0 命中"
+                         : "\((activeSearchIndex ?? 0) + 1)/\(matches.count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(matches.isEmpty ? .orange : tint)
+                    Button {
+                        searchQuery = ""
+                        activeSearchIndex = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空图谱搜索")
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: side)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(isSearchActive ? tint.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 1)
+            }
+
+            if isSearchActive && !matches.isEmpty {
+                Button {
+                    stepGraphSearch(by: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.caption.weight(.bold))
+                        .frame(width: side, height: side)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("上一个命中节点")
+
+                Button {
+                    stepGraphSearch(by: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .frame(width: side, height: side)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("下一个命中节点")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 520)
+        .accessibilityIdentifier("kown.knowledgeGraphSearchBar")
+    }
+
+    private func stepGraphSearch(by delta: Int) {
+        let matches = matchedSearchNodes
+        guard let next = KnowledgeGraphSearchEngine.nextMatchIndex(
+            current: activeSearchIndex,
+            total: matches.count,
+            step: delta
+        ) else { return }
+        activeSearchIndex = next
+        selectedNodeID = matches[next].id
     }
 
     private var zoomControlCapsule: some View {
@@ -392,16 +503,26 @@ struct KnowledgeGraphView: View {
     private var graphCanvas: some View {
         ZStack(alignment: .topLeading) {
             // 边:相似度越高线越亮越粗。点击穿透到节点。
+            let searchActive = isSearchActive
+            let matchedIDs = matchedSearchNodeIDs
             Canvas { ctx, _ in
                 for edge in visibleEdges {
                     guard let p1 = positions[edge.a], let p2 = positions[edge.b] else { continue }
                     let highlighted = selectedNodeID == edge.a || selectedNodeID == edge.b
+                    let touchesSearch = searchActive && (matchedIDs.contains(edge.a) || matchedIDs.contains(edge.b))
                     let strength = Double(max(0, min(1, (edge.weight - 0.4) / 0.4)))
                     var path = Path()
                     path.move(to: p1)
                     path.addLine(to: p2)
                     let baseOpacity = 0.18 + strength * 0.5
-                    let opacity = highlighted ? min(1, baseOpacity + 0.3) : baseOpacity
+                    let opacity: Double
+                    if highlighted {
+                        opacity = min(1, baseOpacity + 0.3)
+                    } else if searchActive {
+                        opacity = touchesSearch ? min(0.85, baseOpacity + 0.15) : 0.08
+                    } else {
+                        opacity = baseOpacity
+                    }
                     ctx.stroke(path,
                                with: .color(tint.opacity(opacity)),
                                style: StrokeStyle(lineWidth: highlighted ? 2.4 : (1 + strength * 1.6),
@@ -423,6 +544,8 @@ struct KnowledgeGraphView: View {
 
     private func nodeView(_ node: GraphNode) -> some View {
         let selected = selectedNodeID == node.id
+        let isSearchHit = isSearchActive && matchedSearchNodeIDs.contains(node.id)
+        let isDimmed = isSearchActive && !isSearchHit && !selected
         let color = kindColor(node.kind)
         let degree = degreeOf(node.id)
         // 度数越高节点越大(更显眼),夹在 [40, 72]。
@@ -445,14 +568,17 @@ struct KnowledgeGraphView: View {
                 }
                 .frame(width: size, height: size)
                 .overlay {
-                    Circle().strokeBorder(selected ? Color.white : color.opacity(0.4),
-                                          lineWidth: selected ? 3 : 1)
+                    Circle().strokeBorder(
+                        selected ? Color.white : (isSearchHit ? Color.yellow : color.opacity(0.4)),
+                        lineWidth: selected ? 3 : (isSearchHit ? 2.6 : 1)
+                    )
                 }
-                .shadow(color: color.opacity(selected ? 0.4 : 0.18), radius: selected ? 12 : 5, x: 0, y: 4)
+                .shadow(color: color.opacity(selected || isSearchHit ? 0.48 : 0.18), radius: selected || isSearchHit ? 12 : 5, x: 0, y: 4)
+                .scaleEffect(isSearchHit && !selected ? 1.08 : 1.0)
                 Text(node.title)
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.primary)
-                    .lineLimit(selected ? 3 : 1)
+                    .lineLimit(selected || isSearchHit ? 3 : 1)
                     .multilineTextAlignment(.center)
                     .frame(width: 110)
                     .fixedSize(horizontal: false, vertical: true)
@@ -463,6 +589,7 @@ struct KnowledgeGraphView: View {
                         .lineLimit(1)
                 }
             }
+            .opacity(isDimmed ? 0.28 : 1.0)
         }
         .buttonStyle(.plain)
         .help("\(node.title) — \(node.subtitle)")
@@ -736,5 +863,47 @@ extension KnowledgeGraphView {
             }
         }
         return pos
+    }
+}
+
+// MARK: - 知识图谱关键词搜索与节点定位引擎（纯函数，可单测）
+
+enum KnowledgeGraphSearchEngine {
+    /// 按空格分词 AND 逻辑匹配图谱节点（覆盖标题、副标题与正文摘要），
+    /// 标题命中优先，其次按图谱连线度数降序排列。
+    static func matchingNodes(query: String, in graph: KnowledgeGraph) -> [GraphNode] {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0).lowercased() }
+        guard !tokens.isEmpty else { return [] }
+
+        var degreeByID: [String: Int] = [:]
+        for edge in graph.edges {
+            degreeByID[edge.a, default: 0] += 1
+            degreeByID[edge.b, default: 0] += 1
+        }
+
+        let matched = graph.nodes.filter { node in
+            let haystack = "\(node.title) \(node.subtitle) \(node.embedText)".lowercased()
+            return tokens.allSatisfy { haystack.contains($0) }
+        }
+
+        return matched.sorted { lhs, rhs in
+            let lhsTitle = tokens.allSatisfy { lhs.title.lowercased().contains($0) }
+            let rhsTitle = tokens.allSatisfy { rhs.title.lowercased().contains($0) }
+            if lhsTitle != rhsTitle { return lhsTitle }
+            let lhsDeg = degreeByID[lhs.id] ?? 0
+            let rhsDeg = degreeByID[rhs.id] ?? 0
+            if lhsDeg != rhsDeg { return lhsDeg > rhsDeg }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    static func nextMatchIndex(current: Int?, total: Int, step: Int) -> Int? {
+        guard total > 0 else { return nil }
+        guard let current else { return step >= 0 ? 0 : total - 1 }
+        let raw = (current + step) % total
+        return raw >= 0 ? raw : raw + total
     }
 }

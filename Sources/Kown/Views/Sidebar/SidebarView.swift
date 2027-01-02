@@ -7,6 +7,8 @@ import SwiftUI
 final class SidebarFilterState {
     var searchText: String = ""
     var selectedTag: String?
+    var pinnedOnly: Bool = false
+    var selectedMode: ConversationMode? = nil
     var collapsedFolders: Set<UUID> = []
     var isViewingTrash: Bool = false
     /// 抽屉搜索框当前是否持有输入焦点（用于外屏抽屉展开为内嵌侧栏时无缝续接键盘焦点）。
@@ -17,12 +19,16 @@ final class SidebarFilterState {
     init(
         searchText: String = "",
         selectedTag: String? = nil,
+        pinnedOnly: Bool = false,
+        selectedMode: ConversationMode? = nil,
         collapsedFolders: Set<UUID> = [],
         isViewingTrash: Bool = false,
         pendingSearchFocusRestore: Bool = false
     ) {
         self.searchText = searchText
         self.selectedTag = selectedTag
+        self.pinnedOnly = pinnedOnly
+        self.selectedMode = selectedMode
         self.collapsedFolders = collapsedFolders
         self.isViewingTrash = isViewingTrash
         self.pendingSearchFocusRestore = pendingSearchFocusRestore
@@ -38,6 +44,19 @@ final class SidebarFilterState {
     /// 是否处于搜索态（去掉首尾空白后非空）。
     var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 是否存在任一活跃的筛选条件（关键词 / 标签 / 仅置顶 / 模式过滤）。
+    var hasActiveFilters: Bool {
+        isSearching || selectedTag != nil || pinnedOnly || selectedMode != nil
+    }
+
+    /// 一键清空所有搜索与筛选条件。
+    func clearAllFilters() {
+        searchText = ""
+        selectedTag = nil
+        pinnedOnly = false
+        selectedMode = nil
     }
 
     /// 切换某个文件夹的折叠态。
@@ -259,27 +278,20 @@ struct SidebarView: View {
         cachedDiskOnlyHits = diskOnly
     }
 
-    /// 过滤后展示的会话:标签过滤 + 搜索命中过滤,然后置顶优先(其余维持数组序)。
+    /// 过滤后展示的会话:置顶过滤 + 模式过滤 + 标签过滤 + 搜索命中过滤,然后置顶优先(其余维持数组序)。
     private var displayedConversations: [Conversation] {
         if isViewingTrash {
             return viewModel.trashedConversations
                 .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
         }
-        var list = viewModel.activeConversations
-        if let tag = selectedTag {
-            list = list.filter { $0.tags.contains(tag) }
-        }
-        if isSearching {
-            let hits = cachedHitsByID
-            list = list.filter { hits[$0.id] != nil }
-        }
-        // 置顶优先,其余保持原数组序(已是改动顶到最前的 updatedAt 序)
-        return list.enumerated()
-            .sorted { a, b in
-                if a.element.pinned != b.element.pinned { return a.element.pinned }
-                return a.offset < b.offset
-            }
-            .map(\.element)
+        return SidebarFilterPipeline.filter(
+            conversations: viewModel.activeConversations,
+            selectedTag: selectedTag,
+            pinnedOnly: filters.pinnedOnly,
+            selectedMode: filters.selectedMode,
+            isSearching: isSearching,
+            hitsByID: cachedHitsByID
+        )
     }
 
     var body: some View {
@@ -544,17 +556,33 @@ struct SidebarView: View {
         }
     }
 
-    /// 标签过滤条 — 有标签时显示「全部 + 各标签」chips,点选过滤。
+    /// 标签与置顶快速过滤条 — 有标签、置顶会话或激活筛选时展示，点选过滤；空状态不占位以保持首卡片对齐。
     @ViewBuilder
     private var tagFilterBar: some View {
         let tags = viewModel.allTags
-        if !tags.isEmpty {
+        let pinnedCount = viewModel.activeConversations.filter(\.pinned).count
+        let shouldShow = !tags.isEmpty || pinnedCount > 0 || filters.pinnedOnly || filters.selectedMode != nil
+        if shouldShow {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    tagChip("全部", active: selectedTag == nil) { selectedTag = nil }
+                    tagChip("全部", active: selectedTag == nil && !filters.pinnedOnly && filters.selectedMode == nil) {
+                        selectedTag = nil
+                        filters.pinnedOnly = false
+                        filters.selectedMode = nil
+                    }
+                    if pinnedCount > 0 || filters.pinnedOnly {
+                        tagChip(pinnedCount > 0 ? "置顶 \(pinnedCount)" : "置顶", icon: "pin.fill", active: filters.pinnedOnly) {
+                            filters.pinnedOnly.toggle()
+                        }
+                    }
                     ForEach(tags, id: \.self) { tag in
                         tagChip(tag, active: selectedTag == tag) {
                             selectedTag = (selectedTag == tag) ? nil : tag
+                        }
+                    }
+                    if filters.hasActiveFilters {
+                        tagChip("清空", icon: "xmark.circle.fill", active: false) {
+                            filters.clearAllFilters()
                         }
                     }
                 }
@@ -564,24 +592,32 @@ struct SidebarView: View {
         }
     }
 
-    private func tagChip(_ label: String, active: Bool, _ tap: @escaping () -> Void) -> some View {
+    private func tagChip(_ label: String, icon: String? = nil, active: Bool, _ tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
-            Text(label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(active ? Color.white : Color.primary)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(active ? currentModeTint : Color.primary.opacity(0.07), in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(active ? Color.white.opacity(0.24) : Color.primary.opacity(0.06), lineWidth: 1)
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .bold))
                 }
-                #if os(iOS)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                #endif
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(active ? Color.white : Color.primary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(active ? currentModeTint : Color.primary.opacity(0.07), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(active ? Color.white.opacity(0.24) : Color.primary.opacity(0.06), lineWidth: 1)
+            }
+            #if os(iOS)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     /// 顶部搜索框 — 自绘以贴合现有侧栏视觉(沿用 material + 圆角风格)。
@@ -590,6 +626,7 @@ struct SidebarView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
             TextField("搜索会话内容", text: searchTextBinding)
                 .textFieldStyle(.plain)
                 .font(.callout)
@@ -597,19 +634,32 @@ struct SidebarView: View {
                 #if os(iOS)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                #else
+                .onKeyPress(.escape) {
+                    guard isSearching else { return .ignored }
+                    searchText = ""
+                    return .handled
+                }
                 #endif
             if isSearching {
                 Button {
                     searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .foregroundStyle(.secondary)
+                        #if os(iOS)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索关键词")
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 12)
+        .padding(.trailing, isSearching ? 2 : 12)
         // 搜索框高度和对话列模式按钮一致，分栏时两条控件落在同一水平线上。
         // 高度锁成 44，搜索框不会被字体撑高，下面的会话卡片才能和介绍卡齐平。
         .frame(height: AdaptiveLayoutPolicy.splitControlHeight)
@@ -618,6 +668,7 @@ struct SidebarView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(currentModeTint.opacity(0.14), lineWidth: 1)
         }
+        .kownEraseToAnyView()
         // 收成一个元素，边框就是搜索框自己。图标和输入框分开时，端到端量不到这条控件的顶边。
         .accessibilityElement(children: .combine)
         .accessibilityLabel("搜索会话内容")
@@ -981,22 +1032,69 @@ struct SidebarView: View {
             #if os(iOS)
             .contentMargins(.top, 0, for: .scrollContent)
             #endif
-        } else if isSearching && displayed.isEmpty && cachedDiskOnlyHits.isEmpty {
-            // 搜索无结果
-            VStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 62, height: 62)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        } else if !isViewingTrash && filters.hasActiveFilters && displayed.isEmpty && cachedDiskOnlyHits.isEmpty {
+            // 搜索或标签/置顶筛选无结果：提供当前条件说明、一键清空筛选及基于搜索词直接新建会话。
+            let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = SidebarFilterPipeline.activeFilterSummary(
+                searchText: searchText,
+                selectedTag: selectedTag,
+                pinnedOnly: filters.pinnedOnly,
+                selectedMode: filters.selectedMode
+            )
+            VStack(spacing: 12) {
+                Image(systemName: isSearching ? "magnifyingglass" : "line.3.horizontal.decrease.circle")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(currentModeTint)
+                    .frame(width: 58, height: 58)
+                    .background(currentModeTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .accessibilityHidden(true)
                 Text("没有匹配的会话")
                     .font(.headline.weight(.bold))
-                Text("换个关键词试试。")
+                Text(summary.isEmpty ? "换个关键词或清空筛选试试。" : "当前条件：\(summary)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                VStack(spacing: 8) {
+                    Button {
+                        filters.clearAllFilters()
+                    } label: {
+                        Label("清空搜索与筛选", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #endif
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(currentModeTint)
+                    .accessibilityIdentifier("kown.sidebar.clearEmptyFilter")
+
+                    if !trimmedQuery.isEmpty {
+                        Button {
+                            viewModel.newConversation(mode: viewModel.currentMode)
+                            viewModel.prompt = trimmedQuery
+                            viewModel.focusInputRequest &+= 1
+                            filters.clearAllFilters()
+                            onSelectConversation()
+                        } label: {
+                            Label("用「\(String(trimmedQuery.prefix(12)))」新建会话", systemImage: "square.and.pencil")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                #if os(iOS)
+                                .frame(minHeight: 44)
+                                #endif
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(currentModeTint)
+                        .accessibilityLabel("用搜索关键词新建会话")
+                    }
+                }
             }
-            .padding(22)
-            .frame(maxHeight: .infinity)
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let branchRelativesByID = isViewingTrash ? [:] : makeBranchRelativesByID(from: activeConversations)
             let sections = SidebarConversationSections.build(
@@ -1504,9 +1602,9 @@ struct SidebarView: View {
         .accessibilityIdentifier("kown.sidebar.pinnedSection")
     }
 
-    /// 仅在「无搜索 + 无标签过滤 + 非回收站 + 有文件夹」时按文件夹分组展示。
+    /// 仅在「无活跃筛选 + 非回收站 + 有文件夹」时按文件夹分组展示。
     private var groupingActive: Bool {
-        !isSearching && selectedTag == nil && !isViewingTrash && !viewModel.conversationFolders.isEmpty
+        !filters.hasActiveFilters && !isViewingTrash && !viewModel.conversationFolders.isEmpty
     }
 
     private var sortedFolders: [ConversationFolder] {
@@ -1853,6 +1951,53 @@ enum SidebarSheet: Identifiable, Hashable {
 /// 把裸 `UUID` 包成 `Identifiable`,供 `.sheet(item:)` 使用(会话系统提示编辑等)。
 struct IdentifiedID: Identifiable, Hashable {
     let id: UUID
+}
+
+/// 侧栏会话过滤与摘要管线（纯函数，便于单测验证置顶过滤、标签组合与搜索筛选排序）。
+enum SidebarFilterPipeline {
+    static func filter(
+        conversations: [Conversation],
+        selectedTag: String?,
+        pinnedOnly: Bool,
+        selectedMode: ConversationMode? = nil,
+        isSearching: Bool,
+        hitsByID: [UUID: ConversationSearchHit]
+    ) -> [Conversation] {
+        var list = conversations
+        if pinnedOnly {
+            list = list.filter(\.pinned)
+        }
+        if let selectedMode {
+            list = list.filter { $0.mode == selectedMode }
+        }
+        if let tag = selectedTag {
+            list = list.filter { $0.tags.contains(tag) }
+        }
+        if isSearching {
+            list = list.filter { hitsByID[$0.id] != nil }
+        }
+        return list.enumerated()
+            .sorted { a, b in
+                if a.element.pinned != b.element.pinned { return a.element.pinned }
+                return a.offset < b.offset
+            }
+            .map(\.element)
+    }
+
+    static func activeFilterSummary(
+        searchText: String,
+        selectedTag: String?,
+        pinnedOnly: Bool,
+        selectedMode: ConversationMode? = nil
+    ) -> String {
+        var parts: [String] = []
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty { parts.append("关键词「\(q)」") }
+        if pinnedOnly { parts.append("仅看置顶") }
+        if let selectedTag { parts.append("标签 #\(selectedTag)") }
+        if let selectedMode { parts.append("\(selectedMode.localizedDisplayName)模式") }
+        return parts.joined(separator: " · ")
+    }
 }
 
 /// 侧栏几何写回容差（与 RootView / MainContentView 的 >= 0.5pt 约定一致）。

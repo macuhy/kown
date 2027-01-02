@@ -512,6 +512,92 @@ enum PodcastStudioService {
         return timedLines.count - 1
     }
 
+    /// 给定当前播放时间（秒），查找对应激活的章节索引。
+    static func activeChapterIndex(at currentTime: TimeInterval, in chapters: [PodcastChapter]) -> Int? {
+        guard !chapters.isEmpty else { return nil }
+        if currentTime < chapters[0].startTime { return 0 }
+        for (idx, ch) in chapters.enumerated() {
+            if currentTime >= ch.startTime && currentTime < ch.endTime {
+                return idx
+            }
+            if idx + 1 < chapters.count && currentTime >= ch.endTime && currentTime < chapters[idx + 1].startTime {
+                return idx
+            }
+        }
+        return chapters.count - 1
+    }
+
+    /// 计算当前播放位置在指定对白句内的进度（0.0...1.0）。
+    static func lineProgress(at currentTime: TimeInterval, line: PodcastTimedLine) -> Double {
+        let span = line.endTime - line.startTime
+        guard span > 0 else { return currentTime >= line.startTime ? 1.0 : 0.0 }
+        return min(1.0, max(0.0, (currentTime - line.startTime) / span))
+    }
+
+    /// 按关键词检索播客文稿（匹配对白内容、主播名与章节标题，空格分词 AND 逻辑）。
+    static func filterTimedLines(query: String, in lines: [PodcastTimedLine]) -> [PodcastTimedLine] {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0).lowercased() }
+        guard !tokens.isEmpty else { return lines }
+        return lines.filter { line in
+            let haystack = "\(line.speakerName) \(line.chapterTitle ?? "") \(line.text)".lowercased()
+            return tokens.allSatisfy { haystack.contains($0) }
+        }
+    }
+
+    /// 将整期播客导出为结构化 Markdown 逐句文稿（含章节标题、时间戳与主播署名）。
+    static func exportTranscriptMarkdown(for episode: PodcastEpisode) -> String {
+        var lines: [String] = ["# \(episode.title)", ""]
+        if !episode.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("> \(episode.summary.trimmingCharacters(in: .whitespacesAndNewlines))")
+            lines.append("")
+        }
+        lines.append("- **总时长**：\(formatMMSS(episode.duration))")
+        lines.append("- **章节数**：\(episode.chapters.count)")
+        lines.append("- **对白句数**：\(episode.timedLines.count)")
+        lines.append("")
+
+        for line in episode.timedLines {
+            if let ch = line.chapterTitle, !ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("## [\(formatMMSS(line.startTime))] \(ch)")
+                lines.append("")
+            }
+            lines.append("- **[\(formatMMSS(line.startTime))] \(line.speakerName)**：\(line.text)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 将整期播客导出为标准 SubRip（`.srt`）字幕格式，支持直接导入剪映 / Premiere / 播放器。
+    static func exportSRT(for episode: PodcastEpisode) -> String {
+        var blocks: [String] = []
+        blocks.reserveCapacity(episode.timedLines.count)
+        for (i, line) in episode.timedLines.enumerated() {
+            let start = formatSRTTimestamp(line.startTime)
+            let end = formatSRTTimestamp(max(line.endTime, line.startTime + 0.1))
+            blocks.append("\(i + 1)\n\(start) --> \(end)\n\(line.speakerName)：\(line.text)")
+        }
+        return blocks.joined(separator: "\n\n")
+    }
+
+    static func formatMMSS(_ seconds: TimeInterval) -> String {
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        let total = Int(floor(safe))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    static func formatSRTTimestamp(_ seconds: TimeInterval) -> String {
+        let safe = max(0, seconds.isFinite ? seconds : 0)
+        let totalMillis = Int((safe * 1000).rounded())
+        let ms = totalMillis % 1000
+        let totalSec = totalMillis / 1000
+        let s = totalSec % 60
+        let m = (totalSec / 60) % 60
+        let h = totalSec / 3600
+        return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
+    }
+
     // MARK: - 4. AVMutableComposition 无损拼接气口静音并导出 .m4a
 
     /// 将多段音频文件按顺序拼接到单一 `AVMutableComposition`（片段之间保留气口静音），导出为 `.m4a`。
@@ -909,8 +995,27 @@ final class PodcastPlayerController: NSObject, ObservableObject, AVAudioPlayerDe
     }
 
     func currentChapter() -> PodcastChapter? {
+        guard let ep = currentEpisode,
+              let idx = PodcastStudioService.activeChapterIndex(at: currentTime, in: ep.chapters),
+              ep.chapters.indices.contains(idx) else { return nil }
+        return ep.chapters[idx]
+    }
+
+    var activeChapterIndex: Int? {
         guard let ep = currentEpisode else { return nil }
-        return ep.chapters.last(where: { currentTime >= $0.startTime }) ?? ep.chapters.first
+        return PodcastStudioService.activeChapterIndex(at: currentTime, in: ep.chapters)
+    }
+
+    var activeLine: PodcastTimedLine? {
+        guard let ep = currentEpisode,
+              let idx = activeLineIndex,
+              ep.timedLines.indices.contains(idx) else { return nil }
+        return ep.timedLines[idx]
+    }
+
+    var activeLineProgress: Double {
+        guard let line = activeLine else { return 0 }
+        return PodcastStudioService.lineProgress(at: currentTime, line: line)
     }
 
     private func startTimer() {

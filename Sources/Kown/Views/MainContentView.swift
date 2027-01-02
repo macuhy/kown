@@ -47,6 +47,8 @@ struct MainContentView: View {
     @Environment(\.duoWorkbenchSplitLayout) private var duoWorkbenchSplitLayout
     /// 由 DuoPreviewStage / RootView 注入的视口实时度量（配合 `kown.duoViewport` 命名坐标空间使用）。
     @Environment(\.duoViewportMetrics) private var viewportMetrics
+    /// 当前系统动态字号，用于防止大字号下顶栏挤压裁切。
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// iPhone Duo 折痕双栏 Studio 工作台与外屏展开一键升舱协调器。
     @State private var duoWorkbench = DuoWorkbenchCoordinator.shared
     /// 批量执行 / 提示词队列 sheet 开关。
@@ -568,6 +570,14 @@ struct MainContentView: View {
         let tint = mode.kownTint
         let turnCount = viewModel.selectedConversation?.turns.count ?? 0
         let providerCount = viewModel.providersForCurrentSend().panel.count
+        let showMetrics = AdaptiveLayoutPolicy.showsDesktopHeaderMetrics(
+            columnWidth: chatColumnWidth,
+            dynamicTypeSize: dynamicTypeSize
+        )
+        let showSubtitle = AdaptiveLayoutPolicy.showsDesktopHeaderSubtitle(
+            columnWidth: chatColumnWidth,
+            dynamicTypeSize: dynamicTypeSize
+        )
         return HStack(spacing: 14) {
             KownModeMark(mode: mode, size: 42)
             VStack(alignment: .leading, spacing: 3) {
@@ -575,21 +585,27 @@ struct MainContentView: View {
                     Text(currentConversationTitle)
                         .font(.system(.title3, design: .rounded).weight(.bold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.84)
                     Text(mode.localizedDisplayName)
                         .font(.caption.weight(.black))
                         .foregroundStyle(tint)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(tint.opacity(0.11), in: Capsule())
+                        .fixedSize()
                 }
-                Text(mode.kownModeDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if showSubtitle {
+                    Text(mode.kownModeDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 12)
-            headerMetric("\(turnCount)", label: "轮次", tint: tint)
-            headerMetric("\(providerCount)", label: "模型", tint: providerCount == 0 ? .orange : tint)
+            if showMetrics {
+                headerMetric("\(turnCount)", label: "轮次", tint: tint)
+                headerMetric("\(providerCount)", label: "模型", tint: providerCount == 0 ? .orange : tint)
+            }
             if viewModel.isRunning {
                 headerMetric("进行中", label: "状态", tint: .green)
             }
@@ -600,19 +616,19 @@ struct MainContentView: View {
                         symbol: duoWorkbench.collapsedPillSymbol,
                         tint: tint
                     ) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        withAnimation(DuoMotionCurve.layoutSpring) {
                             duoWorkbench.restoreFromOuterPill(on: viewModel)
                         }
                     }
                 }
-                DuoPreviewSwitcherMenu(tint: tint, compactIconOnly: false)
+                DuoPreviewSwitcherMenu(tint: tint, compactIconOnly: !showMetrics)
                 desktopHeaderButton("doc.richtext", tint: tint, help: "PDF 对照工作台") {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    withAnimation(DuoMotionCurve.layoutSpring) {
                         duoWorkbench.openPDFWorkbench(on: viewModel)
                     }
                 }
                 desktopHeaderButton(viewModel.showFind ? "xmark" : "magnifyingglass", tint: tint, help: "会话内查找") {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { viewModel.showFind.toggle() }
+                    withAnimation(DuoMotionCurve.quickRevealSpring) { viewModel.showFind.toggle() }
                 }
                 desktopHeaderButton("command", tint: tint, help: "命令面板") {
                     viewModel.showCommandPalette = true // pragma: allowlist secret
@@ -1573,6 +1589,7 @@ struct MainContentView: View {
                     let lDebateRounds = showLive ? viewModel.liveDebateRounds : []
                     let lTournamentRounds = showLive ? viewModel.liveTournamentRounds : []
                     let lIsRunning = showLive && viewModel.isRunning
+                    Color.clear.frame(height: 1).id(Self.conversationTopAnchorID)
                     Group {
                         switch viewModel.currentMode {
                         case .council:
@@ -1725,26 +1742,26 @@ struct MainContentView: View {
                 // 滚动用明确的短动画:默认 withAnimation(0.35s easeInOut)会把整个可见子树
                 // 拉进隐式动画事务,流式输出时切回会话会明显卡顿。
                 .onChange(of: viewModel.liveTurnPrompt) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom) }
+                    withAnimation(DuoMotionCurve.quickScroll) { proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom) }
                 }
                 .kownEraseToAnyView()
                 .onChange(of: scrollTarget) { _, target in
                     guard let target else { return }
-                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(target, anchor: .top) }
+                    withAnimation(DuoMotionCurve.quickScroll) { proxy.scrollTo(target, anchor: .top) }
                 }
                 // 全局搜索跳转:命令面板先切会话并置 pendingScrollTurnID,这里监听后滚到对应轮。
                 // 切会话后新内容需要一帧布局,稍延后再滚,避免目标 turn 还没渲染。
                 .onChange(of: viewModel.pendingScrollTurnID) { _, target in
                     guard let target else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(target, anchor: .top) }
+                        withAnimation(DuoMotionCurve.quickScroll) { proxy.scrollTo(target, anchor: .top) }
                         viewModel.pendingScrollTurnID = nil
                     }
                 }
                 // 深链打开运行中或最新会话时平滑滚动至底部会话锚点。
                 .onChange(of: viewModel.pendingScrollToBottomRequest) { _, _ in
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        withAnimation(.easeOut(duration: 0.18)) {
+                        withAnimation(DuoMotionCurve.quickScroll) {
                             proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom)
                         }
                     }
@@ -1755,15 +1772,9 @@ struct MainContentView: View {
                 .contentMargins(.bottom, 18, for: .scrollContent)
                 #endif
                 .overlay(alignment: .bottomTrailing) {
-                    if shouldOfferJumpToBottom(conversation: conv, hasLive: hasLive) {
-                        jumpToBottomButton {
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom)
-                            }
-                        }
+                    conversationScrollOverlay(conversation: conv, hasLive: hasLive, proxy: proxy)
                         .padding(.trailing, 18)
                         .padding(.bottom, 18)
-                    }
                 }
                 .kownEraseToAnyView()
             }
@@ -1778,17 +1789,93 @@ struct MainContentView: View {
         let token = widthAnchorRestoreToken
         DispatchQueue.main.asyncAfter(deadline: .now() + ChatColumnWidthBucket.anchorRestoreDebounce) {
             guard token == widthAnchorRestoreToken else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
+            withAnimation(DuoMotionCurve.quickScroll) {
                 proxy.scrollTo(anchorID, anchor: .top)
             }
         }
+    }
+
+    private func scrollPositionSnapshot(conversation: Conversation?, hasLive: Bool) -> ConversationScrollPositionTracker.Snapshot {
+        #if os(iOS)
+        let collapses = collapsesChromeForKeyboard
+        #else
+        let collapses = false
+        #endif
+        return ConversationScrollPositionTracker.evaluate(
+            turnIDs: conversation?.turns.map(\.id) ?? [],
+            scrolledTurnID: scrolledTurnID,
+            hasLive: hasLive,
+            collapsesChrome: collapses
+        )
     }
 
     private func shouldOfferJumpToBottom(conversation: Conversation?, hasLive: Bool) -> Bool {
         #if os(iOS)
         guard !collapsesChromeForKeyboard else { return false }
         #endif
-        return (conversation?.turns.count ?? 0) >= 3 || hasLive
+        return scrollPositionSnapshot(conversation: conversation, hasLive: hasLive).showsJumpToBottom
+    }
+
+    /// 长对话浮动阅读位置指示与快速定位胶囊（支持「回顶部 / 轮次进度 / 到底部」三态智能显隐）。
+    @ViewBuilder
+    private func conversationScrollOverlay(
+        conversation: Conversation?,
+        hasLive: Bool,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        let snapshot = scrollPositionSnapshot(conversation: conversation, hasLive: hasLive)
+        let offersBottom = shouldOfferJumpToBottom(conversation: conversation, hasLive: hasLive)
+        if snapshot.showsPositionPill || offersBottom {
+            HStack(spacing: 6) {
+                if snapshot.showsPositionPill {
+                    HStack(spacing: 4) {
+                        if snapshot.showsJumpToTop {
+                            Button {
+                                withAnimation(DuoMotionCurve.quickScroll) {
+                                    proxy.scrollTo(Self.conversationTopAnchorID, anchor: .top)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.up.to.line.compact")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(modeTint)
+                                    .frame(
+                                        width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                                        height: iPhoneDuoChromeMetrics.headerButtonSide
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("回到会话顶部")
+                            .accessibilityHint("快速滚回第一轮提问")
+                        }
+                        Text(snapshot.compactLabel)
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, snapshot.showsJumpToTop ? 0 : 10)
+                            .padding(.trailing, 10)
+                            .accessibilityLabel(snapshot.accessibilitySummary)
+                    }
+                    .frame(minHeight: iPhoneDuoChromeMetrics.headerButtonSide)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(modeTint.opacity(0.18), lineWidth: 1)
+                    }
+                    .shadow(color: modeTint.opacity(0.10), radius: 10, x: 0, y: 5)
+                    .accessibilityIdentifier("kown.scrollPositionPill")
+                }
+
+                if offersBottom {
+                    jumpToBottomButton {
+                        withAnimation(DuoMotionCurve.quickScroll) {
+                            proxy.scrollTo(Self.conversationBottomAnchorID, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            .animation(DuoMotionCurve.panelFade, value: snapshot.showsJumpToBottom)
+            .animation(DuoMotionCurve.panelFade, value: snapshot.showsJumpToTop)
+        }
     }
 
     private func jumpToBottomButton(action: @escaping () -> Void) -> some View {
@@ -1807,6 +1894,7 @@ struct MainContentView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("跳到会话底部")
+        .accessibilityHint("滚动到最新一轮回答")
     }
 
     /// Workspace 路径条 — 设置了 working folder 时在会话顶端显示完整路径。
@@ -1948,6 +2036,11 @@ struct MainContentView: View {
                 }
             }
             // 标题对齐内容列中线。左右按钮宽度不同时，标题仍停在下面卡片的正中，不跟着会话列表按钮偏到一侧。
+            let resolvedTitleMaxWidth = AdaptiveLayoutPolicy.compactTitleMaxWidth(
+                availableWidth: effectiveViewportSize.width,
+                hasRestorePill: duoWorkbench.isCollapsedToPill,
+                dynamicTypeSize: dynamicTypeSize
+            )
             VStack(spacing: 1) {
                 HStack(spacing: 5) {
                     if isViewingLive {
@@ -1959,21 +2052,28 @@ struct MainContentView: View {
                         .font(.subheadline.weight(.heavy))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.84)
                 }
                 Text(viewModel.currentMode.localizedDisplayName) // pragma: allowlist secret
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(modeTint)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .frame(maxWidth: 164)
+            .frame(maxWidth: resolvedTitleMaxWidth)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(modeTint.opacity(isViewingLive ? 0.28 : 0.14), lineWidth: 1)
             }
+            .kownEraseToAnyView()
+            .dynamicTypeSize(...AdaptiveLayoutPolicy.headerMaximumDynamicTypeSize)
             .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(compactSessionTitle)，\(viewModel.currentMode.localizedDisplayName)模式")
+            .accessibilityValue(isViewingLive ? "正在生成回复" : "就绪")
             .accessibilityIdentifier("kown.compactTitle")
+            .kownEraseToAnyView()
             // 量标题自己的宽度，偏移后仍用这块宽度判断两侧有没有空位。
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.width
@@ -2040,6 +2140,7 @@ struct MainContentView: View {
                     .font(.headline.weight(.black))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.80)
             }
             Spacer(minLength: 8)
             HStack(spacing: 6) {
@@ -2113,6 +2214,8 @@ struct MainContentView: View {
         .padding(.trailing, splitModeRailTrailingPadding)
         .frame(height: AdaptiveLayoutPolicy.splitHeaderHeight)
         .frame(maxWidth: .infinity)
+        .dynamicTypeSize(...AdaptiveLayoutPolicy.headerMaximumDynamicTypeSize)
+        .kownEraseToAnyView()
         .background {
             ZStack {
                 Rectangle().fill(.thinMaterial)
@@ -2322,10 +2425,13 @@ struct MainContentView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("当前模式 \(viewModel.currentMode.localizedDisplayName)，\(viewModel.currentMode.kownModeDescription)") // pragma: allowlist secret
         .accessibilityIdentifier("kown.splitModeStatus")
+        .kownEraseToAnyView()
         .padding(.horizontal, phoneContentInset)
         // 内部文字避让右侧模式轨，底色毛玻璃与分割线连续铺满全宽。
         .padding(.trailing, splitModeRailTrailingPadding)
         .frame(height: AdaptiveLayoutPolicy.splitControlHeight)
+        .dynamicTypeSize(...AdaptiveLayoutPolicy.headerMaximumDynamicTypeSize)
+        .kownEraseToAnyView()
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
@@ -2659,6 +2765,8 @@ struct MainContentView: View {
 
 /// 编辑/重发请求 — 携带目标轮 id 与初始文本,Identifiable 以驱动 .sheet(item:)。
 extension MainContentView {
+    /// 外层对话列表顶部锚点（配合长对话一键回顶部使用）。
+    static let conversationTopAnchorID = "kown.conversation.top"
     /// 外层对话列表底部锚点（全局唯一，避免与子视图内部的 "bottom" 锚点冲突导致滚错位置）。
     static let conversationBottomAnchorID = "kown.conversation.bottom"
 }

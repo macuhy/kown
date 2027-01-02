@@ -1,5 +1,69 @@
 import SwiftUI
 
+/// 结构化 JSON 校验增强诊断工具（纯函数，便于单测验证缺失必填键、字段计数与压缩 JSON 生成）。
+enum StructuredValidationDiagnostics {
+    struct Summary: Equatable, Sendable {
+        let isValid: Bool
+        let keyCount: Int
+        let missingRequiredKeys: [String]
+        let extraKeys: [String]
+        let minifiedJSON: String?
+        let statusCaption: String
+    }
+
+    nonisolated static func analyze(rawText: String, schema: String) -> Summary {
+        let validation = StructuredOutput.validate(responseText: rawText, schema: schema)
+        let requiredKeys = StructuredOutput.requiredTopLevelKeys(from: schema)
+        let sourceForParse = validation.prettyJSON ?? rawText
+        guard let data = sourceForParse.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return Summary(
+                isValid: false,
+                keyCount: 0,
+                missingRequiredKeys: requiredKeys,
+                extraKeys: [],
+                minifiedJSON: nil,
+                statusCaption: validation.error ?? "JSON 解析失败"
+            )
+        }
+
+        let minified: String? = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) }
+
+        if let dict = obj as? [String: Any] {
+            let present = Set(dict.keys)
+            let requiredSet = Set(requiredKeys)
+            let missing = requiredKeys.filter { !present.contains($0) }
+            let extra = dict.keys.filter { !requiredSet.contains($0) }.sorted()
+            let caption: String
+            if validation.isValid {
+                caption = "校验通过 · \(dict.count) 字段"
+            } else if !missing.isEmpty {
+                caption = "缺少必填字段 \(missing.count) 项"
+            } else {
+                caption = validation.error ?? "校验未通过"
+            }
+            return Summary(
+                isValid: validation.isValid,
+                keyCount: dict.count,
+                missingRequiredKeys: missing,
+                extraKeys: extra,
+                minifiedJSON: minified,
+                statusCaption: caption
+            )
+        }
+
+        return Summary(
+            isValid: validation.isValid,
+            keyCount: 0,
+            missingRequiredKeys: requiredKeys,
+            extraKeys: [],
+            minifiedJSON: minified,
+            statusCaption: validation.isValid ? "JSON 有效" : (validation.error ?? "根结构非对象")
+        )
+    }
+}
+
 /// Structured 模式:顶部一个 JSON Schema 编辑器,下面每个 turn = 用户问题 +
 /// 各启用模型按 schema 返回的「结构化 JSON」并排对照。每张卡片自带校验(剥围栏 → 解析 →
 /// 必须键检查),解析失败回退展示原文 + 错误角标。
@@ -542,6 +606,7 @@ private struct StructuredResultCard: View {
     var onRetry: (() -> Void)? = nil
     var isRetrying: Bool = false
     @State private var copiedJSON = false
+    @State private var copiedMinified = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度，窄聊天列里结构化结果卡也走紧凑间距。
     @Environment(\.chatColumnWidth) private var chatColumnWidth
@@ -601,29 +666,12 @@ private struct StructuredResultCard: View {
                     .frame(height: 1)
 
                 if let error {
-                    let errorBase = Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    eraseView(errorBase)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    if let onRetry {
-                        Button { onRetry() } label: {
-                            Label(isRetrying ? "重试中…" : "重试", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .frame(minHeight: TapTarget.chipHeight)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isRetrying)
-                    }
+                    ResponseErrorDiagnosisCard(
+                        errorMessage: error,
+                        tint: tint,
+                        onRetry: onRetry,
+                        isRetrying: isRetrying
+                    )
                 } else if streaming {
                     Text(rawText.isEmpty ? "正在生成 JSON…" : rawText)
                         .font(.system(.callout, design: .monospaced))
@@ -748,14 +796,31 @@ private struct StructuredResultCard: View {
 
     @ViewBuilder
     private func resultBody(_ v: StructuredOutput.ValidationResult) -> some View {
-        // 校验未通过(JSON 解析失败或缺键)时,先给一条警告,再尽量展示已解析/原始内容。
-        if !v.isValid, let err = v.error {
-            Label(err, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        let diag = StructuredValidationDiagnostics.analyze(rawText: rawText, schema: schema)
+        // 校验未通过(JSON 解析失败或缺键)时,先给一条诊断警告 + 缺失必填键胶囊,再尽量展示已解析/原始内容。
+        if !v.isValid {
+            VStack(alignment: .leading, spacing: 6) {
+                if let err = v.error {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !diag.missingRequiredKeys.isEmpty {
+                    WrappingHStack(horizontalSpacing: 5, verticalSpacing: 4) {
+                        ForEach(diag.missingRequiredKeys, id: \.self) { missingKey in
+                            Text("缺: \(missingKey)")
+                                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         let shown = v.prettyJSON ?? rawText
         ScrollView(.horizontal, showsIndicators: false) {
@@ -775,11 +840,33 @@ private struct StructuredResultCard: View {
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
         }
         HStack(spacing: 8) {
-            Text("\(shown.utf16.count) 字符")
+            Text(diag.keyCount > 0 ? "\(diag.keyCount) 字段 · \(shown.utf16.count) 字" : "\(shown.utf16.count) 字符")
                 .font(.caption2.weight(.medium).monospacedDigit())
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
             Spacer(minLength: 4)
+            if let minified = diag.minifiedJSON {
+                Button {
+                    Platform.copyText(minified)
+                    withAnimation(.easeInOut(duration: 0.16)) { copiedMinified = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.4))
+                        withAnimation(.easeInOut(duration: 0.16)) { copiedMinified = false }
+                    }
+                } label: {
+                    let miniBase = Label(copiedMinified ? "已复制" : "压缩", systemImage: copiedMinified ? "checkmark" : "arrow.down.right.and.arrow.up.left")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copiedMinified ? .green : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                    eraseView(miniBase)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background((copiedMinified ? Color.green : Color.secondary).opacity(0.10), in: Capsule())
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制压缩 JSON")
+            }
             Button {
                 Platform.copyText(shown)
                 withAnimation(.easeInOut(duration: 0.16)) { copiedJSON = true }
@@ -800,6 +887,7 @@ private struct StructuredResultCard: View {
                     .fixedSize()
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("复制格式化 JSON")
         }
     }
 }
@@ -816,6 +904,7 @@ private struct StructuredFieldMatrixView: View {
     /// 用户逐字段选择的取值来源: fieldPath → providerID。
     @State private var selections: [String: String] = [:]
     @State private var copiedConsensus = false
+    @State private var copiedFieldPath: String? = nil
     @State private var measuredRowHeights: [String: CGFloat] = [:]
     @Environment(\.chatColumnWidth) private var chatColumnWidth
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1010,6 +1099,9 @@ private struct StructuredFieldMatrixView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 Spacer(minLength: 4)
+                if let activeID = activeProviderID, let activeCell = row.cells[activeID], !activeCell.isMissing {
+                    fieldCopyButton(path: row.path, value: activeCell.displayValue)
+                }
                 Text(row.hasConflict ? "冲突" : "一致")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(rowTint)
@@ -1124,17 +1216,23 @@ private struct StructuredFieldMatrixView: View {
                 ForEach(rows) { row in
                     let rowTint = row.hasConflict ? conflictColor : agreeColor
                     let syncedHeight = max(56, measuredRowHeights[row.path] ?? 56)
+                    let activeID = selections[row.path] ?? row.recommendedProviderID
                     let cell = VStack(alignment: .leading, spacing: 4) {
                         Text(row.path)
                             .font(.system(.caption, design: .monospaced).weight(.bold))
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text(row.hasConflict ? "冲突" : "一致")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(rowTint)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(rowTint.opacity(0.13), in: Capsule())
+                        HStack(spacing: 6) {
+                            Text(row.hasConflict ? "冲突" : "一致")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(rowTint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(rowTint.opacity(0.13), in: Capsule())
+                            if let activeID, let activeCell = row.cells[activeID], !activeCell.isMissing {
+                                fieldCopyButton(path: row.path, value: activeCell.displayValue)
+                            }
+                        }
                     }
                     .padding(8)
                     .frame(minWidth: 150, maxWidth: 150, minHeight: syncedHeight, alignment: .topLeading)
@@ -1191,6 +1289,29 @@ private struct StructuredFieldMatrixView: View {
                 }
             }
         }
+    }
+
+    private func fieldCopyButton(path: String, value: String) -> some View {
+        let isCopied = copiedFieldPath == path
+        return Button {
+            Platform.copyText(value)
+            withAnimation(.easeInOut(duration: 0.14)) { copiedFieldPath = path }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.2))
+                if copiedFieldPath == path {
+                    withAnimation(.easeInOut(duration: 0.14)) { copiedFieldPath = nil }
+                }
+            }
+        } label: {
+            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(isCopied ? .green : .secondary)
+                .frame(width: 24, height: 24)
+                .background((isCopied ? Color.green : Color.secondary).opacity(0.12), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help("复制字段 \(path) 的取值")
+        .accessibilityLabel(isCopied ? "已复制字段 \(path)" : "复制字段 \(path) 的取值")
     }
 
     private func fieldModelsRowView(

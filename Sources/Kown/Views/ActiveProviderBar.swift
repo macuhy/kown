@@ -90,6 +90,29 @@ enum ActiveProviderBarLayout {
         let labels = ["A", "B", "C", "D"]
         return index >= 0 && index < labels.count ? labels[index] : "\(index + 1)"
     }
+
+    /// 模型胶囊的 VoiceOver 无障碍播报文案（含槽位、角色与是否支持直点切换）。
+    static func providerChipAccessibilityLabel(
+        displayName: String,
+        model: String,
+        slotTag: String?,
+        isChair: Bool = false,
+        isSummary: Bool = false,
+        interactive: Bool
+    ) -> String {
+        var parts: [String] = []
+        if let slotTag, !slotTag.isEmpty {
+            parts.append("槽位 \(slotTag)")
+        }
+        parts.append(displayName)
+        if !model.isEmpty {
+            parts.append(compactModelSlug(model))
+        }
+        if isChair { parts.append("主席") }
+        if isSummary { parts.append("总结") }
+        if interactive { parts.append("可点击切换") }
+        return parts.joined(separator: "，")
+    }
 }
 
 /// 多模型模式（Council / Debate / Compare / Tournament）在可用模型数 < 2 时的前置准备度状态。
@@ -924,8 +947,18 @@ struct ActiveProviderBar: View {
         )
         .scaleEffect(isHighlighted ? 1.02 : 1.0)
         .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHighlighted)
+        .kownEraseToAnyView()
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(cfg.displayName), \(cfg.model)")
+        .accessibilityLabel(
+            ActiveProviderBarLayout.providerChipAccessibilityLabel(
+                displayName: cfg.displayName,
+                model: cfg.model,
+                slotTag: slotTag,
+                isChair: cfg.isChair,
+                isSummary: cfg.isSummary,
+                interactive: interactive
+            )
+        )
         .accessibilityHint(interactive ? "点击切换模型" : "")
     }
 

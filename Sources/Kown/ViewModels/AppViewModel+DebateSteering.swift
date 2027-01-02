@@ -626,6 +626,11 @@ final class DebateSteeringStore {
     /// 实时辩论中用户触发「观点已高度收敛 · 提前收敛并总结」的会话集合。
     var pendingEarlyStopConversations: Set<UUID> = []
 
+    /// 活跃中的辩论引导/主持重算任务（按 turnID 追踪，便于取消或删会话时确定性清理）。
+    @ObservationIgnored var activeTasksByTurn: [UUID: Task<Void, Never>] = [:]
+    /// turnID → conversationID 索引，供删会话时精准取消该会话的引导任务。
+    @ObservationIgnored var turnConversationMap: [UUID: UUID] = [:]
+
     /// 已通过一键按钮同步入 `ModelLeaderboardStore` 的擂台 turnID 集合（防误触重复计分）。
     var syncedTournamentTurnIDs: Set<UUID> = []
     /// 最近一次同步入榜的反馈文案（按 turnID 索引）。
@@ -678,6 +683,26 @@ extension AppViewModel {
     /// 取消已排队的实时辩论引导指令。
     func clearQueuedLiveDebateSteering(for conversationID: UUID, store: DebateSteeringStore = .shared) {
         store.queuedLiveDirectiveByConversation.removeValue(forKey: conversationID)
+    }
+
+    /// 取消指定 turn 正在执行的辩论焦点引导 / 主持总结任务。
+    func cancelDebateSteering(turnID: UUID, store: DebateSteeringStore = .shared) {
+        store.activeTasksByTurn.removeValue(forKey: turnID)?.cancel()
+        store.turnConversationMap.removeValue(forKey: turnID)
+        store.steeringTurns.remove(turnID)
+        store.steeringStatusByTurn.removeValue(forKey: turnID)
+    }
+
+    /// 取消指定会话下全部残余辩论引导任务与排队指令（删会话或主动重置时调用）。
+    func cancelDebateSteering(forConversationID conversationID: UUID, store: DebateSteeringStore = .shared) {
+        store.queuedLiveDirectiveByConversation.removeValue(forKey: conversationID)
+        store.pendingEarlyStopConversations.remove(conversationID)
+        let matchingTurnIDs = store.turnConversationMap.compactMap { pair in
+            pair.value == conversationID ? pair.key : nil
+        }
+        for turnID in matchingTurnIDs {
+            cancelDebateSteering(turnID: turnID, store: store)
+        }
     }
 
     /// 当实时辩论检测到「观点已高度收敛」时，停止后续未跑完的多余轮次并保留已完成轮次，
@@ -815,14 +840,16 @@ extension AppViewModel {
             return (try? KeychainStore.load(id: moderator.id)) ?? ""
         }()
 
-        return Task { @MainActor [weak self] in
+        let steeringTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                store.activeTasksByTurn.removeValue(forKey: turnID)
+                store.turnConversationMap.removeValue(forKey: turnID)
                 store.steeringTurns.remove(turnID)
                 store.steeringStatusByTurn.removeValue(forKey: turnID)
             }
 
-            // 1) 并发驱动全部参赛模型围绕用户焦点完成新一轮交锋
+            // 1) 并发驱动全部参赛模型围绕用户焦点完成新一轮交锋（单模型失败/取消与其余成功模型隔离）
             var newResponses: [String: String] = [:]
             var newErrors: [String: String] = [:]
             var newReasoning: [String: String] = [:]
@@ -876,6 +903,15 @@ extension AppViewModel {
                 }
             }
 
+            if Task.isCancelled {
+                let hasPartial = newResponses.values.contains {
+                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                if !hasPartial {
+                    return
+                }
+            }
+
             let steeredRound = DebateRound(
                 index: nextIndex,
                 title: nextTitle,
@@ -885,7 +921,7 @@ extension AppViewModel {
             )
             let updatedRounds = existingRounds + [steeredRound]
 
-            // 先落盘新交锋轮，用户立即看到各模型回应
+            // 先落盘新交锋轮，用户立即看到各模型回应（即使部分模型失败，其余成功模型完整落盘）
             self.mutateTurn(conversationID: convID, turnID: turnID, persist: persistChanges) { liveTurn in
                 liveTurn.debateRounds = updatedRounds
                 liveTurn.responses = newResponses
@@ -904,6 +940,8 @@ extension AppViewModel {
                     liveTurn.tokenUsage = merged
                 }
             }
+
+            guard !Task.isCancelled else { return }
 
             let hasAnyAnswer = newResponses.values.contains {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -932,6 +970,7 @@ extension AppViewModel {
                         options: modOpts,
                         customExecutor: customExecutor
                     )
+                    guard !Task.isCancelled else { return }
                     let modText = modResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let modKey = moderator.id.uuidString
                     self.mutateTurn(conversationID: convID, turnID: turnID, persist: persistChanges) { liveTurn in
@@ -963,6 +1002,8 @@ extension AppViewModel {
                             cachedTokens: usage.cachedInput
                         )
                     }
+                } catch is CancellationError {
+                    return
                 } catch {
                     self.mutateTurn(conversationID: convID, turnID: turnID, persist: persistChanges) { liveTurn in
                         liveTurn.chairError = error.localizedDescription
@@ -971,6 +1012,9 @@ extension AppViewModel {
                 }
             }
         }
+        store.turnConversationMap[turnID] = convID
+        store.activeTasksByTurn[turnID] = steeringTask
+        return steeringTask
     }
 
     /// 仅重新生成辩论主持总结（用于收敛早停后快速补全终评）。
@@ -1011,9 +1055,11 @@ extension AppViewModel {
         store.steeringErrorsByTurn[turnID] = nil
         store.steeringStatusByTurn[turnID] = "观点已高度收敛，正在生成主持终评…"
 
-        return Task { @MainActor [weak self] in
+        let refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                store.activeTasksByTurn.removeValue(forKey: turnID)
+                store.turnConversationMap.removeValue(forKey: turnID)
                 store.steeringTurns.remove(turnID)
                 store.steeringStatusByTurn.removeValue(forKey: turnID)
             }
@@ -1025,6 +1071,7 @@ extension AppViewModel {
                     options: modOpts,
                     customExecutor: customExecutor
                 )
+                guard !Task.isCancelled else { return }
                 let modKey = moderator.id.uuidString
                 let clean = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.mutateTurn(conversationID: convID, turnID: turnID, persist: persistChanges) { liveTurn in
@@ -1037,10 +1084,15 @@ extension AppViewModel {
                         liveTurn.chairError = nil
                     }
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 store.steeringErrorsByTurn[turnID] = "生成主持终评失败：\(error.localizedDescription)"
             }
         }
+        store.turnConversationMap[turnID] = convID
+        store.activeTasksByTurn[turnID] = refreshTask
+        return refreshTask
     }
 
     // MARK: 擂台赛一键同步冠亚军战绩至胜率榜

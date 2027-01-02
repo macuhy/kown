@@ -26,6 +26,8 @@ struct BatchView: View {
 
     /// 点开看全文的格子。
     @State private var detailCell: BatchRunner.Cell?
+    /// 仅查看含失败结果的题目行。
+    @State private var showFailedOnly = false
 
     #if os(iOS)
     /// iOS 导出分享载荷。
@@ -219,16 +221,56 @@ struct BatchView: View {
     }
 
     private var progressBar: some View {
-        VStack(spacing: 6) {
-            HStack {
+        let summary = BatchResultSummaryHelper.summarize(cells: runner.cells)
+        return VStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if runner.isRunning {
                     ProgressView().controlSize(.small)
                     Text("执行中 \(runner.completedCount)/\(runner.totalCount)")
                 } else {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Image(systemName: summary.failed > 0 ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(summary.failed > 0 ? .orange : .green)
                     Text("已完成 \(runner.completedCount)/\(runner.totalCount)")
                 }
+                if summary.succeeded > 0 {
+                    Text("成功 \(summary.succeeded)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                }
+                if summary.failed > 0 {
+                    Text("失败 \(summary.failed)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                }
                 Spacer()
+                if summary.failed > 0 {
+                    Toggle("仅看失败", isOn: $showFailedOnly)
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                }
+                if !runner.isRunning && summary.failed > 0 {
+                    Button {
+                        let retryText = BatchResultSummaryHelper.failedPromptsText(
+                            prompts: runner.prompts,
+                            cells: runner.cells
+                        )
+                        if !retryText.isEmpty {
+                            promptsText = retryText
+                            showFailedOnly = false
+                            runner.reset()
+                        }
+                    } label: {
+                        Label("提取失败题重跑", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
                 if runner.isRunning {
                     Button("取消") { runner.cancel() }
                         .buttonStyle(.bordered)
@@ -242,6 +284,11 @@ struct BatchView: View {
     /// 「问题 × 模型」矩阵:首列问题,各列模型,每格一个状态化按钮。
     private var matrixGrid: some View {
         let providerCount = runner.providersUsed.count
+        let visiblePromptIndices = BatchResultSummaryHelper.visiblePromptIndices(
+            promptCount: runner.prompts.count,
+            cells: runner.cells,
+            onlyFailed: showFailedOnly
+        )
         let columns = [GridItem(.fixed(180), spacing: 8)]
             + Array(repeating: GridItem(.fixed(160), spacing: 8), count: providerCount)
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
@@ -255,7 +302,7 @@ struct BatchView: View {
             }
 
             // 数据行
-            ForEach(runner.prompts.indices, id: \.self) { p in
+            ForEach(visiblePromptIndices, id: \.self) { p in
                 Text(runner.prompts[p])
                     .font(.caption)
                     .lineLimit(4)
@@ -313,6 +360,56 @@ struct BatchView: View {
         try? text.data(using: .utf8)?.write(to: url, options: .atomic)
         shareItem = BatchShareItem(url: url)
         #endif
+    }
+}
+
+// MARK: - 批量结果聚合与失败题筛选重跑辅助（纯值/纯函数，可单测）
+
+enum BatchResultSummaryHelper {
+    struct Summary: Equatable, Sendable {
+        let total: Int
+        let succeeded: Int
+        let failed: Int
+        let pending: Int
+
+        var successRate: Double {
+            let finished = succeeded + failed
+            guard finished > 0 else { return 0 }
+            return Double(succeeded) / Double(finished)
+        }
+    }
+
+    @MainActor
+    static func summarize(cells: [BatchRunner.Cell]) -> Summary {
+        var succeeded = 0
+        var failed = 0
+        var pending = 0
+        for cell in cells {
+            switch cell.status {
+            case .done: succeeded += 1
+            case .failed: failed += 1
+            case .pending, .running, .cancelled: pending += 1
+            }
+        }
+        return Summary(total: cells.count, succeeded: succeeded, failed: failed, pending: pending)
+    }
+
+    @MainActor
+    static func visiblePromptIndices(
+        promptCount: Int,
+        cells: [BatchRunner.Cell],
+        onlyFailed: Bool
+    ) -> [Int] {
+        guard promptCount > 0 else { return [] }
+        guard onlyFailed else { return Array(0..<promptCount) }
+        let failedRows = Set(cells.filter { $0.status == .failed }.map(\.promptIndex))
+        return (0..<promptCount).filter { failedRows.contains($0) }
+    }
+
+    @MainActor
+    static func failedPromptsText(prompts: [String], cells: [BatchRunner.Cell]) -> String {
+        let indices = visiblePromptIndices(promptCount: prompts.count, cells: cells, onlyFailed: true)
+        return indices.map { prompts[$0] }.joined(separator: "\n")
     }
 }
 

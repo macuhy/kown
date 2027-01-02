@@ -267,6 +267,24 @@ struct SettingsView: View {
                 case .incomplete: return Color(red: 0.92, green: 0.42, blue: 0.16)
                 }
             }
+
+            var symbol: String {
+                switch self {
+                case .disabled:   return "pause.circle.fill"
+                case .ready:      return "checkmark.seal.fill"
+                case .missingKey: return "key.slash.fill"
+                case .incomplete: return "exclamationmark.triangle.fill"
+                }
+            }
+
+            var detailHint: String {
+                switch self {
+                case .disabled:   return "当前已停用，打开开关即可重新参与回答"
+                case .ready:      return "端点与密钥已就绪，可立即参与对话"
+                case .missingKey: return "缺少 API Key，填写并保存后即可生效"
+                case .incomplete: return "配置不完整，请先补全 Base URL 与 Model"
+                }
+            }
         }
 
         let readiness: Readiness
@@ -629,17 +647,102 @@ struct SettingsView: View {
             }
         }
 
-        /// 判断当前页签是否命中搜索词(支持空格分隔的多关键词 AND 过滤)。
-        func matches(query: String) -> Bool {
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return true }
-            let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-            let haystack = ([label, rawValue, symbol, subtitle, group.title, group.shortTitle] + searchKeywords)
-                .joined(separator: " ")
-            return tokens.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+        /// 设置项级子关键字与中英文功能别名：让用户按具体配置项（如「温度」「Bearer」「Keychain」「流式」「脱敏」）直达对应页签。
+        var subSettingAliases: [String] {
+            switch self {
+            case .providers:
+                return ["temperature", "温度", "max tokens", "base url", "ollama", "qwen", "通义", "kimi", "glm", "智谱", "openrouter", "groq", "xai", "apple", "本地模型", "端侧", "总结员", "键盘模型", "手表", "api key", "密钥填写"]
+            case .modelDoctor:
+                return ["连通测试", "401", "429", "超时", "网络诊断", "修复建议", "批量检测"]
+            case .prompts:
+                return ["变量填充", "快捷复制", "system prompt", "系统提示词", "模板库"]
+            case .skills:
+                return ["自动触发", "会话绑定", "工具权限", "指令技能"]
+            case .connectorHub:
+                return ["权限诊断", "日历", "提醒", "连接状态", "集成总览"]
+            case .projectLaunchpad:
+                return ["准备度", "工作目录", "项目启动台", "上下文检查"]
+            case .taskInbox:
+                return ["待审批", "失败重试", "异常提醒", "收件箱"]
+            case .agentRuns:
+                return ["长任务", "工具调用", "步骤回放", "执行记录", "审批记录"]
+            case .meetingWorkflow:
+                return ["会议模板", "纪要样例", "行动项", "参会人", "录音转写"]
+            case .deliverables:
+                return ["网页导出", "大纲", "汇报", "文档生成"]
+            case .skillPackages:
+                return ["导入技能包", "导出技能包", "离线分享", "包预览"]
+            case .personas:
+                return ["小程序", "miniapp", "置顶助手", "默认模型", "专属角色"]
+            case .workflowTemplates:
+                return ["调研交付", "红队审稿", "一键安装", "多步流程"]
+            case .automationTemplates:
+                return ["每日晨报", "竞品追踪", "技术雷达", "定时模板"]
+            case .promptQuality:
+                return ["重复标题", "变量检查", "输出规范", "模板体检"]
+            case .deviceTools:
+                return ["苹果提醒", "备忘录权限", "系统授权", "eventkit"]
+            case .mcp:
+                return ["http", "本地命令", "工具暴露", "第三方工具", "jsonrpc"]
+            case .github:
+                return ["设备码", "oauth", "分支提交", "代码写入", "token"]
+            case .chains:
+                return ["prev", "input", "多模型接力", "步骤编排"]
+            case .webSearch:
+                return ["联网搜索", "实时资料", "网页抓取", "搜索引擎"]
+            case .tts:
+                return ["音色", "语速", "朗读引擎", "系统语音", "硅基流动", "播报"]
+            case .secretStore:
+                return ["后端迁移", "json", "本地密钥库", "钥匙串迁移", "安全存储"]
+            case .sync:
+                return ["云端同步", "跨设备", "cloudkit", "同步开关"]
+            case .backup:
+                return ["配置迁移", "离线备份", "导入配置", "导出配置"]
+            case .usage:
+                return ["输入输出", "每日消耗", "费用估算", "按模型统计"]
+            case .dashboard:
+                return ["成本排行", "走势图", "可视化", "token 趋势"]
+            case .costBudget:
+                return ["月度上限", "预算告警", "预警阈值", "未知价格", "省钱建议"]
+            case .memory:
+                return ["记忆注入", "隐私优先", "跨会话记忆", "删除记忆"]
+            case .memoryAudit:
+                return ["过期记忆", "重复记忆", "置顶记忆", "来源缺口"]
+            case .knowledgeIntake:
+                return ["大文档", "空文档", "切块质量", "资料健康度"]
+            case .evidenceCoverage:
+                return ["可信度报告", "事实核查", "证据缺口", "来源覆盖"]
+            case .favorites:
+                return ["星标回答", "片段收藏", "精选回答"]
+            case .leaderboard:
+                return ["elo", "盲测排行", "模型对比榜", "裁判胜率"]
+            case .routing:
+                return ["个人偏好", "自动选模型", "类别路由", "口味画像"]
+            case .eval:
+                return ["回归测试", "期望关键词", "批量评测", "漂移检测"]
+            case .scheduler:
+                return ["每天自动", "定时提问", "推送通知", "自动任务"]
+            case .performance:
+                return ["流式刷新", "节流", "智能开关", "低功耗", "并发上限", "列数布局"]
+            case .releaseReadiness:
+                return ["版本号", "发版核对", "上线检查", "打包前检查"]
+            case .updates:
+                return ["检查更新", "自动下载", "安装新版"]
+            case .changelog:
+                return ["新功能", "修复记录", "版本历史"]
+            case .debugLog:
+                return ["原始响应", "请求体", "空响应排查", "接口调试"]
+            case .privacy:
+                return ["身份证", "银行卡", "人名脱敏", "本地模型跳过", "敏感信息"]
+            }
         }
 
-        /// 搜索命中的功能项标签:返回页签名 / 别名里包含任一搜索词的条目(去重、最多 `limit` 个),
+        /// 判断当前页签是否命中搜索词(支持空格分隔的多关键词 AND 过滤、子设置别名与温和模糊子序列匹配)。
+        func matches(query: String) -> Bool {
+            SettingsSearchIndex.score(tab: self, query: query) > 0
+        }
+
+        /// 搜索命中的功能项标签:返回页签名 / 子设置别名里包含任一搜索词的条目(去重、最多 `limit` 个),
         /// 用于在页签顶部提示「为什么命中这一页」。
         func matchedSearchTerms(query: String, limit: Int = 4) -> [String] {
             let tokens = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -647,8 +750,13 @@ struct SettingsView: View {
             guard !tokens.isEmpty, limit > 0 else { return [] }
             var seen = Set<String>()
             var hits: [String] = []
-            for candidate in [label, pillTitle, subtitle] + searchKeywords {
-                guard tokens.contains(where: { candidate.localizedCaseInsensitiveContains($0) }) else { continue }
+            let candidates = [label, pillTitle] + searchKeywords + subSettingAliases + [subtitle]
+            for candidate in candidates {
+                let directHit = tokens.contains(where: { candidate.localizedCaseInsensitiveContains($0) })
+                let fuzzyHit = !directHit && tokens.contains(where: {
+                    SettingsSearchIndex.isDisciplinedSubsequence(query: $0, in: candidate)
+                })
+                guard directHit || fuzzyHit else { continue }
                 let key = candidate.lowercased()
                 guard seen.insert(key).inserted else { continue }
                 hits.append(candidate)
@@ -657,32 +765,227 @@ struct SettingsView: View {
             return hits
         }
 
-        /// 按关键词过滤可用页签。
+        /// 按关键词过滤并按相关度排序可用页签（空查询保持原序）。
         static func filter(_ tabs: [Tab], query: String) -> [Tab] {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return tabs }
-            return tabs.filter { $0.matches(query: trimmed) }
+            return SettingsSearchIndex.search(tabs: tabs, query: trimmed).map(\.tab)
         }
 
-        /// 按逻辑分组输出设置目录。搜索态下忽略单组筛选,跨全部 5 组实时汇总命中项。
+        /// 按逻辑分组输出设置目录。搜索态下忽略单组筛选,跨全部 5 组实时汇总并按相关度排优。
         static func groupedSections(
             from tabs: [Tab],
             query: String = "",
             selectedGroup: TabGroup? = nil
         ) -> [TabSection] {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matched = Set(filter(tabs, query: trimmed))
-            let targetGroups: [TabGroup]
-            if trimmed.isEmpty, let selectedGroup {
-                targetGroups = [selectedGroup]
-            } else {
-                targetGroups = TabGroup.allCases
+            guard !trimmed.isEmpty else {
+                let targetGroups = selectedGroup.map { [$0] } ?? TabGroup.allCases
+                return targetGroups.compactMap { group in
+                    let groupTabs = group.tabs(from: tabs)
+                    guard !groupTabs.isEmpty else { return nil }
+                    return TabSection(group: group, tabs: groupTabs)
+                }
             }
-            return targetGroups.compactMap { group in
-                let groupTabs = group.tabs(from: tabs).filter { matched.contains($0) }
+            let ranked = SettingsSearchIndex.search(tabs: tabs, query: trimmed)
+            let scoreByTab = Dictionary(uniqueKeysWithValues: ranked.map { ($0.tab, $0.score) })
+            let matched = Set(scoreByTab.keys)
+            let sections: [(section: TabSection, bestScore: Int, groupIndex: Int)] = TabGroup.allCases.enumerated().compactMap { index, group in
+                let groupTabs = group.tabs(from: tabs)
+                    .filter { matched.contains($0) }
+                    .sorted { lhs, rhs in
+                        let ls = scoreByTab[lhs] ?? 0
+                        let rs = scoreByTab[rhs] ?? 0
+                        if ls != rs { return ls > rs }
+                        return false
+                    }
                 guard !groupTabs.isEmpty else { return nil }
-                return TabSection(group: group, tabs: groupTabs)
+                let best = groupTabs.compactMap { scoreByTab[$0] }.max() ?? 0
+                return (TabSection(group: group, tabs: groupTabs), best, index)
             }
+            return sections
+                .sorted { lhs, rhs in
+                    if lhs.bestScore != rhs.bestScore { return lhs.bestScore > rhs.bestScore }
+                    return lhs.groupIndex < rhs.groupIndex
+                }
+                .map(\.section)
+        }
+    }
+
+    /// 42 页设置中心多维搜索与相关度排序引擎（纯值逻辑，双端共用、全单测覆盖）。
+    struct SettingsSearchMatch: Identifiable, Equatable, Sendable {
+        let tab: Tab
+        let score: Int
+        let matchedTerms: [String]
+        var id: Tab { tab }
+    }
+
+    enum SettingsSearchIndex {
+        /// 零匹配或快捷跳转推荐的热门高频设置页签。
+        static let hotRecommendedTabs: [Tab] = [
+            .providers, .modelDoctor, .routing, .costBudget, .sync, .privacy, .performance
+        ]
+
+        /// 计算单个页签对查询词的相关度得分（0 = 不匹配）。
+        /// 支持多词 AND、页签标题精确/前缀/包含、设置项子别名精确/包含、分组与副标题命中、以及严格受控的缩写子序列模糊匹配。
+        static func score(tab: Tab, query: String) -> Int {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return 1 }
+            let tokens = trimmed.split(whereSeparator: \.isWhitespace).map { String($0).lowercased() }
+            guard !tokens.isEmpty else { return 1 }
+
+            let lowerLabel = tab.label.lowercased()
+            let lowerRaw = tab.rawValue.lowercased()
+            let lowerKeywords = (tab.searchKeywords + tab.subSettingAliases).map { $0.lowercased() }
+            let secondaryFields = [
+                tab.subtitle.lowercased(),
+                tab.group.title.lowercased(),
+                tab.group.shortTitle.lowercased(),
+                tab.symbol.lowercased()
+            ]
+
+            var totalScore = 0
+            for token in tokens {
+                let tokenScore = scoreSingleToken(
+                    token,
+                    lowerLabel: lowerLabel,
+                    lowerRaw: lowerRaw,
+                    lowerKeywords: lowerKeywords,
+                    secondaryFields: secondaryFields
+                )
+                guard tokenScore > 0 else { return 0 }
+                totalScore += tokenScore
+            }
+
+            let lowerFull = trimmed.lowercased()
+            if lowerLabel == lowerFull || lowerRaw == lowerFull {
+                totalScore += 40
+            } else if lowerLabel.hasPrefix(lowerFull) || lowerRaw.hasPrefix(lowerFull) {
+                totalScore += 20
+            }
+            return totalScore
+        }
+
+        /// 按相关度降序返回匹配页签（同分保持 `tabs` 原始顺序）。
+        static func search(tabs: [Tab], query: String) -> [SettingsSearchMatch] {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return tabs.map { SettingsSearchMatch(tab: $0, score: 1, matchedTerms: []) }
+            }
+            let scored: [(match: SettingsSearchMatch, originalIndex: Int)] = tabs.enumerated().compactMap { idx, tab in
+                let s = score(tab: tab, query: trimmed)
+                guard s > 0 else { return nil }
+                return (
+                    SettingsSearchMatch(
+                        tab: tab,
+                        score: s,
+                        matchedTerms: tab.matchedSearchTerms(query: trimmed, limit: 3)
+                    ),
+                    idx
+                )
+            }
+            return scored
+                .sorted { lhs, rhs in
+                    if lhs.match.score != rhs.match.score { return lhs.match.score > rhs.match.score }
+                    return lhs.originalIndex < rhs.originalIndex
+                }
+                .map(\.match)
+        }
+
+        private static func scoreSingleToken(
+            _ token: String,
+            lowerLabel: String,
+            lowerRaw: String,
+            lowerKeywords: [String],
+            secondaryFields: [String]
+        ) -> Int {
+            if lowerLabel == token || lowerRaw == token { return 100 }
+            if lowerLabel.hasPrefix(token) || lowerRaw.hasPrefix(token) { return 82 }
+            if lowerLabel.contains(token) || lowerRaw.contains(token) { return 68 }
+            if lowerKeywords.contains(where: { $0 == token }) { return 58 }
+            if lowerKeywords.contains(where: { $0.hasPrefix(token) }) { return 50 }
+            if lowerKeywords.contains(where: { $0.contains(token) }) { return 42 }
+            if secondaryFields.contains(where: { $0.contains(token) }) { return 28 }
+            if isDisciplinedSubsequence(query: token, in: lowerLabel)
+                || isDisciplinedSubsequence(query: token, in: lowerRaw)
+                || lowerKeywords.contains(where: { isDisciplinedSubsequence(query: token, in: $0) }) {
+                return 16
+            }
+            return 0
+        }
+
+        /// 受控子序列模糊匹配：要求 query 长度 ≥ 2、所有字符按序出现于候选词内且覆盖密度 ≥ 45%，
+        /// 既支持 `mddoc`→`modelDoctor`、`kychain`→`keychain`、`prmt`→`prompt`，又杜绝乱码误命中。
+        static func isDisciplinedSubsequence(query: String, in candidate: String) -> Bool {
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let c = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard q.count >= 2, q.count <= c.count else { return false }
+            guard (q.count * 100) / max(1, c.count) >= 45 else { return false }
+            var qi = q.startIndex
+            for ch in c {
+                if ch == q[qi] {
+                    qi = q.index(after: qi)
+                    if qi == q.endIndex { return true }
+                }
+            }
+            return false
+        }
+    }
+
+    /// 设置页 API Key 输入实时净化与可读反馈策略（纯逻辑，双端可测）。
+    enum SettingsAPIKeyFeedbackPolicy {
+        struct Evaluation: Equatable, Sendable {
+            let sanitizedKey: String
+            let strippedBearerPrefix: Bool
+            let maskedPreview: String
+            let detectedVendorName: String?
+            let hintMessage: String
+        }
+
+        /// 自动去除首尾空白与误粘贴的 `Bearer ` 前缀，返回脱敏预览与识别出的厂商提示。
+        static func evaluate(rawInput: String) -> Evaluation {
+            let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            let strippedBearer = lower.hasPrefix("bearer ")
+            let cleaned = strippedBearer
+                ? String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                : trimmed
+
+            guard !cleaned.isEmpty else {
+                return Evaluation(
+                    sanitizedKey: "",
+                    strippedBearerPrefix: false,
+                    maskedPreview: "",
+                    detectedVendorName: nil,
+                    hintMessage: "密钥仅保存于本机安全存储，不会同步到 iCloud"
+                )
+            }
+
+            let preview = maskedKeyPreview(cleaned)
+            let detected = APIKeySmartDetector.detect(apiKey: cleaned)
+            let vendorName = detected?.confidence == .unknown ? nil : detected?.matched.displayName
+            var parts: [String] = []
+            if strippedBearer {
+                parts.append("已自动去除 Bearer 前缀")
+            }
+            if let vendorName {
+                parts.append("格式匹配 \(vendorName)")
+            }
+            parts.append("指纹 \(preview)")
+            return Evaluation(
+                sanitizedKey: cleaned,
+                strippedBearerPrefix: strippedBearer,
+                maskedPreview: preview,
+                detectedVendorName: vendorName,
+                hintMessage: parts.joined(separator: " · ")
+            )
+        }
+
+        static func maskedKeyPreview(_ key: String) -> String {
+            guard key.count > 10 else {
+                return String(repeating: "•", count: max(4, key.count))
+            }
+            return "\(key.prefix(6))…\(key.suffix(4))"
         }
     }
 
@@ -934,6 +1237,43 @@ struct SettingsView: View {
         }
     }
 
+    private func jumpToHotTab(_ target: Tab) {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            settingsSearchQuery = ""
+            selectedGroup = target.group
+            collapsedGroups.remove(target.group)
+            tab = target
+        }
+    }
+
+    private var allNonCurrentGroupsCollapsed: Bool {
+        let otherGroups = Set(displayedTabSections.map(\.group)).subtracting([tab.group])
+        return !otherGroups.isEmpty && otherGroups.isSubset(of: collapsedGroups)
+    }
+
+    private func toggleCollapseOtherGroups() {
+        let otherGroups = Set(displayedTabSections.map(\.group)).subtracting([tab.group])
+        withAnimation(.easeInOut(duration: 0.18)) {
+            if allNonCurrentGroupsCollapsed {
+                collapsedGroups.removeAll()
+            } else {
+                collapsedGroups = otherGroups
+            }
+        }
+    }
+
+    private func goBackToPreviousTab() {
+        guard let previous = tabHistory.popPrevious(current: tab) else { return }
+        isNavigatingBackInHistory = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            if selectedGroup != previous.group {
+                selectedGroup = previous.group
+            }
+            collapsedGroups.remove(previous.group)
+            tab = previous
+        }
+    }
+
     private var desktopBody: some View {
         // 顶部对齐:避免侧栏(高度可能与右栏不一致)被 .center 垂直居中后头部上浮到 sheet 顶被裁。
         HStack(alignment: .top, spacing: 0) {
@@ -1180,6 +1520,22 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 4)
+            } else if displayedTabSections.count > 1 {
+                HStack(spacing: 6) {
+                    Text("\(displayedTabSections.count) 大分组 · \(availableTabs.count) 项")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 0)
+                    Button(allNonCurrentGroupsCollapsed ? "展开全部" : "只看当前组") {
+                        toggleCollapseOtherGroups()
+                    }
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tab.tint)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(allNonCurrentGroupsCollapsed ? "展开全部设置分组" : "折叠其他设置分组")
+                }
+                .padding(.horizontal, 4)
             }
 
             ScrollView {
@@ -1230,6 +1586,12 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if collapsed && section.tabs.contains(tab) {
+                        Circle()
+                            .fill(section.group.tint)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
                     Text("\(section.tabs.count)")
                         .font(.caption2.weight(.bold))
                         .monospacedDigit()
@@ -1301,6 +1663,22 @@ struct SettingsView: View {
 
     private var mobileSplitDetailHeader: some View {
         HStack(alignment: .center, spacing: 11) {
+            if let previous = tabHistory.previous {
+                Button {
+                    goBackToPreviousTab()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(previous.tint)
+                        .frame(width: 40, height: 44)
+                        .background(previous.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回上一页签：\(previous.label)")
+                .accessibilityIdentifier("kown.settings.historyBack")
+            }
+
             ZStack {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .fill(
@@ -1616,17 +1994,6 @@ struct SettingsView: View {
             .frame(minHeight: CompactHeaderPolicy.searchHitRowHeight)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("kown.settings.searchHits")
-        }
-    }
-
-    private func goBackToPreviousTab() {
-        guard let previous = tabHistory.popPrevious(current: tab) else { return }
-        isNavigatingBackInHistory = true
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-            if selectedGroup != previous.group {
-                selectedGroup = previous.group
-            }
-            tab = previous
         }
     }
 
@@ -2116,12 +2483,33 @@ struct SettingsView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isSearchingSettings ? tab.tint : .secondary)
                 .accessibilityHidden(true)
-            TextField("搜索设置(如 预算、同步、面板数…)", text: $settingsSearchQuery)
+            TextField("搜索设置、功能项或别名(如 温度、预算、同步…)", text: $settingsSearchQuery)
                 .textFieldStyle(.plain)
                 .focused($focusedSearchSlot, equals: slot)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .submitLabel(.search)
+                #endif
+                .onSubmit {
+                    if let top = filteredTabs.first {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            tab = top
+                            selectedGroup = top.group
+                        }
+                        #if os(iOS)
+                        if slot == .directory {
+                            showDirectorySheet = false
+                        }
+                        #endif
+                    }
+                }
+                #if os(macOS)
+                .onKeyPress(.escape) {
+                    guard isSearchingSettings else { return .ignored }
+                    settingsSearchQuery = ""
+                    return .handled
+                }
                 #endif
             if isSearchingSettings {
                 Text("\(filteredTabs.count)")
@@ -2165,21 +2553,69 @@ struct SettingsView: View {
     }
 
     private var settingsSearchEmptyState: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hotTabs = SettingsSearchIndex.hotRecommendedTabs.filter { availableTabs.contains($0) }
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                Text("没有匹配的设置项")
+                    .accessibilityHidden(true)
+                Text("未找到「\(normalizedSettingsSearchQuery)」相关设置")
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer(minLength: 0)
-                Button("清空") {
+                Button {
                     settingsSearchQuery = ""
+                } label: {
+                    Text("一键清空")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        #if os(iOS)
+                        .frame(minHeight: 36)
+                        #endif
+                        .background(tab.tint, in: Capsule())
                 }
-                .font(.caption.weight(.bold))
-                .foregroundStyle(tab.tint)
                 .buttonStyle(.plain)
+                .accessibilityLabel("清空设置搜索关键词")
+                .accessibilityIdentifier("kown.settings.clearEmptySearch")
             }
             .font(.caption.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("热门设置直达")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(hotTabs) { target in
+                            Button {
+                                jumpToHotTab(target)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: target.symbol)
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(target.tint)
+                                    Text(target.label)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                #if os(iOS)
+                                .frame(minHeight: 36)
+                                #endif
+                                .background(target.tint.opacity(0.11), in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(target.tint.opacity(0.22), lineWidth: 1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("直达设置：\(target.label)")
+                        }
+                    }
+                }
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -2187,20 +2623,21 @@ struct SettingsView: View {
                         Button {
                             settingsSearchQuery = keyword
                         } label: {
-                            Text(keyword)
+                            Text("# \(keyword)")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(.secondary)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
                                 .background(Color.platformControlBackground.opacity(0.76), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("尝试搜索 \(keyword)")
                     }
                 }
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
@@ -2225,6 +2662,23 @@ struct SettingsView: View {
             workspaceHubAndModeControls
 
             settingsSearchField(slot: .desktop)
+
+            if !isSearchingSettings && displayedTabSections.count > 1 {
+                HStack(spacing: 6) {
+                    Text("\(displayedTabSections.count) 个分组")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 0)
+                    Button(allNonCurrentGroupsCollapsed ? "展开全部" : "只看当前组") {
+                        toggleCollapseOtherGroups()
+                    }
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tab.tint)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 6)
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
@@ -2287,6 +2741,11 @@ struct SettingsView: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
+                    if collapsed && section.tabs.contains(tab) {
+                        Circle()
+                            .fill(section.group.tint)
+                            .frame(width: 6, height: 6)
+                    }
                     Text("\(section.tabs.count)")
                         .font(.caption2.weight(.bold))
                         .monospacedDigit()
@@ -2382,6 +2841,21 @@ struct SettingsView: View {
 
     private var desktopHeader: some View {
         HStack(alignment: .center, spacing: 14) {
+            if let previous = tabHistory.previous {
+                Button {
+                    goBackToPreviousTab()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(previous.tint)
+                        .frame(width: 30, height: 30)
+                        .background(previous.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("返回上一页签：\(previous.label)")
+                .accessibilityLabel("返回上一页签：\(previous.label)")
+            }
+
             ZStack {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(
@@ -3179,6 +3653,7 @@ private struct MobileProviderEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var apiKey: String = ""
     @State private var keyDirty: Bool = false
+    @State private var revealKey: Bool = false
     @State private var lastError: String?
     @State private var lastSuccess: String?
     @State private var testing: Bool = false
@@ -3223,8 +3698,13 @@ private struct MobileProviderEditorView: View {
         }
     }
 
+    private var cardSummary: SettingsView.ProviderCardSummary {
+        SettingsView.ProviderCardSummary.make(config: config, hasStoredKey: hasStoredKey)
+    }
+
     private var editorHeroSection: some View {
-        Section {
+        let summary = cardSummary
+        return Section {
             VStack(alignment: .leading, spacing: 14) {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 12) {
@@ -3238,10 +3718,15 @@ private struct MobileProviderEditorView: View {
                     }
                 }
 
-                Text(config.enabled ? "这个 Provider 会参与回答。你可以在这里调整连接、模型和 Council 角色。" : "当前不会参与回答，打开后会立即保存到本机配置。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Image(systemName: summary.readiness.symbol)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(summary.readiness.tint)
+                    Text(summary.readiness.detailHint)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3282,12 +3767,20 @@ private struct MobileProviderEditorView: View {
     }
 
     private var editorStatusChip: some View {
-        Text(config.enabled ? "已启用" : "未启用")
-            .font(.caption.weight(.bold))
-            .foregroundStyle(config.enabled ? .green : .secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background((config.enabled ? Color.green : Color.secondary).opacity(0.12), in: Capsule(style: .continuous))
+        let readiness = cardSummary.readiness
+        return HStack(spacing: 4) {
+            Circle()
+                .fill(readiness.tint)
+                .frame(width: 6, height: 6)
+            Text(readiness.label)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(readiness.tint)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(readiness.tint.opacity(0.12), in: Capsule(style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("模型就绪状态：\(readiness.label)")
     }
 
     private var connectionSection: some View {
@@ -3340,21 +3833,72 @@ private struct MobileProviderEditorView: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                let keyEval = SettingsView.SettingsAPIKeyFeedbackPolicy.evaluate(rawInput: apiKey)
+                HStack(spacing: 8) {
                     Text("API Key")
+                        .font(.callout.weight(.semibold))
                     Spacer()
                     if hasStoredKey && !keyDirty && apiKey.isEmpty {
-                        Label("已保存", systemImage: "key.fill")
+                        Label("已安全保存", systemImage: "checkmark.shield.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.green)
+                    } else if !keyDirty && !hasStoredKey {
+                        Label("未填写", systemImage: "key.slash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
                     }
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            let cleaned = SettingsView.SettingsAPIKeyFeedbackPolicy.evaluate(rawInput: clip).sanitizedKey
+                            if !cleaned.isEmpty {
+                                apiKey = cleaned
+                                keyDirty = true
+                            }
+                        }
+                    } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 36)
+                            .background(kindColor.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(kindColor)
+                    .accessibilityLabel("从剪贴板粘贴 API Key")
                 }
-                SecureField(keyPlaceholder, text: $apiKey)
+
+                HStack(spacing: 8) {
+                    Group {
+                        if revealKey {
+                            TextField(keyPlaceholder, text: $apiKey)
+                        } else {
+                            SecureField(keyPlaceholder, text: $apiKey)
+                        }
+                    }
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .onChange(of: apiKey) { _, newValue in
-                        keyDirty = !newValue.isEmpty
+                        keyDirty = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     }
+
+                    Button {
+                        revealKey.toggle()
+                    } label: {
+                        Image(systemName: revealKey ? "eye.slash" : "eye")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(revealKey ? "隐藏 API Key" : "显示 API Key")
+                }
+
+                Text(keyEval.hintMessage)
+                    .font(.caption2)
+                    .foregroundStyle(keyEval.strippedBearerPrefix ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 ViewThatFits(in: .horizontal) {
                     keyEditorButtons(axis: .horizontal)
                     keyEditorButtons(axis: .vertical)
@@ -3623,12 +4167,15 @@ private struct MobileProviderEditorView: View {
     }
 
     private func saveKey() {
+        let cleaned = SettingsView.SettingsAPIKeyFeedbackPolicy.evaluate(rawInput: apiKey).sanitizedKey
+        guard !cleaned.isEmpty else { return }
         do {
-            try KeychainStore.save(id: config.id, apiKey: apiKey)
+            try KeychainStore.save(id: config.id, apiKey: cleaned)
             apiKey = ""
             keyDirty = false
+            revealKey = false
             onSave()
-            flash(success: "API Key 已保存")
+            flash(success: "API Key 已安全保存（指纹 \(SettingsView.SettingsAPIKeyFeedbackPolicy.maskedKeyPreview(cleaned))）")
         } catch {
             flash(error: "保存失败: \(error.localizedDescription)")
         }
@@ -3644,12 +4191,14 @@ private struct MobileProviderEditorView: View {
             resolvedKey = ""
         } else {
             do {
-                if !apiKey.isEmpty {
-                    try KeychainStore.save(id: config.id, apiKey: apiKey)
+                let cleanedInput = SettingsView.SettingsAPIKeyFeedbackPolicy.evaluate(rawInput: apiKey).sanitizedKey
+                if !cleanedInput.isEmpty {
+                    try KeychainStore.save(id: config.id, apiKey: cleanedInput)
                     onSave()
-                    resolvedKey = apiKey
+                    resolvedKey = cleanedInput
                     apiKey = ""
                     keyDirty = false
+                    revealKey = false
                 } else {
                     resolvedKey = try KeychainStore.load(id: config.id)
                 }

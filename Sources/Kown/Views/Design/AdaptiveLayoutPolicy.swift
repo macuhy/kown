@@ -545,6 +545,53 @@ enum AdaptiveLayoutPolicy {
         let center = min(max(windowMidX, minCenter), maxCenter)
         return center - headerMidX
     }
+
+    /// 固定高度分栏顶栏与状态行的 Dynamic Type 上限：保证辅助字号放大时文字清晰且不破坏与侧栏 64pt/44pt 的水平对齐。
+    static let headerMaximumDynamicTypeSize: DynamicTypeSize = .accessibility2
+
+    /// 紧凑壳顶栏居中标题胶囊的最大宽度：
+    /// 存在「恢复工作台」胶囊或处于极窄分屏时自动收窄，防止居中标题压住左右按钮；
+    /// 宽窗口或放大 Dynamic Type 时适度放宽至 216pt 减少截断。
+    static func compactTitleMaxWidth(
+        availableWidth: CGFloat,
+        hasRestorePill: Bool,
+        dynamicTypeSize: DynamicTypeSize = .large
+    ) -> CGFloat {
+        guard availableWidth.isFinite, availableWidth > 0 else {
+            return hasRestorePill ? 128 : 164
+        }
+        let sideAllowance: CGFloat = hasRestorePill ? 220 : 124
+        let rawBudget = availableWidth - sideAllowance
+        let upperCap: CGFloat
+        if hasRestorePill {
+            upperCap = dynamicTypeSize >= .xxLarge ? 160 : 148
+        } else {
+            upperCap = dynamicTypeSize >= .xxLarge ? 216 : 188
+        }
+        let lowerCap: CGFloat = hasRestorePill ? 104 : 120
+        guard rawBudget > lowerCap else { return lowerCap }
+        return min(upperCap, rawBudget.rounded(.down))
+    }
+
+    /// 桌面端顶栏次级指标徽章（轮次 / 模型数）在窄窗口或辅助大字号时自动收起，优先保全标题与操作按钮不被挤压。
+    static func showsDesktopHeaderMetrics(
+        columnWidth: CGFloat,
+        dynamicTypeSize: DynamicTypeSize = .large
+    ) -> Bool {
+        guard dynamicTypeSize < .accessibility1 else { return false }
+        guard columnWidth.isFinite, columnWidth > 0 else { return true }
+        return columnWidth >= 680
+    }
+
+    /// 桌面端顶栏模式副标题在极窄列或特大辅助字号时收起，避免主标题被压成省略号。
+    static func showsDesktopHeaderSubtitle(
+        columnWidth: CGFloat,
+        dynamicTypeSize: DynamicTypeSize = .large
+    ) -> Bool {
+        guard dynamicTypeSize < .accessibility2 else { return false }
+        guard columnWidth.isFinite, columnWidth > 0 else { return true }
+        return columnWidth >= 560
+    }
 }
 
 private struct ChatColumnWidthKey: EnvironmentKey {
@@ -886,4 +933,89 @@ enum ChatColumnWidthBucket: Int, Comparable, Sendable {
 
     /// 阅读锚点恢复的去抖时长（等折展 / 侧栏动画落定后再滚）。
     static let anchorRestoreDebounce: TimeInterval = 0.22
+}
+
+/// 长对话滚动位置指示与快速定位决策器（纯函数，双端共用、全单测覆盖）。
+/// 根据当前可见轮次 ID 与总轮次计算阅读进度、是否已在底部、以及是否展示「回顶部 / 到底部 / 进度胶囊」。
+enum ConversationScrollPositionTracker {
+    struct Snapshot: Equatable, Sendable {
+        /// 当前可见轮次（1-based；空会话为 0）。
+        let currentTurnNumber: Int
+        /// 总轮次数。
+        let totalTurns: Int
+        /// 阅读进度（0.0 ... 1.0）。
+        let progressFraction: Double
+        /// 当前是否已接近或停在最后一轮底部。
+        let isNearBottom: Bool
+        /// 是否显示轮次位置指示胶囊（长对话 ≥ 4 轮且未折叠顶栏）。
+        let showsPositionPill: Bool
+        /// 是否提供一键回顶部按钮（长对话 ≥ 4 轮且已滚动离开前 2 轮）。
+        let showsJumpToTop: Bool
+        /// 是否提供一键到底部按钮（未在底部且 ≥ 3 轮，或正流式生成中）。
+        let showsJumpToBottom: Bool
+        /// 紧凑胶囊文案（例如 `3/12`）。
+        let compactLabel: String
+        /// VoiceOver 朗读摘要（例如 `当前浏览第 3 轮，共 12 轮`）。
+        let accessibilitySummary: String
+    }
+
+    static func evaluate(
+        turnIDs: [UUID],
+        scrolledTurnID: UUID?,
+        hasLive: Bool,
+        collapsesChrome: Bool
+    ) -> Snapshot {
+        let total = turnIDs.count
+        guard !collapsesChrome else {
+            return Snapshot(
+                currentTurnNumber: total > 0 ? total : 0,
+                totalTurns: total,
+                progressFraction: total > 0 ? 1 : 0,
+                isNearBottom: true,
+                showsPositionPill: false,
+                showsJumpToTop: false,
+                showsJumpToBottom: false,
+                compactLabel: total > 0 ? "\(total)/\(total)" : "",
+                accessibilitySummary: ""
+            )
+        }
+        guard total > 0 else {
+            return Snapshot(
+                currentTurnNumber: 0,
+                totalTurns: 0,
+                progressFraction: 0,
+                isNearBottom: !hasLive,
+                showsPositionPill: false,
+                showsJumpToTop: false,
+                showsJumpToBottom: hasLive,
+                compactLabel: "",
+                accessibilitySummary: hasLive ? "正在流式生成回答" : ""
+            )
+        }
+        let resolvedIndex: Int
+        if let scrolledTurnID, let found = turnIDs.firstIndex(of: scrolledTurnID) {
+            resolvedIndex = found
+        } else {
+            resolvedIndex = total - 1
+        }
+        let currentNumber = resolvedIndex + 1
+        let isNearBottom = (scrolledTurnID == nil) || (resolvedIndex >= total - 1)
+        let progress = Double(currentNumber) / Double(total)
+        let showsPositionPill = total >= 4
+        let showsJumpToTop = total >= 4 && resolvedIndex >= 2
+        let showsJumpToBottom = hasLive || (total >= 3 && !isNearBottom)
+        let label = "\(currentNumber)/\(total)"
+        let summary = "当前浏览第 \(currentNumber) 轮，共 \(total) 轮"
+        return Snapshot(
+            currentTurnNumber: currentNumber,
+            totalTurns: total,
+            progressFraction: progress,
+            isNearBottom: isNearBottom,
+            showsPositionPill: showsPositionPill,
+            showsJumpToTop: showsJumpToTop,
+            showsJumpToBottom: showsJumpToBottom,
+            compactLabel: label,
+            accessibilitySummary: summary
+        )
+    }
 }

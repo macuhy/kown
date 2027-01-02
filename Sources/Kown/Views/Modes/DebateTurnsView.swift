@@ -20,6 +20,7 @@ struct DebateTurnsView: View {
     var onShareTurn: ((UUID) -> Void)? = nil
 
     @State private var collapsedTurns: Set<UUID> = []
+    @State private var collapsedRounds: Set<String> = []
     @State private var steeringDrafts: [UUID: String] = [:]
     @State private var expandedSteeringTurns: Set<UUID> = []
     @State private var liveSteeringDraft: String = ""
@@ -182,27 +183,47 @@ struct DebateTurnsView: View {
     ) -> some View {
         let cfgs = configs(for: round, snapshot: turn.providerSnapshot, fallbackOrder: turn.panelOrder)
         let tint = phaseTint(for: round.index)
+        let roundKey = "\(turn.id.uuidString)#\(round.index)"
+        let isRoundCollapsed = collapsedRounds.contains(roundKey)
         return VStack(alignment: .leading, spacing: stacksVertically ? 10 : 12) {
-            roundHeader(
-                index: round.index,
-                title: round.title,
-                participantCount: cfgs.count,
-                live: false,
-                convergence: convergence
-            )
-            panelStack(count: cfgs.count) {
-                ForEach(cfgs) { cfg in
-                    let key = cfg.id.uuidString
-                    HistoricalResponseCard(
-                        config: cfg,
-                        text: round.responses[key] ?? "",
-                        error: round.errors[key],
-                        onRetry: round.errors[key] != nil ? {
-                            viewModel.retryProvider(turnID: turn.id, configID: cfg.id, roundIndex: round.index)
-                        } : nil,
-                        isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id, roundIndex: round.index)
-                    )
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            HStack(alignment: .top, spacing: 6) {
+                roundHeader(
+                    index: round.index,
+                    title: round.title,
+                    participantCount: cfgs.count,
+                    live: false,
+                    convergence: convergence
+                )
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isRoundCollapsed { collapsedRounds.remove(roundKey) }
+                        else { collapsedRounds.insert(roundKey) }
+                    }
+                } label: {
+                    Image(systemName: isRoundCollapsed ? "chevron.down" : "chevron.up")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: TapTarget.iconSide, height: TapTarget.iconSide)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRoundCollapsed ? "展开第 \(round.index) 轮辩论" : "折叠第 \(round.index) 轮辩论")
+            }
+            if !isRoundCollapsed {
+                panelStack(count: cfgs.count) {
+                    ForEach(cfgs) { cfg in
+                        let key = cfg.id.uuidString
+                        HistoricalResponseCard(
+                            config: cfg,
+                            text: round.responses[key] ?? "",
+                            error: round.errors[key],
+                            onRetry: round.errors[key] != nil ? {
+                                viewModel.retryProvider(turnID: turn.id, configID: cfg.id, roundIndex: round.index)
+                            } : nil,
+                            isRetrying: viewModel.isRetrying(turnID: turn.id, configID: cfg.id, roundIndex: round.index)
+                        )
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
                 }
             }
         }

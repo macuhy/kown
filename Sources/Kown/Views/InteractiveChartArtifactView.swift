@@ -793,6 +793,9 @@ struct InteractiveChartSpec: Equatable, Hashable, Sendable {
             return d.isFinite ? d : nil
         }
         if let s = value as? String {
+            if let parsed = InteractiveCSVTableModel.parseNumericCell(s) {
+                return parsed.value
+            }
             let cleaned = s
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: ",", with: "")
@@ -1137,39 +1140,54 @@ private struct InteractiveChartPlotView: View {
         let activePt = hoveredPoint ?? (hoveredLabel.flatMap { lbl in positivePoints.first(where: { $0.label == lbl }) })
 
         return ZStack {
-            Chart(positivePoints) { pt in
-                SectorMark(
-                    angle: .value("数值", pt.value),
-                    innerRadius: .ratio(0.46),
-                    outerRadius: activePt?.id == pt.id ? .ratio(1.0) : .ratio(0.92),
-                    angularInset: 1.5
-                )
-                .cornerRadius(4)
-                .foregroundStyle(by: .value("类别", pt.label))
-                .opacity(activePt == nil || activePt?.id == pt.id ? 1.0 : 0.55)
-            }
-            .chartLegend(position: .trailing, alignment: .center)
-
-            VStack(spacing: 2) {
-                if let pt = activePt {
-                    let pct = total > 0 ? (pt.value / total) * 100 : 0
-                    Text(pt.label)
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                    Text(InteractiveChartSpec.formatCompactNumber(pt.value))
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                    Text(String(format: "%.1f%%", pct))
-                        .font(.caption2.monospacedDigit())
+            if positivePoints.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "chart.pie")
+                        .font(.title2)
+                        .foregroundStyle(.tertiary)
+                    Text("饼图需要至少一个大于 0 的数值")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                } else {
-                    Text("总计")
+                    Text("可切换为柱状图或折线图查看负数与零值数据")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(InteractiveChartSpec.formatCompactNumber(total))
-                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Chart(positivePoints) { pt in
+                    SectorMark(
+                        angle: .value("数值", pt.value),
+                        innerRadius: .ratio(0.46),
+                        outerRadius: activePt?.id == pt.id ? .ratio(1.0) : .ratio(0.92),
+                        angularInset: 1.5
+                    )
+                    .cornerRadius(4)
+                    .foregroundStyle(by: .value("类别", pt.label))
+                    .opacity(activePt == nil || activePt?.id == pt.id ? 1.0 : 0.55)
+                }
+                .chartLegend(position: .trailing, alignment: .center)
+
+                VStack(spacing: 2) {
+                    if let pt = activePt {
+                        let pct = total > 0 ? (pt.value / total) * 100 : 0
+                        Text(pt.label)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                        Text(InteractiveChartSpec.formatCompactNumber(pt.value))
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                        Text(String(format: "%.1f%%", pct))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("总计")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(InteractiveChartSpec.formatCompactNumber(total))
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                    }
+                }
+                .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
         }
     }
 
@@ -1402,6 +1420,16 @@ struct InteractiveChartArtifactView: View {
                 Text("Y: \(InteractiveChartSpec.formatCompactNumber(pt.value))")
                     .font(.caption.weight(.bold).monospacedDigit())
                 Spacer()
+                Button {
+                    hoveredPoint = nil
+                    hoveredLabel = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除当前准星选中")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -1424,7 +1452,22 @@ struct InteractiveChartArtifactView: View {
                             .font(.caption.weight(.bold).monospacedDigit())
                     }
                 }
+                if matches.count > 4 {
+                    Text("+\(matches.count - 4)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
+                Button {
+                    hoveredPoint = nil
+                    hoveredLabel = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除当前准星选中")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)

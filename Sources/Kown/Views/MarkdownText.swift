@@ -148,10 +148,163 @@ private struct MarkdownFencedBlocksKey: EnvironmentKey {
     static let defaultValue: [MarkdownFencedBlock] = []
 }
 
+private struct MarkdownIsStreamingKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+/// 从 Markdown 源码预扫描出的单个管道表格（供 `KownTableContainer` 提供行列摘要、复制 Markdown 与复制 CSV）。
+struct MarkdownTableData: Identifiable, Equatable, Hashable, Sendable {
+    let index: Int
+    let headers: [String]
+    let rows: [[String]]
+    let markdown: String
+
+    var id: Int { index }
+    var columnCount: Int { max(headers.count, rows.map(\.count).max() ?? 0) }
+    var bodyRowCount: Int { rows.count }
+
+    /// RFC 4180 兼容 CSV 文本导出（含表头）。
+    var csvText: String {
+        let allRows = [headers] + rows
+        return allRows.map { row in
+            row.map(Self.escapeCSVCell).joined(separator: ",")
+        }.joined(separator: "\n")
+    }
+
+    private static func escapeCSVCell(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.contains(",") || cleaned.contains("\"") || cleaned.contains("\n") {
+            return "\"" + cleaned.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        return cleaned
+    }
+}
+
+/// Markdown 管道表格预扫描提取器（跳过代码围栏，支持标准 GFM 表格与 CSV/Markdown 导出）。
+enum MarkdownTableExtractor {
+    nonisolated static func extractTables(from markdown: String) -> [MarkdownTableData] {
+        guard markdown.contains("|") else { return [] }
+        let lines = markdown.components(separatedBy: .newlines)
+        var tables: [MarkdownTableData] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 3
+
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if !inFence {
+                if let first = trimmed.first, first == "`" || first == "~" {
+                    let count = trimmed.prefix(while: { $0 == first }).count
+                    if count >= 3 {
+                        inFence = true
+                        fenceChar = first
+                        fenceLen = count
+                        i += 1
+                        continue
+                    }
+                }
+            } else {
+                let count = trimmed.prefix(while: { $0 == fenceChar }).count
+                if count >= fenceLen && trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty {
+                    inFence = false
+                }
+                i += 1
+                continue
+            }
+
+            if i + 1 < lines.count,
+               isPipeRow(lines[i]),
+               isSeparatorRow(lines[i + 1]) {
+                let headers = splitPipeCells(lines[i])
+                var bodyRows: [[String]] = []
+                var rawLines: [String] = [lines[i], lines[i + 1]]
+                var j = i + 2
+                while j < lines.count && isPipeRow(lines[j]) && !lines[j].trimmingCharacters(in: .whitespaces).isEmpty {
+                    bodyRows.append(splitPipeCells(lines[j]))
+                    rawLines.append(lines[j])
+                    j += 1
+                }
+                if !headers.isEmpty {
+                    tables.append(
+                        MarkdownTableData(
+                            index: tables.count,
+                            headers: headers,
+                            rows: bodyRows,
+                            markdown: rawLines.joined(separator: "\n")
+                        )
+                    )
+                }
+                i = j
+                continue
+            }
+            i += 1
+        }
+        return tables
+    }
+
+    private nonisolated static func isPipeRow(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") else { return false }
+        let cells = splitPipeCells(trimmed)
+        return cells.count >= 2
+    }
+
+    private nonisolated static func isSeparatorRow(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|"), trimmed.contains("-") else { return false }
+        let cells = splitPipeCells(trimmed)
+        guard cells.count >= 2 else { return false }
+        return cells.allSatisfy { cell in
+            let s = cell.trimmingCharacters(in: .whitespaces)
+            guard !s.isEmpty else { return false }
+            return s.allSatisfy { $0 == "-" || $0 == ":" } && s.contains("-")
+        }
+    }
+
+    private nonisolated static func splitPipeCells(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") && !s.hasSuffix("\\|") { s.removeLast() }
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for ch in s {
+            if escaped {
+                current.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
+    }
+}
+
+private struct MarkdownTablesKey: EnvironmentKey {
+    static let defaultValue: [MarkdownTableData] = []
+}
+
 extension EnvironmentValues {
     var markdownFencedBlocks: [MarkdownFencedBlock] {
         get { self[MarkdownFencedBlocksKey.self] }
         set { self[MarkdownFencedBlocksKey.self] = newValue }
+    }
+
+    var markdownIsStreaming: Bool {
+        get { self[MarkdownIsStreamingKey.self] }
+        set { self[MarkdownIsStreamingKey.self] = newValue }
+    }
+
+    var markdownTables: [MarkdownTableData] {
+        get { self[MarkdownTablesKey.self] }
+        set { self[MarkdownTablesKey.self] = newValue }
     }
 }
 
@@ -638,6 +791,9 @@ enum MD {
     static func rendered(for src: String, selectable: Bool, isNarrow: Bool = false, isStreaming: Bool = false) -> some View {
         let prepared = linkifiedMarkdownCached(src, cacheResult: !isStreaming)
         let fencedBlocks = extractFencedBlocks(from: prepared)
+        let extractedTables = (!isStreaming && prepared.contains("|"))
+            ? MarkdownTableExtractor.extractTables(from: prepared)
+            : []
         let base = StructuredText(markdown: prepared)
             .textual.structuredTextStyle(.gitHub)
             .textual.inlineStyle(kownInlineStyle)
@@ -655,9 +811,13 @@ enum MD {
                 )
             )
             .textual.overflowMode(.scroll)
-            .environment(\.markdownFencedBlocks, fencedBlocks)
             .kownEraseToAnyView()
-        let sized = styled
+        let contextual = styled
+            .environment(\.markdownFencedBlocks, fencedBlocks)
+            .environment(\.markdownIsStreaming, isStreaming)
+            .environment(\.markdownTables, extractedTables)
+            .kownEraseToAnyView()
+        let sized = contextual
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         if selectable {
@@ -911,19 +1071,22 @@ private struct KownTableStyle: StructuredText.TableStyle {
 private struct KownTableContainer: View {
     let configuration: StructuredText.TableStyleConfiguration
     let isNarrow: Bool
+    @State private var copiedKind: String? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.markdownIsStreaming) private var isStreaming
+    @Environment(\.markdownTables) private var markdownTables
 
     private static let borderWidth: CGFloat = 1
     private var isDark: Bool { colorScheme == .dark }
+    private var primaryTable: MarkdownTableData? { markdownTables.first }
 
     var body: some View {
         let headerFill = Color.accentColor.opacity(isDark ? 0.14 : 0.08)
         let stripeFill = Color.primary.opacity(isDark ? 0.045 : 0.028)
         let dividerColor = Color.primary.opacity(isDark ? 0.14 : 0.10)
 
-        configuration.label
+        let tableGrid = configuration.label
             .textual.tableCellSpacing(horizontal: Self.borderWidth, vertical: Self.borderWidth)
-            .textual.blockSpacing(.init(top: 4, bottom: isNarrow ? 12 : 14))
             .textual.tableBackground { layout in
                 Canvas { context, _ in
                     if layout.numberOfRows > 0 {
@@ -951,11 +1114,100 @@ private struct KownTableContainer: View {
                 }
             }
             .padding(Self.borderWidth)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(dividerColor, lineWidth: Self.borderWidth)
+            .kownEraseToAnyView()
+
+        VStack(alignment: .leading, spacing: 0) {
+            if !isStreaming, let table = primaryTable {
+                tableToolbar(table)
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
             }
+            tableGrid
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(dividerColor, lineWidth: Self.borderWidth)
+        }
+        .textual.blockSpacing(.init(top: 4, bottom: isNarrow ? 12 : 14))
+    }
+
+    private func tableToolbar(_ table: MarkdownTableData) -> some View {
+        let info = HStack(spacing: isNarrow ? 5 : 8) {
+            Label("\(table.bodyRowCount) 行 × \(table.columnCount) 列", systemImage: "tablecells")
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            if isNarrow && table.columnCount >= 3 {
+                Text("可横滑")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        let actions = HStack(spacing: 6) {
+            tableCopyPill(
+                key: "md",
+                title: isNarrow ? "MD" : "复制表格",
+                payload: table.markdown
+            )
+            tableCopyPill(
+                key: "csv",
+                title: "CSV",
+                payload: table.csvText
+            )
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: isNarrow ? 5 : 8) {
+                info
+                Spacer(minLength: 4)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                info
+                actions
+            }
+        }
+        .padding(.horizontal, isNarrow ? 8 : 10)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(isDark ? 0.055 : 0.032))
+        .accessibilityElement(children: .contain)
+    }
+
+    private func tableCopyPill(key: String, title: String, payload: String) -> some View {
+        let isCopied = copiedKind == key
+        return Button {
+            Platform.copyText(payload)
+            withAnimation(.easeInOut(duration: 0.14)) { copiedKind = key }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.2))
+                if copiedKind == key {
+                    withAnimation(.easeInOut(duration: 0.14)) { copiedKind = nil }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(isCopied ? "已复制" : title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isCopied ? Color.green : Color.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background((isCopied ? Color.green : Color.secondary).opacity(isDark ? 0.16 : 0.09), in: Capsule())
+            #if os(iOS)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+            #else
+            .contentShape(Capsule())
+            #endif
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("复制\(title)")
     }
 }
 
@@ -1000,6 +1252,7 @@ private struct KownTextualCodeBlock: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.markdownFencedBlocks) private var fencedBlocks
+    @Environment(\.markdownIsStreaming) private var isStreaming
 
     private var isDark: Bool { colorScheme == .dark }
     private var badgeInfo: (label: String, isFormula: Bool) {
@@ -1008,17 +1261,45 @@ private struct KownTextualCodeBlock: View {
     private var isFormula: Bool { badgeInfo.isFormula }
     private var containerCorner: CGFloat { isNarrow ? 11 : 12 }
 
-    /// 解析当前代码块的真实源码文本（优先结合 Textual 反射片段与 Environment 预扫描围栏列表）。
-    private var resolvedCode: String? {
+    /// 匹配到的预扫描围栏代码块（携带闭合态 `isClosed` 与完整源码）。
+    private var matchedBlock: MarkdownFencedBlock? {
         let extracted = Self.extractCodeText(from: configuration.codeBlock)
-        if let matched = MarkdownFencedBlockMatcher.match(
+        return MarkdownFencedBlockMatcher.match(
             languageHint: configuration.languageHint,
             extractedContent: extracted,
             in: fencedBlocks
-        ) {
+        )
+    }
+
+    /// 解析当前代码块的真实源码文本（优先结合 Textual 反射片段与 Environment 预扫描围栏列表）。
+    private var resolvedCode: String? {
+        if let matched = matchedBlock {
             return matched.code
         }
-        return extracted
+        return Self.extractCodeText(from: configuration.codeBlock)
+    }
+
+    /// 仅非流式闭合代码块且字数在安全上限内时启用原生 `SyntaxHighlighter` 语法着色，流式态保持零开销纯文本。
+    private var highlightedCode: AttributedString? {
+        guard !isFormula, extendedDataKind == nil else { return nil }
+        guard let block = matchedBlock else { return nil }
+        guard SyntaxHighlighter.canHighlightInMarkdown(
+            code: block.code,
+            isStreaming: isStreaming,
+            isClosed: block.isClosed
+        ) else {
+            return nil
+        }
+        return SyntaxHighlighter.highlightCached(
+            block.code,
+            language: block.language ?? configuration.languageHint,
+            colorScheme: colorScheme
+        )
+    }
+
+    private var codeLineCount: Int {
+        guard let code = resolvedCode, !code.isEmpty else { return 0 }
+        return code.components(separatedBy: .newlines).count
     }
 
     private var runnableLang: String? {
@@ -1052,6 +1333,22 @@ private struct KownTextualCodeBlock: View {
                     InteractiveDataPreviewView(kind: dataKind, source: dataSource)
                         .padding(isNarrow ? 8 : 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let highlighted = highlightedCode {
+                    let codeText = Text(highlighted)
+                        .font(.system(size: isNarrow ? 12.5 : 13, design: .monospaced))
+                        .lineSpacing(3.5)
+                        .fixedSize(horizontal: interactive, vertical: true)
+                        .padding(.horizontal, isNarrow ? 10 : 12)
+                        .padding(.vertical, 10)
+                    if interactive {
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            codeText
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        codeText
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 } else {
                     Overflow {
                         configuration.label
@@ -1111,6 +1408,14 @@ private struct KownTextualCodeBlock: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(0)
+
+            if !isNarrow, !isFormula, codeLineCount >= 2 {
+                Text("\(codeLineCount) 行")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
 
             Spacer(minLength: 4)
 
