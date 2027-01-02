@@ -229,6 +229,29 @@ private let kownBridgeJS = """
   try {
     window.open = function () { return null; };
   } catch (_) {}
+  // 运行时 JS 错误捕获：回传宿主供一键 AI 自愈修复
+  function reportRuntimeError(msg, source, line, col) {
+    var text = String(msg || '').trim();
+    if (!text) return;
+    try {
+      window.webkit.messageHandlers.kown.postMessage({
+        kind: 'runtimeError',
+        message: text.slice(0, 600),
+        source: String(source || 'runtime'),
+        line: Number(line || 0),
+        column: Number(col || 0)
+      });
+    } catch (_) {}
+  }
+  window.addEventListener('error', function (event) {
+    var msg = (event && (event.message || (event.error && event.error.message))) || 'Script error';
+    reportRuntimeError(msg, 'window.onerror', event && event.lineno, event && event.colno);
+  });
+  window.addEventListener('unhandledrejection', function (event) {
+    var reason = event ? event.reason : '';
+    var msg = (reason && reason.message) ? reason.message : String(reason || 'Unhandled Promise rejection');
+    reportRuntimeError(msg, 'unhandledrejection', 0, 0);
+  });
   // 宿主回填:payload 是 {ok, value?, error?}。
   window.kownResolve = function (requestId, payload) {
     var p = pending[requestId];
@@ -251,9 +274,15 @@ struct GenerativeToolWebView: NSViewRepresentable {
     let onCallback: (GenerativeToolRequest) async -> GenerativeToolResult
     /// 外链导航被安全锁拦截时的可选通知回调（供面板展示安全提示条）。
     var onBlockedNavigation: ((String, String) -> Void)? = nil
+    /// 运行时 JS 报错通知回调（供面板展示一键 AI 自愈修复横幅）。
+    var onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onCallback: onCallback, onBlockedNavigation: onBlockedNavigation)
+        Coordinator(
+            onCallback: onCallback,
+            onBlockedNavigation: onBlockedNavigation,
+            onRuntimeError: onRuntimeError
+        )
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -264,6 +293,7 @@ struct GenerativeToolWebView: NSViewRepresentable {
     func updateNSView(_ web: WKWebView, context: Context) {
         context.coordinator.onCallback = onCallback
         context.coordinator.onBlockedNavigation = onBlockedNavigation
+        context.coordinator.onRuntimeError = onRuntimeError
         guard context.coordinator.lastHTML != html else { return }
         context.coordinator.lastHTML = html
         context.coordinator.prepareForDocumentReload()
@@ -281,9 +311,14 @@ struct GenerativeToolWebView: UIViewRepresentable {
     let html: String
     let onCallback: (GenerativeToolRequest) async -> GenerativeToolResult
     var onBlockedNavigation: ((String, String) -> Void)? = nil
+    var onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onCallback: onCallback, onBlockedNavigation: onBlockedNavigation)
+        Coordinator(
+            onCallback: onCallback,
+            onBlockedNavigation: onBlockedNavigation,
+            onRuntimeError: onRuntimeError
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -297,6 +332,7 @@ struct GenerativeToolWebView: UIViewRepresentable {
     func updateUIView(_ web: WKWebView, context: Context) {
         context.coordinator.onCallback = onCallback
         context.coordinator.onBlockedNavigation = onBlockedNavigation
+        context.coordinator.onRuntimeError = onRuntimeError
         guard context.coordinator.lastHTML != html else { return }
         context.coordinator.lastHTML = html
         context.coordinator.prepareForDocumentReload()
@@ -339,6 +375,7 @@ final class GenerativeToolWebCoordinator: NSObject, WKScriptMessageHandler, WKNa
 
     var onCallback: (GenerativeToolRequest) async -> GenerativeToolResult
     var onBlockedNavigation: ((String, String) -> Void)?
+    var onRuntimeError: ((ArtifactRuntimeError?) -> Void)?
     var lastHTML: String?
     weak var webView: WKWebView?
     /// 初始文档是否已开始加载 —— 之后任何非同源/外链导航一律拒绝。
@@ -346,15 +383,18 @@ final class GenerativeToolWebCoordinator: NSObject, WKScriptMessageHandler, WKNa
 
     init(
         onCallback: @escaping (GenerativeToolRequest) async -> GenerativeToolResult,
-        onBlockedNavigation: ((String, String) -> Void)? = nil
+        onBlockedNavigation: ((String, String) -> Void)? = nil,
+        onRuntimeError: ((ArtifactRuntimeError?) -> Void)? = nil
     ) {
         self.onCallback = onCallback
         self.onBlockedNavigation = onBlockedNavigation
+        self.onRuntimeError = onRuntimeError
     }
 
     /// 即将调用 `loadHTMLString` 刷新工具文档时重置一次初始加载令牌。
     func prepareForDocumentReload() {
         didLoadInitial = false
+        onRuntimeError?(nil)
     }
 
     /// 从 controller 摘掉自己 + 断开 delegate(dismantle 时调,防 WebKit 回调打到已废弃对象)。
@@ -362,6 +402,7 @@ final class GenerativeToolWebCoordinator: NSObject, WKScriptMessageHandler, WKNa
         web.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
         web.navigationDelegate = nil
         web.uiDelegate = nil
+        onRuntimeError = nil
         webView = nil
     }
 
@@ -371,6 +412,13 @@ final class GenerativeToolWebCoordinator: NSObject, WKScriptMessageHandler, WKNa
                                didReceive message: WKScriptMessage) {
         // WebKit 在主线程派发;桥到 MainActor 安全地解析 + 处理。
         let body = message.body
+        if let dict = body as? [String: Any], (dict["kind"] as? String) == "runtimeError" {
+            let parsed = ArtifactRuntimeErrorBridge.parse(body: dict)
+            if let err = parsed.error {
+                onRuntimeError?(err)
+            }
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard let request = GenerativeToolRequest(body: body) else { return }
@@ -512,6 +560,7 @@ struct GenerativeToolPanel: View {
     @State private var sandboxManifest: SessionDataSandboxBridge.SessionMountManifest?
     @State private var sandboxNotice: String?
     @State private var blockedNavigationBanner: (reason: String, url: String)?
+    @State private var runtimeError: ArtifactRuntimeError?
     @FocusState private var isReviseFocused: Bool
 
     private var currentSessionID: String {
@@ -555,6 +604,7 @@ struct GenerativeToolPanel: View {
             sandboxManifest = nil
             sandboxNotice = nil
             blockedNavigationBanner = nil
+            runtimeError = nil
         }
         .onChange(of: isReviseFocused) { _, focused in
             coordinator?.setWorkbenchInputFocused(focused, source: "generativeTool")
@@ -844,13 +894,69 @@ struct GenerativeToolPanel: View {
             },
             onBlockedNavigation: { reason, url in
                 blockedNavigationBanner = (reason, url)
+            },
+            onRuntimeError: { err in
+                runtimeError = err
             }
         )
         .id(webViewKey(tool))
         .background(Color.platformControlBackground)
 
+        if let err = runtimeError {
+            Divider()
+            toolRuntimeErrorBanner(err)
+        }
+
         Divider()
         reviseBar
+    }
+
+    private func toolRuntimeErrorBanner(_ err: ArtifactRuntimeError) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("工具脚本运行报错（\(err.source)）")
+                    .font(.caption2.weight(.bold))
+                Text(err.conciseSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button {
+                let prompt = ArtifactRuntimeErrorBridge.buildToolSelfHealInstruction(error: err)
+                runtimeError = nil
+                viewModel.runToolRevision(instruction: prompt)
+            } label: {
+                Label("AI 自愈修复", systemImage: "wand.and.stars")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background(Color.orange, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.generatingTool)
+            .accessibilityIdentifier("kown.toolSelfHealButton")
+
+            Button {
+                runtimeError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11))
+        .accessibilityIdentifier("kown.toolRuntimeErrorBanner")
     }
 
     private func mountSessionAttachmentsToSandbox() {
@@ -921,6 +1027,7 @@ struct GenerativeToolPanel: View {
     private func sendRevision() {
         let text = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        runtimeError = nil
         viewModel.runToolRevision(instruction: text)
         instruction = ""
     }

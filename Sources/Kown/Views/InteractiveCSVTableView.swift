@@ -36,12 +36,39 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
         let totalNonEmptyCount: Int
         let sum: Double
         let average: Double
+        let median: Double
         let min: Double
         let max: Double
         let isPercentage: Bool
         let currencyPrefix: String?
 
         var id: Int { columnIndex }
+
+        init(
+            columnIndex: Int,
+            columnName: String,
+            numericCount: Int,
+            totalNonEmptyCount: Int,
+            sum: Double,
+            average: Double,
+            median: Double = 0,
+            min: Double,
+            max: Double,
+            isPercentage: Bool,
+            currencyPrefix: String?
+        ) {
+            self.columnIndex = columnIndex
+            self.columnName = columnName
+            self.numericCount = numericCount
+            self.totalNonEmptyCount = totalNonEmptyCount
+            self.sum = sum
+            self.average = average
+            self.median = median
+            self.min = min
+            self.max = max
+            self.isPercentage = isPercentage
+            self.currencyPrefix = currencyPrefix
+        }
 
         /// 至少存在 1 个合法数值且非空单元格中数值占比 >= 50%，即视为数值列。
         var isNumericColumn: Bool {
@@ -225,22 +252,84 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
 
     // MARK: - 关键词过滤、列排序与数值聚合
 
-    /// 支持多关键词（空格分词 AND 逻辑）、大小写不敏感跨列实时过滤。
+    /// 支持多关键词（空格分词 AND 逻辑）、大小写不敏感跨列实时过滤，
+    /// 并兼容列限定与数值比较语法：`列名:关键词`、`列名>100`、`列名>=100`、`列名<50`、`列名<=50`。
     func filteredRows(query: String) -> [[String]] {
         let tokens = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace })
-            .map { String($0).lowercased() }
+            .map { String($0) }
         guard !tokens.isEmpty else { return rows }
+
+        let loweredHeaders = headers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let predicates = tokens.map { Self.parseFilterToken($0, loweredHeaders: loweredHeaders) }
+
         return rows.filter { row in
-            let loweredRow = row.map { $0.lowercased() }
-            return tokens.allSatisfy { token in
-                loweredRow.contains { cell in cell.contains(token) }
+            predicates.allSatisfy { predicate in
+                predicate.matches(row: row)
             }
         }
     }
 
-    /// 先按关键词过滤，再按指定列排序（数值列按数值大小，文本列按自然顺序；空值始终沉底）。
+    private enum FilterPredicate {
+        case anyColumnContains(String)
+        case columnContains(columnIndex: Int, needle: String)
+        case columnNumericCompare(columnIndex: Int, op: NumericOp, rhs: Double)
+
+        enum NumericOp {
+            case gt, gte, lt, lte, eq
+        }
+
+        func matches(row: [String]) -> Bool {
+            switch self {
+            case .anyColumnContains(let needle):
+                return row.contains { $0.lowercased().contains(needle) }
+            case .columnContains(let col, let needle):
+                guard col >= 0 && col < row.count else { return false }
+                return row[col].lowercased().contains(needle)
+            case .columnNumericCompare(let col, let op, let rhs):
+                guard col >= 0 && col < row.count,
+                      let lhs = InteractiveCSVTableModel.parseNumericCell(row[col])?.value else {
+                    return false
+                }
+                switch op {
+                case .gt:  return lhs > rhs
+                case .gte: return lhs >= rhs
+                case .lt:  return lhs < rhs
+                case .lte: return lhs <= rhs
+                case .eq:  return abs(lhs - rhs) < 1e-9
+                }
+            }
+        }
+    }
+
+    private static func parseFilterToken(_ rawToken: String, loweredHeaders: [String]) -> FilterPredicate {
+        let numericOperators: [(String, FilterPredicate.NumericOp)] = [
+            (">=", .gte), ("<=", .lte), (">", .gt), ("<", .lt), ("=", .eq)
+        ]
+        for (symbol, op) in numericOperators {
+            if let range = rawToken.range(of: symbol) {
+                let colKey = String(rawToken[..<range.lowerBound]).trimmingCharacters(in: .whitespaces).lowercased()
+                let rhsText = String(rawToken[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !colKey.isEmpty,
+                   let colIdx = loweredHeaders.firstIndex(where: { $0 == colKey || $0.contains(colKey) }),
+                   let rhsVal = parseNumericCell(rhsText)?.value {
+                    return .columnNumericCompare(columnIndex: colIdx, op: op, rhs: rhsVal)
+                }
+            }
+        }
+        if let colon = rawToken.firstIndex(of: ":") {
+            let colKey = String(rawToken[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+            let needle = String(rawToken[rawToken.index(after: colon)...]).trimmingCharacters(in: .whitespaces).lowercased()
+            if !colKey.isEmpty, !needle.isEmpty,
+               let colIdx = loweredHeaders.firstIndex(where: { $0 == colKey || $0.contains(colKey) }) {
+                return .columnContains(columnIndex: colIdx, needle: needle)
+            }
+        }
+        return .anyColumnContains(rawToken.lowercased())
+    }
+
+    /// 先按关键词过滤，再按指定列排序（数值列按数值大小且数值项一致置于非数值项前，文本列按自然顺序；空值始终沉底）。
     func processedRows(query: String, sort: SortState?) -> [[String]] {
         let base = filteredRows(query: query)
         guard let sort, sort.columnIndex >= 0, sort.columnIndex < columnCount else {
@@ -258,10 +347,16 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
             if a == b {
                 return lhs.offset < rhs.offset // 稳定排序
             }
-            if let numA = Self.parseNumericCell(a)?.value,
-               let numB = Self.parseNumericCell(b)?.value,
-               numA != numB {
-                return asc ? (numA < numB) : (numA > numB)
+            let numA = Self.parseNumericCell(a)?.value
+            let numB = Self.parseNumericCell(b)?.value
+            if let numA, let numB {
+                if numA != numB {
+                    return asc ? (numA < numB) : (numA > numB)
+                }
+                return lhs.offset < rhs.offset
+            }
+            if (numA != nil) != (numB != nil) {
+                return numA != nil // 混排时合法数值优先于占位文本（如 "N/A"、"-"），避免顺序错乱
             }
             let cmp = a.localizedStandardCompare(b)
             if cmp == .orderedSame {
@@ -271,7 +366,7 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
         }.map(\.element)
     }
 
-    /// 计算每一列的数值统计信息（求和 / 均值 / 最小 / 最大），默认基于当前传入行集（支持过滤后动态重算）。
+    /// 计算每一列的数值统计信息（求和 / 均值 / 中位数 / 最小 / 最大），默认基于当前传入行集（支持过滤后动态重算）。
     func columnStats(for targetRows: [[String]]? = nil) -> [ColumnNumericStats] {
         let sourceRows = targetRows ?? rows
         return (0..<columnCount).map { colIdx in
@@ -295,6 +390,15 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
 
             let sum = numericValues.reduce(0, +)
             let avg = numericValues.isEmpty ? 0 : sum / Double(numericValues.count)
+            let sorted = numericValues.sorted()
+            let median: Double
+            if sorted.isEmpty {
+                median = 0
+            } else if sorted.count.isMultiple(of: 2) {
+                median = (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2.0
+            } else {
+                median = sorted[sorted.count / 2]
+            }
             return ColumnNumericStats(
                 columnIndex: colIdx,
                 columnName: headers[colIdx],
@@ -302,15 +406,16 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
                 totalNonEmptyCount: nonEmpty,
                 sum: sum,
                 average: avg,
-                min: numericValues.min() ?? 0,
-                max: numericValues.max() ?? 0,
+                median: median,
+                min: sorted.first ?? 0,
+                max: sorted.last ?? 0,
                 isPercentage: !numericValues.isEmpty && percentHits == numericValues.count,
                 currencyPrefix: currencyPrefix
             )
         }
     }
 
-    /// 解析单个单元格内的数值（支持千分位逗号、货币符号 `¥`/`￥`/`$`/`€`/`£`、百分号 `%` 与括号负数）。
+    /// 解析单个单元格内的数值（支持合法千分位逗号、常见货币符号/代码、百分号 `%`、中文/英文量级后缀 `万`/`亿`/`k`/`M`/`B` 与括号负数）。
     static func parseNumericCell(_ raw: String) -> (value: Double, isPercentage: Bool, currencyPrefix: String?)? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
@@ -322,7 +427,7 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
         }
 
         var currencyPrefix: String?
-        let currencies = ["¥", "￥", "$", "€", "£"]
+        let currencies = ["US$", "HK$", "RMB", "CNY", "USD", "EUR", "GBP", "¥", "￥", "$", "€", "£"]
         if s.hasPrefix("-") {
             isNegative.toggle()
             s.removeFirst()
@@ -331,10 +436,12 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
             s.removeFirst()
             s = s.trimmingCharacters(in: .whitespaces)
         }
-        for sym in currencies where s.hasPrefix(sym) {
-            currencyPrefix = sym
-            s = String(s.dropFirst(sym.count)).trimmingCharacters(in: .whitespaces)
-            break
+        for sym in currencies {
+            if s.uppercased().hasPrefix(sym.uppercased()) {
+                currencyPrefix = sym
+                s = String(s.dropFirst(sym.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
         }
         if s.hasPrefix("-") {
             isNegative.toggle()
@@ -349,9 +456,60 @@ struct InteractiveCSVTableModel: Equatable, Hashable, Sendable {
             s = s.trimmingCharacters(in: .whitespaces)
         }
 
+        var multiplier: Double = 1.0
+        if !isPercentage && s.count > 1 {
+            if s.hasSuffix("亿") {
+                multiplier = 1e8
+                s.removeLast()
+                s = s.trimmingCharacters(in: .whitespaces)
+            } else if s.hasSuffix("万") {
+                multiplier = 1e4
+                s.removeLast()
+                s = s.trimmingCharacters(in: .whitespaces)
+            } else if let last = s.last {
+                let lowerLast = String(last).lowercased()
+                let before = s.dropLast()
+                if before.last?.isNumber == true {
+                    if lowerLast == "k" {
+                        multiplier = 1e3
+                        s = String(before)
+                    } else if lowerLast == "m" {
+                        multiplier = 1e6
+                        s = String(before)
+                    } else if lowerLast == "b" {
+                        multiplier = 1e9
+                        s = String(before)
+                    }
+                }
+            }
+        }
+
+        if s.contains(",") {
+            guard isValidThousandsFormattedNumber(s) else { return nil }
+        }
         let compact = s.replacingOccurrences(of: ",", with: "")
-        guard !compact.isEmpty, let num = Double(compact), num.isFinite else { return nil }
-        return (isNegative ? -num : num, isPercentage, currencyPrefix)
+        guard !compact.isEmpty, let baseNum = Double(compact), baseNum.isFinite else { return nil }
+        let scaled = baseNum * multiplier
+        guard scaled.isFinite else { return nil }
+        return (isNegative ? -scaled : scaled, isPercentage, currencyPrefix)
+    }
+
+    /// 校验千分位分组格式（如 `1,234`、`12,345,678.90`），拒绝非法组合（如 `1,2,3`）。
+    private static func isValidThousandsFormattedNumber(_ s: String) -> Bool {
+        let parts = s.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return false }
+        let intGroups = parts[0].split(separator: ",", omittingEmptySubsequences: false)
+        guard intGroups.count >= 2 else { return false }
+        guard let first = intGroups.first, (1...3).contains(first.count), first.allSatisfy(\.isNumber) else {
+            return false
+        }
+        for group in intGroups.dropFirst() {
+            guard group.count == 3 && group.allSatisfy(\.isNumber) else { return false }
+        }
+        if parts.count == 2 {
+            guard !parts[1].isEmpty && parts[1].allSatisfy(\.isNumber) else { return false }
+        }
+        return true
     }
 
     // MARK: - UTF-8 BOM CSV / TSV 导出
@@ -646,7 +804,7 @@ struct InteractiveCSVTableView: View {
             Image(systemName: "magnifyingglass")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            TextField("输入关键词实时过滤行（空格分隔多条件）…", text: $searchQuery)
+            TextField("过滤行（空格多条件，支持 列名:词 或 列名>100）…", text: $searchQuery)
                 .textFieldStyle(.plain)
                 .font(.caption)
             if !searchQuery.isEmpty {
@@ -910,11 +1068,14 @@ struct InteractiveCSVTableView: View {
                             Text("均 \(stat.formatted(stat.average))")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            Text("中位 \(stat.formatted(stat.median))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Color.primary.opacity(0.05), in: Capsule())
-                        .help("最小: \(stat.formatted(stat.min)) · 最大: \(stat.formatted(stat.max)) · 有效数值: \(stat.numericCount)")
+                        .help("最小: \(stat.formatted(stat.min)) · 最大: \(stat.formatted(stat.max)) · 中位数: \(stat.formatted(stat.median)) · 有效数值: \(stat.numericCount)")
                     }
                 }
             }
