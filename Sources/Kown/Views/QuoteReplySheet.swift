@@ -7,9 +7,9 @@ import UIKit
 
 // MARK: - 引用动作
 
-/// 划词引用的三种动作:引用追问(留给用户接着输入)/ 解释这段 / 翻译这段(完整 prompt,等用户确认后发)。
+/// 划词引用的动作:引用追问(留给用户接着输入)/ 解释这段 / 翻译这段 / 总结这段(完整 prompt,等用户确认后发)。
 enum QuoteAction {
-    case ask, explain, translate
+    case ask, explain, translate, summarize
 }
 
 /// 引用追问的跨视图桥:答卡(深嵌在各模式视图里,拿不到 AppViewModel)把格式化好的
@@ -41,6 +41,8 @@ final class QuoteReplyCenter: ObservableObject {
             pendingPrompt = "请解释以下内容:\n\(block)"
         case .translate:
             pendingPrompt = "请翻译以下内容:\n\(block)"
+        case .summarize:
+            pendingPrompt = "请提炼以下内容的核心要点:\n\(block)"
         }
     }
 
@@ -106,6 +108,19 @@ struct QuoteReplySheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedText = ""
+    /// 支持多段联合快选：按原文顺序自动拼接所选段落。
+    @State private var selectedParagraphIndices: Set<Int> = []
+
+    /// 按原文顺序合并多选段落，空集返回空串（纯函数，便于单测）。
+    nonisolated static func mergeSelectedParagraphs(_ paragraphs: [String], indices: Set<Int>) -> String {
+        guard !indices.isEmpty else { return "" }
+        return indices
+            .sorted()
+            .compactMap { idx in
+                (idx >= 0 && idx < paragraphs.count) ? paragraphs[idx] : nil
+            }
+            .joined(separator: "\n\n")
+    }
 
     /// 按段落切出快选胶囊（外屏单手免精准拖选，一键选中整段即可引用）。
     static func quickParagraphs(from text: String, maxCount: Int = 8) -> [String] {
@@ -165,16 +180,45 @@ struct QuoteReplySheet: View {
     }
 
     private var quickParagraphStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let allSelected = !paragraphs.isEmpty && selectedParagraphIndices.count == paragraphs.count
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Text("快选段落")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        if allSelected {
+                            selectedParagraphIndices.removeAll()
+                            selectedText = ""
+                        } else {
+                            selectedParagraphIndices = Set(paragraphs.indices)
+                            selectedText = Self.mergeSelectedParagraphs(paragraphs, indices: selectedParagraphIndices)
+                        }
+                    }
+                } label: {
+                    Text(allSelected ? "清空" : "全选(\(paragraphs.count))")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(allSelected ? Color.secondary : Color.accentColor)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background(Color.accentColor.opacity(allSelected ? 0.08 : 0.14), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(allSelected ? "清空已选段落" : "全选全部段落")
+
                 ForEach(Array(paragraphs.enumerated()), id: \.offset) { idx, para in
-                    let isSelected = snippet == para
+                    let isSelected = selectedParagraphIndices.contains(idx) || snippet == para
                     Button {
                         withAnimation(.easeInOut(duration: 0.14)) {
-                            selectedText = isSelected ? "" : para
+                            if selectedParagraphIndices.contains(idx) {
+                                selectedParagraphIndices.remove(idx)
+                            } else {
+                                selectedParagraphIndices.insert(idx)
+                            }
+                            selectedText = Self.mergeSelectedParagraphs(paragraphs, indices: selectedParagraphIndices)
                         }
                     } label: {
                         Text("第 \(idx + 1) 段 · \(String(para.prefix(16)))\(para.count > 16 ? "…" : "")")
@@ -191,6 +235,7 @@ struct QuoteReplySheet: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("第 \(idx + 1) 段，\(isSelected ? "已选中" : "未选中")")
                 }
             }
             .padding(.horizontal, 16)
@@ -221,11 +266,12 @@ struct QuoteReplySheet: View {
         VStack(alignment: .leading, spacing: 10) {
             // 选区状态提示:没选时引导,选中后预览片段开头。
             if snippet.isEmpty {
-                Label("点选上方段落或拖动划词,再选择一个动作", systemImage: "hand.draw")
+                Label("点选上方多段或拖动划词，再选择一个动作", systemImage: "hand.draw")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Label("已选中 \(snippet.count) 字:“\(String(snippet.prefix(40)))\(snippet.count > 40 ? "…" : "")”",
+                let countBadge = selectedParagraphIndices.count > 1 ? "已选 \(selectedParagraphIndices.count) 段 · " : "已选中 "
+                Label("\(countBadge)\(snippet.count) 字：“\(String(snippet.prefix(40)))\(snippet.count > 40 ? "…" : "")”",
                       systemImage: "checkmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(Color.accentColor)
@@ -244,6 +290,7 @@ struct QuoteReplySheet: View {
         actionButton("引用追问", systemImage: "arrowshape.turn.up.left", action: .ask)
         actionButton("解释这段", systemImage: "questionmark.bubble", action: .explain)
         actionButton("翻译这段", systemImage: "character.book.closed", action: .translate)
+        actionButton("总结要点", systemImage: "sparkles", action: .summarize)
     }
 
     private func actionButton(_ title: String, systemImage: String, action: QuoteAction) -> some View {

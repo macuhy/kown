@@ -380,6 +380,48 @@ struct ClipRemovalSnapshot: Equatable, Sendable {
     }
 }
 
+/// 摘录拼接实时预览与统计构建器（纯函数，便于单测验证拼接排序、来源归属与字数统计）。
+enum ClipStitchPreviewBuilder {
+    struct PreviewStats: Equatable, Sendable {
+        let clipCount: Int
+        let uniqueModelCount: Int
+        let totalChars: Int
+        let codeBlockCount: Int
+    }
+
+    nonisolated static func stats(for clips: [ClippedSnippet]) -> PreviewStats {
+        let uniqueModels = Set(clips.map(\.modelName)).count
+        let totalChars = clips.reduce(0) { $0 + $1.text.count }
+        let codeBlocks = clips.filter(\.isCodeBlock).count
+        return PreviewStats(
+            clipCount: clips.count,
+            uniqueModelCount: uniqueModels,
+            totalChars: totalChars,
+            codeBlockCount: codeBlocks
+        )
+    }
+
+    /// 将摘录篮按当前顺序拼接成可读 Markdown 预览（支持可选模型归属标题与序号）。
+    nonisolated static func composeMarkdown(
+        clips: [ClippedSnippet],
+        includeModelHeaders: Bool = true,
+        includeNumbering: Bool = true
+    ) -> String {
+        guard !clips.isEmpty else { return "" }
+        return clips.enumerated().map { idx, clip in
+            let body: String
+            if clip.isCodeBlock, !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("```") {
+                body = "```\n\(clip.text)\n```"
+            } else {
+                body = clip.text
+            }
+            guard includeModelHeaders else { return body }
+            let prefix = includeNumbering ? "\(idx + 1). " : ""
+            return "### \(prefix)\(clip.modelName)\n\n\(body)"
+        }.joined(separator: "\n\n")
+    }
+}
+
 /// 摘录行操作按钮布局：删除按钮与上下移动按钮之间拉开间距，防单手误删。
 enum ClipRowActionLayout {
     /// 上移 / 下移按钮之间的间距。
@@ -394,8 +436,11 @@ struct ClipAndStitchBarView: View {
     var tint: Color = Color(red: 0.20, green: 0.56, blue: 0.78)
 
     @State private var expanded = true
+    @State private var showStitchPreview = false
+    @State private var includeModelHeaders = true
     @State private var copiedDirect = false
     @State private var copiedStitched = false
+    @State private var sentToComposer = false
     /// 最近一次移除的摘录快照，用于「撤销」。
     @State private var lastRemoval: ClipRemovalSnapshot?
 
@@ -406,8 +451,9 @@ struct ClipAndStitchBarView: View {
         let stitchError = viewModel.stitchError(for: turnID)
 
         if !clips.isEmpty || stitched != nil || stitchError != nil || lastRemoval != nil {
+            let clipStats = ClipStitchPreviewBuilder.stats(for: clips)
             VStack(alignment: .leading, spacing: 10) {
-                header(clipCount: clips.count)
+                header(stats: clipStats)
 
                 if let lastRemoval {
                     undoRemovalToast(lastRemoval)
@@ -421,7 +467,11 @@ struct ClipAndStitchBarView: View {
                             }
                         }
 
-                        actionRow(clipCount: clips.count, isStitching: isStitching)
+                        if showStitchPreview {
+                            liveStitchPreviewCard(clips: clips)
+                        }
+
+                        actionRow(clips: clips, isStitching: isStitching)
                     }
 
                     if let stitchError {
@@ -505,7 +555,7 @@ struct ClipAndStitchBarView: View {
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
-    private func header(clipCount: Int) -> some View {
+    private func header(stats: ClipStitchPreviewBuilder.PreviewStats) -> some View {
         HStack(spacing: 8) {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
@@ -514,9 +564,14 @@ struct ClipAndStitchBarView: View {
                     Image(systemName: "scissors.badge.ellipsis")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(tint)
-                    Text("摘录拼装篮 (\(clipCount))")
+                    Text("摘录拼装篮 (\(stats.clipCount))")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(tint)
+                    if stats.clipCount > 0 {
+                        Text("\(stats.uniqueModelCount) 家 · \(stats.totalChars) 字")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
@@ -527,9 +582,26 @@ struct ClipAndStitchBarView: View {
 
             Spacer(minLength: 4)
 
-            if clipCount > 0 {
+            if stats.clipCount > 0 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if !expanded { expanded = true }
+                        showStitchPreview.toggle()
+                    }
+                } label: {
+                    Label(showStitchPreview ? "收起预览" : "预览拼接", systemImage: showStitchPreview ? "eye.slash" : "eye")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(showStitchPreview ? Color.white : tint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(showStitchPreview ? tint : tint.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showStitchPreview ? "收起摘录拼接预览" : "展开摘录拼接实时预览")
+
                 Button("清空") {
                     withAnimation(.easeInOut(duration: 0.15)) {
+                        showStitchPreview = false
                         viewModel.clearClips(for: turnID)
                     }
                 }
@@ -537,6 +609,47 @@ struct ClipAndStitchBarView: View {
                 .foregroundStyle(.secondary)
                 .buttonStyle(.plain)
             }
+        }
+    }
+
+    private func liveStitchPreviewCard(clips: [ClippedSnippet]) -> some View {
+        let composed = ClipStitchPreviewBuilder.composeMarkdown(
+            clips: clips,
+            includeModelHeaders: includeModelHeaders
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label("实时拼接预览", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tint)
+                Spacer(minLength: 4)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) { includeModelHeaders.toggle() }
+                } label: {
+                    Label(includeModelHeaders ? "含来源标题" : "纯正文拼接", systemImage: includeModelHeaders ? "tag.fill" : "tag")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(includeModelHeaders ? tint : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((includeModelHeaders ? tint : Color.secondary).opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            ScrollView {
+                Text(composed)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 160)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.platformTextBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tint.opacity(0.22), lineWidth: 1)
         }
     }
 
@@ -567,6 +680,27 @@ struct ClipAndStitchBarView: View {
             }
 
             HStack(spacing: ClipRowActionLayout.moveButtonSpacing) {
+                if total >= 3 && index >= 2 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            for step in stride(from: index, through: 1, by: -1) {
+                                viewModel.moveClip(in: turnID, from: step, offset: -1)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.to.line")
+                            .font(.caption2.weight(.bold))
+                            .frame(width: 24, height: 24)
+                            .background(tint.opacity(0.12), in: Circle())
+                            .foregroundStyle(tint)
+                            .frame(minWidth: TapTarget.iconSide, minHeight: TapTarget.iconSide)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("置顶此摘录")
+                    .accessibilityLabel("置顶摘录")
+                }
+
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         viewModel.moveClip(in: turnID, from: index, offset: -1)
@@ -623,10 +757,13 @@ struct ClipAndStitchBarView: View {
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
-    private func actionRow(clipCount: Int, isStitching: Bool) -> some View {
-        WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
+    private func actionRow(clips: [ClippedSnippet], isStitching: Bool) -> some View {
+        let clipCount = clips.count
+        return WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
             Button {
-                let merged = viewModel.directStitchedMarkdown(for: turnID)
+                let merged = includeModelHeaders
+                    ? viewModel.directStitchedMarkdown(for: turnID)
+                    : ClipStitchPreviewBuilder.composeMarkdown(clips: clips, includeModelHeaders: false)
                 Platform.copyText(merged)
                 withAnimation(.easeInOut(duration: 0.16)) { copiedDirect = true }
                 Task { @MainActor in
@@ -645,6 +782,31 @@ struct ClipAndStitchBarView: View {
             }
             .buttonStyle(.plain)
             .disabled(clipCount == 0)
+
+            Button {
+                let merged = ClipStitchPreviewBuilder.composeMarkdown(
+                    clips: clips,
+                    includeModelHeaders: includeModelHeaders
+                )
+                QuoteReplyCenter.shared.prefill(merged)
+                withAnimation(.easeInOut(duration: 0.16)) { sentToComposer = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    withAnimation(.easeInOut(duration: 0.16)) { sentToComposer = false }
+                }
+            } label: {
+                Label(sentToComposer ? "已送入输入框" : "送入输入框",
+                      systemImage: sentToComposer ? "checkmark.circle.fill" : "text.insert")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(sentToComposer ? .green : .secondary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background((sentToComposer ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(clipCount == 0)
+            .accessibilityLabel("将拼接结果送入输入框继续编辑")
 
             Button {
                 viewModel.stitchClipsWithAI(turnID: turnID)
