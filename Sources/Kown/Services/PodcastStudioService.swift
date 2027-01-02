@@ -582,7 +582,8 @@ enum PodcastStudioService {
     }
 
     static func formatMMSS(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded()))
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        let total = Int(floor(safe))
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 

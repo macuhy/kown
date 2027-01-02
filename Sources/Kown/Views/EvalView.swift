@@ -11,6 +11,43 @@ import UIKit
 /// - 支持多断言（关键词包含 / AND / OR / 正则 / JSON Schema / LLM-as-a-Judge 1-10 分语义 Rubric）；
 /// - 支持多版本 Prompt 变体横评（`providers × variants` 并发矩阵）与逐格 Token / 成本 / 耗时统计；
 /// - 内置历史运行快照（`EvalRunHistoryStore`）切换与「对比上次基线（高亮 `↑ 提升 / ↓ 退化`）」回归漂移分析。
+enum EvalSummaryMarkdownExporter {
+    struct ColumnDigest: Equatable, Sendable {
+        let title: String
+        let pass: Int
+        let judged: Int
+        let averageRubricScore: Double?
+        let averageElapsed: Double
+        let totalTokens: Int
+        let totalCostUSD: Double?
+    }
+
+    static func export(suiteName: String, caseCount: Int, columns: [ColumnDigest]) -> String {
+        var lines: [String] = [
+            "# 评测摘要：\(suiteName)（共 \(caseCount) 题）",
+            "",
+            "| 模型 / 变体 | 通过率 | AI 均分 | 平均耗时 | Token | 估算成本 |",
+            "| --- | --- | --- | --- | --- | --- |"
+        ]
+        for col in columns {
+            let passCell: String
+            if col.judged > 0 {
+                let pct = Int((Double(col.pass) / Double(col.judged) * 100).rounded())
+                passCell = "\(col.pass)/\(col.judged) (\(pct)%)"
+            } else {
+                passCell = "无判定"
+            }
+            let rubricCell = col.averageRubricScore.map { String(format: "%.1f/10", $0) } ?? "—"
+            let elapsedCell = col.averageElapsed > 0 ? String(format: "%.1fs", col.averageElapsed) : "—"
+            let tokCell = col.totalTokens > 0 ? "\(col.totalTokens)" : "—"
+            let costCell = (col.totalCostUSD ?? 0) > 0 ? String(format: "$%.4f", col.totalCostUSD!) : "—"
+            let escapedTitle = col.title.replacingOccurrences(of: "|", with: "\\|")
+            lines.append("| \(escapedTitle) | \(passCell) | \(rubricCell) | \(elapsedCell) | \(tokCell) | \(costCell) |")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct EvalView: View {
     @Bindable var viewModel: AppViewModel
 
@@ -31,6 +68,9 @@ struct EvalView: View {
     @State private var selectedBaselineRunID: UUID?
     /// 是否展开 Prompt A/B 变体编辑区。
     @State private var showVariantsEditor: Bool = false
+    /// 结果矩阵仅显示含失败或退化的题目。
+    @State private var showOnlyFailedOrRegressed: Bool = false
+    @State private var copiedSummaryToast: Bool = false
 
     #if os(iOS)
     @State private var shareSheet: EvalShareSheetPayload?
@@ -990,11 +1030,22 @@ struct EvalView: View {
 
     private func resultMatrix(_ suite: EvalSuite) -> some View {
         let cols = displayColumns(for: suite)
-        let cases = displayCases(for: suite)
+        let allCases = displayCases(for: suite)
         let diff = activeBaselineDiff(for: suite)
+        let cases: [EvalCase] = showOnlyFailedOrRegressed
+            ? allCases.filter { c in
+                cols.contains { col in
+                    guard let cell = displayCell(for: suite, caseID: c.id, column: col) else { return false }
+                    if case .failed = cell.phase { return true }
+                    if case .done(let pass) = cell.phase, pass == false { return true }
+                    if diff?.cellDiffs[cell.cellKey]?.drift == .regressed { return true }
+                    return false
+                }
+            }
+            : allCases
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("结果矩阵")
                     .font(.headline)
                 if let snap = displayedSnapshot(for: suite), !runner.isRunning {
@@ -1003,11 +1054,48 @@ struct EvalView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Toggle("仅看失败/退化", isOn: $showOnlyFailedOrRegressed)
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                Button {
+                    let md = EvalSummaryMarkdownExporter.export(
+                        suiteName: suite.name,
+                        caseCount: allCases.count,
+                        columns: cols.map {
+                            EvalSummaryMarkdownExporter.ColumnDigest(
+                                title: $0.title,
+                                pass: $0.stats.pass,
+                                judged: $0.stats.judged,
+                                averageRubricScore: $0.stats.averageRubricScore,
+                                averageElapsed: $0.stats.averageElapsed,
+                                totalTokens: $0.stats.totalTokens,
+                                totalCostUSD: $0.stats.totalCostUSD
+                            )
+                        }
+                    )
+                    Platform.copyText(md)
+                    copiedSummaryToast = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.8))
+                        copiedSummaryToast = false
+                    }
+                } label: {
+                    Label(copiedSummaryToast ? "已复制摘要" : "复制摘要", systemImage: copiedSummaryToast ? "checkmark" : "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(cols.isEmpty)
             }
 
             resultSummaryStrip(columns: cols)
 
-            if isCompact {
+            if cases.isEmpty && showOnlyFailedOrRegressed {
+                Text("当前所有题目均通过且无退化")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .padding(.vertical, 8)
+            } else if isCompact {
                 compactResultCards(suite: suite, cases: cases, columns: cols, diff: diff)
             } else {
                 matrixResultTable(suite: suite, cases: cases, columns: cols, diff: diff)

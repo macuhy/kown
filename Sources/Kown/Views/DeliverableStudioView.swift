@@ -34,6 +34,33 @@ enum DeliverableStudioLayout {
     }
 }
 
+/// 交付物工作台快捷摘要分享文案构造器（纯函数，可单测）。
+enum DeliverableExecutiveSummaryHelper {
+    static func buildQuickShareText(
+        deliverable: Deliverable,
+        request: DeliverableRequest,
+        maxBodyChars: Int = 1200
+    ) -> String {
+        let title = deliverable.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = deliverable.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clippedBody = body.count > maxBodyChars
+            ? String(body.prefix(maxBodyChars)) + "\n…（正文已节选，完整内容请导出 \(deliverable.suggestedFileName)）"
+            : body
+        var lines: [String] = [
+            "【\(request.targetKind.displayName)】\(title.isEmpty ? "未命名交付物" : title)"
+        ]
+        if !request.audience.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("受众：\(request.audience.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        if !request.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("目标：\(request.goal.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        lines.append("")
+        lines.append(clippedBody)
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct DeliverableStudioView: View {
     private enum PreviewMode: String, CaseIterable {
         case rendered
@@ -223,6 +250,9 @@ struct DeliverableStudioView: View {
     private var moreMenu: some View {
         Menu {
             Button("复制内容") { copy(deliverable.content) }
+            Button("复制摘要分享文案") {
+                copy(DeliverableExecutiveSummaryHelper.buildQuickShareText(deliverable: deliverable, request: request))
+            }
             Button("复制文件名") { copy(deliverable.suggestedFileName) }
             Button("导出文件…") { exportFile() }
             Button("发布为网页") { preparePublish() }
