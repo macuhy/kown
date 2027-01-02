@@ -1,5 +1,95 @@
 import SwiftUI
 import AVFoundation
+#if os(iOS)
+import UIKit
+#endif
+
+// MARK: - 实时语音弱网退避重连与权限缺失引导策略（纯值/纯函数，跨平台可单测）
+
+/// 实时语音弱网退避重连策略：区分不可重试鉴权/策略错误码与可恢复网络波动，执行指数退避。
+enum RealtimeReconnectPolicy {
+    static let maxAttempts = 3
+    static let backoffSeconds: [TimeInterval] = [1.0, 2.5, 5.0]
+    static let nonRetryableCloseCodes: Set<Int> = [1002, 1008, 4001, 4003, 4004]
+
+    static func isRetryableCloseCode(_ code: Int) -> Bool {
+        !nonRetryableCloseCodes.contains(code)
+    }
+
+    /// 第 `attempt`（1-based）次重连前的等待秒数；超出上限返回 `nil`。
+    static func delaySeconds(forAttempt attempt: Int) -> TimeInterval? {
+        guard attempt >= 1 && attempt <= maxAttempts else { return nil }
+        let idx = min(attempt - 1, backoffSeconds.count - 1)
+        return backoffSeconds[idx]
+    }
+}
+
+/// 跨语音/同传/实时通道统一的权限缺失识别与系统设置引导。
+enum VoicePermissionGuidance {
+    enum MissingPermission: String, Equatable, Hashable, Sendable {
+        case microphone
+        case speechRecognition
+        case camera
+    }
+
+    static func detect(from message: String) -> MissingPermission? {
+        let lower = message.lowercased()
+        if lower.contains("语音识别") || lower.contains("speech recognition") || lower.contains("sfspeech") {
+            if lower.contains("权限") || lower.contains("拒绝") || lower.contains("未授权")
+                || lower.contains("denied") || lower.contains("authorized") || lower.contains("permission") {
+                return .speechRecognition
+            }
+        }
+        if lower.contains("相机") || lower.contains("摄像头") || lower.contains("camera") {
+            if lower.contains("权限") || lower.contains("拒绝") || lower.contains("未授权")
+                || lower.contains("denied") || lower.contains("permission") {
+                return .camera
+            }
+        }
+        if lower.contains("麦克风") || lower.contains("microphone") || lower.contains("audio permission") {
+            if lower.contains("权限") || lower.contains("拒绝") || lower.contains("未授权")
+                || lower.contains("denied") || lower.contains("permission") {
+                return .microphone
+            }
+        }
+        return nil
+    }
+
+    static func guidanceTitle(for permission: MissingPermission) -> String {
+        switch permission {
+        case .microphone:        return "需要开启麦克风权限"
+        case .speechRecognition: return "需要开启语音识别权限"
+        case .camera:            return "需要开启相机权限"
+        }
+    }
+
+    static func guidanceDetail(for permission: MissingPermission) -> String {
+        switch permission {
+        case .microphone:
+            return "请在系统设置中允许 Kown 访问麦克风，开启后点击重试即可恢复通话。"
+        case .speechRecognition:
+            return "请在系统设置中允许 Kown 使用语音识别与麦克风，以开启实时听写与同传。"
+        case .camera:
+            return "请在系统设置中允许 Kown 访问相机，以启用实时画面共享。"
+        }
+    }
+
+    @MainActor
+    static func settingsURL(for permission: MissingPermission) -> URL? {
+        #if os(iOS)
+        return URL(string: UIApplication.openSettingsURLString)
+        #else
+        switch permission {
+        case .microphone:
+            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+        case .speechRecognition:
+            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition")
+        case .camera:
+            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+        }
+        #endif
+    }
+}
 
 /// 「实时双工」编排器:支持 **Gemini Live + OpenAI Realtime 双引擎**，打通：
 /// - 麦克风持续上行（自适应 16kHz / 24kHz PCM16）+ 模型语音流式下行 + barge-in 打断；
@@ -56,6 +146,9 @@ final class RealtimeVoiceController: ObservableObject {
     @Published var notice: String?
     /// 结束后落档的轮数(UI 提示「已保存 N 轮」)。
     @Published private(set) var archivedCount = 0
+    /// 弱网自动重连进度（0 = 未处于重连；1...maxAttempts = 当前第几次自动重连）。
+    @Published private(set) var reconnectAttempt = 0
+    @Published private(set) var isReconnecting = false
 
     private let viewModel: AppViewModel
     private var session: (any RealtimeSessionTransport)?
@@ -68,8 +161,9 @@ final class RealtimeVoiceController: ObservableObject {
     private var activeSystemInstruction = ""
     private var activeTools: [LLMTool] = []
     private var activeToolContext: ToolContext?
-    /// 断线自动重连一次的预算;setupComplete 后恢复为 1。
-    private var reconnectBudget = 1
+    /// 断线自动重连预算;setupComplete 后恢复为 `RealtimeReconnectPolicy.maxAttempts`。
+    private var reconnectBudget = RealtimeReconnectPolicy.maxAttempts
+    private var reconnectTask: Task<Void, Never>?
     /// 用户主动结束标记:close 引发的 .closed 事件不再当错误处理。
     private var userClosing = false
     private var archived = false
@@ -120,7 +214,11 @@ final class RealtimeVoiceController: ObservableObject {
         userClosing = false
         archived = false
         archivedCount = 0
-        reconnectBudget = 1
+        reconnectBudget = RealtimeReconnectPolicy.maxAttempts
+        reconnectAttempt = 0
+        isReconnecting = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
         activeToolActivity = nil
         toolLogs = []
         isSharingVision = false
@@ -145,6 +243,10 @@ final class RealtimeVoiceController: ObservableObject {
     func end() {
         guard phase != .ended else { return }
         userClosing = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+        reconnectAttempt = 0
         stopVisionSharing()
         cancelToolTasks()
         session?.close()
@@ -157,6 +259,29 @@ final class RealtimeVoiceController: ObservableObject {
         isModelSpeaking = false
         activeToolActivity = nil
         phase = .ended
+    }
+
+    /// 弱网退避等待期间，用户可手动点击跳过等待立即发起重连。
+    func reconnectNow() {
+        guard isReconnecting,
+              let cfg = activeProviderConfig,
+              let apiKey = try? KeychainStore.load(id: cfg.id) else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        notice = "正在立即重连（第 \(max(1, reconnectAttempt))/\(RealtimeReconnectPolicy.maxAttempts) 次）…"
+        phase = .connecting
+        openSocket(apiKey: apiKey, engine: activeEngine)
+    }
+
+    /// 识别当前报错或提示是否属于系统权限缺失，供视图展示直达系统设置引导卡片。
+    var missingPermission: VoicePermissionGuidance.MissingPermission? {
+        if case .failed(let msg) = phase, let perm = VoicePermissionGuidance.detect(from: msg) {
+            return perm
+        }
+        if let notice, let perm = VoicePermissionGuidance.detect(from: notice) {
+            return perm
+        }
+        return nil
     }
 
     /// 失败状态下重试:重置后重新走 start()。
@@ -366,7 +491,11 @@ final class RealtimeVoiceController: ObservableObject {
         switch event {
         case .setupComplete:
             phase = .live
-            reconnectBudget = 1     // 成功(重)连上,恢复一次重连额度
+            reconnectBudget = RealtimeReconnectPolicy.maxAttempts
+            reconnectAttempt = 0
+            isReconnecting = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
             if notice?.contains("重连") == true { notice = nil }
             startPipeline()
 
@@ -408,13 +537,27 @@ final class RealtimeVoiceController: ObservableObject {
             guard !userClosing else { return }
             isModelSpeaking = false
             if phase == .live || phase == .connecting {
-                if reconnectBudget > 0, let cfg = activeProviderConfig,
+                let nextAttempt = RealtimeReconnectPolicy.maxAttempts - reconnectBudget + 1
+                if RealtimeReconnectPolicy.isRetryableCloseCode(code),
+                   reconnectBudget > 0,
+                   let delay = RealtimeReconnectPolicy.delaySeconds(forAttempt: nextAttempt),
+                   let cfg = activeProviderConfig,
                    let apiKey = try? KeychainStore.load(id: cfg.id) {
                     reconnectBudget -= 1
-                    notice = "连接断开,正在自动重连…"
+                    reconnectAttempt = nextAttempt
+                    isReconnecting = true
+                    let delayLabel = delay == delay.rounded() ? "\(Int(delay))s" : String(format: "%.1fs", delay)
+                    notice = "网络波动断开，\(delayLabel) 后自动重连（第 \(nextAttempt)/\(RealtimeReconnectPolicy.maxAttempts) 次）…"
                     phase = .connecting
-                    openSocket(apiKey: apiKey, engine: activeEngine)
+                    let engine = activeEngine
+                    reconnectTask?.cancel()
+                    reconnectTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        guard !Task.isCancelled, let self, !self.userClosing, self.phase == .connecting else { return }
+                        self.openSocket(apiKey: apiKey, engine: engine)
+                    }
                 } else {
+                    isReconnecting = false
                     let detail = (reason?.isEmpty == false) ? ":\(reason!)" : ""
                     failFatal("连接已断开(code \(code))\(detail)。原始信息见「设置 ▸ 调试日志」。")
                 }
@@ -470,6 +613,10 @@ final class RealtimeVoiceController: ObservableObject {
 
     private func cleanupTransport() {
         userClosing = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
+        reconnectAttempt = 0
         stopVisionSharing()
         cancelToolTasks()
         session?.close()
@@ -755,6 +902,9 @@ struct RealtimeVoiceView: View {
                 if let notice = controller.notice {
                     eraseView(noticeBar(notice))
                 }
+                if let missingPerm = controller.missingPermission {
+                    eraseView(permissionGuidanceBar(missingPerm))
+                }
                 Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
                 eraseView(captions)
                 eraseView(controls)
@@ -789,6 +939,9 @@ struct RealtimeVoiceView: View {
             if let notice = controller.notice {
                 eraseView(noticeBar(notice))
             }
+            if let missingPerm = controller.missingPermission {
+                eraseView(permissionGuidanceBar(missingPerm))
+            }
             eraseView(captions)
             Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
             eraseView(controls)
@@ -812,6 +965,9 @@ struct RealtimeVoiceView: View {
             }
             if let notice = controller.notice {
                 eraseView(noticeBar(notice))
+            }
+            if let missingPerm = controller.missingPermission {
+                eraseView(permissionGuidanceBar(missingPerm))
             }
             Spacer(minLength: 4)
             Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
@@ -1047,6 +1203,42 @@ struct RealtimeVoiceView: View {
         .background(Color.blue.opacity(0.09))
     }
 
+    private func permissionGuidanceBar(_ permission: VoicePermissionGuidance.MissingPermission) -> some View {
+        let card = HStack(spacing: 10) {
+            Image(systemName: permission == .camera ? "camera.fill" : "mic.slash.fill")
+                .font(.callout.weight(.bold))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(VoicePermissionGuidance.guidanceTitle(for: permission))
+                    .font(.caption.weight(.bold))
+                Text(VoicePermissionGuidance.guidanceDetail(for: permission))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            if let url = VoicePermissionGuidance.settingsURL(for: permission) {
+                Button {
+                    Platform.open(url)
+                } label: {
+                    Text("打开设置")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                        .background(Color.orange, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("kown.realtimeOpenSettings")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        return eraseView(card)
+            .background(Color.orange.opacity(0.12))
+    }
+
     private func noticeBar(_ text: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.bubble.fill")
@@ -1183,8 +1375,13 @@ struct RealtimeVoiceView: View {
         WrappingHStack(horizontalSpacing: 10, verticalSpacing: 8) {
             switch controller.phase {
             case .idle, .connecting:
+                if controller.isReconnecting {
+                    actionButton("立即重连", systemImage: "arrow.clockwise", prominent: true, tint: tint) {
+                        controller.reconnectNow()
+                    }
+                }
                 actionButton("结束", systemImage: "xmark.circle.fill", role: .destructive,
-                             prominent: true, tint: .red) { endAndExit() }
+                             prominent: !controller.isReconnecting, tint: .red) { endAndExit() }
                 actionButton("设置", systemImage: "gearshape") { showSettings = true }
 
             case .live:
@@ -1286,7 +1483,11 @@ struct RealtimeVoiceView: View {
     private var statusTitle: String {
         switch controller.phase {
         case .idle:       return "准备中"
-        case .connecting: return "连接中…"
+        case .connecting:
+            if controller.isReconnecting {
+                return "重连中 (\(controller.reconnectAttempt)/\(RealtimeReconnectPolicy.maxAttempts))…"
+            }
+            return "连接中…"
         case .live:
             if controller.isModelSpeaking { return "对方说话…" }
             return controller.micMuted ? "已静音" : "聆听中…"

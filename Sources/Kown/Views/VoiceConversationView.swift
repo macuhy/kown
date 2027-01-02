@@ -771,9 +771,18 @@ struct VoiceConversationView: View {
             }
 
             switch controller.phase {
-            case .error:
+            case .error(let msg):
+                if let missingPerm = VoicePermissionGuidance.detect(from: msg) {
+                    voicePermissionCard(missingPerm)
+                }
                 controlGroup {
-                    voiceButton("重试", systemImage: "arrow.clockwise", prominent: true, tint: viewModel.currentMode.kownTint) {
+                    if let missingPerm = VoicePermissionGuidance.detect(from: msg),
+                       let url = VoicePermissionGuidance.settingsURL(for: missingPerm) {
+                        voiceButton("打开系统设置", systemImage: "gearshape.fill", prominent: true, tint: .orange) {
+                            Platform.open(url)
+                        }
+                    }
+                    voiceButton("重试", systemImage: "arrow.clockwise", prominent: VoicePermissionGuidance.detect(from: msg) == nil, tint: viewModel.currentMode.kownTint) {
                         controller.start()
                     }
                     voiceButton("退出", systemImage: "xmark", role: .cancel) { close() }
@@ -831,6 +840,29 @@ struct VoiceConversationView: View {
                     voiceButton("退出", systemImage: "xmark") { close() }
                 }
             }
+        }
+    }
+
+    private func voicePermissionCard(_ permission: VoicePermissionGuidance.MissingPermission) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.raised.fill")
+                .font(.callout.weight(.bold))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(VoicePermissionGuidance.guidanceTitle(for: permission))
+                    .font(.caption.weight(.bold))
+                Text(VoicePermissionGuidance.guidanceDetail(for: permission))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
         }
     }
 
