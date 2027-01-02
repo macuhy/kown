@@ -2004,6 +2004,20 @@ enum InlineGlanceBuilder {
         return beforeOK && afterOK
     }
 
+    /// 生成「针对本轮速览分歧一键定向追问」的结构化提示词（纯函数，便于测试与复盘）。
+    nonisolated static func disagreementFollowUpPrompt(for data: InlineGlanceData, anonymous: Bool = false) -> String {
+        var lines: [String] = []
+        lines.append("针对原问题「\(data.prompt)」，各模型刚刚出现分歧（\(data.headline(anonymous: anonymous))，\(data.divergenceTopic)）：")
+        lines.append("")
+        for cell in data.cells {
+            let role = cell.isMinority ? "异议" : "主流"
+            lines.append("- \(cell.displayLabel(anonymous: anonymous))（\(role)·\(cell.verdictWord)）：\(cell.rationale)")
+        }
+        lines.append("")
+        lines.append("请围绕核心分歧点逐一核查事实依据与适用边界，并给出最稳妥的最终结论。")
+        return lines.joined(separator: "\n")
+    }
+
     private nonisolated static func isMostlyASCII(_ text: String) -> Bool {
         let nonSpace = text.filter { !$0.isWhitespace }
         guard !nonSpace.isEmpty else { return false }
@@ -2097,6 +2111,7 @@ struct InlineGlanceCardView: View {
     var onAskAgain: () -> Void
     var onSharePoster: () -> Void
     var onOpenSocialStudio: (() -> Void)? = nil
+    var onFollowUpDivergence: (() -> Void)? = nil
     var onEditTurn: (() -> Void)? = nil
     var onFoldTurn: (() -> Void)? = nil
 
@@ -2364,6 +2379,25 @@ struct InlineGlanceCardView: View {
 
     private var bannerControls: some View {
         HStack(spacing: isCompact ? 6 : 8) {
+            if data.hasDisagreement, let onFollowUpDivergence {
+                Button {
+                    onFollowUpDivergence()
+                } label: {
+                    Label("追问分歧", systemImage: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(bannerInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(bannerInk.opacity(0.14), in: Capsule())
+                        .frame(minHeight: TapTarget.chipHeight ?? 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FooterChipButtonStyle())
+                .help("围绕本轮核心分歧一键填入定向追问")
+                .accessibilityLabel("针对本轮核心分歧一键定向追问")
+                .accessibilityIdentifier("kown.glance.followUpDivergence")
+            }
+
             Button {
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
                     useAnonymousNames.toggle()

@@ -130,6 +130,13 @@ struct CouncilTurnsView: View {
                     onOpenSocialStudio: {
                         openSocialStudio(SocialStudioTurnRequest(conversation: conversation, targetTurn: turn))
                     },
+                    onFollowUpDivergence: glanceData.hasDisagreement ? {
+                        let followUp = InlineGlanceBuilder.disagreementFollowUpPrompt(
+                            for: glanceData,
+                            anonymous: glanceAnonymousNames
+                        )
+                        viewModel.prefillFollowUpPrompt(followUp)
+                    } : nil,
                     onEditTurn: onEditTurn.map { f in { f(turn.id) } },
                     onFoldTurn: {
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {

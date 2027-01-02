@@ -612,6 +612,8 @@ private struct LiveDirectTurnRow: View {
     let usesCompactChatLayout: Bool
     let fullColumnWidth: Bool
 
+    @State private var selectedSectionID: Int? = nil
+
     private var isStreaming: Bool {
         if case .streaming = state.phase { return true }
         return false
@@ -676,6 +678,8 @@ private struct DirectAssistantBubbleView: View {
     let usesCompactChatLayout: Bool
     let fullColumnWidth: Bool
 
+    @State private var selectedSectionID: Int? = nil
+
     private var inlineAvatar: Bool {
         DirectTurnsView.usesInlineCompactAvatar(usesCompactChatLayout: usesCompactChatLayout) || fullColumnWidth
     }
@@ -735,20 +739,29 @@ private struct DirectAssistantBubbleView: View {
                 ReasoningDisclosure(reasoning: reasoning, streaming: streaming, tint: accentColor)
             }
             if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                ResponseErrorDiagnosisCard(
+                    errorMessage: error,
+                    tint: accentColor
+                )
             } else if text.isEmpty {
                 Text(streaming ? "正在思考..." : "(空响应)")
                     .font(.body)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                MarkdownText(text: streaming ? text : citationLinkified(text, sources: sources, knowledgeSources: knowledgeSources),
+                let sections = !streaming && LongAnswerSectionExtractor.shouldShowOutline(for: text)
+                    ? LongAnswerSectionExtractor.extractSections(from: text)
+                    : []
+                let activeSection = selectedSectionID.flatMap { id in sections.first(where: { $0.id == id }) }
+                let shownText = activeSection?.body ?? text
+                if sections.count >= 2 {
+                    LongAnswerSectionOutlineBar(
+                        sections: sections,
+                        selectedSectionID: $selectedSectionID,
+                        tint: accentColor
+                    )
+                }
+                MarkdownText(text: streaming ? shownText : citationLinkified(shownText, sources: sources, knowledgeSources: knowledgeSources),
                              streaming: streaming)
                     .knowledgeCitationHost(streaming ? [] : knowledgeSources)
                     .frame(maxWidth: .infinity, alignment: .leading)

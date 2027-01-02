@@ -1438,6 +1438,364 @@ struct PromptBubble: View {
     }
 }
 
+/// 长回答章节折叠导览解析器：提取 Markdown 标题章节（跳过代码围栏），
+/// 供多模型历史卡片与 Direct 长回答提供可折叠章节目录与单章聚焦阅读。
+enum LongAnswerSectionExtractor {
+    struct Section: Identifiable, Equatable, Sendable {
+        let id: Int
+        let level: Int
+        let title: String
+        let body: String
+
+        var charCount: Int { body.count }
+    }
+
+    /// 触发章节导览条的最小回答字符数（需同时含 ≥ 2 个 Markdown 标题）。
+    nonisolated static let minimumCharsForOutline = 900
+
+    nonisolated static func shouldShowOutline(for markdown: String) -> Bool {
+        guard markdown.count >= minimumCharsForOutline else { return false }
+        return extractSections(from: markdown).count >= 2
+    }
+
+    /// 扫描 Markdown 文本中的 `#`–`####` 章节（严格跳过 ` ``` ` / `~~~` 代码围栏）。
+    nonisolated static func extractSections(from markdown: String) -> [Section] {
+        let lines = markdown.components(separatedBy: .newlines)
+        var sections: [Section] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 3
+
+        var currentTitle: String? = nil
+        var currentLevel = 2
+        var currentLines: [String] = []
+
+        func flushSection() {
+            guard let title = currentTitle else { return }
+            let body = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            sections.append(
+                Section(
+                    id: sections.count,
+                    level: currentLevel,
+                    title: title,
+                    body: body
+                )
+            )
+            currentTitle = nil
+            currentLines = []
+        }
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if !inFence {
+                if let first = trimmed.first, first == "`" || first == "~" {
+                    let count = trimmed.prefix(while: { $0 == first }).count
+                    if count >= 3 {
+                        inFence = true
+                        fenceChar = first
+                        fenceLen = count
+                        if currentTitle != nil { currentLines.append(rawLine) }
+                        continue
+                    }
+                }
+            } else {
+                let count = trimmed.prefix(while: { $0 == fenceChar }).count
+                if count >= fenceLen && trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty {
+                    inFence = false
+                }
+                if currentTitle != nil { currentLines.append(rawLine) }
+                continue
+            }
+
+            if !inFence, let heading = parseHeading(trimmed) {
+                flushSection()
+                currentTitle = heading.title
+                currentLevel = heading.level
+                currentLines = [rawLine]
+                continue
+            }
+
+            if currentTitle != nil {
+                currentLines.append(rawLine)
+            }
+        }
+        flushSection()
+        return sections
+    }
+
+    private nonisolated static func parseHeading(_ trimmed: String) -> (level: Int, title: String)? {
+        guard trimmed.hasPrefix("#") else { return nil }
+        let hashes = trimmed.prefix(while: { $0 == "#" }).count
+        guard hashes >= 1, hashes <= 4 else { return nil }
+        let rest = trimmed.dropFirst(hashes)
+        guard rest.first == " " || rest.first == "\t" else { return nil }
+        var title = String(rest).trimmingCharacters(in: .whitespaces)
+        while title.hasSuffix("#") { title.removeLast() }
+        title = title
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        return (hashes, title)
+    }
+}
+
+/// 长回答章节折叠导览条：支持展开章节目录、点选聚焦单章阅读与一键复制当前章节。
+struct LongAnswerSectionOutlineBar: View {
+    let sections: [LongAnswerSectionExtractor.Section]
+    @Binding var selectedSectionID: Int?
+    let tint: Color
+
+    @State private var isExpanded = false
+    @State private var copiedSectionID: Int? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "list.bullet.indent")
+                            .font(.caption2.weight(.bold))
+                        Text("章节导览 · \(sections.count) 节")
+                            .font(.caption2.weight(.bold))
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: TapTarget.chipHeight)
+                    .background(tint.opacity(0.11), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "收起章节导览" : "展开章节导览，共 \(sections.count) 节")
+
+                if let activeID = selectedSectionID, let active = sections.first(where: { $0.id == activeID }) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { selectedSectionID = nil }
+                    } label: {
+                        Label("显示全文", systemImage: "doc.plaintext")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .frame(minHeight: TapTarget.chipHeight)
+                            .background(Color.secondary.opacity(0.11), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        Platform.copyText(active.body)
+                        withAnimation(.easeInOut(duration: 0.14)) { copiedSectionID = active.id }
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.2))
+                            if copiedSectionID == active.id { copiedSectionID = nil }
+                        }
+                    } label: {
+                        Label(
+                            copiedSectionID == active.id ? "已复制本节" : "复制本节",
+                            systemImage: copiedSectionID == active.id ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copiedSectionID == active.id ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Spacer(minLength: 0)
+                }
+            }
+
+            if isExpanded {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) { selectedSectionID = nil }
+                        } label: {
+                            Text("全部章节")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(selectedSectionID == nil ? Color.white : tint)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .frame(minHeight: TapTarget.chipHeight)
+                                .background(selectedSectionID == nil ? tint : tint.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(sections) { sec in
+                            let isSelected = selectedSectionID == sec.id
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    selectedSectionID = isSelected ? nil : sec.id
+                                }
+                            } label: {
+                                Text("\(sec.id + 1). \(sec.title)")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected ? Color.white : .primary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .frame(minHeight: TapTarget.chipHeight)
+                                    .background(isSelected ? tint : Color.secondary.opacity(0.10), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 统一的单模型异常诊断与原地恢复卡片（Council / Compare / Debate / Tournament / Structured / Relay / Direct 共用）：
+/// 自动复用 `ResponseCardMetrics.diagnoseError` 提供分类诊断标题、HTTP 状态码、排查建议、折叠原始详情、复制与原地重试。
+struct ResponseErrorDiagnosisCard: View {
+    let errorMessage: String
+    var tint: Color = .accentColor
+    var onRetry: (() -> Void)? = nil
+    var isRetrying: Bool = false
+
+    @State private var showRawDetail = false
+    @State private var copiedError = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isDark: Bool { colorScheme == .dark }
+
+    var body: some View {
+        let diagnosis = ResponseCardMetrics.diagnoseError(errorMessage)
+        let tone: Color = diagnosis.isWarningLevel ? .orange : .red
+        let isLongRaw = errorMessage.count > 120
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: diagnosis.symbol)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(tone)
+                    .frame(width: 26, height: 26)
+                    .background(tone.opacity(isDark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(diagnosis.title)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(tone)
+                            .lineLimit(2)
+                        if let status = diagnosis.httpStatus {
+                            Text("HTTP \(status)")
+                                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(tone)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(tone.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(diagnosis.recoveryHint)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                if let onRetry {
+                    Button(action: onRetry) {
+                        HStack(spacing: 4) {
+                            if isRetrying {
+                                ProgressView().controlSize(.small)
+                                Text("重试中")
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                Text("原地重试")
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: TapTarget.chipHeight)
+                        .background(tint.opacity(0.15), in: Capsule())
+                        .overlay { Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 1) }
+                        .foregroundStyle(tint)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(FooterChipButtonStyle())
+                    .disabled(isRetrying)
+                    .accessibilityLabel(isRetrying ? "正在重试" : "原地重试该模型")
+                }
+            }
+
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "lightbulb.min")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tone)
+                    .padding(.top, 1)
+                Text(diagnosis.suggestion)
+                    .font(.caption)
+                    .foregroundStyle(.primary.opacity(isDark ? 0.88 : 0.80))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tone.opacity(isDark ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 8) {
+                if isLongRaw {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { showRawDetail.toggle() }
+                    } label: {
+                        Label(showRawDetail ? "收起原始错误" : "查看原始错误", systemImage: showRawDetail ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("错误详情")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    Platform.copyText(errorMessage)
+                    withAnimation(.easeInOut(duration: 0.15)) { copiedError = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.4))
+                        withAnimation(.easeInOut(duration: 0.15)) { copiedError = false }
+                    }
+                } label: {
+                    Label(copiedError ? "已复制" : "复制详情", systemImage: copiedError ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copiedError ? .green : tone)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((copiedError ? Color.green : tone).opacity(0.11), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !isLongRaw || showRawDetail {
+                Text(errorMessage)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.primary.opacity(isDark ? 0.82 : 0.76))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.platformTextBackground.opacity(isDark ? 0.36 : 0.62), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(tone.opacity(isDark ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(tone.opacity(isDark ? 0.28 : 0.20), lineWidth: 1)
+        }
+    }
+}
+
 /// 历史回答卡片（已落盘文本，纯展示）
 struct HistoricalResponseCard: View {
     let config: ProviderConfig
@@ -1464,6 +1822,7 @@ struct HistoricalResponseCard: View {
     @State private var imageCopied = false
     @State private var expanded = false
     @State private var bodyCollapsed = false
+    @State private var selectedSectionID: Int? = nil
     @State private var showDeliverableStudio = false
     @Environment(\.horizontalSizeClass) private var hSizeClass
     /// 对话列实测宽度。窄聊天列里历史回答卡走紧凑间距。
@@ -1683,50 +2042,12 @@ struct HistoricalResponseCard: View {
     @ViewBuilder
     private var body_: some View {
         if let error {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Label("请求失败", systemImage: "exclamationmark.triangle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.red)
-                    Spacer()
-                    if let onRetry {
-                        Button {
-                            onRetry()
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isRetrying {
-                                    ProgressView().controlSize(.small)
-                                    Text("重试中")
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                    Text("重试")
-                                }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .frame(minHeight: TapTarget.chipHeight)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 1))
-                            .foregroundStyle(Color.accentColor)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(FooterChipButtonStyle())
-                        .disabled(isRetrying)
-                    }
-                }
-                Text(error)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-            }
-            .padding(12)
-            .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.red.opacity(0.18), lineWidth: 1)
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            ResponseErrorDiagnosisCard(
+                errorMessage: error,
+                tint: accentColor,
+                onRetry: onRetry,
+                isRetrying: isRetrying
+            )
         } else if text.isEmpty {
             Label("(空响应)", systemImage: "text.bubble")
                 .font(.system(.body, design: .rounded).weight(.medium))
@@ -1736,21 +2057,35 @@ struct HistoricalResponseCard: View {
         } else {
             let displayCount = text.count
             let isLong = displayCount > Self.collapseThreshold
+            let sections = LongAnswerSectionExtractor.shouldShowOutline(for: text)
+                ? LongAnswerSectionExtractor.extractSections(from: text)
+                : []
+            let activeSection = selectedSectionID.flatMap { id in sections.first(where: { $0.id == id }) }
+            let shownBodyText = activeSection?.body ?? text
+            let isFolded = isLong && !expanded && activeSection == nil
+
             VStack(alignment: .leading, spacing: 8) {
-                MarkdownText(text: citationLinkified(text, sources: sources, knowledgeSources: knowledgeSources))
+                if sections.count >= 2 {
+                    LongAnswerSectionOutlineBar(
+                        sections: sections,
+                        selectedSectionID: $selectedSectionID,
+                        tint: accentColor
+                    )
+                }
+                MarkdownText(text: citationLinkified(shownBodyText, sources: sources, knowledgeSources: knowledgeSources))
                     .knowledgeCitationHost(knowledgeSources)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(maxHeight: (isLong && !expanded) ? LongAnswerFoldPolicy.collapsedMaxHeight : nil, alignment: .top)
+                    .frame(maxHeight: isFolded ? LongAnswerFoldPolicy.collapsedMaxHeight : nil, alignment: .top)
                     .clipped()
                     .overlay(alignment: .bottom) {
-                        if isLong && !expanded {
+                        if isFolded {
                             LinearGradient(colors: [.clear, Color.platformControlBackground],
                                            startPoint: .top, endPoint: .bottom)
                                 .frame(height: 48)
                                 .allowsHitTesting(false)
                         }
                     }
-                if isLong {
+                if isLong && activeSection == nil {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
                     } label: {
@@ -2999,36 +3334,12 @@ struct ChairSummaryCard: View {
     @ViewBuilder
     private var content: some View {
         if let error {
-            HStack(alignment: .top, spacing: 10) {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let onRetry {
-                    Button {
-                        onRetry()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isRetrying {
-                                ProgressView().controlSize(.small)
-                                Text("重试中")
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                Text("重试")
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(role.tint.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(role.tint.opacity(0.40), lineWidth: 1))
-                        .foregroundStyle(role.tint)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isRetrying)
-                }
-            }
+            ResponseErrorDiagnosisCard(
+                errorMessage: error,
+                tint: role.tint,
+                onRetry: onRetry,
+                isRetrying: isRetrying
+            )
         } else if let liveText, !liveText.isEmpty {
             MarkdownText(text: liveText, streaming: isStreaming)
         } else if isStreaming {

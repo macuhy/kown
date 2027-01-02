@@ -192,6 +192,8 @@ enum ResponseCardMetrics {
         let symbol: String
         let httpStatus: Int?
         let isWarningLevel: Bool
+        var isRetryable: Bool = true
+        var recoveryHint: String = "可原地重试"
     }
 
     /// 将原始请求错误归类为面向用户的友好诊断信息与排查建议。
@@ -205,7 +207,9 @@ enum ResponseCardMetrics {
                     suggestion: "请检查 API Key 是否有效、未过期，或当前账号是否具备该模型访问权限。",
                     symbol: "key.slash.fill",
                     httpStatus: status,
-                    isWarningLevel: false
+                    isWarningLevel: false,
+                    isRetryable: false,
+                    recoveryHint: "需检查 Key / 权限"
                 )
             case 404:
                 return ErrorDiagnosis(
@@ -213,7 +217,9 @@ enum ResponseCardMetrics {
                     suggestion: "请核对模型 ID 拼写是否正确，以及 Base URL 路径配置是否匹配服务商要求。",
                     symbol: "questionmark.app.dashed",
                     httpStatus: status,
-                    isWarningLevel: true
+                    isWarningLevel: true,
+                    isRetryable: false,
+                    recoveryHint: "需核对模型 ID"
                 )
             case 429:
                 return ErrorDiagnosis(
@@ -221,7 +227,9 @@ enum ResponseCardMetrics {
                     suggestion: "当前请求频率过高或账户额度不足，建议稍后重试或切换其他模型。",
                     symbol: "gauge.with.dots.needle.100percent",
                     httpStatus: status,
-                    isWarningLevel: true
+                    isWarningLevel: true,
+                    isRetryable: true,
+                    recoveryHint: "稍后可原地重试"
                 )
             case 400, 422:
                 return ErrorDiagnosis(
@@ -229,7 +237,9 @@ enum ResponseCardMetrics {
                     suggestion: "可能是输入超出上下文限制，或该模型暂不支持当前附加参数与附件类型。",
                     symbol: "exclamationmark.circle.fill",
                     httpStatus: status,
-                    isWarningLevel: true
+                    isWarningLevel: true,
+                    isRetryable: false,
+                    recoveryHint: "建议精简输入或换模型"
                 )
             case 500...599:
                 return ErrorDiagnosis(
@@ -237,7 +247,9 @@ enum ResponseCardMetrics {
                     suggestion: "模型服务商返回了服务端错误，通常等待片刻后重新发送即可恢复。",
                     symbol: "server.rack",
                     httpStatus: status,
-                    isWarningLevel: false
+                    isWarningLevel: false,
+                    isRetryable: true,
+                    recoveryHint: "上游抖动 · 可重试"
                 )
             default:
                 break
@@ -251,7 +263,9 @@ enum ResponseCardMetrics {
                 suggestion: "网络连接较慢或模型排队时间过长，可检查代理配置后重试。",
                 symbol: "clock.badge.exclamationmark",
                 httpStatus: status,
-                isWarningLevel: true
+                isWarningLevel: true,
+                isRetryable: true,
+                recoveryHint: "可立即重试"
             )
         }
         if lower.contains("offline")
@@ -266,7 +280,9 @@ enum ResponseCardMetrics {
                 suggestion: "无法连接到目标接口，请检查本机网络、代理或防火墙设置。",
                 symbol: "wifi.exclamationmark",
                 httpStatus: status,
-                isWarningLevel: true
+                isWarningLevel: true,
+                isRetryable: true,
+                recoveryHint: "检查网络后重试"
             )
         }
         if lower.contains("context")
@@ -280,7 +296,9 @@ enum ResponseCardMetrics {
                 suggestion: "本轮输入或历史消息超过模型窗口上限，建议精简内容或开启新会话。",
                 symbol: "doc.text.magnifyingglass",
                 httpStatus: status,
-                isWarningLevel: true
+                isWarningLevel: true,
+                isRetryable: false,
+                recoveryHint: "建议精简上下文"
             )
         }
         if lower.contains("cancel") || message.contains("取消") {
@@ -289,7 +307,9 @@ enum ResponseCardMetrics {
                 suggestion: "本次请求已被提前停止，可随时再次发送。",
                 symbol: "stop.circle.fill",
                 httpStatus: status,
-                isWarningLevel: true
+                isWarningLevel: true,
+                isRetryable: true,
+                recoveryHint: "可重新发送"
             )
         }
 
@@ -298,7 +318,9 @@ enum ResponseCardMetrics {
             suggestion: "可查看下方接口返回详情排查配置，或切换到其他模型继续对话。",
             symbol: "exclamationmark.triangle.fill",
             httpStatus: status,
-            isWarningLevel: false
+            isWarningLevel: false,
+            isRetryable: true,
+            recoveryHint: "可重试或换模型"
         )
     }
 }

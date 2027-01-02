@@ -335,13 +335,10 @@ struct TournamentTurnsView: View {
             )
 
             if let err = match.error, !err.isEmpty {
-                Label("裁判调用失败：\(err)", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                ResponseErrorDiagnosisCard(
+                    errorMessage: err,
+                    tint: accent
+                )
             } else if !match.rationale.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
                     Capsule()
