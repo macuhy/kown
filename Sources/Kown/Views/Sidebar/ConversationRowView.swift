@@ -136,6 +136,7 @@ struct ConversationRowView: View {
         .padding(.trailing, 10)
         .padding(.vertical, rowVerticalPadding)
         .frame(minHeight: minimumRowHeight)
+        .kownEraseToAnyView()
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: rowCorner, style: .continuous)
@@ -164,17 +165,38 @@ struct ConversationRowView: View {
                 )
         )
         .shadow(color: modeColor.opacity(isSelected ? 0.14 : (isStreaming ? 0.09 : 0.025)), radius: isSelected ? 14 : 7, x: 0, y: isSelected ? 7 : 4)
+        .kownEraseToAnyView()
         // 整行可点 = 选中（重命名状态下不响应，避免点 TextField 退出 rename）
         .contentShape(RoundedRectangle(cornerRadius: rowCorner, style: .continuous))
         .onTapGesture {
             if !isRenaming && !inTrash { onSelect() }
         }
         .contextMenu { rowActionItems }
+        .accessibilityLabel(
+            ConversationRowAccessibility.summaryLabel(
+                title: displayTitle,
+                modeLabel: modeLabel,
+                pinned: conversation.pinned,
+                isStreaming: isStreaming,
+                turnCount: conversation.turns.count,
+                tags: conversation.tags,
+                inTrash: inTrash
+            )
+        )
+        .accessibilityValue(
+            ConversationRowAccessibility.statusValue(
+                isSelected: isSelected,
+                isStreaming: isStreaming,
+                inTrash: inTrash
+            )
+        )
+        .kownEraseToAnyView()
         .accessibilityHint(inTrash ? "打开更多操作可恢复或永久删除" : "点按打开会话，更多操作里可置顶、重命名或移动")
         .confirmationDialog("永久删除「\(displayTitle)」?此操作不可恢复。", isPresented: $confirmPurge) {
             Button("永久删除", role: .destructive) { onPurge() }
             Button("取消", role: .cancel) { }
         }
+        .kownEraseToAnyView()
     }
 
     private var rowActionsMenu: some View {
@@ -441,5 +463,36 @@ enum ConversationRowPresentationPolicy {
 
     static func showsTurnCountBadge(isWideSidebar: Bool, turnCount: Int) -> Bool {
         isWideSidebar && turnCount > 0
+    }
+}
+
+/// 会话卡片 VoiceOver 无障碍摘要构造器（纯函数，避免朗读碎裂）。
+enum ConversationRowAccessibility {
+    static func summaryLabel(
+        title: String,
+        modeLabel: String,
+        pinned: Bool,
+        isStreaming: Bool,
+        turnCount: Int,
+        tags: [String],
+        inTrash: Bool
+    ) -> String {
+        var parts: [String] = []
+        if inTrash { parts.append("回收站会话") }
+        if pinned && !inTrash { parts.append("已置顶") }
+        parts.append(title)
+        parts.append("\(modeLabel)模式")
+        if turnCount > 0 { parts.append("\(turnCount) 轮") }
+        if !tags.isEmpty { parts.append("标签 " + tags.prefix(3).joined(separator: "、")) }
+        if isStreaming && !inTrash { parts.append("正在生成回答") }
+        return parts.joined(separator: "，")
+    }
+
+    static func statusValue(isSelected: Bool, isStreaming: Bool, inTrash: Bool) -> String {
+        if inTrash { return "已删除" }
+        if isSelected && isStreaming { return "当前会话，生成中" }
+        if isSelected { return "当前会话" }
+        if isStreaming { return "后台生成中" }
+        return ""
     }
 }
