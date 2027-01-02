@@ -66,6 +66,84 @@ enum TeleprompterTheme: String, Codable, CaseIterable, Identifiable, Hashable, S
     }
 }
 
+/// 提词器分段高度与滚速同步引擎（纯函数，可直接单测）：
+/// 按每条分镜的实际测量高度（未测量时按等效中文视觉宽度与字号精确估算）做分段线性插值，
+/// 彻底消除长短分镜混排时的滚动漂移，让当前正在念的句子始终稳停在黄金视线聚焦带内。
+enum TeleprompterScrollEngine {
+    /// 当几何高度尚未回传时的保底高度估算（精确考虑每条分镜台词实际长度与行距）。
+    static func estimatedShotHeight(
+        shot: ShortVideoShot,
+        fontSize: CGFloat,
+        containerWidth: CGFloat
+    ) -> CGFloat {
+        let usableWidth = max(180, containerWidth - 52)
+        let charsPerLine = max(5.0, Double(usableWidth / max(18, fontSize * 1.04)))
+        let visualChars = max(1.0, SpeechDurationEstimator.visualChineseWidth(of: shot.spokenLine))
+        let estimatedLines = max(1, Int(ceil(visualChars / charsPerLine)))
+        let lineHeight = fontSize * 1.25 + max(8, fontSize * 0.25)
+        let badgeHeaderHeight: CGFloat = 24
+        return badgeHeaderHeight + CGFloat(estimatedLines) * lineHeight
+    }
+
+    /// 计算当前播放时刻 `elapsedSeconds` 对应的滚动容器 `offsetY`，使活跃句精准落入 `focusAnchorY`。
+    static func scrollOffsetY(
+        shots: [ShortVideoShot],
+        measuredHeights: [Int: CGFloat],
+        elapsedSeconds: Double,
+        fontSize: CGFloat,
+        containerWidth: CGFloat,
+        focusAnchorY: CGFloat,
+        shotSpacing: CGFloat = 26
+    ) -> CGFloat {
+        guard !shots.isEmpty else { return focusAnchorY }
+
+        var blockHeights: [CGFloat] = []
+        blockHeights.reserveCapacity(shots.count)
+        var cumulativeTops: [CGFloat] = []
+        cumulativeTops.reserveCapacity(shots.count)
+
+        var cursorY: CGFloat = 0
+        for (idx, shot) in shots.enumerated() {
+            let h = measuredHeights[idx]
+                ?? estimatedShotHeight(shot: shot, fontSize: fontSize, containerWidth: containerWidth)
+            cumulativeTops.append(cursorY)
+            blockHeights.append(max(32, h))
+            cursorY += max(32, h) + shotSpacing
+        }
+
+        let t = max(0, elapsedSeconds)
+        // 找到当前时间所处的分镜或停顿气口区间
+        var activeIdx = shots.count - 1
+        var intraFraction: CGFloat = 1.0
+        for (idx, shot) in shots.enumerated() {
+            if t <= shot.startSeconds {
+                activeIdx = idx
+                intraFraction = 0
+                break
+            } else if t <= shot.endSeconds {
+                activeIdx = idx
+                let span = max(0.05, shot.endSeconds - shot.startSeconds)
+                intraFraction = CGFloat(min(1.0, max(0.0, (t - shot.startSeconds) / span)))
+                break
+            } else if idx + 1 < shots.count && t < shots[idx + 1].startSeconds {
+                // 处于两镜之间的自然气口停顿：平滑过渡到下一镜开头（取 0.85 处停顿缓冲）
+                activeIdx = idx
+                let gap = max(0.05, shots[idx + 1].startSeconds - shot.endSeconds)
+                let gapProgress = CGFloat(min(1.0, max(0.0, (t - shot.endSeconds) / gap)))
+                let yFrom = cumulativeTops[idx] + blockHeights[idx] * 0.82
+                let yTo = cumulativeTops[idx + 1]
+                let interpolated = yFrom + (yTo - yFrom) * gapProgress
+                return focusAnchorY - interpolated
+            }
+        }
+
+        // 在当前分镜内部按 0...0.82 的有效行区平滑推进，留出尾部视觉缓冲
+        let shotScrollSpan = max(0, blockHeights[activeIdx] - fontSize * 1.4)
+        let targetY = cumulativeTops[activeIdx] + shotScrollSpan * intraFraction
+        return focusAnchorY - targetY
+    }
+}
+
 /// 专业提词器参数配置（无级 WPM 滚速、大字号、水平镜像翻转、黄金视线聚焦带）。
 struct TeleprompterSettings: Codable, Equatable, Hashable, Sendable {
     static let wpmRange: ClosedRange<Double> = 100...340
@@ -374,8 +452,9 @@ struct ShortVideoTeleprompterView: View {
     @State private var showSubtitlePreview = false
     @State private var showPublishPack = false
 
-    // 提词器滚动帧时间锚点与倒计时任务
+    // 提词器滚动帧时间锚点、分镜真实高度缓存与倒计时任务
     @State private var lastTickDate: Date?
+    @State private var measuredShotHeights: [Int: CGFloat] = [:]
     @State private var countdownTask: Task<Void, Never>?
     @State private var refineTask: Task<Void, Never>?
 
@@ -1314,7 +1393,7 @@ struct ShortVideoTeleprompterView: View {
                 containerOriginInWindow: proxy.frame(in: .global).minY,
                 windowMidline: DuoInterpreterSessionState.windowMidline(viewport: viewportMetrics)
             )
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !playback.isPlaying)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !playback.isPlaying)) { timeline in
                 teleprompterStageBody(layout: layout)
                     .onChange(of: timeline.date) { _, newDate in
                         handleTimelineTick(newDate)
@@ -1472,29 +1551,36 @@ struct ShortVideoTeleprompterView: View {
     }
 
     private func teleprompterScrollingText(activeIndex: Int) -> AnyView {
-        let total = max(1.0, project.totalDurationSeconds)
-        let progress = playback.progress(totalDuration: total)
-
         return GeometryReader { geo in
-            // 随时间轴平滑向上推进滚动偏移，让当前句稳稳停在黄金视线聚焦带内
-            let estimatedTrackHeight = CGFloat(max(1, project.shots.count)) * (settings.fontSize * 3.6 + 44)
             let focusAnchorY = max(36, geo.size.height * settings.focusBandRatio)
-            let offsetY = focusAnchorY - CGFloat(progress) * max(0, estimatedTrackHeight - settings.fontSize * 2.5)
+            let offsetY = TeleprompterScrollEngine.scrollOffsetY(
+                shots: project.shots,
+                measuredHeights: measuredShotHeights,
+                elapsedSeconds: playback.elapsedSeconds,
+                fontSize: settings.fontSize,
+                containerWidth: geo.size.width,
+                focusAnchorY: focusAnchorY,
+                shotSpacing: 26
+            )
 
             VStack(alignment: .leading, spacing: 26) {
                 ForEach(project.shots.indices, id: \.self) { idx in
-                    teleprompterShotBlock(shot: project.shots[idx], isActive: idx == activeIndex)
+                    teleprompterShotBlock(
+                        shotIndex: idx,
+                        shot: project.shots[idx],
+                        isActive: idx == activeIndex
+                    )
                 }
                 Spacer(minLength: geo.size.height * 0.6)
             }
             .padding(.horizontal, 26)
             .offset(y: offsetY)
-            .animation(.linear(duration: 0.08), value: offsetY)
+            .animation(playback.isPlaying ? nil : .easeOut(duration: 0.22), value: offsetY)
         }
         .kownEraseToAnyView()
     }
 
-    private func teleprompterShotBlock(shot: ShortVideoShot, isActive: Bool) -> AnyView {
+    private func teleprompterShotBlock(shotIndex: Int, shot: ShortVideoShot, isActive: Bool) -> AnyView {
         let textColor = isActive
             ? settings.theme.activeTextColor
             : settings.theme.activeTextColor.opacity(0.42)
@@ -1524,6 +1610,14 @@ struct ShortVideoTeleprompterView: View {
             spokenText
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            guard newHeight > 10 else { return }
+            if abs((measuredShotHeights[shotIndex] ?? 0) - newHeight) > 1.5 {
+                measuredShotHeights[shotIndex] = newHeight
+            }
+        }
         .kownEraseToAnyView()
     }
 

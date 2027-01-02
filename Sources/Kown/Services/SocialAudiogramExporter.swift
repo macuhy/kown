@@ -120,33 +120,106 @@ struct SocialAudiogramConfig: Equatable, Sendable {
         aspectRatio.pixelSize(shortEdge: resolution.shortEdgePixels)
     }
 
-    /// 将当前金句或播客逐句台本整理为视频时间轴字幕。
+    /// 将当前金句或播客逐句台本整理为严格单调、零重叠、边界对齐的视频时间轴字幕；
+    /// 当单段长金句无自定义字幕且视频时长充足时，自动按自然呼吸短句权重切分同步字幕，避免静态刷屏。
     func resolvedSubtitles(for totalDuration: Double) -> [SocialAudiogramSubtitleSegment] {
         let validDuration = max(0.5, totalDuration)
         if !subtitles.isEmpty {
-            return subtitles.sorted { $0.startTime < $1.startTime }
+            let sorted = subtitles.sorted { lhs, rhs in
+                if lhs.startTime == rhs.startTime { return lhs.endTime < rhs.endTime }
+                return lhs.startTime < rhs.startTime
+            }
+            var normalized: [SocialAudiogramSubtitleSegment] = []
+            var cursor: TimeInterval = 0
+            for raw in sorted {
+                let cleanText = SocialTextSanitizer.cleanInlineForCard(raw.text)
+                guard !cleanText.isEmpty else { continue }
+                let clampedStart = min(validDuration, max(cursor, raw.startTime))
+                let rawEnd = min(validDuration, max(clampedStart, raw.endTime))
+                guard rawEnd - clampedStart >= 0.08 else { continue }
+                normalized.append(
+                    SocialAudiogramSubtitleSegment(
+                        id: raw.id,
+                        speaker: raw.speaker,
+                        text: cleanText,
+                        startTime: clampedStart,
+                        endTime: rawEnd
+                    )
+                )
+                cursor = rawEnd
+            }
+            if !normalized.isEmpty {
+                return normalized
+            }
         }
         if let pair = contrastingPair, style == .dualAIDialogue {
-            let mid = validDuration * 0.5
+            let leftText = SocialTextSanitizer.cleanInlineForCard(pair.leftQuote.text)
+            let rightText = SocialTextSanitizer.cleanInlineForCard(pair.rightQuote.text)
+            let leftWeight = max(1.0, SpeechDurationEstimator.visualChineseWidth(of: leftText))
+            let rightWeight = max(1.0, SpeechDurationEstimator.visualChineseWidth(of: rightText))
+            let splitRatio = min(0.65, max(0.35, leftWeight / (leftWeight + rightWeight)))
+            let mid = validDuration * splitRatio
             return [
                 SocialAudiogramSubtitleSegment(
                     speaker: pair.leftQuote.speaker,
-                    text: pair.leftQuote.text,
+                    text: leftText,
                     startTime: 0,
                     endTime: mid
                 ),
                 SocialAudiogramSubtitleSegment(
                     speaker: pair.rightQuote.speaker,
-                    text: pair.rightQuote.text,
+                    text: rightText,
                     startTime: mid,
                     endTime: validDuration
                 )
             ]
         }
+
+        let cleanedQuote = SocialTextSanitizer.cleanInlineForCard(quote.text)
+        let visualWidth = SpeechDurationEstimator.visualChineseWidth(of: cleanedQuote)
+        if visualWidth > 26.0, validDuration >= 2.4 {
+            let phrases = ShortVideoScriptService.splitIntoBreathPhrases(
+                cleanedQuote,
+                options: ShortVideoSubtitleOptions(
+                    maxChineseCharsPerLine: 22,
+                    stripTrailingSoftPunctuation: false,
+                    minimumCueDuration: 0.6
+                )
+            )
+            if phrases.count >= 2 {
+                let weights = phrases.map { max(1.0, SpeechDurationEstimator.visualChineseWidth(of: $0)) }
+                let totalWeight = weights.reduce(0, +)
+                var segments: [SocialAudiogramSubtitleSegment] = []
+                var cursor: TimeInterval = 0
+                for (idx, phrase) in phrases.enumerated() {
+                    let end: TimeInterval
+                    if idx == phrases.count - 1 {
+                        end = validDuration
+                    } else {
+                        end = min(validDuration, cursor + validDuration * (weights[idx] / totalWeight))
+                    }
+                    if end > cursor {
+                        segments.append(
+                            SocialAudiogramSubtitleSegment(
+                                speaker: quote.speaker,
+                                text: phrase,
+                                startTime: cursor,
+                                endTime: end
+                            )
+                        )
+                        cursor = end
+                    }
+                }
+                if !segments.isEmpty {
+                    return segments
+                }
+            }
+        }
+
         return [
             SocialAudiogramSubtitleSegment(
                 speaker: quote.speaker,
-                text: quote.text,
+                text: cleanedQuote.isEmpty ? quote.text : cleanedQuote,
                 startTime: 0,
                 endTime: validDuration
             )
@@ -525,17 +598,19 @@ enum SocialAudiogramExporter {
                             duration: actualDuration,
                             barCount: config.barCount
                         )
-                        renderVideoFrame(
-                            into: pixelBuffer,
-                            width: width,
-                            height: height,
-                            colorSpace: colorSpace,
-                            config: config,
-                            subtitles: subtitles,
-                            barLevels: barLevels,
-                            currentTime: videoTime,
-                            totalDuration: actualDuration
-                        )
+                        autoreleasepool {
+                            renderVideoFrame(
+                                into: pixelBuffer,
+                                width: width,
+                                height: height,
+                                colorSpace: colorSpace,
+                                config: config,
+                                subtitles: subtitles,
+                                barLevels: barLevels,
+                                currentTime: videoTime,
+                                totalDuration: actualDuration
+                            )
+                        }
                         let pts = CMTime(value: Int64(frameIndex), timescale: CMTimeScale(config.fps))
                         if !adaptor.append(pixelBuffer, withPresentationTime: pts) {
                             throw SocialAudiogramExporterError.writerFailed(writer.error?.localizedDescription ?? "视频帧写入失败")
@@ -746,6 +821,10 @@ enum SocialAudiogramExporter {
         samples.reserveCapacity(Int(clipDur * Double(canonicalAudioSampleRate)) + 2048)
 
         while reader.status == .reading {
+            if Task.isCancelled {
+                reader.cancelReading()
+                return nil
+            }
             guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
             guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
             var lengthAtOffset = 0
@@ -1352,6 +1431,11 @@ enum SocialAudiogramExporter {
         color: CGColor,
         lineSpacing: CGFloat
     ) {
+        let sanitized = SocialTypographyGuard.applyCJKLineBreakPolish(
+            SocialTextSanitizer.cleanInlineForCard(text)
+        )
+        let displayText = sanitized.isEmpty ? text : sanitized
+
         let fontName: CFString
         if isMonospace {
             fontName = "Menlo-Bold" as CFString
@@ -1360,25 +1444,56 @@ enum SocialAudiogramExporter {
         } else {
             fontName = "PingFangSC-Semibold" as CFString
         }
-        let font = CTFontCreateWithName(fontName, max(10, fontSize), nil)
 
-        var spacing = lineSpacing
-        let paragraphStyle = withUnsafePointer(to: &spacing) { ptr -> CTParagraphStyle in
-            var setting = CTParagraphStyleSetting(
-                spec: .lineSpacingAdjustment,
-                valueSize: MemoryLayout<CGFloat>.size,
-                value: ptr
-            )
-            return CTParagraphStyleCreate(&setting, 1)
+        // 依据 CoreText 实际排版框高自适应微缩字号，彻底防止超长字幕在 1:1 / 3:4 / 9:16 帧中被底部截断
+        var resolvedFontSize = max(10, fontSize)
+        var resolvedLineSpacing = lineSpacing
+        let minFontSize = max(11, fontSize * 0.56)
+
+        func makeFramesetter(size: CGFloat, spacing: CGFloat) -> CTFramesetter {
+            let font = CTFontCreateWithName(fontName, size, nil)
+            var sp = spacing
+            let paragraphStyle = withUnsafePointer(to: &sp) { ptr -> CTParagraphStyle in
+                var setting = CTParagraphStyleSetting(
+                    spec: .lineSpacingAdjustment,
+                    valueSize: MemoryLayout<CGFloat>.size,
+                    value: ptr
+                )
+                return CTParagraphStyleCreate(&setting, 1)
+            }
+            let attributes: [CFString: Any] = [
+                kCTFontAttributeName: font,
+                kCTForegroundColorAttributeName: color,
+                kCTParagraphStyleAttributeName: paragraphStyle
+            ]
+            let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, displayText as CFString, attributes as CFDictionary)!
+            return CTFramesetterCreateWithAttributedString(attrStr)
         }
 
-        let attributes: [CFString: Any] = [
-            kCTFontAttributeName: font,
-            kCTForegroundColorAttributeName: color,
-            kCTParagraphStyleAttributeName: paragraphStyle
-        ]
-        let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attributes as CFDictionary)!
-        let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
+        var framesetter = makeFramesetter(size: resolvedFontSize, spacing: resolvedLineSpacing)
+        if rect.height > 0 && rect.width > 0 {
+            let constraint = CGSize(width: rect.width, height: CGFloat.greatestFiniteMagnitude)
+            var suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter,
+                CFRange(location: 0, length: 0),
+                nil,
+                constraint,
+                nil
+            )
+            while suggested.height > rect.height && resolvedFontSize > minFontSize {
+                resolvedFontSize = max(minFontSize, resolvedFontSize - max(2.0, fontSize * 0.08))
+                resolvedLineSpacing = max(2.0, lineSpacing * (resolvedFontSize / max(1, fontSize)))
+                framesetter = makeFramesetter(size: resolvedFontSize, spacing: resolvedLineSpacing)
+                suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                    framesetter,
+                    CFRange(location: 0, length: 0),
+                    nil,
+                    constraint,
+                    nil
+                )
+            }
+        }
+
         let path = CGPath(rect: rect, transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
 

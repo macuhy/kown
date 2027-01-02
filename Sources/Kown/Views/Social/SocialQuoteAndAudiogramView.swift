@@ -1677,17 +1677,64 @@ struct SocialQuoteAndAudiogramView: View {
                     barCount: 28
                 )
                 : nil
-            SocialQuotePosterCanvasView(
-                payload: payload,
-                animationPhase: elapsed,
-                liveWaveformSamples: bars
-            )
-            .scaleEffect(scale, anchor: .topLeading)
-            .frame(width: canvasSize.width * scale, height: canvasSize.height * scale, alignment: .topLeading)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
+            let previewSubtitles: [SocialAudiogramSubtitleSegment] = activeTab == .audiogramVideo
+                ? currentAudiogramConfig.resolvedSubtitles(for: videoDurationSeconds)
+                : []
+            let activeSegIndex = previewSubtitles.firstIndex(where: { elapsed >= $0.startTime && elapsed <= $0.endTime })
+                ?? previewSubtitles.lastIndex(where: { elapsed >= $0.startTime })
+                ?? (previewSubtitles.isEmpty ? nil : 0)
+
+            VStack(spacing: 8) {
+                SocialQuotePosterCanvasView(
+                    payload: payload,
+                    animationPhase: elapsed,
+                    liveWaveformSamples: bars
+                )
+                .scaleEffect(scale, anchor: .topLeading)
+                .frame(width: canvasSize.width * scale, height: canvasSize.height * scale, alignment: .topLeading)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
+                .kownEraseToAnyView()
+
+                if activeTab == .audiogramVideo, let idx = activeSegIndex, idx < previewSubtitles.count {
+                    audiogramLiveSubtitleBadge(
+                        segment: previewSubtitles[idx],
+                        index: idx + 1,
+                        total: previewSubtitles.count
+                    )
+                }
+            }
             .kownEraseToAnyView()
         }
+        .kownEraseToAnyView()
+    }
+
+    private func audiogramLiveSubtitleBadge(
+        segment: SocialAudiogramSubtitleSegment,
+        index: Int,
+        total: Int
+    ) -> AnyView {
+        let rangeLabel = "\(SocialShowNotesGenerator.formatTimestamp(segment.startTime))–\(SocialShowNotesGenerator.formatTimestamp(segment.endTime))"
+        return HStack(spacing: 8) {
+            Text("字幕 \(index)/\(total)")
+                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+            Text(segment.text)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(rangeLabel)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.platformControlBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityLabel("当前同步字幕第 \(index) 段，共 \(total) 段，\(segment.text)")
         .kownEraseToAnyView()
     }
 
@@ -2337,6 +2384,7 @@ struct SocialQuoteAndAudiogramView: View {
                     outputURL: targetURL
                 ) { progress in
                     Task { @MainActor in
+                        guard self.isExportingMP4 else { return }
                         self.exportProgress = progress
                     }
                 }
@@ -2376,6 +2424,9 @@ struct SocialQuoteAndAudiogramView: View {
     private func cancelMP4Export() {
         exportTask?.cancel()
         exportTask = nil
+        isExportingMP4 = false
+        exportProgress = nil
+        showFeedback("已取消 MP4 声波视频合成", isError: false)
     }
 
     private func revealOrShareURL(_ url: URL) {
