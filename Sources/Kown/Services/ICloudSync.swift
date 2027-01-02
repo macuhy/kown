@@ -248,6 +248,9 @@ final class ICloudSync {
 
         // 闸门已开后再 reconcile;此时 `.kown` 已就位,merge 安全
         Self.reconcileConflictSiblings(in: documents)
+        // 顺带隔离无法解码的损坏会话 JSON，防止反复触发解析失败。
+        let convDir = cloudKown.appendingPathComponent("conversations", isDirectory: true)
+        _ = Self.quarantineCorruptedConversationFiles(in: convDir)
     }
 
     // MARK: - NSMetadataQuery 实时增量监听
@@ -512,8 +515,311 @@ final class ICloudSync {
                 overwrite: false,
                 excluding: sensitiveFilenamesExcludedFromCloudCopy
             )
-            NSLog("Kown: iCloud reconcile — merged %d files from \(sibling.lastPathComponent) into .kown", merged)
+            // 对两边都存在的同 ID 会话 JSON 执行轮次级无损合并，避免 `.kown 2` 中的新轮次被跳过丢失。
+            let siblingConvsDir = sibling.appendingPathComponent("conversations", isDirectory: true)
+            let mainConvsDir = mainKown.appendingPathComponent("conversations", isDirectory: true)
+            let turnMerged = reconcileConversationFiles(from: siblingConvsDir, into: mainConvsDir)
+            NSLog("Kown: iCloud reconcile — merged %d files (%d turn-level) from \(sibling.lastPathComponent) into .kown", merged, turnMerged)
         }
+    }
+
+    // MARK: - 跨设备轮次级无损合并与损坏 JSON 隔离
+
+    /// 跨设备会话轮次级无损合并结果。
+    struct ConversationMergeResult: Sendable {
+        let conversation: Conversation
+        /// 相对 `local` 是否发生了真实变更（用于决定是否刷新内存状态）。
+        let changedLocal: Bool
+        /// 是否需要把合并后的完整会话回写磁盘（例如本地与远端各有独立新增轮次，需同步回云端）。
+        let shouldWriteBack: Bool
+        /// 从 `remote` 吸收的新增轮次数。
+        let addedRemoteTurns: Int
+    }
+
+    /// 损坏会话 JSON 巡检与隔离结果。
+    struct CorruptedFileQuarantineResult: Equatable, Sendable {
+        let scannedCount: Int
+        let validCount: Int
+        let quarantinedFileNames: [String]
+    }
+
+    /// 跨设备并发修改同一会话时的轮次级（turn-level）无损合并：
+    /// - 以 `turn.id` 求并集，绝不因为另一台设备晚到的旧快照覆盖本地新轮次，也不因本地 `updatedAt` 更新而丢弃远端新追加的轮次；
+    /// - 若双方包含完全相同的轮次集合且远端更旧（无更丰富回复字段），则拒绝陈旧快照返回 `changedLocal = false`；
+    /// - 若同一 `turn.id` 在两端都有内容（例如双端分别重试了不同模型或补全了主席综合），按字段合并保留非空且更完整的版本；
+    /// - 会话级元数据（标题、模式、置顶、删除态等）取 `updatedAt` 更新的一侧，标签取保序并集。
+    nonisolated static func mergeConversation(
+        local: Conversation,
+        remote: Conversation
+    ) -> ConversationMergeResult {
+        guard local.id == remote.id else {
+            return ConversationMergeResult(conversation: local, changedLocal: false, shouldWriteBack: false, addedRemoteTurns: 0)
+        }
+
+        let localByID = Dictionary(uniqueKeysWithValues: local.turns.map { ($0.id, $0) })
+        let remoteByID = Dictionary(uniqueKeysWithValues: remote.turns.map { ($0.id, $0) })
+        let localIDs = Set(localByID.keys)
+        let remoteIDs = Set(remoteByID.keys)
+
+        let remoteOnlyIDs = remoteIDs.subtracting(localIDs)
+        let localOnlyIDs = localIDs.subtracting(remoteIDs)
+        let remoteIsNewer = remote.updatedAt > local.updatedAt
+        let sameTimestamp = remote.updatedAt == local.updatedAt
+
+        // 合并相同 turn.id 的轮次字段（保留双方已成功生成的模型回复、主席总结与辩论轮次）
+        var mergedTurns: [Turn] = []
+        var turnContentChangedFromLocal = false
+        var turnContentRicherThanRemote = false
+
+        let allTurnIDs = localIDs.union(remoteIDs)
+        mergedTurns.reserveCapacity(allTurnIDs.count)
+
+        for turnID in allTurnIDs {
+            switch (localByID[turnID], remoteByID[turnID]) {
+            case (let l?, let r?):
+                let mergedTurn = mergeTurn(local: l, remote: r, preferRemoteOnConflict: remoteIsNewer)
+                if mergedTurn != l { turnContentChangedFromLocal = true }
+                if mergedTurn != r { turnContentRicherThanRemote = true }
+                mergedTurns.append(mergedTurn)
+            case (let l?, nil):
+                mergedTurns.append(l)
+                turnContentRicherThanRemote = true
+            case (nil, let r?):
+                mergedTurns.append(r)
+                turnContentChangedFromLocal = true
+            case (nil, nil):
+                break
+            }
+        }
+
+        // 稳定排序：优先保持原有时间线顺序，相同时间戳用 UUID 字符串兜底确保双端一致。
+        mergedTurns.sort { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp {
+                return lhs.timestamp < rhs.timestamp
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+
+        let hasTurnLevelAdditions = !remoteOnlyIDs.isEmpty || turnContentChangedFromLocal
+        let hasMetadataDiffAtSameTime = sameTimestamp && (
+            remote.title != local.title
+            || remote.deletedAt != local.deletedAt
+            || remote.mode != local.mode
+            || remote.pinned != local.pinned
+            || remote.folderID != local.folderID
+            || remote.tags != local.tags
+        )
+
+        // 若远端更旧且没有任何新轮次/更丰富的轮次字段，直接拒绝陈旧快照（防止旧设备覆盖新标题或删除态）。
+        if !remoteIsNewer && !hasTurnLevelAdditions && !hasMetadataDiffAtSameTime {
+            return ConversationMergeResult(conversation: local, changedLocal: false, shouldWriteBack: false, addedRemoteTurns: 0)
+        }
+
+        // 以更新侧为基础元数据，再合入并集轮次与标签。
+        var merged = (remoteIsNewer || hasMetadataDiffAtSameTime) ? remote : local
+        let other = (remoteIsNewer || hasMetadataDiffAtSameTime) ? local : remote
+        merged.turns = mergedTurns
+        merged.createdAt = min(local.createdAt, remote.createdAt)
+        merged.updatedAt = max(local.updatedAt, remote.updatedAt)
+
+        // 仅当发生双端轮次并集时合并标签，避免主动删标签在单侧更新时被回滚。
+        if !remoteOnlyIDs.isEmpty && !localOnlyIDs.isEmpty {
+            var seenTags = Set<String>()
+            var combinedTags: [String] = []
+            for tag in merged.tags + other.tags {
+                if seenTags.insert(tag).inserted {
+                    combinedTags.append(tag)
+                }
+            }
+            merged.tags = combinedTags
+        }
+
+        // 若双端都有独立轮次，摘要水位不能超过合并后轮次总数，且回退到两侧最小值确保摘要涵盖全部新增轮次。
+        if !remoteOnlyIDs.isEmpty && !localOnlyIDs.isEmpty {
+            merged.summarizedThroughTurnCount = min(
+                merged.turns.count,
+                min(local.summarizedThroughTurnCount, remote.summarizedThroughTurnCount)
+            )
+            merged.memoryExtractedThroughTurnCount = min(
+                merged.turns.count,
+                min(local.memoryExtractedThroughTurnCount, remote.memoryExtractedThroughTurnCount)
+            )
+        } else {
+            merged.summarizedThroughTurnCount = min(merged.turns.count, merged.summarizedThroughTurnCount)
+            merged.memoryExtractedThroughTurnCount = min(merged.turns.count, merged.memoryExtractedThroughTurnCount)
+        }
+
+        let changedLocal = merged != local
+        let shouldWriteBack = (!localOnlyIDs.isEmpty || turnContentRicherThanRemote) && merged != remote
+        return ConversationMergeResult(
+            conversation: merged,
+            changedLocal: changedLocal,
+            shouldWriteBack: shouldWriteBack,
+            addedRemoteTurns: remoteOnlyIDs.count
+        )
+    }
+
+    /// 合并同一 `Turn`（同 `turn.id`）在双端的差异字段：补齐缺失模型答复、保留更长辩论/擂台轮次及非空主席总结。
+    private nonisolated static func mergeTurn(
+        local: Turn,
+        remote: Turn,
+        preferRemoteOnConflict: Bool
+    ) -> Turn {
+        var base = preferRemoteOnConflict ? remote : local
+        let secondary = preferRemoteOnConflict ? local : remote
+
+        // 1) 合并 responses / errors：优先保留非空回复；若某侧成功而另一侧报错，保留成功侧。
+        var mergedResponses = base.responses
+        var mergedErrors = base.errors
+        for (key, secText) in secondary.responses {
+            let baseText = (mergedResponses[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let secTrimmed = secText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseHasError = !(mergedErrors[key]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let secHasError = !(secondary.errors[key]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if (baseText.isEmpty && !secTrimmed.isEmpty) || (baseHasError && !secHasError && !secTrimmed.isEmpty) {
+                mergedResponses[key] = secText
+                if !secHasError {
+                    mergedErrors.removeValue(forKey: key)
+                }
+            }
+        }
+        for (key, secErr) in secondary.errors where mergedErrors[key] == nil {
+            let hasAnswer = !(mergedResponses[key]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !hasAnswer {
+                mergedErrors[key] = secErr
+            }
+        }
+        base.responses = mergedResponses
+        base.errors = mergedErrors
+
+        // 2) providerSnapshot & panelOrder 补齐
+        for (k, v) in secondary.providerSnapshot where base.providerSnapshot[k] == nil {
+            base.providerSnapshot[k] = v
+        }
+        for key in secondary.panelOrder where !base.panelOrder.contains(key) {
+            base.panelOrder.append(key)
+        }
+
+        // 3) 主席综合 / 总结员 / 共识分析 / 辩论轮次 / 擂台轮次：优先保留非空或轮次更完整版本
+        if (base.chairSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let secChair = secondary.chairSummary,
+           !secChair.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            base.chairSummary = secChair
+            base.chairError = secondary.chairError
+            base.chairProviderID = base.chairProviderID ?? secondary.chairProviderID
+        }
+        if (base.summaryText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let secSum = secondary.summaryText,
+           !secSum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            base.summaryText = secSum
+            base.summaryError = secondary.summaryError
+            base.summaryProviderID = base.summaryProviderID ?? secondary.summaryProviderID
+        }
+        if base.consensusAnalysis == nil, let secConsensus = secondary.consensusAnalysis {
+            base.consensusAnalysis = secConsensus
+        }
+        if (secondary.debateRounds?.count ?? 0) > (base.debateRounds?.count ?? 0) {
+            base.debateRounds = secondary.debateRounds
+        }
+        if (secondary.tournamentRounds?.count ?? 0) > (base.tournamentRounds?.count ?? 0) {
+            base.tournamentRounds = secondary.tournamentRounds
+        }
+        return base
+    }
+
+    /// 扫描冲突目录与主目录的同 ID 会话文件，对已存在文件执行轮次级无损合并并原子回写。
+    private nonisolated static func reconcileConversationFiles(from siblingDir: URL, into mainDir: URL) -> Int {
+        let fm = FileManager.default
+        guard let siblingFiles = try? fm.contentsOfDirectory(at: siblingDir, includingPropertiesForKeys: nil) else {
+            return 0
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+
+        var mergedFiles = 0
+        for siblingURL in siblingFiles where siblingURL.pathExtension == "json" {
+            let mainURL = mainDir.appendingPathComponent(siblingURL.lastPathComponent)
+            guard fm.fileExists(atPath: mainURL.path) else { continue }
+            guard let mainData = try? Data(contentsOf: mainURL),
+                  let mainConv = try? decoder.decode(Conversation.self, from: mainData),
+                  let siblingData = try? Data(contentsOf: siblingURL),
+                  let siblingConv = try? decoder.decode(Conversation.self, from: siblingData),
+                  mainConv.id == siblingConv.id else { continue }
+
+            let result = mergeConversation(local: mainConv, remote: siblingConv)
+            if result.changedLocal, let encoded = try? encoder.encode(result.conversation) {
+                if (try? encoded.write(to: mainURL, options: .atomic)) != nil {
+                    mergedFiles += 1
+                }
+            }
+        }
+        return mergedFiles
+    }
+
+    /// 扫描会话目录并隔离无法解码的损坏 JSON（0 字节截断 / 语法破损 / 严重结构损坏）到同级 `.corrupted-quarantine/`：
+    /// - 严格跳过尚未下载到本地的 iCloud 占位文件，绝不误伤云端正常数据；
+    /// - 隔离采用移动保留原始字节，用户事后仍可人工核查，同时彻底阻止坏文件反复阻塞加载与 FTS5 同步。
+    @discardableResult
+    nonisolated static func quarantineCorruptedConversationFiles(
+        in conversationsDir: URL,
+        quarantineDirName: String = ".corrupted-quarantine"
+    ) -> CorruptedFileQuarantineResult {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: conversationsDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return CorruptedFileQuarantineResult(scannedCount: 0, validCount: 0, quarantinedFileNames: [])
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let quarantineDir = conversationsDir.appendingPathComponent(quarantineDirName, isDirectory: true)
+
+        var scanned = 0
+        var valid = 0
+        var quarantined: [String] = []
+
+        for url in urls where url.pathExtension == "json" {
+            let name = url.lastPathComponent
+            if sensitiveFilenamesExcludedFromCloudCopy.contains(name) { continue }
+            let values = try? url.resourceValues(forKeys: [
+                .isRegularFileKey,
+                .isUbiquitousItemKey,
+                .ubiquitousItemDownloadingStatusKey
+            ])
+            if values?.isRegularFile == false { continue }
+            // 尚未下载到本地的 iCloud 占位文件绝不隔离。
+            if values?.isUbiquitousItem == true,
+               values?.ubiquitousItemDownloadingStatus != .current {
+                continue
+            }
+
+            scanned += 1
+            if let data = try? Data(contentsOf: url),
+               !data.isEmpty,
+               (try? decoder.decode(Conversation.self, from: data)) != nil {
+                valid += 1
+                continue
+            }
+
+            try? fm.createDirectory(at: quarantineDir, withIntermediateDirectories: true)
+            let destName = "\(url.deletingPathExtension().lastPathComponent)-\(Int(Date().timeIntervalSince1970)).corrupt.json"
+            let destURL = quarantineDir.appendingPathComponent(destName)
+            if (try? fm.moveItem(at: url, to: destURL)) != nil {
+                quarantined.append(name)
+            }
+        }
+
+        return CorruptedFileQuarantineResult(
+            scannedCount: scanned,
+            validCount: valid,
+            quarantinedFileNames: quarantined
+        )
     }
 
     /// Store 们从这里取根目录:同步开启 + 容器可用 + **闸门已开** → iCloud;否则 → 本地。

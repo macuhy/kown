@@ -1721,20 +1721,19 @@ final class AppViewModel {
         let protectedNow: UUID? = isRunning ? runningConvID : nil
         var nextConversations = conversations
         var mergedCount = 0
+        var writeBackConversations: [Conversation] = []
         for remote in loadedConvs {
             if remote.id == protectedNow { continue }
             if let idx = nextConversations.firstIndex(where: { $0.id == remote.id }) {
                 let existing = nextConversations[idx]
-                let isNewer = remote.updatedAt > existing.updatedAt
-                let hasContentDiffAtSameTime = remote.updatedAt == existing.updatedAt && (
-                    remote.turns.count != existing.turns.count
-                    || remote.title != existing.title
-                    || remote.deletedAt != existing.deletedAt
-                    || remote.mode != existing.mode
-                )
-                if isNewer || hasContentDiffAtSameTime {
-                    nextConversations[idx] = remote
+                // 轮次级无损合并：避免跨设备并发修改时，晚到的旧快照或远端新快照互相抹掉对方新追加的轮次。
+                let result = ICloudSync.mergeConversation(local: existing, remote: remote)
+                if result.changedLocal {
+                    nextConversations[idx] = result.conversation
                     mergedCount += 1
+                }
+                if result.shouldWriteBack {
+                    writeBackConversations.append(result.conversation)
                 }
             } else {
                 nextConversations.append(remote)
@@ -1744,6 +1743,23 @@ final class AppViewModel {
         if mergedCount > 0 {
             nextConversations.sort { $0.updatedAt > $1.updatedAt }
             conversations = nextConversations
+        }
+        if !writeBackConversations.isEmpty {
+            if let customDir = dir {
+                let encoder = ConversationDiskWriter.makeEncoder()
+                for conv in writeBackConversations {
+                    if let data = try? encoder.encode(conv) {
+                        try? data.write(
+                            to: customDir.appendingPathComponent("\(conv.id.uuidString).json"),
+                            options: .atomic
+                        )
+                    }
+                }
+            } else {
+                for conv in writeBackConversations {
+                    ConversationStore.save(conv)
+                }
+            }
         }
 
         if summary.configChanged {
