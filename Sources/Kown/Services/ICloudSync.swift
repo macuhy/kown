@@ -181,7 +181,7 @@ final class ICloudSync {
 
     private init() {
         self.isEnabled = UserDefaults.standard.bool(forKey: Self.prefKey)
-        Task.detached(priority: .utility) { [weak self] in
+        Task(priority: .utility) { @MainActor [weak self] in
             await self?.bootstrapICloud()
         }
         // 监听 iCloud 账号切换 — 用户登出/切换 Apple ID 时容器 token 变化,需要重探测。
@@ -189,41 +189,47 @@ final class ICloudSync {
             forName: .NSUbiquityIdentityDidChange,
             object: nil, queue: .main
         ) { [weak self] _ in
-            Task.detached { await self?.bootstrapICloud() }
+            Task(priority: .utility) { @MainActor [weak self] in
+                await self?.bootstrapICloud()
+            }
         }
     }
 
     /// 重新探测 iCloud 容器(账号切换 / 启动后手动刷新调用)。
     func refreshContainerURL() {
-        Task.detached(priority: .utility) { [weak self] in
+        Task(priority: .utility) { @MainActor [weak self] in
             await self?.bootstrapICloud()
         }
     }
 
-    /// 完整的 iCloud 启动流程:
+    /// 完整的 iCloud 启动流程（全部磁盘探测/冲突合并在无 `self` 捕获的 `Task.detached` 内执行，严格满足 Swift 6 并发安全）:
     /// 1. 拿 container Documents URL
     /// 2. 立刻 expose 给 main thread(UI 拿到正确 status)
     /// 3. **等本地 `.kown` 出现**(iCloud 把 placeholder 同步下来)再开闸允许写
     ///    最多等 10s;超时就认定云上没有 `.kown`(全新账号),开闸允许首次创建
-    /// 4. 跑 reconcile(merge `.kown N` 兄弟回 `.kown`)
-    nonisolated private func bootstrapICloud() async {
-        let url = FileManager.default.url(forUbiquityContainerIdentifier: Self.containerIdentifier)
-        let documents = url?.appendingPathComponent("Documents", isDirectory: true)
-        if let documents {
-            try? FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
-        }
-        // 立刻 expose URL,UI 状态先到位(reconcile / 闸门关着也能正确显)
-        let shouldObserve = await MainActor.run { () -> Bool in
-            self.containerDocumentsURL = documents
-            self.readyForCloudWrite = false   // 重置闸门
-            self.metadataGatherCompleted = false
-            if documents != nil && self.isEnabled {
-                self.startMetadataObserver()
-                return true
-            } else {
-                self.stopMetadataObserver()
-                return false
+    /// 4. 跑 reconcile(merge `.kown N` 兄弟回 `.kown`) 与损坏会话 JSON 隔离
+    private func bootstrapICloud() async {
+        let containerID = Self.containerIdentifier
+        let documents: URL? = await Task.detached(priority: .utility) {
+            let url = FileManager.default.url(forUbiquityContainerIdentifier: containerID)
+            let docs = url?.appendingPathComponent("Documents", isDirectory: true)
+            if let docs {
+                try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
             }
+            return docs
+        }.value
+
+        // 立刻 expose URL,UI 状态先到位(reconcile / 闸门关着也能正确显)
+        self.containerDocumentsURL = documents
+        self.readyForCloudWrite = false   // 重置闸门
+        self.metadataGatherCompleted = false
+        let shouldObserve: Bool
+        if documents != nil && self.isEnabled {
+            self.startMetadataObserver()
+            shouldObserve = true
+        } else {
+            self.stopMetadataObserver()
+            shouldObserve = false
         }
 
         guard let documents else { return }
@@ -234,23 +240,22 @@ final class ICloudSync {
         let cloudKown = documents.appendingPathComponent(".kown", isDirectory: true)
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
-            if FileManager.default.fileExists(atPath: cloudKown.path) { break }
-            if shouldObserve {
-                let gathered = await MainActor.run { self.metadataGatherCompleted }
-                if gathered { break }
-            }
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: cloudKown.path)
+            }.value
+            if exists { break }
+            if shouldObserve && self.metadataGatherCompleted { break }
             try? await Task.sleep(nanoseconds: 250_000_000)  // 250ms 轮一次
         }
 
-        await MainActor.run {
-            self.readyForCloudWrite = true
-        }
+        self.readyForCloudWrite = true
 
         // 闸门已开后再 reconcile;此时 `.kown` 已就位,merge 安全
-        Self.reconcileConflictSiblings(in: documents)
-        // 顺带隔离无法解码的损坏会话 JSON，防止反复触发解析失败。
-        let convDir = cloudKown.appendingPathComponent("conversations", isDirectory: true)
-        _ = Self.quarantineCorruptedConversationFiles(in: convDir)
+        await Task.detached(priority: .utility) {
+            Self.reconcileConflictSiblings(in: documents)
+            let convDir = cloudKown.appendingPathComponent("conversations", isDirectory: true)
+            _ = Self.quarantineCorruptedConversationFiles(in: convDir)
+        }.value
     }
 
     // MARK: - NSMetadataQuery 实时增量监听
