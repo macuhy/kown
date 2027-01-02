@@ -101,6 +101,12 @@ struct PDFKitCanvasView: NSViewRepresentable {
     var onScaleChanged: ((CGFloat) -> Void)? = nil
     /// 递增即清空 PDFView 当前选区（引用插入后防连点重复）。
     var selectionClearToken: Int = 0
+    /// 全文检索高亮选区列表（全部命中）。
+    var highlightedSelections: [PDFSelection] = []
+    /// 当前跳转定位的检索命中选区。
+    var activeSearchSelection: PDFSelection? = nil
+    /// 递增即同步刷新高亮并滚动至 `activeSearchSelection`。
+    var searchHighlightToken: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -136,6 +142,12 @@ struct PDFKitCanvasView: NSViewRepresentable {
             pdfView.clearSelection()
         }
         applyState(to: pdfView, coordinator: context.coordinator)
+        context.coordinator.applySearchHighlight(
+            selections: highlightedSelections,
+            active: activeSearchSelection,
+            token: searchHighlightToken,
+            to: pdfView
+        )
     }
 
     private func applyState(to pdfView: PDFView, coordinator: Coordinator) {
@@ -146,8 +158,10 @@ struct PDFKitCanvasView: NSViewRepresentable {
             coordinator.loadedURL = url
             coordinator.lastAppliedPage = nil
             coordinator.pendingTargetPage = nil
+            coordinator.hasAppliedInitialScale = false
             coordinator.withProgrammaticState {
                 pdfView.document = document
+                pdfView.highlightedSelections = nil
             }
             if let document {
                 let total = max(1, document.pageCount)
@@ -168,6 +182,7 @@ struct PDFKitCanvasView: NSViewRepresentable {
         var pendingTargetPage: Int?
         var desiredAutoScales: Bool = true
         var desiredZoomScale: CGFloat = 1.0
+        var hasAppliedInitialScale: Bool = false
         var isApplyingProgrammaticState = false
         weak var pdfView: PDFView?
         var onDocumentLoaded: ((Int) -> Void)?
@@ -175,6 +190,7 @@ struct PDFKitCanvasView: NSViewRepresentable {
         var onSelectionChanged: ((String, Int?) -> Void)?
         var onScaleChanged: ((CGFloat) -> Void)?
         var appliedSelectionClearToken: Int = 0
+        var appliedSearchHighlightToken: Int = 0
 
         init(
             onDocumentLoaded: ((Int) -> Void)?,
@@ -207,6 +223,7 @@ struct PDFKitCanvasView: NSViewRepresentable {
             guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: pdfView.bounds.width) else {
                 return
             }
+            hasAppliedInitialScale = true
             withProgrammaticState {
                 if autoScales {
                     if !pdfView.autoScales {
@@ -225,6 +242,30 @@ struct PDFKitCanvasView: NSViewRepresentable {
                     let targetScale = min(max(zoomScale, minScale), maxScale)
                     if targetScale.isFinite && abs(pdfView.scaleFactor - targetScale) > DuoPDFWorkbenchPolicy.scaleSyncEpsilon {
                         pdfView.scaleFactor = targetScale
+                    }
+                }
+            }
+        }
+
+        func applySearchHighlight(
+            selections: [PDFSelection],
+            active: PDFSelection?,
+            token: Int,
+            to pdfView: PDFView
+        ) {
+            guard appliedSearchHighlightToken != token else { return }
+            appliedSearchHighlightToken = token
+            withProgrammaticState {
+                pdfView.highlightedSelections = selections.isEmpty ? nil : selections
+                if let active {
+                    pdfView.go(to: active)
+                    pdfView.setCurrentSelection(active, animate: true)
+                    if let doc = pdfView.document, let page = active.pages.first {
+                        let idx = doc.index(for: page)
+                        if idx >= 0 && idx < doc.pageCount {
+                            lastAppliedPage = idx + 1
+                            pendingTargetPage = nil
+                        }
                     }
                 }
             }
@@ -260,6 +301,8 @@ struct PDFKitCanvasView: NSViewRepresentable {
             if let pending = pendingTargetPage {
                 applyScale(to: view, autoScales: desiredAutoScales, zoomScale: desiredZoomScale)
                 applyTargetPage(pending, to: view)
+            } else if !hasAppliedInitialScale {
+                applyScale(to: view, autoScales: desiredAutoScales, zoomScale: desiredZoomScale)
             }
         }
 
@@ -343,6 +386,12 @@ struct PDFKitCanvasView: UIViewRepresentable {
     var onScaleChanged: ((CGFloat) -> Void)? = nil
     /// 递增即清空 PDFView 当前选区（引用插入后防连点重复）。
     var selectionClearToken: Int = 0
+    /// 全文检索高亮选区列表（全部命中）。
+    var highlightedSelections: [PDFSelection] = []
+    /// 当前跳转定位的检索命中选区。
+    var activeSearchSelection: PDFSelection? = nil
+    /// 递增即同步刷新高亮并滚动至 `activeSearchSelection`。
+    var searchHighlightToken: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -378,6 +427,12 @@ struct PDFKitCanvasView: UIViewRepresentable {
             pdfView.clearSelection()
         }
         applyState(to: pdfView, coordinator: context.coordinator)
+        context.coordinator.applySearchHighlight(
+            selections: highlightedSelections,
+            active: activeSearchSelection,
+            token: searchHighlightToken,
+            to: pdfView
+        )
     }
 
     private func applyState(to pdfView: PDFView, coordinator: Coordinator) {
@@ -388,8 +443,10 @@ struct PDFKitCanvasView: UIViewRepresentable {
             coordinator.loadedURL = url
             coordinator.lastAppliedPage = nil
             coordinator.pendingTargetPage = nil
+            coordinator.hasAppliedInitialScale = false
             coordinator.withProgrammaticState {
                 pdfView.document = document
+                pdfView.highlightedSelections = nil
             }
             if let document {
                 let total = max(1, document.pageCount)
@@ -410,6 +467,7 @@ struct PDFKitCanvasView: UIViewRepresentable {
         var pendingTargetPage: Int?
         var desiredAutoScales: Bool = true
         var desiredZoomScale: CGFloat = 1.0
+        var hasAppliedInitialScale: Bool = false
         var isApplyingProgrammaticState = false
         weak var pdfView: PDFView?
         var onDocumentLoaded: ((Int) -> Void)?
@@ -417,6 +475,7 @@ struct PDFKitCanvasView: UIViewRepresentable {
         var onSelectionChanged: ((String, Int?) -> Void)?
         var onScaleChanged: ((CGFloat) -> Void)?
         var appliedSelectionClearToken: Int = 0
+        var appliedSearchHighlightToken: Int = 0
 
         init(
             onDocumentLoaded: ((Int) -> Void)?,
@@ -449,6 +508,7 @@ struct PDFKitCanvasView: UIViewRepresentable {
             guard DuoPDFWorkbenchPolicy.canCommitInitialPageNavigation(boundsWidth: pdfView.bounds.width) else {
                 return
             }
+            hasAppliedInitialScale = true
             withProgrammaticState {
                 if autoScales {
                     if !pdfView.autoScales {
@@ -467,6 +527,30 @@ struct PDFKitCanvasView: UIViewRepresentable {
                     let targetScale = min(max(zoomScale, minScale), maxScale)
                     if targetScale.isFinite && abs(pdfView.scaleFactor - targetScale) > DuoPDFWorkbenchPolicy.scaleSyncEpsilon {
                         pdfView.scaleFactor = targetScale
+                    }
+                }
+            }
+        }
+
+        func applySearchHighlight(
+            selections: [PDFSelection],
+            active: PDFSelection?,
+            token: Int,
+            to pdfView: PDFView
+        ) {
+            guard appliedSearchHighlightToken != token else { return }
+            appliedSearchHighlightToken = token
+            withProgrammaticState {
+                pdfView.highlightedSelections = selections.isEmpty ? nil : selections
+                if let active {
+                    pdfView.go(to: active)
+                    pdfView.setCurrentSelection(active, animate: true)
+                    if let doc = pdfView.document, let page = active.pages.first {
+                        let idx = doc.index(for: page)
+                        if idx >= 0 && idx < doc.pageCount {
+                            lastAppliedPage = idx + 1
+                            pendingTargetPage = nil
+                        }
                     }
                 }
             }
@@ -502,6 +586,8 @@ struct PDFKitCanvasView: UIViewRepresentable {
             if let pending = pendingTargetPage {
                 applyScale(to: view, autoScales: desiredAutoScales, zoomScale: desiredZoomScale)
                 applyTargetPage(pending, to: view)
+            } else if !hasAppliedInitialScale {
+                applyScale(to: view, autoScales: desiredAutoScales, zoomScale: desiredZoomScale)
             }
         }
 
@@ -587,7 +673,17 @@ struct PDFWorkbenchView: View {
     @State private var selectionPage: Int?
     @State private var selectionClearToken = 0
     @State private var quoteInsertionGuard = DuoPDFQuoteInsertionGuard()
+    @State private var showSearchBar = false
+    @State private var searchQuery = ""
+    @State private var searchMatches: [DuoPDFSearchMatch] = []
+    @State private var activeSearchMatchIndex: Int?
+    @State private var searchHighlightToken = 0
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var showOutlinePopover = false
+    @State private var outlineItems: [DuoPDFOutlineItem] = []
     @FocusState private var isJumpFieldFocused: Bool
+    @FocusState private var isSearchFieldFocused: Bool
 
     init(
         viewModel: AppViewModel,
@@ -643,6 +739,10 @@ struct PDFWorkbenchView: View {
                 Divider()
             }
             if let activePDF = coordinator.activePDF {
+                if showSearchBar {
+                    searchBar(for: activePDF)
+                    Divider()
+                }
                 ZStack {
                     if let cachedDoc = cachedDocuments[activePDF.url] {
                         PDFKitCanvasView(
@@ -664,7 +764,10 @@ struct PDFWorkbenchView: View {
                             onScaleChanged: { newScale in
                                 coordinator.syncPDFZoomFromUserGesture(scale: newScale)
                             },
-                            selectionClearToken: selectionClearToken
+                            selectionClearToken: selectionClearToken,
+                            highlightedSelections: searchMatches.map(\.selection),
+                            activeSearchSelection: activeSearchMatch?.selection,
+                            searchHighlightToken: searchHighlightToken
                         )
                     } else if let loadError {
                         VStack(spacing: 10) {
@@ -714,14 +817,22 @@ struct PDFWorkbenchView: View {
         .onChange(of: isJumpFieldFocused) { _, focused in
             coordinator.setWorkbenchInputFocused(focused, source: "pdfJump")
         }
+        .onChange(of: isSearchFieldFocused) { _, focused in
+            coordinator.setWorkbenchInputFocused(focused, source: "pdfSearch")
+        }
         .onDisappear {
+            searchTask?.cancel()
             coordinator.setWorkbenchInputFocused(false, source: "pdfJump")
+            coordinator.setWorkbenchInputFocused(false, source: "pdfSearch")
         }
         .kownEraseToAnyView()
 
-        stage1
+        let stage2 = stage1
             .task(id: coordinator.activePDF?.url) {
                 await loadActivePDFIfNeeded()
+            }
+            .onChange(of: searchQuery) { _, newValue in
+                schedulePDFSearch(query: newValue)
             }
             .fileImporter(
                 isPresented: $showFileImporter,
@@ -730,6 +841,9 @@ struct PDFWorkbenchView: View {
             ) { result in
                 handleImportedPDF(result)
             }
+            .kownEraseToAnyView()
+
+        stage2
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("kown.pdfWorkbench")
     }
@@ -797,6 +911,32 @@ struct PDFWorkbenchView: View {
 
             Spacer(minLength: 6)
 
+            if coordinator.activePDF != nil {
+                if !outlineItems.isEmpty {
+                    outlineMenuButton(side: iPhoneDuoChromeMetrics.findControlButtonSide)
+                }
+
+                Button {
+                    toggleSearchBar()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(showSearchBar ? .white : tint)
+                        .frame(
+                            width: iPhoneDuoChromeMetrics.findControlButtonSide,
+                            height: iPhoneDuoChromeMetrics.findControlButtonSide
+                        )
+                        .background(
+                            showSearchBar ? tint : tint.opacity(0.11),
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showSearchBar ? "关闭文档内搜索" : "搜索 PDF 内容")
+                .accessibilityIdentifier("kown.pdfSearchToggle")
+            }
+
             Button {
                 showFileImporter = true
             } label: {
@@ -814,6 +954,191 @@ struct PDFWorkbenchView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    private var activeSearchMatch: DuoPDFSearchMatch? {
+        guard let idx = activeSearchMatchIndex, searchMatches.indices.contains(idx) else { return nil }
+        return searchMatches[idx]
+    }
+
+    private func outlineMenuButton(side: CGFloat) -> some View {
+        Button {
+            showOutlinePopover.toggle()
+        } label: {
+            Image(systemName: "list.bullet.indent")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(showOutlinePopover ? .white : tint)
+                .frame(width: side, height: side)
+                .background(showOutlinePopover ? tint : tint.opacity(0.11), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("文档目录大纲")
+        .accessibilityIdentifier("kown.pdfOutlineButton")
+        .popover(isPresented: $showOutlinePopover) {
+            outlinePopoverContent
+        }
+    }
+
+    private var outlinePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("文档目录（\(outlineItems.count)）", systemImage: "list.bullet.indent")
+                    .font(.caption.weight(.bold))
+                Spacer()
+                Button("关闭") { showOutlinePopover = false }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(outlineItems) { item in
+                        let isCurrent = coordinator.currentPDFPage == item.pageNumber
+                        Button {
+                            coordinator.setPDFPage(item.pageNumber, totalPages: effectiveTotalPages)
+                            showOutlinePopover = false
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(item.title)
+                                    .font(item.depth == 0 ? .caption.weight(.semibold) : .caption2)
+                                    .foregroundStyle(isCurrent ? tint : .primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 8)
+                                Text("P.\(item.pageNumber)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(isCurrent ? tint : .secondary)
+                            }
+                            .padding(.leading, CGFloat(min(item.depth, 3)) * 12 + 10)
+                            .padding(.trailing, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                isCurrent ? tint.opacity(0.10) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(6)
+            }
+        }
+        .frame(minWidth: 260, idealWidth: 300, maxHeight: 360)
+    }
+
+    private func searchBar(for activePDF: DuoPDFDocumentTarget) -> some View {
+        let side = iPhoneDuoChromeMetrics.findControlButtonSide
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("在当前 PDF 中搜索关键词…", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                        .focused($isSearchFieldFocused)
+                        .onSubmit {
+                            stepSearchMatch(by: 1)
+                        }
+                    if isSearching {
+                        ProgressView().controlSize(.mini)
+                    } else if !trimmed.isEmpty {
+                        Text(searchMatches.isEmpty
+                             ? "0 命中"
+                             : "\((activeSearchMatchIndex ?? 0) + 1)/\(searchMatches.count)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(searchMatches.isEmpty ? .orange : .secondary)
+                    }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            clearSearchState(closeBar: false)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空搜索关键词")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: side)
+                .background(Color.platformTextBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                }
+
+                Button {
+                    stepSearchMatch(by: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.caption.weight(.bold))
+                        .frame(width: side, height: side)
+                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(searchMatches.isEmpty)
+                .accessibilityLabel("上一个搜索命中")
+                .accessibilityIdentifier("kown.pdfSearchPrev")
+
+                Button {
+                    stepSearchMatch(by: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .frame(width: side, height: side)
+                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(searchMatches.isEmpty)
+                .accessibilityLabel("下一个搜索命中")
+                .accessibilityIdentifier("kown.pdfSearchNext")
+
+                Button {
+                    clearSearchState(closeBar: true)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: side, height: side)
+                        .background(Color.platformControlBackground.opacity(0.65), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭搜索栏")
+            }
+
+            if let match = activeSearchMatch, !match.snippet.isEmpty {
+                HStack(spacing: 6) {
+                    Text("P.\(match.pageNumber)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tint.opacity(0.12), in: Capsule())
+                    Text(match.snippet)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                }
+                .accessibilityIdentifier("kown.pdfSearchSnippet")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
     }
 
     // MARK: - 翻页、精准跳页与缩放栏（7.6" 竖屏 323pt 响应式零溢出）
@@ -835,6 +1160,23 @@ struct PDFWorkbenchView: View {
                 }
 
                 if isClamshell {
+                    if !outlineItems.isEmpty {
+                        outlineMenuButton(side: side)
+                    }
+
+                    Button {
+                        toggleSearchBar()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(showSearchBar ? .white : tint)
+                            .frame(width: side, height: side)
+                            .background(showSearchBar ? tint : tint.opacity(0.11), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("搜索 PDF 内容")
+
                     Button {
                         showFileImporter = true
                     } label: {
@@ -1237,20 +1579,24 @@ struct PDFWorkbenchView: View {
     // MARK: - 后台异步加载与缓存管理
 
     private func loadActivePDFIfNeeded() async {
+        clearSearchState(closeBar: false)
         guard let activePDF = coordinator.activePDF else {
             loadError = nil
             isLoadingDocument = false
+            outlineItems = []
             return
         }
         let targetURL = activePDF.url
         loadError = nil
 
         if let existing = cachedDocuments[targetURL] {
+            outlineItems = DuoPDFOutlineExtractor.extract(from: existing)
             syncLoadedPageCount(max(1, existing.pageCount), for: activePDF)
             isLoadingDocument = false
             return
         }
 
+        outlineItems = []
         isLoadingDocument = true
         let loaded = await DuoPDFDocumentLoader.load(url: targetURL)
         guard !Task.isCancelled, coordinator.activePDF?.url == targetURL else { return }
@@ -1265,6 +1611,7 @@ struct PDFWorkbenchView: View {
             return
         }
         cacheDocument(doc, for: targetURL)
+        outlineItems = DuoPDFOutlineExtractor.extract(from: doc)
         syncLoadedPageCount(loaded.pageCount, for: activePDF)
     }
 
@@ -1272,10 +1619,92 @@ struct PDFWorkbenchView: View {
         cachedDocuments[url] = doc
         cachedDocumentOrder.removeAll { $0 == url }
         cachedDocumentOrder.insert(url, at: 0)
-        while cachedDocumentOrder.count > Self.maxCachedDocuments {
-            let evicted = cachedDocumentOrder.removeLast()
+        let pageCounts = cachedDocuments.mapValues { max(1, $0.pageCount) }
+        let victims = DuoPDFCachePolicy.urlsToEvict(
+            order: cachedDocumentOrder,
+            pageCounts: pageCounts,
+            activeURL: url
+        )
+        for evicted in victims {
             cachedDocuments.removeValue(forKey: evicted)
+            cachedDocumentOrder.removeAll { $0 == evicted }
         }
+    }
+
+    // MARK: - 文档内关键词搜索与命中高亮跳转
+
+    private func toggleSearchBar() {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            showSearchBar.toggle()
+        }
+        if showSearchBar {
+            isSearchFieldFocused = true
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                schedulePDFSearch(query: searchQuery)
+            }
+        } else {
+            clearSearchState(closeBar: true)
+        }
+    }
+
+    private func clearSearchState(closeBar: Bool) {
+        searchTask?.cancel()
+        searchTask = nil
+        isSearching = false
+        if closeBar {
+            showSearchBar = false
+            isSearchFieldFocused = false
+        }
+        searchQuery = ""
+        if !searchMatches.isEmpty || activeSearchMatchIndex != nil {
+            searchMatches = []
+            activeSearchMatchIndex = nil
+            searchHighlightToken &+= 1
+        }
+    }
+
+    private func schedulePDFSearch(query: String) {
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let activeURL = coordinator.activePDF?.url,
+              let doc = cachedDocuments[activeURL] else {
+            isSearching = false
+            if !searchMatches.isEmpty || activeSearchMatchIndex != nil {
+                searchMatches = []
+                activeSearchMatchIndex = nil
+                searchHighlightToken &+= 1
+            }
+            return
+        }
+        isSearching = true
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            let matches = DuoPDFSearchEngine.search(query: trimmed, in: doc)
+            guard !Task.isCancelled, coordinator.activePDF?.url == activeURL else { return }
+            isSearching = false
+            searchMatches = matches
+            if let first = matches.first {
+                activeSearchMatchIndex = 0
+                coordinator.setPDFPage(first.pageNumber, totalPages: effectiveTotalPages)
+            } else {
+                activeSearchMatchIndex = nil
+            }
+            searchHighlightToken &+= 1
+        }
+    }
+
+    private func stepSearchMatch(by delta: Int) {
+        guard let next = DuoPDFSearchEngine.nextIndex(
+            current: activeSearchMatchIndex,
+            total: searchMatches.count,
+            step: delta
+        ) else { return }
+        activeSearchMatchIndex = next
+        let match = searchMatches[next]
+        coordinator.setPDFPage(match.pageNumber, totalPages: effectiveTotalPages)
+        searchHighlightToken &+= 1
     }
 
     private func syncLoadedPageCount(_ total: Int, for activePDF: DuoPDFDocumentTarget) {
@@ -1394,5 +1823,185 @@ struct DuoPDFQuoteInsertionGuard: Equatable, Sendable {
         }
         lastInsertedAt = now
         return true
+    }
+}
+
+// MARK: - 大页数 PDF 内存缓存淘汰策略、目录大纲与全文检索辅助（纯值/纯函数，可单测）
+
+/// 大页数 PDF 内存预算与 LRU 淘汰策略：
+/// 同时受最大缓存文档数（默认 6 份）与总页数预算（默认 400 页）约束，始终保留当前活跃文档。
+enum DuoPDFCachePolicy {
+    static let defaultMaxDocuments = 6
+    static let defaultMaxTotalPages = 400
+
+    /// 按最近使用顺序 `order`（索引 0 最新）与各文档页数计算需要淘汰的 URL 列表。
+    static func urlsToEvict(
+        order: [URL],
+        pageCounts: [URL: Int],
+        activeURL: URL?,
+        maxDocuments: Int = defaultMaxDocuments,
+        maxTotalPages: Int = defaultMaxTotalPages
+    ) -> [URL] {
+        let docCap = max(1, maxDocuments)
+        let pageCap = max(1, maxTotalPages)
+        var remaining = order
+        var evicted: [URL] = []
+
+        func totalPages() -> Int {
+            remaining.reduce(0) { $0 + max(1, pageCounts[$1] ?? 1) }
+        }
+
+        while remaining.count > 1 && (remaining.count > docCap || totalPages() > pageCap) {
+            guard let victimIdx = remaining.lastIndex(where: { $0 != activeURL }) else {
+                break
+            }
+            evicted.append(remaining.remove(at: victimIdx))
+        }
+        return evicted
+    }
+}
+
+/// 扁平化后的 PDF 目录大纲条目（1-based 页码 + 层级缩进深度）。
+struct DuoPDFOutlineItem: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let pageNumber: Int
+    let depth: Int
+
+    init(id: String, title: String, pageNumber: Int, depth: Int) {
+        self.id = id
+        self.title = title
+        self.pageNumber = max(1, pageNumber)
+        self.depth = max(0, depth)
+    }
+}
+
+enum DuoPDFOutlineExtractor {
+    /// 递归展开 `PDFDocument.outlineRoot` 生成扁平可跳转目录项，兼容 `destination` 与 `PDFActionGoTo`。
+    static func extract(
+        from document: PDFDocument,
+        maxDepth: Int = 4,
+        maxItems: Int = 200
+    ) -> [DuoPDFOutlineItem] {
+        guard let root = document.outlineRoot, document.pageCount > 0 else { return [] }
+        let safeDepth = max(0, maxDepth)
+        let safeLimit = max(1, maxItems)
+        var results: [DuoPDFOutlineItem] = []
+
+        func walk(_ node: PDFOutline, depth: Int, pathPrefix: String) {
+            guard results.count < safeLimit else { return }
+            let childCount = node.numberOfChildren
+            for idx in 0..<childCount {
+                guard results.count < safeLimit else { break }
+                guard let child = node.child(at: idx) else { continue }
+                let itemPath = pathPrefix.isEmpty ? "\(idx)" : "\(pathPrefix).\(idx)"
+                let rawLabel = child.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !rawLabel.isEmpty, let pageNumber = resolvePageNumber(for: child, in: document) {
+                    results.append(DuoPDFOutlineItem(
+                        id: "\(itemPath)-\(pageNumber)",
+                        title: rawLabel,
+                        pageNumber: pageNumber,
+                        depth: depth
+                    ))
+                }
+                if depth < safeDepth && child.numberOfChildren > 0 {
+                    walk(child, depth: depth + 1, pathPrefix: itemPath)
+                }
+            }
+        }
+
+        walk(root, depth: 0, pathPrefix: "")
+        return results
+    }
+
+    private static func resolvePageNumber(for outline: PDFOutline, in document: PDFDocument) -> Int? {
+        let targetPage: PDFPage? = outline.destination?.page
+            ?? (outline.action as? PDFActionGoTo)?.destination.page
+        guard let page = targetPage else { return nil }
+        let idx = document.index(for: page)
+        guard idx >= 0 && idx < document.pageCount else { return nil }
+        return idx + 1
+    }
+}
+
+/// PDF 全文关键词检索命中条目。
+struct DuoPDFSearchMatch: Identifiable {
+    let id: Int
+    let pageNumber: Int
+    let snippet: String
+    let selection: PDFSelection
+}
+
+enum DuoPDFSearchEngine {
+    /// 在已加载的 `PDFDocument` 中执行大小写不敏感关键词检索，返回带 1-based 页码与上下文摘要的命中列表。
+    static func search(
+        query: String,
+        in document: PDFDocument,
+        maxMatches: Int = 200
+    ) -> [DuoPDFSearchMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, document.pageCount > 0 else { return [] }
+        let cap = max(1, maxMatches)
+        let rawSelections = document.findString(trimmed, withOptions: [.caseInsensitive])
+        var pageTextCache: [Int: String] = [:]
+        var results: [DuoPDFSearchMatch] = []
+        results.reserveCapacity(min(rawSelections.count, cap))
+
+        for selection in rawSelections.prefix(cap) {
+            guard let page = selection.pages.first else { continue }
+            let idx = document.index(for: page)
+            guard idx >= 0 && idx < document.pageCount else { continue }
+            let pageNumber = idx + 1
+            let pageText: String
+            if let cached = pageTextCache[pageNumber] {
+                pageText = cached
+            } else {
+                let extracted = page.string ?? ""
+                pageTextCache[pageNumber] = extracted
+                pageText = extracted
+            }
+            let matchStr = selection.string ?? trimmed
+            let snippet = buildSnippet(pageText: pageText, matchText: matchStr)
+            results.append(DuoPDFSearchMatch(
+                id: results.count,
+                pageNumber: pageNumber,
+                snippet: snippet,
+                selection: selection
+            ))
+        }
+        return results
+    }
+
+    /// 环形上下跳转索引计算（支持空结果返回 nil、正向/逆向边界回绕）。
+    static func nextIndex(current: Int?, total: Int, step: Int) -> Int? {
+        guard total > 0 else { return nil }
+        guard let current else {
+            return step >= 0 ? 0 : total - 1
+        }
+        let raw = (current + step) % total
+        return raw >= 0 ? raw : raw + total
+    }
+
+    /// 从整页文本中截取命中词前后语境单行摘要。
+    static func buildSnippet(pageText: String, matchText: String, maxLength: Int = 72) -> String {
+        let normalizedPage = pageText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let normalizedMatch = matchText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !normalizedPage.isEmpty else { return normalizedMatch }
+        guard !normalizedMatch.isEmpty,
+              let range = normalizedPage.range(of: normalizedMatch, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return String(normalizedPage.prefix(max(12, maxLength)))
+        }
+        let radius = max(12, (maxLength - normalizedMatch.count) / 2)
+        let start = normalizedPage.index(range.lowerBound, offsetBy: -radius, limitedBy: normalizedPage.startIndex) ?? normalizedPage.startIndex
+        let end = normalizedPage.index(range.upperBound, offsetBy: radius, limitedBy: normalizedPage.endIndex) ?? normalizedPage.endIndex
+        let prefixEllipsis = start > normalizedPage.startIndex ? "…" : ""
+        let suffixEllipsis = end < normalizedPage.endIndex ? "…" : ""
+        return "\(prefixEllipsis)\(normalizedPage[start..<end])\(suffixEllipsis)"
     }
 }
