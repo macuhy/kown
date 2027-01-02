@@ -357,7 +357,7 @@ indirect enum MathNode: Equatable, Sendable {
     }
 
     enum AccentKind: String, Equatable, Sendable {
-        case hat, bar, overline, vec, tilde, dot, ddot, underline
+        case hat, bar, overline, vec, tilde, dot, ddot, underline, boxed, cancel, overbrace, underbrace
     }
 
     case sequence([MathNode])
@@ -370,22 +370,158 @@ indirect enum MathNode: Equatable, Sendable {
     case delimited(left: String, content: MathNode, right: String)
     case matrix(kind: MatrixKind, rows: [[MathNode]])
     case accent(kind: AccentKind, body: MathNode)
+    case stacked(base: MathNode, above: MathNode?, below: MathNode?)
     case space(CGFloat)
 }
 
-/// 轻量递归下降 LaTeX 公式解析器（支持分式、根号、上下标、求和/积分/极限、希腊字母、矩阵/分段函数、重音与定界符）。
+/// LaTeX 公式语法诊断与容错回退策略（纯函数，便于单测验证异常公式防崩溃/回退行为）。
+enum MathFormulaDiagnostics {
+    struct ValidationReport: Equatable, Sendable {
+        let isValid: Bool
+        let issues: [String]
+        let shouldFallbackToSource: Bool
+    }
+
+    /// 校验公式括号配对、环境闭合与递归嵌套深度，在畸形公式下引导 `MathFormulaView` 优雅回退至源码展示。
+    nonisolated static func validate(_ latex: String) -> ValidationReport {
+        let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ValidationReport(isValid: false, issues: ["空公式"], shouldFallbackToSource: true)
+        }
+
+        let chars = Array(trimmed)
+        let n = chars.count
+        var i = 0
+        var braceDepth = 0
+        var maxBraceDepth = 0
+        var envStack: [String] = []
+        var leftCount = 0
+        var rightCount = 0
+        var issues: [String] = []
+
+        while i < n {
+            let ch = chars[i]
+            if ch == "\\", i + 1 < n {
+                let next = chars[i + 1]
+                if !next.isLetter {
+                    // 转义 \{ \} 等不计入花括号配对
+                    i += 2
+                    continue
+                }
+                var j = i + 1
+                var cmd = ""
+                while j < n, chars[j].isLetter {
+                    cmd.append(chars[j])
+                    j += 1
+                }
+                if cmd == "left" {
+                    leftCount += 1
+                } else if cmd == "right" {
+                    rightCount += 1
+                } else if cmd == "begin" || cmd == "end" {
+                    var k = j
+                    while k < n, chars[k].isWhitespace { k += 1 }
+                    if k < n, chars[k] == "{" {
+                        k += 1
+                        var env = ""
+                        while k < n, chars[k] != "}" {
+                            env.append(chars[k])
+                            k += 1
+                        }
+                        if k < n, chars[k] == "}" { k += 1 }
+                        let envName = env.trimmingCharacters(in: .whitespaces)
+                        if cmd == "begin" {
+                            envStack.append(envName)
+                        } else {
+                            if let last = envStack.last, last == envName {
+                                envStack.removeLast()
+                            } else {
+                                issues.append("环境 \\end{\(envName)} 未匹配")
+                            }
+                        }
+                        i = k
+                        continue
+                    }
+                }
+                i = j
+                continue
+            }
+
+            if ch == "{" {
+                braceDepth += 1
+                if braceDepth > maxBraceDepth { maxBraceDepth = braceDepth }
+            } else if ch == "}" {
+                braceDepth -= 1
+                if braceDepth < 0 {
+                    issues.append("存在多余的闭合花括号 }")
+                    braceDepth = 0
+                }
+            }
+            i += 1
+        }
+
+        if braceDepth > 0 {
+            issues.append("存在 \(braceDepth) 处未闭合花括号 {")
+        }
+        if !envStack.isEmpty {
+            issues.append("环境 \\begin{\(envStack.last ?? "")} 未闭合")
+        }
+        if leftCount != rightCount {
+            issues.append("\\left 与 \\right 定界符数量不匹配")
+        }
+        if maxBraceDepth > MathFormulaParser.maxRecursionDepth {
+            issues.append("公式嵌套层级过深（>\(MathFormulaParser.maxRecursionDepth) 层）")
+        }
+
+        let severe = braceDepth > 0
+            || !envStack.isEmpty
+            || maxBraceDepth > MathFormulaParser.maxRecursionDepth
+            || issues.contains(where: { $0.contains("多余的闭合") || $0.contains("未匹配") })
+        return ValidationReport(
+            isValid: issues.isEmpty,
+            issues: issues,
+            shouldFallbackToSource: severe
+        )
+    }
+}
+
+/// 轻量递归下降 LaTeX 公式解析器（支持分式、根号、上下标、求和/积分/极限、希腊字母、矩阵/分段函数、重音、上下叠标、边框、定界符与最大递归深度护栏）。
 struct MathFormulaParser {
+    /// 防止畸形/恶意深层嵌套花括号导致主线程调用栈溢出。
+    nonisolated static let maxRecursionDepth = 48
+
     private let chars: [Character]
     private var idx: Int = 0
+    private var recursionDepth: Int = 0
 
     static func parse(_ latex: String) -> MathNode {
         var parser = MathFormulaParser(latex)
-        let nodes = parser.parseSequence(stopTokens: [])
-        return nodes.count == 1 ? nodes[0] : .sequence(nodes)
+        let lines = parser.parseTopLevelLines()
+        if lines.count > 1 {
+            return .matrix(kind: .aligned, rows: lines.map { [$0] })
+        }
+        return lines.first ?? .sequence([])
     }
 
     private init(_ latex: String) {
         self.chars = Array(latex)
+    }
+
+    private mutating func parseTopLevelLines() -> [MathNode] {
+        var lines: [MathNode] = []
+        while !isAtEnd {
+            let nodes = parseSequence(stopTokens: ["\\\\"])
+            let lineNode: MathNode = nodes.count == 1 ? nodes[0] : .sequence(nodes)
+            lines.append(lineNode)
+            skipSpaces()
+            if peek() == "\\", peek(1) == "\\" {
+                idx += 2
+                _ = parseOptionalBracketGroup()
+                continue
+            }
+            break
+        }
+        return lines
     }
 
     private var isAtEnd: Bool { idx >= chars.count }
@@ -402,6 +538,15 @@ struct MathFormulaParser {
     }
 
     private mutating func parseSequence(stopTokens: Set<String>) -> [MathNode] {
+        guard recursionDepth < Self.maxRecursionDepth else {
+            // 超深递归保护：消费剩余字符为安全纯文本，绝不栈溢出。
+            let rest = idx < chars.count ? String(chars[idx...]) : ""
+            idx = chars.count
+            return rest.isEmpty ? [] : [.text(rest)]
+        }
+        recursionDepth += 1
+        defer { recursionDepth -= 1 }
+
         var items: [MathNode] = []
         while !isAtEnd {
             skipSpaces()
@@ -632,20 +777,83 @@ struct MathFormulaParser {
             let envName = parseRawBraceString().trimmingCharacters(in: .whitespaces)
             return parseEnvironment(envName)
 
-        case "text", "textrm", "mathrm", "operatorname", "mbox":
+        case "text", "textrm", "mathrm", "mbox", "textup", "textnormal":
             return .text(parseRawBraceString())
 
-        case "mathbf", "boldsymbol", "bm":
+        case "operatorname":
+            if peek() == "*" { idx += 1 }
+            return .symbol(parseRawBraceString(), style: .upright)
+
+        case "textbf", "mathbf", "boldsymbol", "bm":
             let inner = parseRawBraceString()
             return .symbol(inner, style: .bold)
+
+        case "textit", "mathit":
+            let inner = parseRawBraceString()
+            return .symbol(inner, style: .variable)
 
         case "mathbb":
             let inner = parseRawBraceString()
             return .symbol(Self.blackboardMap(inner), style: .blackboard)
 
-        case "mathcal", "mathscr", "mathsf", "mathtt":
+        case "mathcal", "mathscr", "mathsf", "mathtt", "mathfrak":
             let inner = parseRawBraceString()
             return .symbol(inner, style: .upright)
+
+        case "textcolor":
+            _ = parseRawBraceString() // 忽略颜色名参数
+            return parseGroupOrSingleAtom()
+
+        case "color":
+            _ = parseRawBraceString() // 忽略颜色声明
+            return .space(0)
+
+        case "boxed":
+            return .accent(kind: .boxed, body: parseGroupOrSingleAtom())
+
+        case "cancel", "bcancel", "xcancel":
+            return .accent(kind: .cancel, body: parseGroupOrSingleAtom())
+
+        case "overbrace":
+            return .accent(kind: .overbrace, body: parseGroupOrSingleAtom())
+
+        case "underbrace":
+            return .accent(kind: .underbrace, body: parseGroupOrSingleAtom())
+
+        case "overset", "stackrel":
+            let top = parseGroupOrSingleAtom()
+            let base = parseGroupOrSingleAtom()
+            return .stacked(base: base, above: top, below: nil)
+
+        case "underset":
+            let bot = parseGroupOrSingleAtom()
+            let base = parseGroupOrSingleAtom()
+            return .stacked(base: base, above: nil, below: bot)
+
+        case "xrightarrow":
+            let below = parseOptionalBracketGroup()
+            let above = parseGroupOrSingleAtom()
+            return .stacked(base: .symbol("⟶", style: .upright), above: above, below: below)
+
+        case "xleftarrow":
+            let below = parseOptionalBracketGroup()
+            let above = parseGroupOrSingleAtom()
+            return .stacked(base: .symbol("⟵", style: .upright), above: above, below: below)
+
+        case "pmod":
+            let arg = parseGroupOrSingleAtom()
+            return .sequence([
+                .space(5),
+                .delimited(
+                    left: "(",
+                    content: .sequence([.symbol("mod", style: .upright), .space(3), arg]),
+                    right: ")"
+                )
+            ])
+
+        case "middle":
+            let midDelim = parseDelimiterToken()
+            return .symbol(midDelim.isEmpty ? "|" : midDelim, style: .upright)
 
         case "hat", "widehat":
             return .accent(kind: .hat, body: parseGroupOrSingleAtom())
@@ -666,8 +874,13 @@ struct MathFormulaParser {
 
         case "quad": return .space(10)
         case "qquad": return .space(18)
-        case "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle":
+        case "enskip", "enspace": return .space(6)
+        case "thinspace": return .space(3)
+        case "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "notag", "nonumber":
             return .space(0)
+        case "tag":
+            let label = parseRawBraceString()
+            return .sequence([.space(12), .text("(\(label))")])
 
         default:
             if let bigOp = Self.bigOperators[name] {
@@ -785,8 +998,11 @@ struct MathFormulaParser {
         "iint": "∬",
         "iiint": "∭",
         "oint": "∮",
+        "oiint": "∯",
         "bigcup": "⋃",
         "bigcap": "⋂",
+        "bigsqcup": "⨆",
+        "biguplus": "⨄",
         "bigoplus": "⨁",
         "bigotimes": "⨂",
         "bigvee": "⋁",
@@ -832,11 +1048,18 @@ struct MathFormulaParser {
         "in": "∈", "notin": "∉", "ni": "∋", "cup": "∪", "cap": "∩", "setminus": "∖", "emptyset": "∅", "varnothing": "∅",
         "forall": "∀", "exists": "∃", "nexists": "∄", "neg": "¬", "lnot": "¬", "land": "∧", "wedge": "∧", "lor": "∨", "vee": "∨",
         "implies": "⟹", "iff": "⟺", "to": "→", "rightarrow": "→", "leftarrow": "←", "leftrightarrow": "↔",
+        "longrightarrow": "⟶", "longleftarrow": "⟵", "longleftrightarrow": "⟷",
+        "Longrightarrow": "⟹", "Longleftarrow": "⟸", "Longleftrightarrow": "⟺",
         "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔", "mapsto": "↦", "uparrow": "↑", "downarrow": "↓",
-        "cdots": "⋯", "ldots": "…", "dots": "…", "vdots": "⋮", "ddots": "⋱",
+        "hookrightarrow": "↪", "hookleftarrow": "↩", "rightharpoonup": "⇀", "rightleftharpoons": "⇌",
+        "cdots": "⋯", "ldots": "…", "dots": "…", "dotsb": "⋯", "dotsc": "…", "dotsm": "⋯", "vdots": "⋮", "ddots": "⋱",
         "therefore": "∴", "because": "∵", "angle": "∠", "perp": "⊥", "parallel": "∥", "triangle": "△",
+        "coloneqq": "≔", "triangleq": "≜", "doteq": "≐", "asymp": "≍", "mid": "∣", "nmid": "∤",
+        "lesssim": "≲", "gtrsim": "≳", "prec": "≺", "succ": "≻", "preceq": "⪯", "succeq": "⪰",
+        "models": "⊨", "vdash": "⊢", "bot": "⊥", "top": "⊤", "grad": "∇",
         "degree": "°", "prime": "′", "Re": "ℜ", "Im": "ℑ", "aleph": "ℵ", "wp": "℘",
-        "oplus": "⊕", "otimes": "⊗", "odot": "⊙", "dagger": "†", "ddagger": "‡",
+        "oplus": "⊕", "ominus": "⊖", "otimes": "⊗", "oslash": "⊘", "odot": "⊙", "dagger": "†", "ddagger": "‡",
+        "checkmark": "✓", "square": "□", "blacksquare": "■",
         "langle": "⟨", "rangle": "⟩", "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉"
     ]
 
@@ -863,6 +1086,10 @@ struct MathFormulaView: View {
     @State private var contentWidth: CGFloat = 0
     @Environment(\.colorScheme) private var colorScheme
 
+    private var diagnostics: MathFormulaDiagnostics.ValidationReport {
+        MathFormulaDiagnostics.validate(latex)
+    }
+
     private var rootNode: MathNode {
         MathFormulaParser.parse(latex)
     }
@@ -882,6 +1109,10 @@ struct MathFormulaView: View {
     }
 
     var body: some View {
+        let report = diagnostics
+        if report.shouldFallbackToSource {
+            malformedFallbackView(report: report)
+        } else {
         ZStack(alignment: .topTrailing) {
             ScrollView(.horizontal, showsIndicators: isOverflowing) {
                 MathNodeView(node: rootNode, fontSize: baseFontSize)
@@ -934,6 +1165,50 @@ struct MathFormulaView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("数学公式 \(latex)")
+        }
+    }
+
+    private func malformedFallbackView(report: MathFormulaDiagnostics.ValidationReport) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label("公式语法不完整 · 已回退源码", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Spacer(minLength: 4)
+                if interactive {
+                    Button {
+                        Platform.copyText(latex)
+                        withAnimation(.easeInOut(duration: 0.16)) { copiedToast = true }
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.2))
+                            withAnimation(.easeInOut(duration: 0.16)) { copiedToast = false }
+                        }
+                    } label: {
+                        Label(copiedToast ? "已复制" : "复制源码", systemImage: copiedToast ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(copiedToast ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if let reason = report.issues.first {
+                Text(reason)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(latex)
+                    .font(.system(size: isNarrow ? 12 : 13, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, isNarrow ? 10 : 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("公式语法异常，原始 LaTeX 为 \(latex)")
     }
 
     private var overflowEdgeFadeOverlay: some View {
@@ -1126,8 +1401,57 @@ private struct MathNodeView: View {
                 }
             )
 
+        case .stacked(let base, let above, let below):
+            let subSize = max(9.5, size * 0.64)
+            return AnyView(
+                VStack(spacing: 1) {
+                    if let above {
+                        MathNodeView(node: above, fontSize: subSize)
+                    }
+                    MathNodeView(node: base, fontSize: size)
+                    if let below {
+                        MathNodeView(node: below, fontSize: subSize)
+                    }
+                }
+                .padding(.horizontal, 2)
+            )
+
         case .accent(let kind, let body):
             switch kind {
+            case .boxed:
+                return AnyView(
+                    MathNodeView(node: body, fontSize: size)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.75), lineWidth: 1)
+                        }
+                )
+            case .cancel:
+                return AnyView(
+                    MathNodeView(node: body, fontSize: size)
+                        .overlay {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.75))
+                                .frame(height: 1.1)
+                                .rotationEffect(.degrees(-22))
+                        }
+                )
+            case .overbrace:
+                return AnyView(
+                    VStack(spacing: 1) {
+                        Text("⏞").font(.system(size: size * 0.85, design: .serif))
+                        MathNodeView(node: body, fontSize: size)
+                    }
+                )
+            case .underbrace:
+                return AnyView(
+                    VStack(spacing: 1) {
+                        MathNodeView(node: body, fontSize: size)
+                        Text("⏟").font(.system(size: size * 0.85, design: .serif))
+                    }
+                )
             case .overline:
                 return AnyView(
                     MathNodeView(node: body, fontSize: size)
@@ -1153,7 +1477,7 @@ private struct MathNodeView: View {
                     case .tilde: return "˜"
                     case .dot: return "˙"
                     case .ddot: return "¨"
-                    case .overline, .underline: return ""
+                    case .overline, .underline, .boxed, .cancel, .overbrace, .underbrace: return ""
                     }
                 }()
                 return AnyView(
