@@ -27,6 +27,36 @@ enum iPhoneDuoSpec {
     static let viewportCoordinateSpaceName = "kown.duoViewport"
 }
 
+/// 主壳层与对话转场统一动效曲线常量：消除各处 0.24/0.26/0.28/0.30/0.32 零散硬编码，保持交互手感一致。
+enum DuoMotionCurve {
+    static let layoutSpringResponse: Double = 0.28
+    static let stageSpringResponse: Double = 0.30
+    static let quickRevealSpringResponse: Double = 0.24
+    static let springDamping: Double = 0.86
+    static let quickScrollDuration: Double = 0.18
+    static let panelFadeDuration: Double = 0.16
+
+    static var layoutSpring: Animation {
+        .spring(response: layoutSpringResponse, dampingFraction: springDamping)
+    }
+
+    static var stageSpring: Animation {
+        .spring(response: stageSpringResponse, dampingFraction: springDamping)
+    }
+
+    static var quickRevealSpring: Animation {
+        .spring(response: quickRevealSpringResponse, dampingFraction: springDamping)
+    }
+
+    static var quickScroll: Animation {
+        .easeOut(duration: quickScrollDuration)
+    }
+
+    static var panelFade: Animation {
+        .easeOut(duration: panelFadeDuration)
+    }
+}
+
 /// iPhone Duo 7.6" 内屏物理折痕的走向。
 /// - `.vertical`：书本式横向展开（如 951×669），折痕竖直穿过视口中线，左右两半各自成栏；
 /// - `.horizontal`：内屏旋转 90°（如 669×951），折痕水平穿过视口中线，上下两半各自成区。
@@ -465,7 +495,8 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
                 return (panes.leadingPaneWidth, panes.trailingPaneWidth, divider)
             }
             let contentW = max(0, usableW - gutter)
-            let primary = (contentW * ratioPreset.primaryFraction).rounded(.down)
+            let rawPrimary = (contentW * ratioPreset.primaryFraction).rounded(.down)
+            let primary = clampedNonBalancedPaneExtent(rawPrimary, totalContent: contentW)
             let secondary = max(0, contentW - primary)
             return (primary, secondary, gutter)
         case .clamshellTopBottom:
@@ -481,10 +512,27 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
                 return (topExtent, bottomExtent, divider)
             }
             let contentH = max(0, usableH - gutter)
-            let topExtent = (contentH * ratioPreset.primaryFraction).rounded(.down)
+            let rawTop = (contentH * ratioPreset.primaryFraction).rounded(.down)
+            let topExtent = clampedNonBalancedPaneExtent(rawTop, totalContent: contentH)
             let bottomExtent = max(0, contentH - topExtent)
             return (topExtent, bottomExtent, gutter)
         }
+    }
+
+    /// 非对称分屏比例（60/40、40/60）在极端小分屏窗口下保证两栏均不低于最小可读宽度/高度（160pt），
+    /// 避免某侧工作台或对话被压成不可交互的细条。
+    static func clampedNonBalancedPaneExtent(
+        _ rawPrimary: CGFloat,
+        totalContent: CGFloat,
+        minimumPaneExtent: CGFloat = 160
+    ) -> CGFloat {
+        guard totalContent.isFinite, totalContent > 0 else { return 0 }
+        let safeRaw = rawPrimary.isFinite ? max(0, min(totalContent, rawPrimary)) : 0
+        let safeMin = minimumPaneExtent.isFinite ? max(0, minimumPaneExtent) : 0
+        guard totalContent >= safeMin * 2 else {
+            return (totalContent * 0.5).rounded(.down)
+        }
+        return min(max(safeRaw, safeMin), totalContent - safeMin)
     }
 
     /// 根据当前形态与实测聊天列宽度，计算并发模型卡片的推荐列数。
@@ -513,6 +561,17 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
         }
     }
 
+    /// 模拟预览态视口尺寸净化：宽高分别校验有限且 > 0，避免单边为 0/NaN 时把预览框压塌。
+    static func sanitizedSimulatedSize(containerSize: CGSize, target: CGSize) -> CGSize {
+        let w = (containerSize.width.isFinite && containerSize.width > 0)
+            ? min(containerSize.width, target.width)
+            : target.width
+        let h = (containerSize.height.isFinite && containerSize.height > 0)
+            ? min(containerSize.height, target.height)
+            : target.height
+        return CGSize(width: w, height: h)
+    }
+
     /// 供单元测试与 RootView 共享的纯函数形态解析器。
     static func resolve(
         containerSize: CGSize,
@@ -523,10 +582,7 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
     ) -> iPhoneDuoLayoutContext {
         switch previewMode {
         case .outer54:
-            let size = containerSize.width > 0
-                ? CGSize(width: min(containerSize.width, iPhoneDuoSpec.outerLogicalSize.width),
-                         height: min(containerSize.height, iPhoneDuoSpec.outerLogicalSize.height))
-                : iPhoneDuoSpec.outerLogicalSize
+            let size = sanitizedSimulatedSize(containerSize: containerSize, target: iPhoneDuoSpec.outerLogicalSize)
             return iPhoneDuoLayoutContext(
                 posture: .outerCompact,
                 previewMode: .outer54,
@@ -534,11 +590,7 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
                 isSimulatedPreview: true
             )
         case .inner76:
-            let target = iPhoneDuoSpec.innerLogicalLandscapeSize
-            let size = containerSize.width > 0
-                ? CGSize(width: min(containerSize.width, target.width),
-                         height: min(containerSize.height, target.height))
-                : target
+            let size = sanitizedSimulatedSize(containerSize: containerSize, target: iPhoneDuoSpec.innerLogicalLandscapeSize)
             return iPhoneDuoLayoutContext(
                 posture: .innerUnfolded,
                 previewMode: .inner76,
@@ -546,11 +598,7 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
                 isSimulatedPreview: true
             )
         case .inner76Laptop:
-            let target = iPhoneDuoSpec.innerLogicalPortraitSize
-            let size = containerSize.width > 0
-                ? CGSize(width: min(containerSize.width, target.width),
-                         height: min(containerSize.height, target.height))
-                : target
+            let size = sanitizedSimulatedSize(containerSize: containerSize, target: iPhoneDuoSpec.innerLogicalPortraitSize)
             return iPhoneDuoLayoutContext(
                 posture: .innerUnfolded,
                 previewMode: .inner76Laptop,
@@ -561,7 +609,10 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
             break
         }
 
-        let width = containerSize.width
+        let safeWidth = (containerSize.width.isFinite && containerSize.width > 0) ? containerSize.width : 0
+        let safeHeight = (containerSize.height.isFinite && containerSize.height > 0) ? containerSize.height : 0
+        let sanitizedContainer = CGSize(width: safeWidth, height: safeHeight)
+        let width = safeWidth
         let posture: DuoDisplayPosture
         if isMacOS {
             if width > 0 && width < 560 {
@@ -594,7 +645,7 @@ struct iPhoneDuoLayoutContext: Equatable, Sendable {
         return iPhoneDuoLayoutContext(
             posture: posture,
             previewMode: .auto,
-            containerSize: containerSize,
+            containerSize: sanitizedContainer,
             isSimulatedPreview: false
         )
     }

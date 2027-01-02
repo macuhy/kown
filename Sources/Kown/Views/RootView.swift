@@ -316,7 +316,7 @@ struct RootView: View {
         DuoPreviewStage(
             context: duoLayoutContext,
             onResetAuto: {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                withAnimation(DuoMotionCurve.stageSpring) {
                     duoPreviewModeRaw = DuoPreviewMode.auto.rawValue
                 }
             }
@@ -364,17 +364,18 @@ struct RootView: View {
             )
             applyProgrammaticSidebarVisibility(
                 targetVisible,
-                animation: .spring(response: 0.28, dampingFraction: 0.86)
+                animation: DuoMotionCurve.layoutSpring
             )
         }
         // 单一权威折展事务：合并 usesSplitNavigation 与 duoLayoutContext.posture 监听，彻底消除多路竞态与闪弹 Sheet。
         .onChange(of: currentFoldState) { oldState, newState in
             handleFoldStateChange(from: oldState, to: newState)
         }
-        // 合并跨平台窗口尺寸监听并补齐 >= 0.5pt 容差，消除双注册与亚像素抖动重排。
+        // 合并跨平台窗口尺寸监听并补齐有限值校验与 >= 0.5pt 容差，消除双注册与亚像素抖动重排。
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
         } action: { size in
+            guard size.width.isFinite, size.height.isFinite, size.width >= 0, size.height >= 0 else { return }
             let widthChanged = abs(rootWindowSize.width - size.width) >= 0.5
             let heightChanged = abs(rootWindowSize.height - size.height) >= 0.5
             guard widthChanged || heightChanged else { return }
@@ -391,6 +392,7 @@ struct RootView: View {
         .onGeometryChange(for: EdgeInsets.self) { proxy in
             proxy.safeAreaInsets
         } action: { insets in
+            guard insets.top.isFinite, insets.leading.isFinite, insets.bottom.isFinite, insets.trailing.isFinite else { return }
             let topChanged = abs(windowSafeAreaTop - insets.top) >= 0.5
             let leadingChanged = abs(windowSafeAreaLeading - insets.leading) >= 0.5
             let bottomChanged = abs(windowSafeAreaBottom - insets.bottom) >= 0.5
@@ -665,7 +667,7 @@ struct RootView: View {
 
         applyProgrammaticSidebarVisibility(
             transition.showInlineSidebar,
-            animation: .spring(response: 0.30, dampingFraction: 0.86)
+            animation: DuoMotionCurve.stageSpring
         )
         #if os(iOS)
         refreshSplitLandscapeLeadingBalance()
