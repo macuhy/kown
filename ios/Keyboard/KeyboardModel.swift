@@ -128,6 +128,12 @@ final class KeyboardModel {
     var sourceNote = ""
     var inserted = false
     var copied = false
+    /// 最近一次触发失败时的网络异常标志，用于 UI 展示内联重试与一键复制降级按钮。
+    var lastErrorIsNetwork = false
+    /// 失败前成功采集的输入/OCR 原文（用于网络异常时一键重试或降级复制到剪贴板）。
+    var lastSourceText = ""
+    /// 本地降级复制反馈（例如未开完全访问或网络失败时复制原文）。
+    var fallbackCopied = false
 
     /// 由 KeyboardViewController 注入:插入文字到宿主输入框(textDocumentProxy.insertText)。
     var insertText: (String) -> Void = { _ in }
@@ -137,10 +143,18 @@ final class KeyboardModel {
     var sendAction: () -> Void = {}
     /// 由 KeyboardViewController 注入:删除宿主输入框光标前一个字符(textDocumentProxy.deleteBackward)。
     var deleteBackward: () -> Void = {}
+    /// 由 KeyboardViewController 注入:重新检查完全访问与共享配置状态。
+    var requestRefreshState: () -> Void = {}
     /// 宿主输入框当前 Return 键的文案(发送 / 换行 / 完成 / …)。
     var returnKeyLabel: String = "换行"
 
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// 截屏读取与 OCR 后台任务（切走键盘或收到内存警告时立即取消，守住 48MB 内存墙）。
+    @ObservationIgnored private var screenshotTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSystemPrompt: String?
+    @ObservationIgnored private var lastAction: KeyboardAction?
+    @ObservationIgnored private var lastSkillID: UUID?
+    @ObservationIgnored private var lastNote: String = ""
     /// 100ms 流式缓冲，把 50-80Hz SSE chunk 聚合压回 ≤10Hz 重排。
     @ObservationIgnored private var pendingDelta = ""
     @ObservationIgnored private var flushTask: Task<Void, Never>?
@@ -210,22 +224,32 @@ final class KeyboardModel {
         errorText = nil
         sourceNote = "读取最近截图…"
 
-        Task { [weak self] in
+        screenshotTask?.cancel()
+        screenshotTask = Task { [weak self] in
             var shotID: String?
             let replyOCR: OCRService.ScreenshotReplyResult
             do {
                 guard let freshShot = try await KeyboardScreenshot.latestFresh() else {
                     if showMissingErrors {
                         self?.errorText = "未找到 3 分钟内的新截图。请先截一张对话图,再点「截屏回复」。"
+                        self?.lastErrorIsNetwork = false
                     }
+                    self?.cancelShotPrep()
+                    return
+                }
+                guard !Task.isCancelled else {
                     self?.cancelShotPrep()
                     return
                 }
                 shotID = freshShot.localIdentifier
                 // 单遍 Vision 推理同时覆盖双栏聊天识别与平铺文本回退，识别完毕立即释放位图内存。
                 replyOCR = try await OCRService.recognizeScreenshotForReply(in: freshShot.image, maxMessages: 30)
+            } catch is CancellationError {
+                self?.cancelShotPrep()
+                return
             } catch let shotError as KeyboardScreenshot.ScreenshotError {
                 self?.errorText = shotError.localizedDescription
+                self?.lastErrorIsNetwork = false
                 self?.cancelShotPrep()
                 return
             } catch {
@@ -233,6 +257,7 @@ final class KeyboardModel {
                 if let shotID { KeyboardScreenshot.lastHandledID = shotID }
                 if showMissingErrors {
                     self?.errorText = "截图识别失败:\(error.localizedDescription)"
+                    self?.lastErrorIsNetwork = false
                 }
                 self?.cancelShotPrep()
                 return
@@ -247,16 +272,19 @@ final class KeyboardModel {
             }
             // 标记这张已处理:同一张重复开键盘不再自动跑。
             if let shotID { KeyboardScreenshot.lastHandledID = shotID }
-            guard let self, !text.isEmpty else {
+            guard let self, !Task.isCancelled, !text.isEmpty else {
                 self?.cancelShotPrep()
                 return
             }
+            self.screenshotTask = nil
             self.isPreparingShot = false
             self.startStream(systemPrompt: KeyboardAction.reply.systemPrompt, action: .reply, skillID: nil, source: text, note: note)
         }
     }
 
     private func cancelShotPrep() {
+        screenshotTask?.cancel()
+        screenshotTask = nil
         isPreparingShot = false
         if sourceNote == "读取最近截图…" { sourceNote = "" }
     }
@@ -275,9 +303,16 @@ final class KeyboardModel {
         pendingDelta = ""
         result = ""
         errorText = nil
+        lastErrorIsNetwork = false
+        fallbackCopied = false
         inserted = false
         copied = false
         sourceNote = note
+        lastSourceText = source
+        lastSystemPrompt = systemPrompt
+        lastAction = action
+        lastSkillID = skillID
+        lastNote = note
         isStreaming = true
         runningAction = action
         runningSkillID = skillID
@@ -300,10 +335,58 @@ final class KeyboardModel {
     func cancel() {
         task?.cancel()
         task = nil
+        screenshotTask?.cancel()
+        screenshotTask = nil
+        isPreparingShot = false
         flushPendingDelta()
         isStreaming = false
         runningAction = nil
         runningSkillID = nil
+    }
+
+    /// 收到系统内存警告时立即取消在途请求与 OCR 并清理非必要缓冲，守住 48MB 内存上限。
+    func handleMemoryWarning() {
+        cancel()
+        pendingDelta = ""
+        if result.count > 4_000 {
+            result = String(result.prefix(4_000))
+        }
+    }
+
+    /// 网络失败后一键重跑上次请求（复用已取材上下文，避免重复截图/复制）。
+    func retryLastRequest() {
+        guard !isStreaming,
+              let sys = lastSystemPrompt,
+              !lastSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        startStream(
+            systemPrompt: sys,
+            action: lastAction,
+            skillID: lastSkillID,
+            source: lastSourceText,
+            note: lastNote
+        )
+    }
+
+    /// 网络失败或未开完全访问时的一键复制降级：优先复制已生成的部分回复，否则复制当前取材/输入框原文。
+    func copyFallbackContent() {
+        let partial = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate: String
+        if !partial.isEmpty {
+            candidate = partial
+        } else if !lastSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            candidate = lastSourceText
+        } else {
+            candidate = fetchContext().trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !candidate.isEmpty else { return }
+        UIPasteboard.general.string = candidate
+        fallbackCopied = true
+    }
+
+    /// 清除错误提示回到常规结果/待命视图。
+    func dismissError() {
+        errorText = nil
+        lastErrorIsNetwork = false
     }
 
     func insertResult() {
@@ -353,7 +436,30 @@ final class KeyboardModel {
         runningAction = nil
         runningSkillID = nil
         if let error, !Task.isCancelled {
-            errorText = error.localizedDescription
+            let classified = Self.classifyError(error)
+            errorText = classified.message
+            lastErrorIsNetwork = classified.isNetwork
         }
+    }
+
+    private static func classifyError(_ error: Error) -> (message: String, isNetwork: Bool) {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                return ("网络连接已断开。检查网络后可点击重试，或一键复制当前内容。", true)
+            case .timedOut:
+                return ("请求超时。可点击重试，或一键复制当前内容稍后发送。", true)
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return ("无法连接模型服务，请检查网络或服务地址后重试。", true)
+            default:
+                return ("网络异常（\(urlError.localizedDescription)）。可重试或一键复制内容。", true)
+            }
+        }
+        let desc = error.localizedDescription
+        let lower = desc.lowercased()
+        let looksNetwork = lower.contains("timeout") || lower.contains("timed out")
+            || lower.contains("offline") || lower.contains("network")
+            || lower.contains("429") || lower.contains("502") || lower.contains("503") || lower.contains("504")
+        return (desc, looksNetwork)
     }
 }

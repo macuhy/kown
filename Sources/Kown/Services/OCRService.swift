@@ -110,6 +110,140 @@ enum OCRService {
 
     /// 触发宽屏双栏检测的最小宽高比（覆盖 iPhone Duo 7.6" 内屏横屏 1.42 与 iPad 分栏）。
     static let splitPaneAspectRatioThreshold: Double = 0.78
+    /// 长聊天截屏默认送入回复模型的字符预算上限（优先保留最底部最新对话轮次，守住延迟与内存）。
+    static let defaultMaxReplyTranscriptChars: Int = 1_800
+
+    /// 系统状态栏 / 顶部导航栏 / 底部输入框等 UI 噪点过滤判定（Vision 坐标系：y=0 在底部，y=1 在顶部）。
+    /// 精准去除电量/时间/信号/返回按钮/未读数/按住说话等伪气泡文本，保留真实聊天消息。
+    static func isSystemChromeNoise(_ item: TextBox) -> Bool {
+        let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let box = item.box
+
+        // 1) 顶部系统状态栏安全带（minY >= 0.935）：时间、5G/LTE/Wi-Fi、电量百分比、运营商名。
+        if box.minY >= 0.935 {
+            return true
+        }
+
+        let compact = trimmed.replacingOccurrences(of: " ", with: "")
+        let lower = compact.lowercased()
+
+        // 2) 顶部导航栏区域（minY >= 0.885）：返回箭头、未读角标、信号/电量、通用操作词。
+        if box.minY >= 0.885 {
+            if isStatusBarToken(lower) { return true }
+            let navExactNoise: Set<String> = [
+                "<", "‹", "«", "←", "返回", "back", "关闭", "取消", "完成", "更多", "详情",
+                "...", "•••", "···", "…", "搜索", "通讯录", "发现", "我", "微信", "消息",
+                "聊天信息", "置顶", "静音"
+            ]
+            if navExactNoise.contains(lower) { return true }
+            // 形如 "< 微信(12)"、"< 99+"、"(18)"、"微信 (3)" 的导航返回/未读角标
+            if trimmed.hasPrefix("<") || trimmed.hasPrefix("‹") {
+                if compact.count <= 10 { return true }
+            }
+            if isUnreadBadgeToken(compact) { return true }
+        }
+
+        // 3) 底部输入框 / Home Indicator 区域（maxY <= 0.075）：按住说话、发送、输入占位符。
+        if box.maxY <= 0.075 {
+            let composerExactNoise: Set<String> = [
+                "按住说话", "松开发送", "发送", "发消息", "输入消息", "输入消息...",
+                "说点什么", "说点什么...", "语音", "表情", "照片", "拍摄", "文件",
+                "send", "message", "typeamessage", "return", "换行", "空格"
+            ]
+            if composerExactNoise.contains(lower) { return true }
+            if lower.contains("按住说话") || lower.hasPrefix("输入") && compact.count <= 8 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func isStatusBarToken(_ lowerCompact: String) -> Bool {
+        // 信号/网络/电量：5G / 4G / LTE / Wi-Fi / WLAN / 85% / 中国移动 等
+        let statusExact: Set<String> = [
+            "5g", "4g", "3g", "lte", "wifi", "wi-fi", "wlan", "sos", "无服务", "中国移动", "中国联通", "中国电信"
+        ]
+        if statusExact.contains(lowerCompact) { return true }
+        if lowerCompact.hasSuffix("%") {
+            let digits = lowerCompact.dropLast()
+            if !digits.isEmpty && digits.count <= 3 && digits.allSatisfy(\.isNumber) {
+                return true
+            }
+        }
+        // 纯时钟格式 HH:mm（如 09:41 / 21:30）
+        if isClockTimeToken(lowerCompact) { return true }
+        return false
+    }
+
+    private static func isClockTimeToken(_ token: String) -> Bool {
+        let parts = token.split(separator: ":")
+        guard parts.count == 2,
+              parts[0].count >= 1, parts[0].count <= 2,
+              parts[1].count == 2,
+              parts[0].allSatisfy(\.isNumber),
+              parts[1].allSatisfy(\.isNumber),
+              let h = Int(parts[0]), let m = Int(parts[1]) else {
+            return false
+        }
+        return (0...23).contains(h) && (0...59).contains(m)
+    }
+
+    private static func isUnreadBadgeToken(_ compact: String) -> Bool {
+        // 形如 "(12)"、"（99+）"、"微信(12)"、"99+"
+        if compact.hasSuffix("+") {
+            let digits = compact.dropLast()
+            if !digits.isEmpty && digits.count <= 3 && digits.allSatisfy(\.isNumber) { return true }
+        }
+        if (compact.hasPrefix("(") && compact.hasSuffix(")"))
+            || (compact.hasPrefix("（") && compact.hasSuffix("）")) {
+            let inner = compact.dropFirst().dropLast()
+            if !inner.isEmpty && inner.count <= 4 && inner.allSatisfy({ $0.isNumber || $0 == "+" }) {
+                return true
+            }
+        }
+        if compact.hasPrefix("微信(") || compact.hasPrefix("微信（") || compact.hasPrefix("消息(") || compact.hasPrefix("消息（") {
+            return compact.count <= 10
+        }
+        return false
+    }
+
+    /// 长聊天截屏智能上下文裁剪：从最新消息向前倒序保留高相关对话轮次，
+    /// 严守 `maxMessages` 与 `maxChars` 预算；始终确保最新一条消息（尤其是对方最后一句）不被截丢。
+    static func cropChatMessages(
+        _ messages: [ChatMessage],
+        maxMessages: Int = 30,
+        maxChars: Int = defaultMaxReplyTranscriptChars
+    ) -> [ChatMessage] {
+        guard !messages.isEmpty else { return [] }
+        let msgCap = max(1, maxMessages)
+        let charCap = max(80, maxChars)
+
+        let tailCandidates = Array(messages.suffix(msgCap))
+        var keptReversed: [ChatMessage] = []
+        keptReversed.reserveCapacity(tailCandidates.count)
+        var usedChars = 0
+
+        for msg in tailCandidates.reversed() {
+            let prefixCost = (msg.side == .me ? 3 : 4) // "我: " / "对方: "
+            let lineCost = prefixCost + msg.text.count + (keptReversed.isEmpty ? 0 : 1)
+            if usedChars + lineCost <= charCap {
+                keptReversed.append(msg)
+                usedChars += lineCost
+            } else if keptReversed.isEmpty {
+                // 最新单条消息本身就超过预算：保留末尾最核心提问/结论，避免空白。
+                let allowedTextChars = max(20, charCap - prefixCost - 1)
+                let clipped = "…" + String(msg.text.suffix(allowedTextChars))
+                keptReversed.append(ChatMessage(side: msg.side, text: clipped))
+                break
+            } else {
+                break
+            }
+        }
+
+        return keptReversed.reversed()
+    }
 
     /// Vision 回调里就地提取的一行(observation 本身非 Sendable,不能跨隔离带出来)。
     private struct ChatLine: Sendable {
@@ -196,16 +330,19 @@ enum OCRService {
         return splitX
     }
 
-    /// 纯函数聊天对话解析：支持单栏与宽屏双栏（自动过滤左侧联系人列表并将右栏局部坐标重归一化到 `[0, 1]`）。
+    /// 纯函数聊天对话解析：支持单栏与宽屏双栏（自动过滤状态栏/导航栏/输入栏噪点及左侧联系人列表，并将右栏局部坐标重归一化到 `[0, 1]`）。
     static func parseChatMessages(
         from boxes: [TextBox],
-        imageAspectRatio: Double
+        imageAspectRatio: Double,
+        stripChromeNoise: Bool = true
     ) -> (messages: [ChatMessage], splitX: CGFloat?) {
         let validBoxes = boxes.compactMap { item -> TextBox? in
             guard item.confidence > 0.3 else { return nil }
             let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            return TextBox(text: trimmed, box: item.box, confidence: item.confidence)
+            let normalized = TextBox(text: trimmed, box: item.box, confidence: item.confidence)
+            if stripChromeNoise && isSystemChromeNoise(normalized) { return nil }
+            return normalized
         }
         guard !validBoxes.isEmpty else { return ([], nil) }
 
@@ -258,27 +395,40 @@ enum OCRService {
         return (messages, splitX)
     }
 
-    /// 纯函数单遍截屏回复构造：先尝试带发言人聊天解析；非聊天界面时直接复用同一批文本框拼平铺文本。
+    /// 纯函数单遍截屏回复构造：先尝试带发言人聊天解析（自动去系统噪点 + 优先保留最近高相关对话轮次）；
+    /// 非聊天界面时直接复用同一批文本框拼平铺文本并按字符预算保留末尾核心内容。
     static func buildScreenshotReply(
         from boxes: [TextBox],
         imageAspectRatio: Double,
-        maxMessages: Int = 30
+        maxMessages: Int = 30,
+        maxTranscriptChars: Int = defaultMaxReplyTranscriptChars,
+        stripChromeNoise: Bool = true
     ) -> ScreenshotReplyResult? {
         let validBoxes = boxes.compactMap { item -> TextBox? in
             guard item.confidence > 0.3 else { return nil }
             let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            return TextBox(text: trimmed, box: item.box, confidence: item.confidence)
+            let normalized = TextBox(text: trimmed, box: item.box, confidence: item.confidence)
+            if stripChromeNoise && isSystemChromeNoise(normalized) { return nil }
+            return normalized
         }
         guard !validBoxes.isEmpty else { return nil }
 
-        let parsed = parseChatMessages(from: validBoxes, imageAspectRatio: imageAspectRatio)
+        let parsed = parseChatMessages(
+            from: validBoxes,
+            imageAspectRatio: imageAspectRatio,
+            stripChromeNoise: false
+        )
         if parsed.messages.contains(where: { $0.side == .other }) {
-            let tail = Array(parsed.messages.suffix(max(1, maxMessages)))
+            let cropped = cropChatMessages(
+                parsed.messages,
+                maxMessages: max(1, maxMessages),
+                maxChars: max(80, maxTranscriptChars)
+            )
             return ScreenshotReplyResult(
                 isChatConversation: true,
-                messages: tail,
-                transcript: chatTranscript(tail),
+                messages: cropped,
+                transcript: chatTranscript(cropped),
                 usedSplitPaneFocus: parsed.splitX != nil,
                 detectedSplitX: parsed.splitX
             )
@@ -298,10 +448,18 @@ enum OCRService {
             }
             return lhs.box.minX < rhs.box.minX
         }
-        let plain = ordered.map(\.text)
+        let joined = ordered.map(\.text)
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !plain.isEmpty else { return nil }
+        guard !joined.isEmpty else { return nil }
+
+        let budget = max(80, maxTranscriptChars)
+        let plain: String
+        if joined.count > budget {
+            plain = "…" + String(joined.suffix(budget - 1))
+        } else {
+            plain = joined
+        }
 
         return ScreenshotReplyResult(
             isChatConversation: false,
